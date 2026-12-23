@@ -560,28 +560,6 @@ impl PromPlanner {
         .await)
     }
 
-    /// The bare, metric-bound scans behind a discovered selector's sources, structurally.
-    ///
-    /// A discovered selector prepares one source per metric and unions them. Both splitting the
-    /// fold by source and placing a pointwise prefix read these per-metric scans. Extraction
-    /// requires every source to be a bare scan of the same physical table without merging label
-    /// sets; preparation already holds every discovered source to the compiled prefix's field list
-    /// and tick unit, and a label-set merge (a named physical table) keeps the original route.
-    /// Whether those per-metric `Partial` aggregates run on the regions is a placement decision
-    /// taken from the collected whole-series route of that table, not here.
-    fn discovered_source_inputs(plan: &LogicalPlan) -> Option<Vec<SplitInput>> {
-        segment::discovered_raw_sources(plan).map(|sources| {
-            sources
-                .into_iter()
-                .map(|source| SplitInput {
-                    input: source.scan,
-                    tags: source.tags,
-                    metric: Some(source.metric),
-                })
-                .collect()
-        })
-    }
-
     /// The unit of the time index `scan` reads.
     fn scan_time_unit(&self, scan: &datafusion::logical_expr::TableScan) -> Result<ArrowTimeUnit> {
         let table = self.table_from_source(&scan.source)?;
@@ -1895,15 +1873,12 @@ impl PromPlanner {
         };
         let split_candidate = matches!(&split, Ok(Some(_)));
         let has_split_series = prepared.iter().any(|input| input.6);
-        let discovered = if split_candidate
-            && spans_regions
-            && statement_kind == Some(FieldKind::Float)
-            && !has_split_series
-        {
-            Self::discovered_source_inputs(&prepared[0].0)
-        } else {
-            None
-        };
+        let discovered =
+            if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
+                segment::discovered_raw_sources(&prepared[0].0)
+            } else {
+                None
+            };
         // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
         // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
         // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
@@ -1939,7 +1914,7 @@ impl PromPlanner {
                             (table.table_name.clone(), scan.clone())
                         }
                         _ => {
-                            let Some(sources) = Self::discovered_source_inputs(scan) else {
+                            let Some(sources) = segment::discovered_raw_sources(scan) else {
                                 continue;
                             };
                             let Some(source) = sources.first() else {
@@ -2105,7 +2080,7 @@ impl PromPlanner {
                         let Some(rawinput) = children.into_iter().next() else {
                             return Ok(declined("split_aggregate_has_no_input"));
                         };
-                        vec![SplitInput {
+                        vec![segment::DiscoveredRawSource {
                             input: rawinput,
                             tags: tags.clone(),
                             metric: metric.clone(),
@@ -2866,14 +2841,6 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
-/// One input of a split native aggregate: the plan a `Partial` folds and the metric and tag
-/// binding that input is read under.
-struct SplitInput {
-    input: LogicalPlan,
-    tags: Vec<String>,
-    metric: Option<Arc<str>>,
-}
-
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
@@ -2888,7 +2855,7 @@ fn plan_split_aggregate(
     partial: NativeTree,
     final_tree: NativeTree,
     binding: FusedSeriesBinding,
-    inputs: Vec<SplitInput>,
+    inputs: Vec<segment::DiscoveredRawSource>,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
 ) -> Result<FusedSeries> {
@@ -2918,7 +2885,7 @@ fn plan_split_aggregate(
     // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
     let grid = Arc::clone(&state.grid);
     let mut partials = Vec::with_capacity(inputs.len());
-    let produce = |tree: NativeTree, input: SplitInput| -> Result<LogicalPlan> {
+    let produce = |tree: NativeTree, input: segment::DiscoveredRawSource| -> Result<LogicalPlan> {
         let node = FusedSeries::try_new_state_export(
             Arc::clone(&promql),
             tree,

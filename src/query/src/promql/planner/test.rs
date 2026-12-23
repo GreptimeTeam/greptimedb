@@ -36,6 +36,7 @@ use common_query::prelude::{greptime_native_histogram, greptime_timestamp, grept
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::test_util::DummyDecoder;
 use common_recordbatch::RecordBatch as GreptimeRecordBatch;
+use common_time::Timestamp;
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
     TimestampMillisecondArray,
@@ -52,8 +53,10 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::SeriesFrameDeclaration;
+use datatypes::value::Value;
 use moka::future::CacheBuilder;
 use partition::cache::new_partition_info_cache;
+use partition::expr::{Operand, PartitionExpr, RestrictedOp, col as partition_col};
 use partition::manager::PartitionRuleManager;
 use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
@@ -1006,6 +1009,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_time
         tag_names,
         logical_field_order,
         logical_times,
+        vec![],
         QueryContext::arc(),
     )
     .await
@@ -1017,6 +1021,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     tag_names: &[Vec<String>],
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
+    physical_partition_key_indices: Vec<usize>,
     base_ctx: QueryContextRef,
 ) -> (DfTableSourceProvider, CatalogManagerRef, TableInfo) {
     let catalog_list = MemoryCatalogManager::with_default_setup();
@@ -1094,6 +1099,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
             .schema(schema)
             .options(options)
             .primary_key_indices(primary_key_indices)
+            .partition_key_indices(physical_partition_key_indices)
             .value_indices(
                 (2 + physical_tag_names.len()
                     ..2 + physical_tag_names.len()
@@ -1253,6 +1259,7 @@ async fn metric_discovery_provider_with_catalog(
         &tags,
         None,
         &times,
+        vec![],
         QueryContext::arc(),
     )
     .await
@@ -20369,12 +20376,42 @@ async fn dist_query_engine_state_with_single_region(
         },
         ..Default::default()
     };
+    dist_query_engine_state_with_routes(catalog_manager, physical_table, vec![route]).await
+}
+
+/// The distributed frontend state with one region per partition expression on the fixture's
+/// physical table, so the ownership proof reads the route expressions and physical metadata.
+async fn dist_query_engine_state_with_partitioned_regions(
+    catalog_manager: CatalogManagerRef,
+    physical_table: TableInfo,
+    partition_expressions: Vec<PartitionExpr>,
+) -> QueryEngineState {
+    let routes = partition_expressions
+        .into_iter()
+        .enumerate()
+        .map(|(index, expression)| RegionRoute {
+            region: Region {
+                id: RegionId::new(physical_table.table_id(), index as u32 + 1),
+                partition_expr: expression.as_json_str().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    dist_query_engine_state_with_routes(catalog_manager, physical_table, routes).await
+}
+
+async fn dist_query_engine_state_with_routes(
+    catalog_manager: CatalogManagerRef,
+    physical_table: TableInfo,
+    routes: Vec<RegionRoute>,
+) -> QueryEngineState {
     let backend = Arc::new(MemoryKvBackend::default());
     let metadata_manager = TableMetadataManager::new(backend.clone());
     metadata_manager
         .create_table_metadata(
             physical_table.clone(),
-            TableRouteValue::physical(vec![route]),
+            TableRouteValue::physical(routes),
             HashMap::new(),
         )
         .await
@@ -20626,36 +20663,216 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
     }
 }
 
-/// A metadata label rewrite is not a safe evaluated-samples export, but a split aggregate's
-/// `Partial` still runs on the regions over its proven prefix.
+/// The whole-series route proof covers physical partition columns that are not tags: a tag one
+/// discovered metric lacks (read as NULL) and the hidden `__table_id`, `__tsid` keys. Each
+/// metric-bound `Partial` still runs on the regions and reads its own bare scan.
 #[tokio::test]
-async fn native_label_replace_metadata_destination_keeps_a_split_partial_on_the_regions() {
-    let query = r#"sum(label_replace(alpha_total, "__unit__", "seconds", "job", "(.*)"))"#;
-    let (provider, catalog_manager, physical_table) =
-        metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
-    let state = dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
-    let plan = PromPlanner::stmt_to_plan_with_annotations(
-        provider,
-        &build_eval_stmt(query),
-        &state,
-        None,
-        true,
-    )
-    .await
-    .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
-    let display = plan.display_indent().to_string();
-    let final_node = find_final_split(&plan)
-        .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
-    let partial = partial_below(final_node)
-        .unwrap_or_else(|| panic!("`{query}` keeps a Partial producer: {display}"));
-    assert!(
-        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
-        "`{query}` exports Partial state: {display}"
-    );
-    let [LogicalPlan::TableScan(scan)] = partial.children() else {
-        panic!("`{query}`: the Partial runs on the bare scan: {display}");
-    };
-    assert_eq!("phy", scan.table_name.table(), "`{query}`: {display}");
+async fn native_discovered_selector_split_runs_on_regions_over_untagged_partition_keys() {
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+    let specs = vec![
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+            1,
+            1,
+        ),
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+            1,
+            1,
+        ),
+    ];
+    let times = vec!["timestamp".to_string(); 2];
+    for (partition, tag_names, partition_keys, expressions) in [
+        (
+            "a missing tag reads NULL",
+            vec![
+                vec!["job".to_string()],
+                vec!["job".to_string(), "site".to_string()],
+            ],
+            vec![3usize],
+            vec![
+                partition_col("site").lt(Value::String("m".into())),
+                partition_col("site").gt_eq(Value::String("m".into())),
+            ],
+        ),
+        (
+            "the hidden __table_id, __tsid keys",
+            vec![vec!["job".to_string()], vec!["job".to_string()]],
+            vec![0usize, 1],
+            vec![
+                partition_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .lt(Value::UInt32(1024))
+                    .and(partition_col(DATA_SCHEMA_TSID_COLUMN_NAME).lt(Value::UInt64(2))),
+                PartitionExpr::new(
+                    Operand::Expr(
+                        partition_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).gt_eq(Value::UInt32(1024)),
+                    ),
+                    RestrictedOp::Or,
+                    Operand::Expr(
+                        partition_col(DATA_SCHEMA_TSID_COLUMN_NAME).gt_eq(Value::UInt64(2)),
+                    ),
+                ),
+            ],
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            build_test_table_provider_with_tsid_tag_fields_and_ctx(
+                &specs,
+                &tag_names,
+                None,
+                &times,
+                partition_keys,
+                QueryContext::arc(),
+            )
+            .await;
+        let state = dist_query_engine_state_with_partitioned_regions(
+            catalog_manager,
+            physical_table,
+            expressions,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
+        let [LogicalPlan::Union(union)] = final_node.children() else {
+            panic!("{partition}: one Partial state per metric stays above the merge: {display}");
+        };
+        assert_eq!(
+            2,
+            union.inputs.len(),
+            "{partition}: one state per discovered metric: {display}"
+        );
+        let mut metrics = Vec::new();
+        for child in &union.inputs {
+            let LogicalPlan::Extension(extension) = child.as_ref() else {
+                panic!("{partition}: a state producer is a fused node: {display}");
+            };
+            let partial = extension
+                .node
+                .as_any()
+                .downcast_ref::<FusedSeries>()
+                .unwrap_or_else(|| {
+                    panic!("{partition}: the state producer is a fused node: {display}")
+                });
+            assert!(
+                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+                "{partition}: the region runs the Partial stage: {display}"
+            );
+            let [LogicalPlan::TableScan(scan)] = partial.children() else {
+                panic!("{partition}: the Partial reads its bare scan: {display}");
+            };
+            assert_eq!("phy", scan.table_name.table(), "{partition}: {display}");
+            metrics.push(
+                partial
+                    .binding()
+                    .metric_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        metrics.sort();
+        assert_eq!(
+            vec!["alpha_total".to_string(), "beta_total".to_string()],
+            metrics,
+            "{partition}: each producer names its metric: {display}"
+        );
+    }
+}
+
+/// A discovered split still keeps the original route when the routes may split a series: a table
+/// partitioned on its time index or another non-key column has no whole-series proof.
+#[tokio::test]
+async fn native_discovered_selector_split_keeps_original_route_for_split_series_routes() {
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+    let specs = vec![
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+            1,
+            1,
+        ),
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+            1,
+            1,
+        ),
+    ];
+    let tag_names = vec![vec!["job".to_string()], vec!["job".to_string()]];
+    let times = vec!["timestamp".to_string(); 2];
+    for (partition, partition_keys, expressions) in [
+        (
+            "time index",
+            vec![3usize],
+            vec![
+                partition_col("timestamp")
+                    .lt(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+                partition_col("timestamp")
+                    .gt_eq(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+            ],
+        ),
+        (
+            "non-key value column",
+            vec![4usize],
+            vec![
+                partition_col("field_0").lt(Value::Float64(0.0.into())),
+                partition_col("field_0").gt_eq(Value::Float64(0.0.into())),
+            ],
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            build_test_table_provider_with_tsid_tag_fields_and_ctx(
+                &specs,
+                &tag_names,
+                None,
+                &times,
+                partition_keys,
+                QueryContext::arc(),
+            )
+            .await;
+        let state = dist_query_engine_state_with_partitioned_regions(
+            catalog_manager,
+            physical_table,
+            expressions,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
+        let partial = partial_below(final_node).unwrap_or_else(|| {
+            panic!("{partition}: `{query}` keeps the union-folding Partial: {display}")
+        });
+        assert!(
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "{partition}: `{query}` exports Partial state: {display}"
+        );
+        let [LogicalPlan::Union(union)] = partial.children() else {
+            panic!("{partition}: the original route folds the discovered union: {display}");
+        };
+        for child in &union.inputs {
+            assert!(
+                matches!(child.as_ref(), LogicalPlan::Extension(extension) if extension.node.as_any().is::<RawSeriesSource>()),
+                "{partition}: the original route reads one raw source per metric: {display}"
+            );
+        }
+    }
 }
 
 /// Without a route proof the discovered split keeps the original route: the fold reads the

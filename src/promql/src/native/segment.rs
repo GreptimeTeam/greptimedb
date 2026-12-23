@@ -1040,15 +1040,20 @@ fn is_row_series_source(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// One metric's raw source behind a discovered selector: its bare scan and the binding it names.
+/// One input of a split native aggregate or one metric's raw source behind a discovered selector:
+/// the plan it reads and the metric and tag binding it is read under.
 pub struct DiscoveredRawSource {
-    pub scan: LogicalPlan,
-    pub metric: Arc<str>,
+    /// The bare scan, or the plan a split folds when the routes did not prove the series whole.
+    pub input: LogicalPlan,
+    /// The bound metric; `None` for a split that folds an unnamed discovered union.
+    pub metric: Option<Arc<str>>,
     pub tags: Vec<String>,
 }
 
-/// Extracts the bare scans and bindings behind `plan` when it is one [`RawSeriesSource`] or the
-/// `Union` of them, all reading one physical table without merging label sets.
+/// Extracts the inputs and bindings behind `plan` when it is one [`RawSeriesSource`] or the
+/// `Union` of them, all reading one physical table without merging label sets. Only direct
+/// [`RawSeriesSource`] nodes are accepted - a frame redeclaration is not accepted as one - and
+/// their layouts are not compared here.
 pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSource>> {
     let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
         LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
@@ -1076,8 +1081,8 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSou
             return None;
         }
         scans.push(DiscoveredRawSource {
-            scan: scan.clone(),
-            metric: Arc::from(source.metric_name()),
+            input: scan.clone(),
+            metric: Some(Arc::from(source.metric_name())),
             tags: source.tags().to_vec(),
         });
     }
@@ -1302,10 +1307,10 @@ impl RegionalPlacement {
                     grid: Arc::clone(&publish_grid),
                     time_index: time_index.clone(),
                     tags: source.tags,
-                    metric_name: Some(source.metric),
+                    metric_name: source.metric,
                 };
-                let Some(plan) =
-                    frame_segment(local.clone(), binding, vec![source.scan]).map_err(|error| {
+                let Some(plan) = frame_segment(local.clone(), binding, vec![source.input])
+                    .map_err(|error| {
                         DataFusionError::Context(
                             format!("cannot build regional segment over source {index}"),
                             Box::new(error),
@@ -2007,6 +2012,34 @@ mod tests {
         assert_eq!(segment_child_of(row.clone(), &grid), row);
         assert_eq!(segment_child_of(raw.clone(), &grid), raw);
         assert_eq!(segment_child_of(union.clone(), &grid), union);
+    }
+
+    #[test]
+    fn discovered_raw_sources_rejects_a_union_over_two_tables() {
+        let same_table = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("a")),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            2,
+            discovered_raw_sources(&same_table)
+                .expect("a union over one physical table yields one input per source")
+                .len()
+        );
+        let two_tables = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("b")),
+            ])
+            .unwrap(),
+        );
+        assert!(
+            discovered_raw_sources(&two_tables).is_none(),
+            "a union over two physical tables is not one discovered selector's source"
+        );
     }
 
     fn raw_input_node(source_index: usize) -> NativeNode {
