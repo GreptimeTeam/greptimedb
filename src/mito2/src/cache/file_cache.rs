@@ -2029,6 +2029,11 @@ mod tests {
         assert_eq!(sampled_bytes(&metrics, "file"), 10.0);
         assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
 
+        // Removing an entry takes its bytes out while the instance is still alive.
+        first.remove(first_key).await;
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
+
         // Dropping an instance withdraws its contribution.
         drop(first);
         assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
