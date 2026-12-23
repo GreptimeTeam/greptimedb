@@ -5140,7 +5140,7 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
         );
         assert_eq!(
             ["tag_0", "tag_1", "tag_2"],
-            partial.binding().tags,
+            partial.binding().tags.as_slice(),
             "`{query}` keeps the full label binding: {display}"
         );
         assert!(
