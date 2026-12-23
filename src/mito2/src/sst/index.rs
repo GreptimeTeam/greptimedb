@@ -1310,6 +1310,20 @@ impl IndexBuildTask {
             );
             return Err(Arc::new(OperateAbortedIndexSnafu.build()));
         }
+        // Like a JSON path skip at plan time, a creator's skip must not retire a
+        // kind the plan omits. The manifest does not record JSON path skips, so
+        // check the creators' list.
+        if !indexer.skipped.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            warn!(
+                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
+                kind.as_str(),
+                self.region_id,
+                self.source.file_meta.file_id
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
         if indexer
             .discarded()
             .iter()
@@ -1376,18 +1390,6 @@ impl IndexBuildTask {
     /// A skipped creator or partial completion must not erase a requested existing extension.
     fn check_rebuild_output(&self, output: &IndexOutput) -> Result<(), Arc<Error>> {
         let source = &self.source.file_meta;
-        // Like a JSON path skip, a creator's skip must not retire a kind the plan omits.
-        if !output.json_path_index_skips.is_empty()
-            && let Some(kind) = self.omitted_existing_kind()
-        {
-            warn!(
-                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
-                kind.as_str(),
-                self.region_id,
-                source.file_id
-            );
-            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
-        }
         for entry in self.indexer_builder.plan().entries() {
             if entry.kind.is_builtin() {
                 continue;
@@ -4542,20 +4544,17 @@ mod tests {
         let env = SchedulerEnv::new().await;
         let (mut task, _, _rx) =
             json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
-        // A native fulltext target over the term budget reports this record.
-        let output = IndexOutput {
-            json_path_index_skips: vec![JsonPathIndexSkip {
-                column_id: 0,
-                path: Vec::new(),
-                index_type: IndexType::FulltextIndex,
-            }],
-            ..Default::default()
-        };
-        assert!(task.check_rebuild_output(&IndexOutput::default()).is_ok());
-        // The flush plan omits the source's inverted index.
-        assert!(task.check_rebuild_output(&output).is_err());
+        let mut indexer = Indexer::default();
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+        // A native fulltext JSON path over the term budget, which the manifest
+        // does not record. The flush plan omits the source's inverted index.
+        indexer.skipped.push((
+            IndexKind::Fulltext,
+            IndexTarget::new_json_path(0, vec!["a".to_string()]).unwrap(),
+        ));
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
         task.reason = IndexBuildType::Manual;
-        assert!(task.check_rebuild_output(&output).is_ok());
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
     }
 
     #[tokio::test]
