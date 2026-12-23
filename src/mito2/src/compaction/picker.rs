@@ -27,6 +27,7 @@ use crate::compaction::window::WindowedCompactionPicker;
 use crate::compaction::{CompactionOutput, SerializedCompactionOutput};
 use crate::error::Result;
 use crate::region::options::{CompactionOptions, MergeMode, RegionOptions};
+use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileMeta};
 use crate::sst::file_purger::FilePurger;
 use crate::sst::version::LevelMeta;
@@ -176,6 +177,7 @@ pub(crate) fn new_twcs_picker(
             inactive_window_l1_merge_trigger: twcs_opts.inactive_window_l1_merge_trigger,
             time_window_seconds: twcs_opts.time_window_seconds(),
             max_output_file_size: twcs_opts.max_output_file_size.map(|r| r.as_bytes()),
+            splits_output: region_options.sst_format != Some(FormatType::Narthex),
             append_mode: region_options.append_mode,
             merge_mode: region_options.merge_mode(),
             max_background_tasks,

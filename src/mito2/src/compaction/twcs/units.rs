@@ -54,6 +54,16 @@
 //! - A split only starts a new file once the current one reaches the size
 //!   threshold, and outputs are not larger than inputs in total, so
 //!   [`PickLimits::predicted_outputs`] bounds the output count.
+//! - Narthex never splits, so every merge has exactly one output.
+//!
+//! # Rewrite cost without output splits
+//!
+//! Split outputs stop growing at the size threshold, so a file reduction is
+//! bounded by a number of output files. A Narthex file grows with every merge.
+//! Its reductions instead require that no input outweighs the others together.
+//! Each such merge moves a byte into a merge at least twice the size of the file
+//! it came from, so growing files of size `s` into a window of size `S` rewrites
+//! a byte at most `log2(S / s)` times. Overlap resolution keeps its own limits.
 //!
 //! `test_closed_merges_terminate` and `test_active_l1_picks_terminate` replay
 //! random windows with outputs written under these rules.
@@ -84,6 +94,8 @@ const CONFLICT_GRAPH_BUDGET: usize = 1 << 20;
 pub(crate) struct PickLimits {
     /// Split threshold of compaction outputs; `None` writes a single output.
     pub(crate) max_output_file_size: Option<u64>,
+    /// Whether the writer splits outputs at `max_output_file_size`.
+    pub(crate) splits_output: bool,
     /// Maximum number of input files of one compaction.
     pub(crate) max_input_files: usize,
 }
@@ -94,21 +106,25 @@ impl PickLimits {
     /// splits a series, so files of a single primary key compact into one file.
     fn predicted_outputs(&self, stats: &IntervalStats) -> usize {
         match self.max_output_file_size {
-            Some(max) if max > 0 && stats.single_key.is_none() => {
+            Some(max) if self.splits_output && max > 0 && stats.single_key.is_none() => {
                 stats.size.div_ceil(max).max(1) as usize
             }
             _ => 1,
         }
     }
 
-    /// Whether rewriting `size` bytes to remove `reduction` files stays within
-    /// the rewrite budget. An unset output size imposes no bound.
-    fn within_reduction_cost(&self, size: u64, reduction: usize) -> bool {
+    /// Whether rewriting an interval to remove `reduction` files stays within the
+    /// rewrite budget. An unset output size imposes no bound on split outputs.
+    fn within_reduction_cost(&self, stats: &IntervalStats, reduction: usize) -> bool {
+        if !self.splits_output {
+            return stats.is_balanced();
+        }
         match self.max_output_file_size {
             Some(max) if max > 0 => {
-                size <= (reduction as u64)
-                    .saturating_mul(MAX_REWRITE_FILES_PER_REDUCED_FILE)
-                    .saturating_mul(max)
+                stats.size
+                    <= (reduction as u64)
+                        .saturating_mul(MAX_REWRITE_FILES_PER_REDUCED_FILE)
+                        .saturating_mul(max)
             }
             _ => true,
         }
@@ -207,8 +223,8 @@ fn pick_reducing_interval_where(
             .saturating_sub(options.predicted_outputs(stats));
         if stats.num_files < 2
             || reduction == 0
-            || !options.within_reduction_cost(stats.size, reduction)
-            || stats.largest_file_size > stats.size - stats.largest_file_size
+            || !options.within_reduction_cost(stats, reduction)
+            || !stats.is_balanced()
             || !is_eligible(stats)
         {
             return;
@@ -390,7 +406,7 @@ fn pick_closed_merge_candidates(
         let reduction = stats.num_files.saturating_sub(outputs);
         let reduces_files = reduction > 0
             && (options.allow_file_reduction || stats.conflicts > 0)
-            && limits.within_reduction_cost(stats.size, reduction);
+            && limits.within_reduction_cost(stats, reduction);
         if (stats.conflicts > 0 && !options.allow_conflicts)
             || (!reduces_files && stats.conflicts == 0)
         {
@@ -988,6 +1004,13 @@ struct IntervalStats<'a> {
     single_key: Option<&'a Bytes>,
 }
 
+impl IntervalStats<'_> {
+    /// Whether no file outweighs all the others together.
+    fn is_balanced(&self) -> bool {
+        self.largest_file_size <= self.size - self.largest_file_size
+    }
+}
+
 /// Positions of the split units each unit conflicts with, sorted. Files of
 /// different units never conflict, so only split files have any.
 ///
@@ -1279,6 +1302,7 @@ mod tests {
     fn limits(max_output_file_size: u64) -> PickLimits {
         PickLimits {
             max_output_file_size: Some(max_output_file_size),
+            splits_output: true,
             max_input_files: 16,
         }
     }
@@ -1340,6 +1364,7 @@ mod tests {
                 &mapper,
                 PickLimits {
                     max_output_file_size: max_output,
+                    splits_output: true,
                     max_input_files: max_inputs,
                 },
             );
@@ -2205,5 +2230,57 @@ mod tests {
             |files| (files.len(), 0),
         );
         assert!(steps > 200);
+    }
+
+    #[test]
+    fn test_single_output_merges_bound_rewrites() {
+        let mapper = primary_key_mapper_for_test();
+        let mut options = closed_merge_options(MAX_OUTPUT);
+        options.limits.splits_output = false;
+        let mut rng = Rng(37);
+        for max_size in [1, 4, 4 * MAX_OUTPUT] {
+            // Each file tracks the original files it holds as (size, rewrites).
+            let mut files: Vec<(FileHandle, Vec<(u64, u32)>)> = Vec::new();
+            let mut total = 0;
+            for i in 0..256 {
+                let size = 1 + rng.next(max_size);
+                total += size;
+                files.push((file(10 * i, 10 * i + 9, b"a", b"z", size), vec![(size, 0)]));
+                loop {
+                    let handles: Vec<_> = files.iter().map(|(file, _)| file.clone()).collect();
+                    let Some(pick) = pick_closed_merge(&handles, &mapper, options) else {
+                        break;
+                    };
+                    let picked = ids(&pick.inputs);
+                    let (inputs, kept): (Vec<_>, Vec<_>) = files
+                        .into_iter()
+                        .partition(|(file, _)| picked.contains(&file.file_id().file_id()));
+                    files = kept;
+                    let start = inputs.iter().map(|(file, _)| file.time_range().0.value());
+                    let end = inputs.iter().map(|(file, _)| file.time_range().1.value());
+                    let output = file(
+                        start.min().unwrap(),
+                        end.max().unwrap(),
+                        b"a",
+                        b"z",
+                        inputs.iter().map(|(file, _)| file.size()).sum(),
+                    );
+                    let origins = inputs.into_iter().flat_map(|(_, origins)| origins);
+                    files.push((
+                        output,
+                        origins
+                            .map(|(size, rewrites)| (size, rewrites + 1))
+                            .collect(),
+                    ));
+                }
+            }
+            for (size, rewrites) in files.iter().flat_map(|(_, origins)| origins) {
+                assert!(
+                    size << rewrites <= total,
+                    "{rewrites} rewrites of {size} of {total} bytes"
+                );
+            }
+            assert!(files.len() <= 16, "{} files left", files.len());
+        }
     }
 }
