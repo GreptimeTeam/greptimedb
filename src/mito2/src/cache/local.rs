@@ -34,7 +34,7 @@ use common_base::readable_size::ReadableSize;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::{info, warn};
 use futures::Stream;
-use object_store::{ATOMIC_WRITE_DIR, ErrorKind};
+use object_store::{ATOMIC_WRITE_DIR, ErrorKind, ObjectStore};
 use snafu::{Location, OptionExt, ResultExt, Snafu};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -128,9 +128,17 @@ pub struct LocalFileCache {
 struct LocalCacheInner {
     cache: FileCache,
     ledger: Arc<LocalLedger>,
-    root: PathBuf,
+    directory: Arc<Directory>,
     capacity_bytes: u64,
-    /// Held for as long as this instance owns the directory.
+}
+
+/// Owns one cache directory.
+///
+/// Every task that still opens, reads or removes a file of the directory holds this guard, so
+/// the lock is released only after the last of them is gone.
+#[derive(Debug)]
+struct Directory {
+    root: PathBuf,
     _lock: File,
 }
 
@@ -164,6 +172,10 @@ impl LocalFileCache {
             .spawn(async move { initialize(path, options, capacity_bytes).await })
             .await
             .context(JoinSnafu)??;
+        // Publish the recovery charges only once the caller receives the cache, so a dropped
+        // initialization leaves no accounting behind. Neither call awaits.
+        inner.ledger.finish_recovery();
+        Self::spawn_maintenance(Arc::downgrade(&inner));
         Ok(Self { inner })
     }
 
@@ -184,41 +196,45 @@ impl LocalFileCache {
         let Some(pin) = self.inner.ledger.pin(key) else {
             return Ok(None);
         };
+        // The reservation keeps the name from being republished while the handle is opened, so
+        // a descriptor can never belong to a generation other than the one this reader pins.
+        let claim = self.inner.ledger.begin_open(key);
         let path = self.path(key);
-        // The extra pin travels with the handle, so a caller that stops waiting cannot release
-        // the bytes of a file the blocking open has already created.
+        let inner = self.inner.clone();
         let handle_pin = pin.clone();
+        // The descriptor, its pin, the reservation and the directory travel together, so a
+        // caller that stops waiting leaves none of them behind.
         let opened = common_runtime::global_runtime()
             .spawn_blocking(move || {
-                let file = File::open(&path)?;
-                let len = file.metadata()?.len();
-                Ok::<_, io::Error>((file, len, handle_pin))
+                let file = match File::open(&path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error).context(IoSnafu),
+                };
+                let len = file.metadata().context(IoSnafu)?.len();
+                // Bind the descriptor to its generation before the name can be reused.
+                if !inner.ledger.is_current(&key, handle_pin.lease()) || len != handle_pin.size() {
+                    return Ok(None);
+                }
+                let state = Arc::new(ReaderState {
+                    file: Mutex::new(file),
+                    size: len,
+                    _pin: handle_pin,
+                    _cache: inner,
+                });
+                // From here the lease protects the bytes; the name may be reused again.
+                drop(claim);
+                Ok::<_, LocalFileError>(Some(state))
             })
             .await
-            .context(JoinSnafu)?;
-        let (file, len, handle_pin) = match opened {
-            Ok(opened) => opened,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            .context(JoinSnafu)??;
+        match opened {
+            Some(state) => Ok(Some(LocalFileReader { state })),
+            None => {
                 self.invalidate_generation(key, &pin).await;
-                return Ok(None);
+                Ok(None)
             }
-            Err(error) => return Err(error).context(IoSnafu),
-        };
-        // The handle must belong to the generation this reader pins. The path can be replaced
-        // while the open waits, and a replacement can have the same length.
-        if !self.inner.ledger.is_current(&key, pin.lease()) || len != pin.size() {
-            drop(file);
-            self.invalidate_generation(key, &pin).await;
-            return Ok(None);
         }
-        Ok(Some(LocalFileReader {
-            state: Arc::new(ReaderState {
-                file: Mutex::new(file),
-                size: len,
-                _pin: handle_pin,
-                _cache: self.inner.clone(),
-            }),
-        }))
     }
 
     /// Reserves the name for one writer. The object becomes visible only after `commit`.
@@ -243,7 +259,7 @@ impl LocalFileCache {
         let slot = self.inner.ledger.begin_write(key).context(ExistsSnafu {
             key: key.to_string(),
         })?;
-        let root = self.inner.root.clone();
+        let root = self.inner.directory.root.clone();
         let stage = match common_runtime::global_runtime()
             .spawn_blocking(move || Stage::new(&root))
             .await
@@ -278,7 +294,10 @@ impl LocalFileCache {
 
     /// Path of the published file of `key`.
     fn path(&self, key: IndexKey) -> PathBuf {
-        self.inner.root.join(self.inner.cache.cache_file_path(key))
+        self.inner
+            .directory
+            .root
+            .join(self.inner.cache.cache_file_path(key))
     }
 
     fn check_fits(&self, key: IndexKey, size: u64) -> Result<(), LocalFileError> {
@@ -336,14 +355,15 @@ async fn initialize(
 ) -> Result<Arc<LocalCacheInner>, LocalFileError> {
     // Validate the directory before anything removes files below it: the store setup cleans
     // `tmp/`, and an empty or relative root would clean the process working directory.
-    let (root, lock) = common_runtime::global_runtime()
+    let directory = common_runtime::global_runtime()
         .spawn_blocking(move || prepare_root(PathBuf::from(path)))
         .await
         .context(JoinSnafu)??;
-    let root_path = root
+    let root_path = directory
+        .root
         .to_str()
         .context(NonUtf8PathSnafu {
-            path: root.display().to_string(),
+            path: directory.root.display().to_string(),
         })?
         .to_owned();
     // Shares the write cache's staging layout so both paths clean and name the same directories.
@@ -357,32 +377,27 @@ async fn initialize(
             .context(JoinSnafu)?
             .context(StoreSnafu)?
     };
-    let ledger = Arc::new(LocalLedger::new(options.events));
+    let ledger = Arc::new(LocalLedger::new(options.events, directory.clone()));
     let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
     cache.recover_files().await.context(StoreSnafu)?;
-    // Publish the recovery charges only now that the whole index is rebuilt.
-    ledger.finish_recovery();
 
     let inner = Arc::new(LocalCacheInner {
         cache,
         ledger,
-        root,
+        directory,
         capacity_bytes,
-        _lock: lock,
     });
     info!(
         "Opened local file cache at {} with capacity {}",
         root_path, options.capacity
     );
-    LocalFileCache::spawn_maintenance(Arc::downgrade(&inner));
     Ok(inner)
 }
 
 /// Creates and normalizes the directory, then takes the exclusive lock on it.
-/// Creates and normalizes the directory, then takes the exclusive lock on it.
 ///
 /// Both run on a blocking worker and before the store cleans `tmp/`.
-fn prepare_root(root: PathBuf) -> Result<(PathBuf, File), LocalFileError> {
+fn prepare_root(root: PathBuf) -> Result<Arc<Directory>, LocalFileError> {
     fs::create_dir_all(&root).context(IoSnafu)?;
     let root = std::path::absolute(&root).context(IoSnafu)?;
     // Locking requires read and write access; an append-only handle cannot be locked on Windows.
@@ -403,20 +418,17 @@ fn prepare_root(root: PathBuf) -> Result<(PathBuf, File), LocalFileError> {
         }
         Err(std::fs::TryLockError::Error(error)) => return Err(error).context(IoSnafu),
     }
-    Ok((root, lock))
+    Ok(Arc::new(Directory { root, _lock: lock }))
 }
 
 /// Removes the files of names whose deletion failed earlier.
 async fn retry_unlinks(inner: &LocalCacheInner) {
     for key in inner.ledger.pending_unlinks() {
         let path = inner.cache.cache_file_path(key);
-        match inner.cache.local_store().delete(&path).await {
-            Ok(()) => inner.ledger.unlinked(key, None),
-            Err(error) if error.kind() == ErrorKind::NotFound => inner.ledger.unlinked(key, None),
-            Err(error) => {
-                warn!(error; "Failed to delete the cached file {}; retrying later", path);
-            }
-        }
+        inner
+            .ledger
+            .remove_file(inner.cache.local_store(), path, key, None)
+            .await;
     }
 }
 
@@ -784,6 +796,8 @@ fn remove_staged(path: &Path) -> io::Result<()> {
 pub(crate) struct LocalLedger {
     state: Mutex<LedgerState>,
     events: Option<Arc<dyn LocalFileEvents>>,
+    /// Kept until the last task that opens, reads or removes a file of this directory is gone.
+    directory: Arc<Directory>,
 }
 
 #[derive(Default)]
@@ -795,8 +809,9 @@ struct LedgerState {
     /// One lease per name that still occupies the disk. A lease leaves the map when its file is
     /// unlinked, which frees the name; readers then keep the bytes charged on their own.
     leases: HashMap<IndexKey, Arc<Lease>>,
-    /// Names an invalidation reserved until the file is gone.
-    unlinking: HashSet<IndexKey>,
+    /// Names a guard reserved: an invalidation until its file is gone, an open until its
+    /// descriptor is bound to a generation. Writers cannot take a reserved name.
+    reserved: HashMap<IndexKey, usize>,
     /// Writers that own a name and have not published or discarded yet.
     writers: HashSet<IndexKey>,
     /// Names whose file could not be removed yet.
@@ -855,14 +870,22 @@ pub(crate) struct UnlinkClaim {
     key: IndexKey,
 }
 
+/// Reserves one name while its descriptor is opened and bound to a generation.
+pub(crate) struct OpenClaim {
+    ledger: Arc<LocalLedger>,
+    key: IndexKey,
+}
+
 impl LocalLedger {
-    pub(crate) fn new(events: Option<Arc<dyn LocalFileEvents>>) -> Self {
+    pub(crate) fn new(events: Option<Arc<dyn LocalFileEvents>>, directory: Arc<Directory>) -> Self {
         Self {
             state: Mutex::new(LedgerState {
-                buffered: Some(Vec::new()),
+                // Without an observer nothing is buffered: a recovered file costs no memory.
+                buffered: events.is_some().then(Vec::new),
                 ..LedgerState::default()
             }),
             events,
+            directory,
         }
     }
 
@@ -870,7 +893,7 @@ impl LocalLedger {
     /// writer holds it.
     pub(crate) fn begin_write(self: &Arc<Self>, key: IndexKey) -> Option<WriteSlot> {
         let mut state = lock(&self.state);
-        if state.leases.contains_key(&key) || state.unlinking.contains(&key) {
+        if state.leases.contains_key(&key) || state.reserved.contains_key(&key) {
             return None;
         }
         if !state.writers.insert(key) {
@@ -889,8 +912,8 @@ impl LocalLedger {
 
     /// Reserves `key` for invalidating `generation`.
     ///
-    /// While a claim is held no writer may take the name and no second invalidation may start, so
-    /// the entry removal and the file deletion cannot hit a replacement.
+    /// While a claim is held no writer may take the name, so the entry removal and the file
+    /// deletion cannot hit a replacement. The claim is the only owner of that reservation.
     pub(crate) fn begin_unlink(
         self: &Arc<Self>,
         key: IndexKey,
@@ -904,9 +927,7 @@ impl LocalLedger {
         {
             return None;
         }
-        if !state.unlinking.insert(key) {
-            return None;
-        }
+        *state.reserved.entry(key).or_default() += 1;
         drop(state);
         Some(UnlinkClaim {
             ledger: self.clone(),
@@ -914,8 +935,54 @@ impl LocalLedger {
         })
     }
 
-    fn finish_unlink(&self, key: IndexKey) {
-        lock(&self.state).unlinking.remove(&key);
+    /// Reserves `key` until the descriptor of its generation is open.
+    pub(crate) fn begin_open(self: &Arc<Self>, key: IndexKey) -> OpenClaim {
+        *lock(&self.state).reserved.entry(key).or_default() += 1;
+        OpenClaim {
+            ledger: self.clone(),
+            key,
+        }
+    }
+
+    fn release_reservation(&self, key: IndexKey) {
+        let mut state = lock(&self.state);
+        if let Some(count) = state.reserved.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                state.reserved.remove(&key);
+            }
+        }
+    }
+
+    /// Removes the file of one generation.
+    ///
+    /// The task owns the directory and the ledger until the removal ends, so neither a cancelled
+    /// caller nor a cancelled eviction can release the directory while the file is still being
+    /// deleted.
+    pub(crate) async fn remove_file(
+        self: &Arc<Self>,
+        store: ObjectStore,
+        path: String,
+        key: IndexKey,
+        generation: Option<u64>,
+    ) {
+        let directory = self.directory.clone();
+        let ledger = self.clone();
+        let task = common_runtime::global_runtime().spawn(async move {
+            let _directory = directory;
+            match store.delete(&path).await {
+                Ok(()) => ledger.unlinked(key, generation),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    ledger.unlinked(key, generation)
+                }
+                Err(error) => {
+                    warn!(error; "Failed to delete the cached file {}; retrying later", path);
+                    ledger.defer_unlink(key);
+                }
+            }
+        });
+        // A cancelled eviction keeps running; only the wait is dropped.
+        let _ = task.await;
     }
 
     /// Charges a file that is about to enter the index, or one found during recovery.
@@ -963,7 +1030,7 @@ impl LocalLedger {
     pub(crate) fn unlinked(&self, key: IndexKey, generation: Option<u64>) {
         let lease = {
             let mut state = lock(&self.state);
-            state.unlinking.remove(&key);
+            // A reservation belongs to its guard; the removal must not release it.
             state.pending_unlinks.remove(&key);
             match state.leases.get(&key) {
                 Some(lease)
@@ -1046,6 +1113,9 @@ impl LocalLedger {
     }
 
     fn notify(&self, event: LedgerEvent) {
+        if self.events.is_none() {
+            return;
+        }
         {
             let mut state = lock(&self.state);
             if let Some(buffer) = state.buffered.as_mut() {
@@ -1074,7 +1144,7 @@ impl Debug for LocalLedger {
             .field("occupied_bytes", &state.occupied_bytes)
             .field("files", &state.files)
             .field("leases", &state.leases.len())
-            .field("unlinking", &state.unlinking.len())
+            .field("reserved", &state.reserved.len())
             .field("writers", &state.writers.len())
             .field("pending_unlinks", &state.pending_unlinks.len())
             .finish()
@@ -1127,8 +1197,13 @@ impl Drop for WriteSlot {
 
 impl Drop for UnlinkClaim {
     fn drop(&mut self) {
-        // The eviction callback clears the reservation when it removes the file.
-        self.ledger.finish_unlink(self.key);
+        self.ledger.release_reservation(self.key);
+    }
+}
+
+impl Drop for OpenClaim {
+    fn drop(&mut self) {
+        self.ledger.release_reservation(self.key);
     }
 }
 
@@ -1559,53 +1634,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_deferred_deletion_keeps_the_name_until_the_retry_releases_it() {
+    async fn a_failed_deletion_is_retried_by_the_maintenance_task() {
         let dir = create_temp_dir("local-file-cache-retry");
         let cache = open_cache(dir.path(), 1024 * 1024).await;
         let object = key(1, 19);
         write_file(&cache, object, b"stuck").await.unwrap();
-        let generation = cache.inner.ledger.pin(object).unwrap().generation();
+        let file = path(dir.path(), object);
+        // A non-empty directory at the cache path makes the removal fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("keep"), b"x").unwrap();
 
-        // A removal that failed keeps the name and the bytes until a retry succeeds.
-        cache.inner.ledger.defer_unlink(object);
+        // The failed read drops the entry; the failed removal keeps the name and the bytes.
+        assert!(cache.open(object).await.unwrap().is_none());
+        assert_eq!(cache.usage().occupied_bytes, 5);
         assert!(matches!(
             cache.writer(object, None).await,
             Err(LocalFileError::Exists { .. })
         ));
-        assert_eq!(cache.usage().occupied_bytes, 5);
 
-        cache.inner.ledger.unlinked(object, Some(generation));
-        assert_eq!(cache.usage().occupied_bytes, 0);
+        // Once the path is removable again, the maintenance task retries and frees the name.
+        std::fs::remove_dir_all(&file).unwrap();
+        wait_until(|| cache.usage().occupied_bytes == 0).await;
         write_file(&cache, object, b"retried").await.unwrap();
     }
 
     #[tokio::test]
-    async fn an_invalidation_holds_the_name_until_its_file_is_gone() {
+    async fn an_invalidation_keeps_the_name_while_its_file_is_removed() {
         let dir = create_temp_dir("local-file-cache-unlink");
-        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let cache = open_cache(dir.path(), 1000).await;
         let object = key(1, 5);
-        write_file(&cache, object, b"old").await.unwrap();
+        write_file(&cache, object, &[1; 400]).await.unwrap();
         let pin = cache.inner.ledger.pin(object).unwrap();
-
-        // The claim serializes the invalidation with any later writer of the same name.
+        // A failing read reserves the name before it removes the file.
         let claim = cache
             .inner
             .ledger
             .begin_unlink(object, pin.generation())
             .expect("the generation owns the name");
+
+        // A capacity eviction removes the lease and the file while the claim is alive.
+        write_file(&cache, key(1, 6), &[2; 400]).await.unwrap();
+        write_file(&cache, key(1, 7), &[3; 400]).await.unwrap();
+        wait_until(|| !path(dir.path(), object).exists()).await;
+
+        // The claim, not the lease, keeps the name reserved.
         assert!(matches!(
             cache.writer(object, None).await,
             Err(LocalFileError::Exists { .. })
         ));
-
-        cache.inner.cache.forget_file(object).await;
         drop(claim);
-        assert!(!path(dir.path(), object).exists());
+        write_file(&cache, object, b"replacement").await.unwrap();
+        assert_eq!(cache.open(object).await.unwrap().unwrap().size(), 11);
+    }
 
-        // Once the invalidation finished, the name is reusable.
-        write_file(&cache, object, b"new").await.unwrap();
+    #[tokio::test]
+    async fn a_released_generation_does_not_remove_its_replacement() {
+        let dir = create_temp_dir("local-file-cache-stale");
+        let cache = open_cache(dir.path(), 1000).await;
+        let object = key(1, 6);
+        write_file(&cache, object, &[1; 400]).await.unwrap();
+        let stale = cache.inner.ledger.pin(object).unwrap();
+        write_file(&cache, key(1, 8), &[2; 400]).await.unwrap();
+        write_file(&cache, key(1, 9), &[3; 400]).await.unwrap();
+        wait_until(|| !path(dir.path(), object).exists()).await;
+
+        // A replacement takes the name before the stale reader notices.
+        write_file(&cache, object, &[9; 200]).await.unwrap();
+        cache.invalidate_generation(object, &stale).await;
+
+        assert_eq!(
+            std::fs::read(path(dir.path(), object)).unwrap(),
+            vec![9; 200]
+        );
         let mut reader = cache.open(object).await.unwrap().unwrap();
-        assert_eq!(reader.read_range(0..3).await.unwrap().as_ref(), b"new");
+        assert_eq!(reader.size(), 200);
     }
 
     #[tokio::test]
@@ -1645,7 +1748,7 @@ mod tests {
         let object = key(1, 16);
         std::fs::create_dir_all(dir.path().join(FILE_DIR)).unwrap();
         // A leading zero parses to the same key but names another path than reads use.
-        let non_canonical = dir.path().join(FILE_DIR).join(format!("0{object}.parquet"));
+        let non_canonical = dir.path().join(FILE_DIR).join(format!("0{object}"));
         std::fs::write(&non_canonical, b"data").unwrap();
 
         let cache = open_cache(dir.path(), 1024 * 1024).await;
@@ -1657,8 +1760,10 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_reports_its_charges_only_after_it_finishes() {
+        let dir = create_temp_dir("local-file-cache-buffer");
+        let directory = prepare_root(dir.path().to_path_buf()).unwrap();
         let recorder = Arc::new(Recorder::default());
-        let ledger = LocalLedger::new(Some(recorder.clone()));
+        let ledger = LocalLedger::new(Some(recorder.clone()), directory);
         let object = key(1, 15);
 
         ledger.occupied(object, 10).unwrap();
@@ -1670,6 +1775,23 @@ mod tests {
 
         ledger.unlinked(object, None);
         assert_eq!(recorder.events.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_ledger_without_observer_buffers_nothing() {
+        let dir = create_temp_dir("local-file-cache-no-observer");
+        let directory = prepare_root(dir.path().to_path_buf()).unwrap();
+        let ledger = LocalLedger::new(None, directory);
+        let object = key(1, 21);
+
+        // Recovery must not collect events nobody reads.
+        ledger.occupied(object, 10).unwrap();
+        ledger.finish_recovery();
+        ledger.occupied(key(1, 22), 5).unwrap();
+        ledger.unlinked(object, None);
+
+        assert_eq!(ledger.usage(1024).files, 1);
+        assert_eq!(ledger.usage(1024).occupied_bytes, 5);
     }
 
     #[tokio::test]
@@ -1691,7 +1813,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_abandoned_writer_creation_frees_the_name() {
+    async fn a_dropped_write_slot_releases_the_name() {
         let dir = create_temp_dir("local-file-cache-slot");
         let cache = open_cache(dir.path(), 1024 * 1024).await;
         let object = key(1, 10);

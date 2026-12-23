@@ -155,7 +155,7 @@ impl FileCacheIndex {
         key: IndexKey,
         mut value: IndexValue,
         store: &ObjectStore,
-        ledger: Option<&LocalLedger>,
+        ledger: Option<&Arc<LocalLedger>>,
     ) {
         // Moka skips insertion and notification when its capacity is zero.
         if self.cache.policy().max_capacity() == Some(0) {
@@ -193,7 +193,7 @@ impl FileCacheInner {
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
         index
-            .insert(key, value, &self.local_store, self.ledger.as_deref())
+            .insert(key, value, &self.local_store, self.ledger.as_ref())
             .await;
         index.cache.run_pending_tasks().await;
     }
@@ -256,7 +256,7 @@ impl FileCacheInner {
                     key,
                     IndexValue::new(file_size),
                     &self.local_store,
-                    self.ledger.as_deref(),
+                    self.ledger.as_ref(),
                 )
                 .await;
             total_size += u128::from(file_size);
@@ -645,7 +645,7 @@ impl FileCache {
                     {
                         return;
                     }
-                    delete_cached_file(&store, *key, value, ledger.as_deref()).await;
+                    delete_cached_file(&store, *key, value, ledger.as_ref()).await;
                 }
                 .boxed()
             });
@@ -1339,28 +1339,23 @@ async fn delete_cached_file(
     store: &ObjectStore,
     key: IndexKey,
     value: IndexValue,
-    ledger: Option<&LocalLedger>,
+    ledger: Option<&Arc<LocalLedger>>,
 ) {
     let file_path = cache_file_path(FILE_DIR, key);
-    match store.delete(&file_path).await {
-        Ok(()) => {
-            if let Some(ledger) = ledger {
-                ledger.unlinked(key, value.generation);
-            }
+    match ledger {
+        // A cache that owns its directory keeps it until the removal ends.
+        Some(ledger) => {
+            ledger
+                .remove_file(store.clone(), file_path, key, value.generation)
+                .await;
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            // The file is already gone, so its name is free without a second removal.
-            if let Some(ledger) = ledger {
-                ledger.unlinked(key, value.generation);
+        None => match store.delete(&file_path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);
             }
-        }
-        Err(error) => {
-            warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);
-            // Keep the name until a maintenance run removes the file.
-            if let Some(ledger) = ledger {
-                ledger.defer_unlink(key);
-            }
-        }
+        },
     }
 }
 
