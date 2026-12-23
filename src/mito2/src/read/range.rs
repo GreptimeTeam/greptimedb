@@ -27,6 +27,7 @@ use crate::cache::CacheStrategy;
 use crate::compaction::run::merge_primary_key_ranges;
 use crate::memtable::{MemtableRange, MemtableStats};
 use crate::read::scan_region::ScanInput;
+use crate::region::options::MergeMode;
 use crate::sst::file::{FileHandle, FileTimeRange, overlaps};
 use crate::sst::parquet::DEFAULT_ROW_GROUP_SIZE;
 use crate::sst::parquet::file_range::{FileRange, FileRangeContextRef};
@@ -170,15 +171,16 @@ impl RangeMeta {
         // declares `(ts, primary key)` ordering for `TimeWindowed`; SeqScan already breaks it
         // for files that overlap in keys, and splitting by key would break it for disjoint ones.
         let split_by_key = input.distribution.is_none();
-        let num_memtables = input.memtables.len();
+        let file_for_source = |index: usize| {
+            index
+                .checked_sub(input.num_memtables())
+                .and_then(|i| input.files.get(i))
+        };
         let mapper = input.primary_key_mapper();
         let ranges = ranges
             .into_iter()
             .map(|range| {
-                let primary_keys = range.indices[0]
-                    .index
-                    .checked_sub(num_memtables)
-                    .and_then(|i| input.files.get(i))
+                let primary_keys = file_for_source(range.indices[0].index)
                     .filter(|_| split_by_key)
                     .and_then(|file| file.primary_key_range(mapper));
                 (range, primary_keys)
@@ -189,7 +191,12 @@ impl RangeMeta {
             // We don't split ranges in compaction or TimeSeriesDistribution::PerSeries.
             return ranges;
         }
-        maybe_split_ranges_for_seq_scan(ranges)
+        // LastNonNull can retain a delete and older values of the same key in
+        // different row groups. Each range deduplicates independently.
+        maybe_split_ranges_for_seq_scan(ranges, |index| {
+            input.merge_mode == MergeMode::LastRow
+                || file_for_source(index).is_some_and(FileHandle::dedup_marker_trusted)
+        })
     }
 
     /// Creates a list of ranges from the `input` for unordered scan.
@@ -545,10 +552,19 @@ fn compare_time_ranges(a: &RangeMeta, b: &RangeMeta) -> std::cmp::Ordering {
 
 /// Splits the range into multiple smaller ranges.
 /// It assumes the input `ranges` list is created by [group_ranges_for_seq_scan()].
-fn maybe_split_ranges_for_seq_scan(ranges: Vec<RangeMeta>) -> Vec<RangeMeta> {
+fn maybe_split_ranges_for_seq_scan(
+    ranges: Vec<RangeMeta>,
+    can_split_source: impl Fn(usize) -> bool,
+) -> Vec<RangeMeta> {
     let mut new_ranges = Vec::with_capacity(ranges.len());
     for range in ranges {
-        range.maybe_split(&mut new_ranges);
+        if let [source] = range.indices.as_slice()
+            && !can_split_source(source.index)
+        {
+            new_ranges.push(range);
+        } else {
+            range.maybe_split(&mut new_ranges);
+        }
     }
 
     new_ranges
@@ -1058,7 +1074,7 @@ mod tests {
         );
         let mut ranges = Vec::new();
         RangeMeta::push_seq_file_ranges(0, &[file], &mut ranges);
-        let ranges = maybe_split_ranges_for_seq_scan(ranges);
+        let ranges = maybe_split_ranges_for_seq_scan(ranges, |_| true);
         assert_eq!(ranges.len(), 2);
         let total_rows: usize = ranges
             .iter()
@@ -1162,7 +1178,7 @@ mod tests {
                 num_rows_unknown: false,
             },
         ];
-        let output = maybe_split_ranges_for_seq_scan(ranges);
+        let output = maybe_split_ranges_for_seq_scan(ranges, |_| true);
         assert_eq!(
             output,
             vec![
