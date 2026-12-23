@@ -123,8 +123,8 @@ pub(crate) fn check_histogram_batch(
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
 /// Maximum rows of a sample block that readers accept.
 const MAX_ROWS: usize = 8192;
-/// Maximum rows of a sample block that writers produce. Readers decode whole blocks, so this
-/// bounds the rows a short query decodes from a file that covers a long time range.
+/// Maximum rows of a sample block that writers produce. Readers fetch and decompress whole
+/// blocks, so this bounds what a short query pays per series in a file covering a long range.
 const WRITE_BLOCK_ROWS: usize = 2048;
 const MAX_FIELDS: usize = 1024;
 const BLOCK_BYTES: usize = 256 * 1024;

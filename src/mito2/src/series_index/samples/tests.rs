@@ -3468,7 +3468,10 @@ async fn exact_key_is_emitted_once_per_batch() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); 8192];
     let times = (0..8192_i64).collect::<Vec<_>>();
