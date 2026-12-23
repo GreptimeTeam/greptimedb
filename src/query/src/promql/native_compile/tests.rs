@@ -1483,6 +1483,97 @@ fn a_two_vector_operation_binds_one_input_per_selector() {
 }
 
 #[test]
+fn compile_refuses_a_typed_empty_input_beside_a_selector() {
+    let stmt = eval_stmt_between(
+        "sum_over_time(vector(1)[5s:10s]) or a",
+        Duration::from_secs(35),
+        Duration::from_secs(35),
+    );
+    let compiled = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .expect("the statement compiles through the mapping entry");
+    assert_eq!(compiled.inputs.len(), 2);
+    assert!(
+        matches!(
+            &compiled.inputs[0].origin,
+            CompiledInputOrigin::TypedEmpty {
+                layout_binding: None,
+                output_kind: Some(FieldKind::Float),
+                ..
+            }
+        ),
+        "the first input is not the typed empty: {:?}",
+        compiled.inputs[0].origin
+    );
+    assert!(
+        matches!(
+            &compiled.inputs[1].origin,
+            CompiledInputOrigin::Selector {
+                binding_index: 0,
+                requirement,
+            } if requirement.metric.as_deref() == Some("a")
+        ),
+        "the second input is not the raw selector: {:?}",
+        compiled.inputs[1].origin
+    );
+
+    let error = compile(&stmt, raw_schema(), SeriesOrdering::KeyThenTime)
+        .expect_err("the single-input entry cannot return a typed empty input beside a selector");
+    assert!(
+        matches!(error, DataFusionError::NotImplemented(_)),
+        "the single-input entry did not refuse with NotImplemented: {error}"
+    );
+    assert!(
+        error.to_string().contains("use `compile_selectors`"),
+        "the refusal did not point at `compile_selectors`: {error}"
+    );
+}
+
+#[test]
+fn compile_refuses_a_typed_empty_input_that_consumed_the_only_selector() {
+    let stmt = eval_stmt_between(
+        "sum_over_time(a[5s:10s])",
+        Duration::from_secs(35),
+        Duration::from_secs(35),
+    );
+    let compiled = compile_selectors(
+        &stmt,
+        &|_| Ok(raw_schema()),
+        SeriesOrdering::KeyThenTime,
+        Some(FieldKind::Float),
+    )
+    .expect("the statement compiles through the mapping entry");
+    assert_eq!(compiled.inputs.len(), 1);
+    assert!(
+        matches!(
+            &compiled.inputs[0].origin,
+            CompiledInputOrigin::TypedEmpty {
+                layout_binding: Some(0),
+                output_kind: Some(FieldKind::Float),
+                ..
+            }
+        ),
+        "the only input is not the typed empty: {:?}",
+        compiled.inputs[0].origin
+    );
+
+    let error = compile(&stmt, raw_schema(), SeriesOrdering::KeyThenTime)
+        .expect_err("the single-input entry cannot bind the only selector to a typed empty input");
+    assert!(
+        matches!(error, DataFusionError::NotImplemented(_)),
+        "the single-input entry did not refuse with NotImplemented: {error}"
+    );
+    assert!(
+        error.to_string().contains("use `compile_selectors`"),
+        "the refusal did not point at `compile_selectors`: {error}"
+    );
+}
+
+#[test]
 fn vector_binary_matching_binds_labels_cardinality_fills_and_bool() {
     for (query, on, labels, card, copies, lhs, rhs, bool_result) in [
         (
