@@ -12,28 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A series frame published under other value-field names and on another tick unit.
+//! A series frame published under another value-field name and on another tick unit.
 //!
-//! A frame names its value fields by the columns its producer read them from, so two metrics that
+//! A frame names its value field by the column its producer read it from, so two metrics that
 //! store their one value in differently named columns publish two layouts. A consumer that reads
 //! them into one stream - a union over discovered metrics - needs one layout, and a Prometheus
-//! sample carries no field name of its own: this node re-declares the names, one for one, in the
-//! order the frame carries them.
+//! sample carries no field name of its own: this node re-declares the name.
 //!
 //! That union also reads one timeline. A table stores its time index in its own unit, so a source
 //! whose unit is coarser than the union's publishes its ticks multiplied into the union's unit.
 //! Widening is exact - a coarser tick is a whole number of the finer one - and a tick whose product
 //! does not fit is refused rather than wrapped.
 //!
-//! A re-declaration moves nothing: the payload, the labels, the ordering and every nullability stay
-//! the input's, and a batch is published by re-binding the struct array over the arrays it already
-//! holds, so no value is moved. Only a widened frame carries a new timestamp array; its ticks are
-//! the ones its own batches show, multiplied into its unit.
+//! A re-declaration moves nothing: the payload, the labels, the timestamp values, the ordering and
+//! every nullability stay the input's, and a batch is published by re-binding the struct array over
+//! the arrays it already holds, so no value is moved. Only a widened frame carries a new timestamp
+//! array; its ticks are the ones its own batches show, multiplied into its unit.
 
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StructArray};
-use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Fields, Schema, SchemaBuilder, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -44,8 +43,7 @@ use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
-    PlanProperties, SendableRecordBatchStream,
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use datatypes::series::frame::SeriesFrameDeclaration;
 use futures::StreamExt;
@@ -58,11 +56,11 @@ const FIELDS_COLUMN: &str = "fields";
 /// The frame column carrying the sample timestamps.
 const TIME_COLUMN: &str = "time";
 
-/// The logical node: one series frame declared with the value fields `fields` and, when `time_unit`
-/// is set, its ticks widened from that unit's first member into its second.
+/// The logical node: one series frame whose one value field is renamed to `field` when set, and,
+/// when `time_unit` is set, whose ticks are widened from that unit's first member into its second.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FrameRedeclare {
-    fields: Vec<String>,
+    field: Option<String>,
     time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     input: LogicalPlan,
     schema: DFSchemaRef,
@@ -73,29 +71,31 @@ impl FrameRedeclare {
         "FrameRedeclare"
     }
 
-    /// `input` published with its value fields renamed to `fields`, one for one in frame order, and
-    /// when `time_unit` is set, its ticks widened from `time_unit.0` into `time_unit.1`, which is
-    /// `time_unit.0` or finer.
+    /// `input` published with its value field renamed to `field`, when set, and when `time_unit`
+    /// is set, its ticks widened from `time_unit.0` into `time_unit.1`, which is `time_unit.0` or
+    /// finer.
     ///
-    /// The input must be a series frame carrying exactly as many value fields as `fields` names.
+    /// The input must be a series frame; renaming it to one field requires exactly one value field,
+    /// while widening alone keeps the frame's declared fields as they are.
     pub fn try_new(
         input: LogicalPlan,
-        fields: Vec<String>,
+        field: Option<String>,
         time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     ) -> datafusion::error::Result<Self> {
         let time_unit = checked_time_unit(time_unit)?;
-        let schema = redeclared_schema(input.schema().as_arrow(), &fields)?;
+        let schema = redeclared_schema(input.schema().as_arrow(), field.as_deref())?;
         Ok(Self {
-            fields,
+            field,
             time_unit,
             input,
             schema: Arc::new(datafusion::common::DFSchema::try_from(schema)?),
         })
     }
 
-    /// The value fields this node publishes.
-    pub fn fields(&self) -> &[String] {
-        &self.fields
+    /// The value field this node renames to, when it renames one; `None` keeps the input's
+    /// declared fields.
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
     }
 
     /// The unit this node publishes its frames' ticks in, given the unit its input hands them over
@@ -111,7 +111,7 @@ impl FrameRedeclare {
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(FrameRedeclareExec::try_new(
             input,
-            self.fields.clone(),
+            self.field.clone(),
             self.time_unit,
         )?))
     }
@@ -135,7 +135,11 @@ impl UserDefinedLogicalNodeCore for FrameRedeclare {
     }
 
     fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "FrameRedeclare: fields=[{}]", self.fields.join(", "))?;
+        let fields = self.field.clone().map_or_else(
+            || declared_fields(self.schema.as_arrow()).join(", "),
+            |field| field,
+        );
+        write!(f, "FrameRedeclare: fields=[{fields}]")?;
         if let Some((from, to)) = self.time_unit {
             write!(f, " time_unit={}->{}", from.as_str(), to.as_str())?;
         }
@@ -152,15 +156,16 @@ impl UserDefinedLogicalNodeCore for FrameRedeclare {
                 "FrameRedeclare should have exactly one input".to_string(),
             ));
         }
-        Self::try_new(inputs.swap_remove(0), self.fields.clone(), self.time_unit)
+        Self::try_new(inputs.swap_remove(0), self.field.clone(), self.time_unit)
     }
 }
 
 impl PartialOrd for FrameRedeclare {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        // The schema follows from the fields and the input, so it adds nothing to the order.
-        (&self.fields, self.time_unit, &self.input).partial_cmp(&(
-            &other.fields,
+        // The schema follows from the field, the unit and the input, so it adds nothing to the
+        // order.
+        (&self.field, self.time_unit, &self.input).partial_cmp(&(
+            &other.field,
             other.time_unit,
             &other.input,
         ))
@@ -180,73 +185,63 @@ fn value_members(schema: &Schema) -> datafusion::error::Result<Fields> {
     Ok(members.clone())
 }
 
-/// `input` with its value fields renamed to `fields`, everything else as it was.
+/// The value fields a frame schema declares, as their names in frame order.
+fn declared_fields(schema: &Schema) -> Vec<String> {
+    value_members(schema)
+        .map(|members| {
+            members
+                .iter()
+                .map(|member| member.name().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `input` with its value field renamed to `field` when set, or unchanged when `field` is `None`.
 ///
-/// The declaration is the only thing that moves: the members keep their payload type, their
-/// nullability and their metadata, and every other column is copied verbatim, so the label mode,
-/// the content, the grid and the ordering the frame states still describe it.
-fn redeclared_schema(input: &Schema, fields: &[String]) -> datafusion::error::Result<Schema> {
-    let declaration = SeriesFrameDeclaration::parse(input).map_err(|error| {
+/// The declaration is the only thing that moves: a renamed member keeps its payload type, its
+/// nullability and its metadata, and every other column is copied verbatim, so the label mode,
+/// the content, the grid and the ordering the frame states still describe it. Widening alone
+/// keeps the frame's declared value fields, however many it has.
+fn redeclared_schema(input: &Schema, field: Option<&str>) -> datafusion::error::Result<Schema> {
+    SeriesFrameDeclaration::parse(input).map_err(|error| {
         DataFusionError::Plan(format!(
             "a re-declared frame must be a series frame: {error}"
         ))
     })?;
+    let Some(field) = field else {
+        return Ok(input.clone());
+    };
     let members = value_members(input)?;
-    if declaration.series().fields.len() != fields.len() || members.len() != fields.len() {
+    if members.len() != 1 {
         return Err(DataFusionError::Plan(format!(
-            "a frame of {} value fields cannot be declared as {}",
-            members.len(),
-            fields.len()
+            "a frame of {} value fields cannot be declared as one",
+            members.len()
         )));
     }
-    let mut names = fields.iter().collect::<Vec<_>>();
-    names.sort_unstable();
-    names.dedup();
-    if names.len() != fields.len() {
-        return Err(DataFusionError::Plan(
-            "a frame cannot declare the same value field twice".to_string(),
-        ));
-    }
-    let renamed = members
-        .iter()
-        .zip(fields)
-        .map(|(member, name)| {
-            Field::new(
-                name.as_str(),
-                member.data_type().clone(),
-                member.is_nullable(),
-            )
-            .with_metadata(member.metadata().clone())
-        })
-        .collect::<Vec<_>>();
-    let columns = input
-        .fields()
-        .iter()
-        .map(|field| {
-            if field.name() == FIELDS_COLUMN {
-                Field::new(
-                    FIELDS_COLUMN,
-                    DataType::Struct(Fields::from(renamed.clone())),
-                    field.is_nullable(),
-                )
-                .with_metadata(field.metadata().clone())
-            } else {
-                field.as_ref().clone()
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(Schema::new_with_metadata(columns, input.metadata().clone()))
+    let member = members[0].as_ref().clone().with_name(field);
+    let mut schema = SchemaBuilder::from(input);
+    let (index, _) = input.column_with_name(FIELDS_COLUMN).ok_or_else(|| {
+        DataFusionError::Plan("a re-declared frame has no value fields column".to_string())
+    })?;
+    let column = schema.field_mut(index);
+    let updated = column
+        .as_ref()
+        .clone()
+        .with_data_type(DataType::Struct(Fields::from(vec![member])));
+    *column = Arc::new(updated);
+    Ok(schema.finish())
 }
 
-/// The physical node: the input's frames republished under this node's value-field names, their
-/// ticks widened into this node's unit when it declares one.
+/// The physical node: the input's frames republished under this node's value-field name when it
+/// renames one, their ticks widened into this node's unit when it declares one.
 #[derive(Debug)]
 pub struct FrameRedeclareExec {
     input: Arc<dyn ExecutionPlan>,
     /// The layout the child must publish.
     input_schema: SchemaRef,
-    /// The value-field members this node declares.
-    members: Fields,
+    /// The value field this node renames to, when it renames one.
+    field: Option<String>,
     /// The unit the child's ticks are read in and the unit they are published in.
     time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     schema: SchemaRef,
@@ -256,13 +251,12 @@ pub struct FrameRedeclareExec {
 impl FrameRedeclareExec {
     fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        fields: Vec<String>,
+        field: Option<String>,
         time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     ) -> datafusion::error::Result<Self> {
         let time_unit = checked_time_unit(time_unit)?;
         let input_schema = input.schema();
-        let schema = Arc::new(redeclared_schema(input_schema.as_ref(), &fields)?);
-        let members = value_members(schema.as_ref())?;
+        let schema = Arc::new(redeclared_schema(input_schema.as_ref(), field.as_deref())?);
         let partition_count = input.properties().partitioning.partition_count().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -273,7 +267,7 @@ impl FrameRedeclareExec {
         Ok(Self {
             input,
             input_schema,
-            members,
+            field,
             time_unit,
             schema,
             properties,
@@ -405,22 +399,17 @@ fn redeclare_batch(
 
 impl DisplayAs for FrameRedeclareExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let fields = self
-            .members
-            .iter()
-            .map(|member| member.name().as_str())
-            .collect::<Vec<_>>();
-        write!(f, "FrameRedeclareExec: fields=[{}]", fields.join(", "))
+        let fields = self.field.clone().map_or_else(
+            || declared_fields(self.schema.as_ref()).join(", "),
+            |field| field,
+        );
+        write!(f, "FrameRedeclareExec: fields=[{fields}]")
     }
 }
 
 impl ExecutionPlan for FrameRedeclareExec {
     fn name(&self) -> &str {
         "FrameRedeclareExec"
-    }
-
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -436,11 +425,6 @@ impl ExecutionPlan for FrameRedeclareExec {
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
-    }
-
-    /// One batch in, one batch out, so nothing may be inserted below to redistribute them.
-    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        InputDistributionRequirements::new(vec![Distribution::UnspecifiedDistribution])
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -461,15 +445,10 @@ impl ExecutionPlan for FrameRedeclareExec {
                 children.len()
             )));
         }
-        let fields = self
-            .members
-            .iter()
-            .map(|member| member.name().clone())
-            .collect();
         let mut children = children;
         Ok(Arc::new(Self::try_new(
             children.swap_remove(0),
-            fields,
+            self.field.clone(),
             self.time_unit,
         )?))
     }
@@ -481,7 +460,7 @@ impl ExecutionPlan for FrameRedeclareExec {
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, context)?;
         let input_schema = Arc::clone(&self.input_schema);
-        let members = self.members.clone();
+        let members = value_members(self.schema.as_ref())?;
         let time_unit = self.time_unit;
         let schema = Arc::clone(&self.schema);
         let batches = input.map(move |batch| match batch {
@@ -539,9 +518,9 @@ mod tests {
         .expect("the fixture frame is legal")
     }
 
-    /// The explicit-label raw frame of the two value fields `a` and `b`.
-    fn two_field_frame() -> SchemaRef {
-        let series = SeriesSchema {
+    /// The series schema of the two value fields `a` and `b`.
+    fn two_field_schema() -> Arc<SeriesSchema> {
+        Arc::new(SeriesSchema {
             fields: Arc::from([
                 FieldSpec {
                     name: Arc::from("a"),
@@ -551,13 +530,17 @@ mod tests {
                 },
             ]),
             eval_grid: None,
-        };
+        })
+    }
+
+    /// The explicit-label raw frame of the two value fields `a` and `b`.
+    fn two_field_frame() -> SchemaRef {
         common_query::series_frame::raw_series_frame_schema_with_ordering(
-            &series,
+            &two_field_schema(),
             &RawLabelSource::Explicit,
             SeriesOrdering::Contiguous,
         )
-        .expect("the fixture frame is legal")
+        .expect("the fixture frames are legal")
     }
 
     /// One chunk of `{__name__="cpu", host="h"}` at `times` holding `values`.
@@ -595,6 +578,43 @@ mod tests {
             &chunk(&[1000, 2000], &[60.0, 61.5]),
         )
         .expect("the fixture chunk packs");
+        assert_eq!(1, packed.len(), "one chunk is one frame row");
+        packed.into_iter().next().unwrap()
+    }
+
+    /// The one frame row of a two-field chunk at `times` holding `values` in each field, as a
+    /// source that binds `a` and `b` publishes it.
+    fn two_field_source_batch() -> RecordBatch {
+        let schema = two_field_schema();
+        let packed = pack_raw_series_chunk(
+            &schema,
+            FrameLabelMode::Explicit,
+            None,
+            &RawSeriesChunk::try_new(
+                &schema,
+                Buffer::from(Vec::<u8>::new()),
+                Some(
+                    SeriesLabels::try_new(
+                        Some(Arc::from("cpu")),
+                        vec![Label {
+                            name: Arc::from("host"),
+                            value: Arc::from("h"),
+                        }],
+                    )
+                    .expect("the fixture labels are legal"),
+                ),
+                RawTimestamps::try_new(ScalarBuffer::from(vec![1000i64, 2000]))
+                    .expect("ascending timestamps"),
+                SeriesFields::try_from_vec(vec![
+                    Samples::from_float(Float64Array::from(vec![Some(60.0), Some(61.5)])),
+                    Samples::from_float(Float64Array::from(vec![Some(70.0), Some(71.5)])),
+                ])
+                .expect("two samples per field"),
+                true,
+            )
+            .expect("a legal two-field raw chunk"),
+        )
+        .expect("the fixture two-field chunk packs");
         assert_eq!(1, packed.len(), "one chunk is one frame row");
         packed.into_iter().next().unwrap()
     }
@@ -682,7 +702,7 @@ mod tests {
         let source = source_batch();
         let exec = FrameRedeclareExec::try_new(
             source_exec(&source),
-            vec!["temperature".to_string()],
+            Some("temperature".to_string()),
             None,
         )
         .expect("one field re-declares as one field");
@@ -758,12 +778,13 @@ mod tests {
         let source = source_batch();
         let exec = FrameRedeclareExec::try_new(
             source_exec(&source),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("a millisecond frame widens into microseconds");
 
-        // The frame declares one name per value field, and a unit is not part of that declaration.
+        // The frame declares one name for its value field, and a unit is not part of that
+        // declaration.
         let declared = frame_schema("humidity");
         assert_eq!(&declared, &exec.schema());
         let published = publish(&exec).await;
@@ -800,7 +821,7 @@ mod tests {
         // The same unit is no conversion at all: the source's own time array is published.
         let unchanged = FrameRedeclareExec::try_new(
             source_exec(&source),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Microsecond, RawTimeUnit::Microsecond)),
         )
         .expect("a frame declares the unit it already carries");
@@ -825,7 +846,7 @@ mod tests {
         let visible = batch.slice(1, 1);
         let exec = FrameRedeclareExec::try_new(
             source_exec(&visible),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("a frame declares the unit of its ticks");
@@ -837,7 +858,7 @@ mod tests {
         // rather than wrapped.
         let exec = FrameRedeclareExec::try_new(
             source_exec(&batch),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("a frame declares the unit of its ticks");
@@ -863,7 +884,7 @@ mod tests {
         .expect("one chunk is one frame row");
         let exec = FrameRedeclareExec::try_new(
             source_exec(&negative),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("a frame declares the unit of its ticks");
@@ -892,7 +913,7 @@ mod tests {
         .expect("one chunk is one frame row");
         let exec = FrameRedeclareExec::try_new(
             source_exec(&source),
-            vec!["humidity".to_string()],
+            None,
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("a millisecond frame widens into microseconds");
@@ -900,31 +921,19 @@ mod tests {
         assert_eq!(vec![-1_000_000, 0, 1_000_000], frame_ticks(&published[0]));
     }
 
-    /// A frame of another field count, or a name stated twice, is refused before it can publish.
+    /// A frame of no single value field cannot be renamed before it publishes; widening it
+    /// without renaming keeps the fields it declares.
     #[test]
     fn frame_redeclare_refuses_a_frame_it_cannot_restate() {
-        let source = source_batch();
-        let redeclare = |fields: Vec<String>| {
-            FrameRedeclareExec::try_new(source_exec(&source), fields, None)
-                .map(|exec| exec.schema().clone())
-        };
-        let error = redeclare(vec!["a".to_string(), "b".to_string()])
-            .expect_err("one value field cannot be declared as two");
-        assert!(
-            error.to_string().contains("cannot be declared as 2"),
-            "{error}"
-        );
-
-        // Two names for two fields is a layout; the same name twice is not one, since a consumer
-        // reads a value field by its name.
         let two = two_field_frame();
-        let error = redeclared_schema(&two, &["a".to_string(), "a".to_string()])
-            .expect_err("one name twice names one field once");
+        let error = redeclared_schema(&two, Some("a"))
+            .expect_err("two value fields cannot be declared as one");
         assert!(
-            error.to_string().contains("same value field twice"),
+            error.to_string().contains("cannot be declared as one"),
             "{error}"
         );
-        assert!(redeclared_schema(&two, &["a".to_string(), "b".to_string()]).is_ok());
+        assert!(redeclared_schema(&frame_schema("humidity"), Some("a")).is_ok());
+        assert!(redeclared_schema(&two, None).is_ok());
 
         // The logical node refuses the same shapes, and a plan that is not a frame at all.
         let frame = LogicalPlan::EmptyRelation(EmptyRelation {
@@ -933,23 +942,98 @@ mod tests {
                 datafusion::common::DFSchema::try_from(frame_schema("humidity")).unwrap(),
             ),
         });
-        assert!(FrameRedeclare::try_new(frame.clone(), vec!["a".to_string()], None).is_ok());
+        let redeclare = FrameRedeclare::try_new(frame, Some("a".to_string()), None)
+            .expect("one value field re-declares as one field");
+        assert_eq!(Some("a"), redeclare.field());
+        let two_frame = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(datafusion::common::DFSchema::try_from(two_field_frame()).unwrap()),
+        });
         assert!(
-            FrameRedeclare::try_new(frame, vec!["a".to_string(), "b".to_string()], None).is_err()
+            FrameRedeclare::try_new(
+                two_frame.clone(),
+                Some("a".to_string()),
+                Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+            )
+            .is_err(),
+            "a multi-field frame cannot rename a field"
+        );
+        assert!(
+            FrameRedeclare::try_new(
+                two_frame,
+                None,
+                Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+            )
+            .is_ok(),
+            "a multi-field frame widens without renaming"
         );
         let not_a_frame = LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(datafusion::common::DFSchema::empty()),
         });
         assert!(
-            FrameRedeclare::try_new(not_a_frame, vec!["a".to_string()], None)
+            FrameRedeclare::try_new(not_a_frame, Some("a".to_string()), None)
                 .expect_err("an empty relation declares no frame")
                 .to_string()
                 .contains("must be a series frame")
         );
     }
 
-    /// The published value fields are part of the node's identity: two nodes over the same input
+    /// A frame that keeps its multi-field declaration can still widen its ticks.
+    #[tokio::test]
+    async fn frame_redeclare_widens_a_multi_field_frame_without_renaming_it() {
+        let source = two_field_source_batch();
+        let exec = FrameRedeclareExec::try_new(
+            source_exec(&source),
+            None,
+            Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        )
+        .expect("a multi-field frame widens without renaming");
+        let declared = two_field_frame();
+        assert_eq!(&declared, &exec.schema());
+
+        let published = publish(&exec).await;
+        assert_eq!(1, published.len());
+        assert_eq!(&declared, &published[0].schema(), "one batch, one layout");
+        let original = value_fields(&source);
+        let published_fields = value_fields(&published[0]);
+        assert_eq!(2, published_fields.columns().len());
+        for index in 0..2 {
+            assert!(
+                Arc::ptr_eq(published_fields.column(index), original.column(index)),
+                "the values keep their arrays"
+            );
+        }
+        assert!(
+            Arc::ptr_eq(
+                published[0].column_by_name(FIELDS_COLUMN).unwrap(),
+                source.column_by_name(FIELDS_COLUMN).unwrap()
+            ),
+            "a frame that renames no field reuses its value fields column"
+        );
+        assert_eq!(vec![1_000_000, 2_000_000], frame_ticks(&published[0]));
+    }
+
+    /// One value field renamed and widened together keeps the new name and the widened ticks.
+    #[tokio::test]
+    async fn frame_redeclare_renames_and_widens_one_field_together() {
+        let source = source_batch();
+        let exec = FrameRedeclareExec::try_new(
+            source_exec(&source),
+            Some("temperature".to_string()),
+            Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        )
+        .expect("one value field re-declares and widens");
+        let declared = frame_schema("temperature");
+        assert_eq!(&declared, &exec.schema());
+
+        let published = publish(&exec).await;
+        assert_eq!(1, published.len());
+        assert_eq!(&declared, &published[0].schema(), "one batch, one layout");
+        assert_eq!(vec![1_000_000, 2_000_000], frame_ticks(&published[0]));
+    }
+
+    /// The published value field is part of the node's identity: two nodes over the same input
     /// that publish different names are not ordered equal.
     #[test]
     fn frame_redeclare_compares_the_fields_it_publishes() {
@@ -959,11 +1043,11 @@ mod tests {
                 datafusion::common::DFSchema::try_from(frame_schema("humidity")).unwrap(),
             ),
         });
-        let plain = FrameRedeclare::try_new(frame.clone(), vec!["a".to_string()], None)
+        let plain = FrameRedeclare::try_new(frame.clone(), Some("a".to_string()), None)
             .expect("the fixture frame re-declares");
-        let other = FrameRedeclare::try_new(frame.clone(), vec!["b".to_string()], None)
+        let other = FrameRedeclare::try_new(frame.clone(), Some("b".to_string()), None)
             .expect("the fixture frame re-declares");
-        let same = FrameRedeclare::try_new(frame, vec!["a".to_string()], None)
+        let same = FrameRedeclare::try_new(frame, Some("a".to_string()), None)
             .expect("the fixture frame re-declares");
 
         assert_ne!(plain, other);
@@ -982,17 +1066,16 @@ mod tests {
                 datafusion::common::DFSchema::try_from(frame_schema("humidity")).unwrap(),
             ),
         });
-        let fields = vec!["a".to_string()];
-        let plain = FrameRedeclare::try_new(frame.clone(), fields.clone(), None)
+        let plain = FrameRedeclare::try_new(frame.clone(), Some("a".to_string()), None)
             .expect("the fixture frame re-declares");
         let widened = FrameRedeclare::try_new(
             frame.clone(),
-            fields.clone(),
+            Some("a".to_string()),
             Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
         )
         .expect("the fixture frame widens");
-        let same =
-            FrameRedeclare::try_new(frame, fields, None).expect("the fixture frame re-declares");
+        let same = FrameRedeclare::try_new(frame, Some("a".to_string()), None)
+            .expect("the fixture frame re-declares");
 
         assert_ne!(plain.partial_cmp(&widened), Some(std::cmp::Ordering::Equal));
         assert_eq!(plain.partial_cmp(&same), Some(std::cmp::Ordering::Equal));
