@@ -4637,13 +4637,20 @@ mod tests {
         );
         let mut other_table = input.clone();
         other_table.inputs[0].region_id = RegionId::new(1025, 99);
-        manifest.series_indexes.insert(
+        // A separate manifest, so the cases below still isolate their own guard.
+        let mut other_table_manifest = manifest.clone();
+        other_table_manifest.series_indexes.insert(
             other_table.inputs[0].file_id,
             other_table.inputs[0].clone().into(),
         );
         assert!(
-            crate::series_index::remote::validate_merge_input(&manifest, region_id, &other_table)
-                .is_err()
+            crate::series_index::remote::validate_merge_input(
+                &other_table_manifest,
+                region_id,
+                &other_table
+            )
+            .is_err(),
+            "an input from another table must be rejected"
         );
         let mut stale_schema = input.clone();
         stale_schema.expected_schema_version += 1;
@@ -4663,6 +4670,12 @@ mod tests {
         let scope: crate::sst::file::PartitionExprRef = crate::region::parse_partition_expr(Some(
             &col("shard").lt(Value::UInt32(1)).as_json_str().unwrap(),
         ))
+        .unwrap()
+        .unwrap()
+        .into();
+        let other_scope: crate::sst::file::PartitionExprRef = crate::region::parse_partition_expr(
+            Some(&col("shard").lt(Value::UInt32(2)).as_json_str().unwrap()),
+        )
         .unwrap()
         .unwrap()
         .into();
@@ -4718,6 +4731,37 @@ mod tests {
             )
             .is_ok(),
             "an output that carries the manifest's partition scope must validate"
+        );
+
+        // Both new scope checks must reject on their own.
+        let mut wrong_inputs = partitioned_inputs.clone();
+        wrong_inputs[0].partition_expr = Some(other_scope.clone());
+        let mut wrong_input_manifest = partitioned.clone();
+        wrong_input_manifest
+            .series_indexes
+            .insert(wrong_inputs[0].file_id, wrong_inputs[0].clone().into());
+        let mut wrong_input = partitioned_input.clone();
+        wrong_input.inputs = wrong_inputs;
+        assert!(
+            crate::series_index::remote::validate_merge_input(
+                &wrong_input_manifest,
+                region_id,
+                &wrong_input
+            )
+            .is_err(),
+            "an input outside the manifest's partition scope must be rejected"
+        );
+        let mut wrong_output = partitioned_output.clone();
+        wrong_output.partition_expr = Some(other_scope);
+        assert!(
+            crate::series_index::validate_merged_series_index(
+                &partitioned,
+                &wrong_output,
+                None,
+                &partitioned_inputs,
+            )
+            .is_err(),
+            "an output outside the manifest's partition scope must be rejected"
         );
         engine.stop().await.unwrap();
     }
