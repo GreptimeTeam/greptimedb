@@ -188,3 +188,32 @@ EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
 FROM low_cardinality_regions GROUP BY event;
 
 DROP TABLE low_cardinality_regions;
+
+-- SeqScan must deduplicate overlapping timestamps across SSTs before counting.
+CREATE TABLE json2_seq_count (
+    payload JSON2(max_auto_expanded_paths = 0, event.kind String),
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'false', 'sst_format' = 'flat');
+
+INSERT INTO json2_seq_count VALUES
+    ('{"event":{"kind":"old"}}', 1), ('{"event":{"kind":"like"}}', 2), ('{}', 3);
+ADMIN FLUSH_TABLE('json2_seq_count');
+
+INSERT INTO json2_seq_count VALUES
+    ('{"event":{"kind":"post"}}', 1), ('{"event":{"kind":"post"}}', 4);
+ADMIN FLUSH_TABLE('json2_seq_count');
+
+SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*SeqScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary seq scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+DROP TABLE json2_seq_count;
