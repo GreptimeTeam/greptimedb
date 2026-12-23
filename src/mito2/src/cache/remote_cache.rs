@@ -609,7 +609,7 @@ mod tests {
         memory.stop_answering();
         let cache: RemoteCacheRef = memory.clone();
 
-        let slots = read_data_ranges(&cache, &object, &[0..4]).await;
+        let slots = read_data_ranges(&cache, &object, std::slice::from_ref(&(0..4))).await;
         assert!(slots[0].is_none());
     }
 
@@ -660,7 +660,7 @@ mod tests {
         inner.insert(&object, Bytes::from_static(b"abcdefghijkl"));
         let cache: RemoteCacheRef = Arc::new(Truncating(inner));
 
-        let slots = read_data_ranges(&cache, &object, &[0..2]).await;
+        let slots = read_data_ranges(&cache, &object, std::slice::from_ref(&(0..2))).await;
         assert!(slots[0].is_none(), "a short answer must not be used");
     }
 }

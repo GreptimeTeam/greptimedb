@@ -616,8 +616,9 @@ async fn invoke_sst_hook(
 impl CompactionContext {
     /// Remote-cache settings shared by every input read of this merge.
     ///
-    /// `None` when no shared cache is configured or the plan carried no window
-    /// width, so readers keep the object-store path.
+    /// `None` only when no shared cache is configured. A plan without a usable
+    /// window width still reads the cache; its objects then route to the unknown
+    /// window instead of a node-specific one.
     fn remote_read_context(&self) -> Option<Arc<RemoteReadContext>> {
         self.cache_manager.remote_cache()?;
         Some(Arc::new(RemoteReadContext {

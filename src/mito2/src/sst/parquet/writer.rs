@@ -546,9 +546,13 @@ where
             let parquet_metadata = writer.finish().await.map_err(map_write_error)?;
             self.writer.take();
             // A cancellation can land while the object store closes the upload.
-            // The caller then cleans this output up, so it must not become
-            // visible in the shared cache either.
-            if let Err(error) = self.check_cancelled() {
+            // Only a bypass has to act on it: its output would be cleaned up by
+            // the caller, so it must not become visible in the shared cache.
+            // Without a bypass the writer keeps its original post-upload
+            // behavior for a file that is already durable.
+            if self.bypass.is_some()
+                && let Err(error) = self.check_cancelled()
+            {
                 if let Some(bypass) = self.bypass.take() {
                     bypass.abandon();
                 }
@@ -1136,12 +1140,9 @@ mod tests {
     /// Result of one authorized write.
     struct BypassWrite {
         cache: Arc<InMemoryRemoteCache>,
-        ssts: smallvec::SmallVec<[SstInfo; 2]>,
+        ssts: SstInfoArray,
         /// Object-store bytes of each output, in write order.
         stored: Vec<Bytes>,
-        store: ObjectStore,
-        path_provider: RegionFilePathFactory,
-        region_id: store_api::storage::RegionId,
     }
 
     impl BypassWrite {
@@ -1215,9 +1216,6 @@ mod tests {
             cache,
             ssts,
             stored,
-            store,
-            path_provider,
-            region_id,
         }
     }
 
@@ -1331,8 +1329,8 @@ mod tests {
             cache: cache.clone(),
             storage_name: None,
             logical_region_id: region_id,
-            // Only the window of the first output is authorized.
-            cache_window_start: 0,
+            // Only the window of the second output is authorized.
+            cache_window_start: 120,
             window_secs: 60,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
@@ -1383,7 +1381,8 @@ mod tests {
         let first_bytes = stored_of(&first[0]).await;
         let second_bytes = stored_of(&second[0]).await;
 
-        // The authorized output is published; the other one never is.
+        // The second window is the authorized one, so the assertion cannot pass
+        // on the first output: the writer has to reset and open a new bypass.
         for _ in 0..100 {
             if !cache.published().is_empty() {
                 break;
@@ -1393,14 +1392,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let published = cache.published();
         assert_eq!(published.len(), 1, "only the authorized output is shared");
-        assert_eq!(published[0].1, first_bytes);
+        assert_eq!(published[0].1, second_bytes);
         assert_ne!(first_bytes, second_bytes);
         assert!(
             cache
                 .streams()
                 .iter()
-                .all(|stream| finished_size(stream).is_none_or(|size| size == first[0].file_size)),
+                .all(|stream| finished_size(stream).is_none_or(|size| size == second[0].file_size)),
             "only the authorized output may finish"
+        );
+        // The unauthorized output stays out of the cache.
+        assert!(
+            !cache
+                .published()
+                .iter()
+                .any(|(_, bytes)| *bytes == first_bytes)
         );
     }
 
@@ -1533,6 +1539,60 @@ mod tests {
             cache.published().is_empty(),
             "a cancelled output must not reach the shared cache"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_upload_without_a_bypass_returns_the_file() {
+        // No shared cache: a cancellation that lands while the object store
+        // closes the upload keeps the writer's original result, because the file
+        // is already durable and no cache has to make a decision.
+        let cancellation = CancellationToken::new();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let gate = Arc::new(Mutex::new(Some((started_tx, release_rx))));
+        let gate_for_factory = gate.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(CloseGatedWriter::new(inner, &gate_for_factory))
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store,
+            Arc::new(sst_region_metadata()),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            RegionFilePathFactory::new(String::new(), PathType::Bare),
+            &mut metrics,
+        )
+        .await
+        .with_cancellation(Some(cancellation.clone()));
+
+        let batch = new_record_batch_by_range(&["a", "b"], 0, 8);
+        let source = FlatSource::new_stream(
+            batch.schema(),
+            Box::pin(async_stream::try_stream! {
+                yield batch;
+            }),
+        );
+        let opts = WriteOptions::default();
+        let mut write = Box::pin(writer.write_all_flat(source, None, &opts));
+        tokio::select! {
+            started = started_rx => started.unwrap(),
+            result = &mut write => panic!("writer returned before closing the upload: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("writer never closed the upload"),
+        }
+        cancellation.cancel();
+        release_tx.send(()).unwrap();
+
+        let ssts = write
+            .await
+            .expect("an upload that completed stays a result");
+        assert_eq!(ssts.len(), 1);
+        assert!(ssts[0].file_size > 0);
     }
 
     #[tokio::test]

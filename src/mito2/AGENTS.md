@@ -103,6 +103,9 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   cache. Local unit execution, including a fallback after a rejected remote
   submission, authorizes nothing. Read routing may report an unknown window as
   `0`, but a write authorization only matches a successfully aligned window.
+  A bypass cancels its forwarding task on every unsuccessful end, including a
+  queue that cannot take the Finish frame; only a queued Finish hands the
+  stream to the consumer.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and

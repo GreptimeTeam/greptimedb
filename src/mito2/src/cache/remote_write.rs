@@ -39,6 +39,8 @@ struct BypassState {
     sender: Option<mpsc::Sender<WriteFrame>>,
     /// Bytes handed to the queue so far.
     sent_bytes: u64,
+    /// Whether a Finish frame was queued, which hands the stream to the receiver.
+    finished: bool,
 }
 
 /// One bypass stream of one physical SST.
@@ -106,6 +108,7 @@ impl RemoteSstBypass {
             state: Mutex::new(BypassState {
                 sender: Some(sender),
                 sent_bytes: 0,
+                finished: false,
             }),
             pending,
             cancel,
@@ -163,12 +166,20 @@ impl RemoteSstBypass {
             return;
         }
         // A successful finish leaves the stream to the receiver: dropping the
-        // sender after the frame ends it normally.
-        let _ = sender.try_send(WriteFrame::Finish {
-            file_size,
-            // Layout hints arrive with Phase 2 prefetch.
-            layout_slices: Vec::new(),
-        });
+        // sender after the frame ends it normally. A queue that cannot take the
+        // final frame never publishes, so the consumer must stop holding it.
+        if sender
+            .try_send(WriteFrame::Finish {
+                file_size,
+                // Layout hints arrive with Phase 2 prefetch.
+                layout_slices: Vec::new(),
+            })
+            .is_err()
+        {
+            self.cancel.cancel();
+            return;
+        }
+        state.finished = true;
     }
 
     /// Closes the stream without completing it and stops the forwarding task.
@@ -180,6 +191,23 @@ impl RemoteSstBypass {
     fn abandon_locked(&self, state: &mut BypassState) {
         state.sender = None;
         self.cancel.cancel();
+    }
+}
+
+impl Drop for RemoteSstBypass {
+    fn drop(&mut self) {
+        // Only a queued Finish hands ownership to the consumer. Every other end,
+        // including a writer that drops the bypass without finishing it, stops
+        // the forwarding task and releases its queued frames. Reading the flag
+        // without unwrapping keeps a poisoned lock out of unwinding.
+        let finished = self
+            .state
+            .lock()
+            .map(|state| state.finished)
+            .unwrap_or(false);
+        if !finished {
+            self.cancel.cancel();
+        }
     }
 }
 
@@ -384,22 +412,37 @@ mod tests {
         assert!(cache.object(&object("p8")).is_none());
     }
 
-    /// Records whether the receiver future is still alive.
-    struct DropProbe(Arc<AtomicBool>);
+    /// Reports when a write stream starts and when the receiver future is dropped.
+    struct ProbeCache {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<tokio::sync::Notify>,
+        alive: Arc<AtomicBool>,
+    }
 
-    impl Drop for DropProbe {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+    impl ProbeCache {
+        fn new() -> Self {
+            Self {
+                started: Arc::new(tokio::sync::Notify::new()),
+                dropped: Arc::new(tokio::sync::Notify::new()),
+                alive: Arc::new(AtomicBool::new(false)),
+            }
         }
     }
 
-    /// A cache whose writes never make progress until they are cancelled.
-    struct BlockingCache {
-        dropped: Arc<AtomicBool>,
+    struct DropProbe {
+        alive: Arc<AtomicBool>,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::Relaxed);
+            self.dropped.notify_one();
+        }
     }
 
     #[async_trait::async_trait]
-    impl RemoteCache for BlockingCache {
+    impl RemoteCache for ProbeCache {
         async fn get(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice) -> Option<Bytes> {
             None
         }
@@ -428,32 +471,74 @@ mod tests {
             _obj: &CacheObject<'_>,
             _frames: crate::cache::remote_cache::BoxWriteFrameStream,
         ) {
-            let _probe = DropProbe(self.dropped.clone());
+            // Hold the row-group sized frames without polling them, like a plugin
+            // that is waiting on a connection.
+            self.alive.store(true, Ordering::Relaxed);
+            let _probe = DropProbe {
+                alive: self.alive.clone(),
+                dropped: self.dropped.clone(),
+            };
+            self.started.notify_one();
             pending::<()>().await;
         }
+    }
+
+    /// Waits until the forwarding task is inside `put_object`.
+    async fn wait_started(cache: &ProbeCache) {
+        timeout(Duration::from_secs(5), cache.started.notified())
+            .await
+            .expect("the forwarding task must start");
+        assert!(cache.alive.load(Ordering::Relaxed));
+    }
+
+    /// Waits until the forwarding task released the stream.
+    async fn wait_dropped(cache: &ProbeCache) {
+        timeout(Duration::from_secs(5), cache.dropped.notified())
+            .await
+            .expect("the forwarding task must be cancelled");
+        assert!(!cache.alive.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
     async fn test_abandon_cancels_the_forwarding_task() {
         // A plugin that stops polling must not keep an abandoned file's queue and
         // future alive until it recovers.
-        let dropped = Arc::new(AtomicBool::new(false));
-        let cache: crate::cache::remote_cache::RemoteCacheRef = Arc::new(BlockingCache {
-            dropped: dropped.clone(),
+        let cache = ProbeCache::new();
+        let remote: crate::cache::remote_cache::RemoteCacheRef = Arc::new(ProbeCache {
+            started: cache.started.clone(),
+            dropped: cache.dropped.clone(),
+            alive: cache.alive.clone(),
         });
-        let bypass = RemoteSstBypass::open(&context(cache), "p9".to_string(), cache_owner());
+        let bypass = RemoteSstBypass::open(&context(remote), "p9".to_string(), cache_owner());
         bypass.write(&Bytes::from_static(b"abcd"));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!dropped.load(Ordering::Relaxed), "the write must still run");
+        wait_started(&cache).await;
 
         bypass.abandon();
-        timeout(Duration::from_secs(5), async {
-            while !dropped.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("abandoning must cancel the forwarding task");
+        wait_dropped(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn test_finish_that_cannot_enqueue_cancels_the_forwarding_task() {
+        // A full queue rejects the final frame. The output is never published, so
+        // the consumer must not keep waiting for it to be drained.
+        let cache = ProbeCache::new();
+        let remote: crate::cache::remote_cache::RemoteCacheRef = Arc::new(ProbeCache {
+            started: cache.started.clone(),
+            dropped: cache.dropped.clone(),
+            alive: cache.alive.clone(),
+        });
+        let ctx = RemoteWriteContext {
+            queue_capacity: 1,
+            ..context(remote)
+        };
+        let bypass = RemoteSstBypass::open(&ctx, "p10".to_string(), cache_owner());
+        // One chunk fills the single queue slot.
+        bypass.write(&Bytes::from_static(b"abcd"));
+        wait_started(&cache).await;
+
+        bypass.finish(4, Timestamp::new_second(125));
+        wait_dropped(&cache).await;
+        assert!(Arc::strong_count(&cache.alive) > 0);
     }
 
     fn cache_owner() -> RegionId {

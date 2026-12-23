@@ -814,7 +814,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cached_ranges_are_read_before_the_object_store() {
+    async fn test_cached_ranges_are_served_and_measured_before_the_object_store() {
         use std::sync::Arc;
 
         use bytes::Bytes;
@@ -824,6 +824,7 @@ mod tests {
         use crate::cache::remote_cache::RemoteCacheRef;
         use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
         use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
+        use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
         let store = ObjectStore::new(Memory::default()).unwrap();
         let contents = b"abcdefghijkl";
@@ -847,12 +848,13 @@ mod tests {
         };
         // The cache holds only the first half: [8, 12) must miss.
         memory.insert(&object, Bytes::from_static(b"abcdefgh"));
+        let metrics = ParquetFetchMetrics::default();
         let fetcher = SstParquetRangeFetcher::new(
             id,
             "remote.parquet".into(),
             store.clone(),
             CacheStrategy::Disabled,
-            None,
+            Some(metrics.clone()),
         )
         .with_remote_read(Some(RemoteReadTarget {
             cache,
@@ -863,11 +865,20 @@ mod tests {
         // so the read did not fall back.
         store.delete("remote.parquet").await.unwrap();
         assert_eq!(
-            fetcher.fetch_bytes_with_cache(&[0..4]).await.unwrap(),
+            fetcher
+                .fetch_bytes_with_cache(std::slice::from_ref(&(0..4)))
+                .await
+                .unwrap(),
             vec![Bytes::from_static(b"abcd")]
         );
+        assert_eq!(
+            metrics.data.lock().unwrap().pages_to_fetch_store,
+            0,
+            "a cached range must not reach the object store"
+        );
 
-        // Reassembly keeps request order across a hit and a miss.
+        // Reassembly keeps request order across a hit and a miss, and only the
+        // missing range is fetched.
         store
             .write("remote.parquet", contents.as_slice())
             .await
@@ -879,6 +890,14 @@ mod tests {
                 .unwrap(),
             vec![Bytes::from_static(b"ijkl"), Bytes::from_static(b"abcd")]
         );
+        {
+            let data = metrics.data.lock().unwrap();
+            assert_eq!(data.pages_to_fetch_store, 1, "only [0, 4) goes out");
+            assert_eq!(
+                data.page_size_to_fetch_store, 4,
+                "the accounting covers the merged fetch, not the request"
+            );
+        }
 
         // The missed range is what reaches the object store: with the object
         // gone, only a request containing it fails.
@@ -893,38 +912,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_shared_object_identity_ignores_the_observing_region() {
+    async fn test_two_observing_regions_share_one_physical_object() {
         use common_time::Timestamp;
-        use store_api::storage::RegionId;
+        use object_store::services::Memory;
+        use store_api::storage::{FileId, RegionId};
 
-        use crate::cache::remote_cache::RemoteObjectInfo;
+        use crate::cache::remote_cache::RemoteCacheRef;
+        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
+        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
 
         // A physical SST is read by several logical regions after a split or
-        // merge. Only the observer differs; routing inputs stay identical.
+        // merge. Routing inputs come from the object, not from the observer.
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        store
+            .write("remote.parquet", b"abcdefgh".as_slice())
+            .await
+            .unwrap();
         let physical_owner = RegionId::new(1024, 1);
-        let one = RemoteObjectInfo::parquet(
-            Some("S3"),
-            "region_id=1024/file_id=7".to_string(),
-            4096,
-            physical_owner,
-            Timestamp::new_second(120),
-            Some(60),
-            Some(RegionId::new(1024, 1)),
+        let observer_a = RegionId::new(1024, 2);
+        let observer_b = RegionId::new(1024, 3);
+        let path = "remote.parquet".to_string();
+        let identity = |observer: RegionId| {
+            RemoteObjectInfo::parquet(
+                Some("S3"),
+                path.clone(),
+                8,
+                physical_owner,
+                Timestamp::new_second(120),
+                Some(60),
+                Some(observer),
+            )
+        };
+        let a = identity(observer_a);
+        let b = identity(observer_b);
+        assert_eq!(a.storage_name, b.storage_name);
+        assert_eq!(a.path, b.path);
+        assert_eq!(a.physical_region_id, b.physical_region_id);
+        assert_eq!(a.time_window_start, b.time_window_start);
+        assert_ne!(a.logical_region_id, b.logical_region_id);
+
+        // One region's read fills the cache; the other region hits it without
+        // touching the object store.
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let cache: RemoteCacheRef = memory.clone();
+        memory.insert(&a, bytes::Bytes::from_static(b"abcdefgh"));
+        store.delete("remote.parquet").await.unwrap();
+        let fetcher = SstParquetRangeFetcher::new(
+            RegionFileId::new(physical_owner, FileId::random()),
+            path,
+            store,
+            CacheStrategy::Disabled,
+            None,
+        )
+        .with_remote_read(Some(RemoteReadTarget {
+            cache,
+            object: RemoteObjectInfo {
+                object_kind: ObjectKind::Parquet,
+                ..b
+            },
+        }));
+        assert_eq!(
+            fetcher
+                .fetch_bytes_with_cache(std::slice::from_ref(&(0..8)))
+                .await
+                .unwrap(),
+            vec![bytes::Bytes::from_static(b"abcdefgh")],
+            "the second observing region must reuse the shared object"
         );
-        let two = RemoteObjectInfo::parquet(
-            Some("s3"),
-            "region_id=1024/file_id=7".to_string(),
-            4096,
-            physical_owner,
-            Timestamp::new_second(120),
-            Some(60),
-            Some(RegionId::new(1024, 2)),
-        );
-        assert_eq!(one.storage_name, two.storage_name);
-        assert_eq!(one.path, two.path);
-        assert_eq!(one.physical_region_id, two.physical_region_id);
-        assert_eq!(one.time_window_start, two.time_window_start);
-        assert_ne!(one.logical_region_id, two.logical_region_id);
     }
 
     #[tokio::test]

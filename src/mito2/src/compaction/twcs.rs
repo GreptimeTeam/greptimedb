@@ -2059,6 +2059,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_backfill_plan_authorizes_the_older_active_window() {
+        // The newest write landed in an older window. The picker must authorize
+        // that window, not the newest file's, and splitting the plan keeps it.
+        let files = [
+            // The newest write landed in an older window.
+            (0, 59_000, 9),
+            (0, 59_000, 10),
+            // A later window, written before the backfill.
+            (120_000, 179_000, 1),
+        ]
+        .into_iter()
+        .map(|(start, end, sequence)| {
+            new_file_handle_with_sequence(FileId::random(), start, end, 0, sequence)
+                .meta_ref()
+                .clone()
+        });
+        let mut region = compaction_region_with_ssts(files, Duration::from_secs(3600)).await;
+        // The fixtures are dated at the epoch; keep TTL from expiring them.
+        region.ttl = None;
+        let picker = TwcsPicker {
+            trigger_file_num: 2,
+            active_window_l1_merge_trigger: 8,
+            inactive_window_trigger_file_num: 2,
+            inactive_window_l1_merge_trigger: 8,
+            time_window_seconds: Some(60),
+            max_output_file_size: None,
+            append_mode: false,
+            merge_mode: MergeMode::LastRow,
+            max_background_tasks: None,
+            time_range: None,
+            all_windows_inactive: false,
+            metrics: Default::default(),
+        };
+
+        let output = picker.pick(&region).await.unwrap().unwrap();
+        assert!(!output.outputs.is_empty(), "the backfilled window merges");
+        assert_eq!(
+            output.cache_window_start,
+            Some(0),
+            "the max-sequence file picks the older window"
+        );
+
+        // Every independent unit of the same plan keeps that authorization.
+        let units = crate::compaction::unit::CompactionUnit::from_picker(output).unwrap();
+        assert!(!units.is_empty());
+        assert!(
+            units.iter().all(|unit| unit.cache_window_start == Some(0)),
+            "splitting a plan must not re-derive the window from a unit's inputs"
+        );
+    }
+
+    #[tokio::test]
     async fn test_active_window_survives_l0_consumption() {
         // Simulates the transient state right after an L0 compaction: level 0 is
         // empty and only L1 files remain. The active window must still be the
