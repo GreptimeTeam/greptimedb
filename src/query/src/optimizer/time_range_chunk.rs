@@ -47,7 +47,7 @@ use std::time::Duration;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_function::function::FunctionContext;
-use common_telemetry::info;
+use common_telemetry::{debug, info};
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datafusion::catalog::Session;
@@ -84,12 +84,16 @@ use crate::options::{FlowQueryExtensions, TimeRangeChunkOptions};
 
 /// Upper bound on pre-planned segment leaves to keep huge ranges from exhausting memory.
 const MAX_SEGMENTS: usize = 256;
+const AGGREGATE_EXEC_NAME: &str = "TimeRangeChunkSourceExec";
+const JOIN_EXEC_NAME: &str = "TimeRangeJoinChunkExec";
 
 fn log_reject(site: &str, step: &str, line: u32) {
-    info!(
-        "TimeRangeChunkSourceExec reject site={} step={} line={}",
-        site, step, line
-    );
+    let name = if site == "fe" {
+        JOIN_EXEC_NAME
+    } else {
+        AGGREGATE_EXEC_NAME
+    };
+    info!("{name} reject site={} step={} line={}", site, step, line);
 }
 
 fn reject_none<T>(site: &str, step: &str, line: u32) -> DfResult<Option<T>> {
@@ -133,7 +137,10 @@ pub(crate) async fn maybe_wrap_physical_plan(
         match join::try_wrap_join(&physical_plan, session).await {
             Ok(Some(wrapped)) => return Ok(wrapped),
             Ok(None) => {}
-            Err(_) => log_reject("fe", "try_wrap_join_error", line!()),
+            Err(err) => {
+                debug!("{JOIN_EXEC_NAME} FE join wrap failed: {err}");
+                log_reject("fe", "try_wrap_join_error", line!());
+            }
         }
     }
     Ok(physical_plan)
@@ -884,7 +891,7 @@ impl TimeRangeChunkSourceExec {
 
 impl fmt::Debug for TimeRangeChunkSourceExec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TimeRangeChunkSourceExec")
+        f.debug_struct(self.name())
             .field("segments", &self.segment_count())
             .finish()
     }
@@ -895,7 +902,8 @@ impl DisplayAs for TimeRangeChunkSourceExec {
         match &self.kind {
             ChunkSourceKind::Aggregate(chunks) => write!(
                 f,
-                "TimeRangeChunkSourceExec: segments={}, spans=[{}]",
+                "{}: segments={}, spans=[{}]",
+                self.name(),
                 chunks.segments.len(),
                 chunks
                     .segments
@@ -906,7 +914,8 @@ impl DisplayAs for TimeRangeChunkSourceExec {
             ),
             ChunkSourceKind::Join(chunks) => write!(
                 f,
-                "TimeRangeChunkSourceExec: join_segments={}, spans=[{}]",
+                "{}: join_segments={}, spans=[{}]",
+                self.name(),
                 chunks.bucket_count(),
                 chunks
                     .spans()
@@ -921,7 +930,10 @@ impl DisplayAs for TimeRangeChunkSourceExec {
 
 impl ExecutionPlan for TimeRangeChunkSourceExec {
     fn name(&self) -> &str {
-        "TimeRangeChunkSourceExec"
+        match &self.kind {
+            ChunkSourceKind::Aggregate(_) => AGGREGATE_EXEC_NAME,
+            ChunkSourceKind::Join(_) => JOIN_EXEC_NAME,
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -997,7 +1009,8 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
             ChunkSourceKind::Join(chunks) => {
                 if children.len() != 1 {
                     return internal_err!(
-                        "TimeRangeChunkSourceExec expects one join template child, got {}",
+                        "{} expects one join template child, got {}",
+                        self.name(),
                         children.len()
                     );
                 }
@@ -1030,7 +1043,7 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
             );
         }
         let ChunkSourceKind::Aggregate(chunks) = &self.kind else {
-            return internal_err!("TimeRangeChunkSourceExec lost its join source");
+            return internal_err!("{} lost its join source", self.name());
         };
         Ok(Arc::new(TimeRangeChunkSourceExec {
             kind: ChunkSourceKind::Aggregate(AggregateChunks {
@@ -1049,7 +1062,7 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
         context: Arc<TaskContext>,
     ) -> DfResult<SendableRecordBatchStream> {
         if partition >= self.segment_count() {
-            return internal_err!("TimeRangeChunkSourceExec invalid partition {partition}");
+            return internal_err!("{} invalid partition {partition}", self.name());
         }
         match &self.kind {
             ChunkSourceKind::Aggregate(chunks) => {

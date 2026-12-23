@@ -296,7 +296,7 @@ async fn test_time_range_join_chunk_select_e2e() {
 
         let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
         let stage0 = &metrics[0]["plan"];
-        let chunk = find_plan_node(stage0, "TimeRangeChunkSourceExec");
+        let chunk = find_plan_node(stage0, "TimeRangeJoinChunkExec");
         if enabled {
             assert!(
                 find_plan_node(stage0, "ThrottleExec").is_some(),

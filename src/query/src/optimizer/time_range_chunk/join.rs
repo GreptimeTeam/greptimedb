@@ -40,8 +40,7 @@ use common_time::timestamp::TimeUnit;
 use datafusion::catalog::Session;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, UnKnownColumn};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
@@ -49,8 +48,8 @@ use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder}
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
-    SendableRecordBatchStream, execute_stream,
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    ReplaceChildrenOptions, SendableRecordBatchStream, execute_stream,
 };
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DataFusionError, Result as DfResult, internal_err};
@@ -63,8 +62,8 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::dist_plan::MergeScanExec;
 use crate::options::{FlowQueryExtensions, scan_read_policy};
 
-use super::TimeRangeChunkSourceExec;
 use super::throttle::ThrottleExec;
+use super::{JOIN_EXEC_NAME, TimeRangeChunkSourceExec};
 
 /// Fixed FE join window. The DN chunker independently splits the received
 /// range into fixed one-hour segments.
@@ -109,7 +108,7 @@ macro_rules! reject_template {
         let step = $step;
         super::log_reject("fe", step, line!());
         return internal_err!(
-            "TimeRangeChunkSourceExec cannot replace its join template: {}",
+            "{JOIN_EXEC_NAME} cannot replace its join template: {}",
             step
         );
     }};
@@ -890,7 +889,10 @@ impl JoinChunks {
             Arc::clone(&refreshed_right),
         )?;
         if template.schema() != *schema
-            || template.output_partitioning() != self.template.output_partitioning()
+            || !same_join_output_partitioning(
+                template.output_partitioning(),
+                self.template.output_partitioning(),
+            )
             || template.output_ordering() != self.template.output_ordering()
             || template.pipeline_behavior() != self.template.pipeline_behavior()
             || template.boundedness() != self.template.boundedness()
@@ -929,9 +931,7 @@ impl JoinChunks {
     ) -> DfResult<SendableRecordBatchStream> {
         let progress = Arc::clone(&self.progress);
         if !progress.lock().unwrap().start_bucket(partition) {
-            return internal_err!(
-                "TimeRangeChunkSourceExec duplicate partition {partition} execution"
-            );
+            return internal_err!("{JOIN_EXEC_NAME} duplicate partition {partition} execution");
         }
         let template = Arc::clone(&self.template);
         let left_leaf = Arc::clone(&self.left_leaf);
@@ -949,7 +949,7 @@ impl JoinChunks {
             let memory_pool_before = context.memory_pool().reserved();
             segments_total.add(1);
             info!(
-                "TimeRangeChunkSourceExec join segment {}/{} span=[{}, {}) start memory_pool_reserved={}",
+                "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) start memory_pool_reserved={}",
                 partition + 1,
                 segment_count,
                 segment_spec.lo,
@@ -993,7 +993,7 @@ impl JoinChunks {
             let memory_pool_after = context.memory_pool().reserved();
             segments_released.add(1);
             info!(
-                "TimeRangeChunkSourceExec join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={}",
+                "{JOIN_EXEC_NAME} join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={}",
                 partition + 1,
                 segment_count,
                 segment_spec.lo,
@@ -1012,9 +1012,34 @@ impl JoinChunks {
     }
 }
 
+// Structural validation of a rebuilt join output only, never distribution equivalence.
+// `UnKnownColumn::eq` is intentionally false even for itself when a projection drops a hash key.
+fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
+    if super::same_partitioning(left, right) {
+        return true;
+    }
+    let (Partitioning::Hash(left_exprs, left_count), Partitioning::Hash(right_exprs, right_count)) =
+        (left, right)
+    else {
+        return false;
+    };
+    left_count == right_count
+        && left_exprs.len() == right_exprs.len()
+        && left_exprs.iter().zip(right_exprs).all(|(left, right)| {
+            left.as_ref() == right.as_ref()
+                || matches!(
+                    (
+                        left.downcast_ref::<UnKnownColumn>(),
+                        right.downcast_ref::<UnKnownColumn>(),
+                    ),
+                    (Some(left), Some(right)) if left.name() == right.name()
+                )
+        })
+}
+
 fn validate_segment_plan(source: &TimeRangeChunkSourceExec, segment: usize) -> DfResult<()> {
     let Some(chunks) = source.join_chunks() else {
-        return internal_err!("expected TimeRangeChunkSourceExec join source");
+        return internal_err!("expected {JOIN_EXEC_NAME} join source");
     };
     let (plan, _) = instantiate_join_template(
         chunks.template(),
@@ -1023,13 +1048,16 @@ fn validate_segment_plan(source: &TimeRangeChunkSourceExec, segment: usize) -> D
         &chunks.segments[segment],
     )?;
     if plan.schema() != source.schema()
-        || plan.output_partitioning() != chunks.template.output_partitioning()
+        || !same_join_output_partitioning(
+            plan.output_partitioning(),
+            chunks.template.output_partitioning(),
+        )
         || plan.output_ordering() != chunks.template.output_ordering()
         || plan.pipeline_behavior() != chunks.template.pipeline_behavior()
         || plan.boundedness() != chunks.template.boundedness()
     {
         super::log_reject("fe", "segment_plan_properties", line!());
-        return internal_err!("TimeRangeChunkSourceExec segment plan changed join properties");
+        return internal_err!("{JOIN_EXEC_NAME} segment plan changed join properties");
     }
     Ok(())
 }
@@ -1072,7 +1100,7 @@ fn instantiate_node(
     if let Some(join) = node.downcast_ref::<HashJoinExec>() {
         let children = node.children();
         if children.len() != 2 {
-            return internal_err!("TimeRangeChunkSourceExec join template expects two children");
+            return internal_err!("{JOIN_EXEC_NAME} join template expects two children");
         }
         let mut rebuilt_children = Vec::with_capacity(2);
         for child in children {
@@ -1093,19 +1121,22 @@ fn instantiate_node(
         .with_fetch(node.fetch())
         .build_exec()?;
         if rebuilt.schema() != node.schema()
-            || rebuilt.output_partitioning() != node.output_partitioning()
+            || !same_join_output_partitioning(
+                rebuilt.output_partitioning(),
+                node.output_partitioning(),
+            )
             || rebuilt.output_ordering() != node.output_ordering()
             || rebuilt.pipeline_behavior() != node.pipeline_behavior()
             || rebuilt.boundedness() != node.boundedness()
         {
-            return internal_err!("TimeRangeChunkSourceExec rebuilt join properties changed");
+            return internal_err!("{JOIN_EXEC_NAME} rebuilt join properties changed");
         }
         return Ok(rebuilt);
     }
     let children = node.children();
     if children.is_empty() {
         return internal_err!(
-            "TimeRangeChunkSourceExec join template node {} has no children",
+            "{JOIN_EXEC_NAME} join template node {} has no children",
             node.name()
         );
     }
@@ -1120,12 +1151,12 @@ fn instantiate_node(
         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
     )?;
     if rebuilt.schema() != node.schema()
-        || rebuilt.output_partitioning() != node.output_partitioning()
+        || !super::same_partitioning(rebuilt.output_partitioning(), node.output_partitioning())
         || rebuilt.output_ordering() != node.output_ordering()
         || rebuilt.pipeline_behavior() != node.pipeline_behavior()
         || rebuilt.boundedness() != node.boundedness()
     {
-        return internal_err!("TimeRangeChunkSourceExec rebuilt template node properties changed");
+        return internal_err!("{JOIN_EXEC_NAME} rebuilt template node properties changed");
     }
     Ok(rebuilt)
 }
@@ -1142,7 +1173,7 @@ fn validate_join_template(
         reject_template!("template_not_hash_join");
     };
     let Some(current_join) = current.template.downcast_ref::<HashJoinExec>() else {
-        return internal_err!("TimeRangeChunkSourceExec template is not a hash join");
+        return internal_err!("{JOIN_EXEC_NAME} template is not a hash join");
     };
     if template.children().len() != 2
         || *join.join_type() != JoinType::Inner
@@ -1165,8 +1196,10 @@ fn validate_join_template(
     }
     let template_properties = template.properties();
     let current_properties = current.template.properties();
-    if template.output_partitioning() != current.template.output_partitioning()
-        || template.pipeline_behavior() != current.template.pipeline_behavior()
+    if !same_join_output_partitioning(
+        template.output_partitioning(),
+        current.template.output_partitioning(),
+    ) || template.pipeline_behavior() != current.template.pipeline_behavior()
         || template.boundedness() != current.template.boundedness()
         || template_properties.scheduling_type != current_properties.scheduling_type
         || template_properties.evaluation_type != current_properties.evaluation_type
@@ -1202,10 +1235,10 @@ fn validate_join_template(
         reject_template!("template_right_not_merge_scan");
     };
     let Some(current_left) = current.left_leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("TimeRangeChunkSourceExec left leaf is not a merge scan");
+        return internal_err!("{JOIN_EXEC_NAME} left leaf is not a merge scan");
     };
     let Some(current_right) = current.right_leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("TimeRangeChunkSourceExec right leaf is not a merge scan");
+        return internal_err!("{JOIN_EXEC_NAME} right leaf is not a merge scan");
     };
     if !left_merge.children().is_empty()
         || !right_merge.children().is_empty()
@@ -1247,10 +1280,10 @@ fn validate_join_template(
         reject_template!("template_right_remote_side");
     };
     let Some(current_left_side) = analyze_remote_side(current_left.remote_input())? else {
-        return internal_err!("TimeRangeChunkSourceExec left remote side is unsupported");
+        return internal_err!("{JOIN_EXEC_NAME} left remote side is unsupported");
     };
     let Some(current_right_side) = analyze_remote_side(current_right.remote_input())? else {
-        return internal_err!("TimeRangeChunkSourceExec right remote side is unsupported");
+        return internal_err!("{JOIN_EXEC_NAME} right remote side is unsupported");
     };
     if left_side != current_left_side || right_side != current_right_side {
         reject_template!("template_remote_side_changed");
@@ -1264,7 +1297,7 @@ fn validate_join_template(
     let (Some(first_segment), Some(last_segment)) =
         (current.segments.first(), current.segments.last())
     else {
-        return internal_err!("TimeRangeChunkSourceExec has no segments");
+        return internal_err!("{JOIN_EXEC_NAME} has no segments");
     };
     let expected_range = (first_segment.lo, last_segment.hi);
     if left_side.range != expected_range || right_side.range != expected_range {
@@ -1281,7 +1314,7 @@ fn validate_join_template(
 
 fn fresh_join_leaf(leaf: &Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn ExecutionPlan>> {
     let Some(merge) = leaf.downcast_ref::<MergeScanExec>() else {
-        return internal_err!("TimeRangeChunkSourceExec leaf is not a merge scan");
+        return internal_err!("{JOIN_EXEC_NAME} leaf is not a merge scan");
     };
     Ok(Arc::new(
         merge.with_remote_input(merge.remote_input().clone())?,
@@ -1646,11 +1679,15 @@ mod tests {
         let source = source_fixture(&provider, &query_ctx, false);
         let wrapper = throttle_wrapper(&source);
         assert_eq!(wrapper.name(), "ThrottleExec");
+        assert_eq!(source.name(), "TimeRangeJoinChunkExec");
         assert!(matches!(
-            source.output_partitioning(),
+            source.properties().output_partitioning(),
             Partitioning::UnknownPartitioning(2)
         ));
-        assert_eq!(wrapper.output_partitioning().partition_count(), 1);
+        assert_eq!(
+            wrapper.properties().output_partitioning().partition_count(),
+            1
+        );
         assert_eq!(wrapper.children().len(), 1);
         assert!(Arc::ptr_eq(
             wrapper.children()[0],
@@ -1663,7 +1700,7 @@ mod tests {
         );
         let source_display = displayable(source.as_ref()).one_line().to_string();
         assert!(
-            source_display.contains("TimeRangeChunkSourceExec: join_segments=2"),
+            source_display.contains("TimeRangeJoinChunkExec: join_segments=2"),
             "{source_display}"
         );
     }
