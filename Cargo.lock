@@ -11644,6 +11644,7 @@ dependencies = [
  "bytemuck",
  "common-error",
  "common-macro",
+ "common-memory-manager",
  "common-query",
  "common-recordbatch",
  "common-runtime",

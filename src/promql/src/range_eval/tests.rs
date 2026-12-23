@@ -2644,15 +2644,101 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
     };
     let late = i64::MAX - 5;
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
-    assert!(matches!(
-        evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)),
-        Err(DataFusionError::Execution(_))
-    ));
+    execution_error(evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)));
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    assert!(scratch.bytes() > 0);
+    let allocator = scratch.timestamps.allocator().clone();
+    drop(evaluator);
+    assert_eq!(allocator.requested_bytes(), 0);
 
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
     let rows = [(1, vec![Some(1.0)]), (late, vec![Some(stale())])];
     let series = evaluator.push(&chunk(&rows, 1, 0, true)).unwrap();
     assert!(series.is_some());
+}
+
+#[test]
+fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
+    let window = RangeWindow {
+        range_ms: 100,
+        offset_ms: 5,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = RangeEvaluator::try_new(
+        &raw_schema(2),
+        grid(15, 10, 3),
+        window,
+        RangeFunction::SumOverTime,
+    )
+    .unwrap();
+    assert!(evaluator.bulk_scratch.is_none());
+    let second_rows: Vec<Row> = (20..=31)
+        .map(|ts| {
+            let value = if ts == 21 { stale() } else { 2.0 };
+            (ts, vec![Some(value), Some(20.0)])
+        })
+        .collect();
+    let third_rows: Vec<Row> = (40..=51)
+        .map(|ts| (ts, vec![Some(4.0), Some(40.0)]))
+        .collect();
+    let chunks = [
+        chunk(
+            &[
+                (0, vec![Some(1.0), Some(10.0)]),
+                (5, vec![Some(stale()), Some(20.0)]),
+                (10, vec![Some(3.0), Some(30.0)]),
+            ],
+            2,
+            0,
+            false,
+        ),
+        chunk(&second_rows, 2, 0, false),
+        chunk(&third_rows, 2, 0, true),
+    ];
+
+    let mut evaluated = Vec::new();
+    evaluated.extend(evaluator.push(&chunks[0]).unwrap());
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    let allocator = scratch.timestamps.allocator().clone();
+    let first = scratch.bytes();
+    assert!(first > 0);
+
+    evaluated.extend(evaluator.push(&chunks[1]).unwrap());
+    let grown = evaluator.bulk_scratch.as_ref().unwrap().bytes();
+    assert!(grown > first);
+
+    evaluated.extend(evaluator.push(&chunks[2]).unwrap());
+    assert_eq!(evaluator.bulk_scratch.as_ref().unwrap().bytes(), grown);
+
+    let series = fold_chunks(&evaluated, evaluator.output_schema()).unwrap();
+    let expected = vec![
+        vec![Some(4.0), Some(40.0)],
+        vec![Some(6.0), Some(60.0)],
+        vec![Some(24.0), Some(240.0)],
+    ];
+    assert_series_eq(
+        Some(&series),
+        &expected,
+        &output_metric(RangeFunction::SumOverTime, 0),
+    );
+    evaluator.finish().unwrap();
+    assert_eq!(allocator.requested_bytes(), 0);
+}
+
+#[test]
+fn a_fast_bulk_chunk_never_builds_the_bulk_scratch() {
+    let window = RangeWindow {
+        range_ms: 10,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = probe_evaluator(1, grid(0, 10, 2), window);
+    evaluator
+        .push(&chunk(&[(1, vec![Some(1.0)])], 1, 0, true))
+        .unwrap();
+    assert!(evaluator.bulk_scratch.is_none());
 }
 
 #[test]

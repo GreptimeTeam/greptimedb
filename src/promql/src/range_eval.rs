@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
+use common_memory_manager::TrackingAllocator;
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -187,8 +188,9 @@ pub struct RangeEvaluator {
     batch: Option<BatchKernel>,
     /// Windows accumulated for the next batch call.
     pending: PendingBatch,
-    /// Kept between chunks so the bulk ingest does not allocate per push.
-    bulk_scratch: BulkScratch,
+    /// Kept between chunks so the bulk ingest does not allocate per push, built by the first
+    /// chunk that needs shifting or stale rows dropped.
+    bulk_scratch: Option<BulkScratch>,
     /// The unit of raw input timestamps; evaluated input is always on a millisecond grid.
     raw_time_unit: RawTimeUnit,
     /// The payloads and window times a raw chunk in another unit is converted into.
@@ -204,24 +206,30 @@ pub struct RangeEvaluator {
 }
 
 /// The buffers the bulk ingest needs for a chunk whose samples are not retained as they arrive:
-/// the timestamps shifted by the selector offset, and one compacted column per field.
-#[derive(Default)]
+/// the timestamps shifted by the selector offset, and one compacted column per field. Every
+/// buffer allocates through the same [`TrackingAllocator`], so `bytes` reads the shared charge
+/// instead of walking capacities.
 struct BulkScratch {
-    timestamps: Vec<i64>,
-    windows: Vec<i64>,
-    columns: Vec<Vec<f64>>,
+    timestamps: Vec<i64, TrackingAllocator>,
+    windows: Vec<i64, TrackingAllocator>,
+    columns: Vec<Vec<f64, TrackingAllocator>, TrackingAllocator>,
+}
+
+impl Default for BulkScratch {
+    fn default() -> Self {
+        let allocator = TrackingAllocator::default();
+        Self {
+            timestamps: Vec::new_in(allocator.clone()),
+            windows: Vec::new_in(allocator.clone()),
+            columns: Vec::new_in(allocator),
+        }
+    }
 }
 
 impl BulkScratch {
-    /// The bytes these buffers hold, by capacity.
+    /// The bytes these buffers currently hold, as requested from their shared allocator.
     fn bytes(&self) -> usize {
-        (self.timestamps.capacity() + self.windows.capacity()) * std::mem::size_of::<i64>()
-            + self.columns.capacity() * std::mem::size_of::<Vec<f64>>()
-            + self
-                .columns
-                .iter()
-                .map(|column| column.capacity() * std::mem::size_of::<f64>())
-                .sum::<usize>()
+        self.columns.allocator().requested_bytes()
     }
 }
 
@@ -827,7 +835,7 @@ impl RangeEvaluator {
             bulk_ingests: 0,
             batch: None,
             pending: PendingBatch::with_fields(input.fields.len()),
-            bulk_scratch: BulkScratch::default(),
+            bulk_scratch: None,
             raw_time_unit: RawTimeUnit::Millisecond,
             converted: (Vec::new(), Vec::new()),
             parameterized: false,
@@ -914,7 +922,7 @@ impl RangeEvaluator {
             + boxed_bytes(&self.row)
             + self.series.as_ref().map_or(0, SeriesState::identity_bytes)
             + self.pending.bytes()
-            + self.bulk_scratch.bytes()
+            + self.bulk_scratch.as_ref().map_or(0, BulkScratch::bytes)
             + (self.converted.0.capacity() + self.converted.1.capacity())
                 * std::mem::size_of::<i64>()
             + self.point_parameters.as_ref().map_or(0, |parameters| {
@@ -1331,11 +1339,12 @@ impl RangeEvaluator {
             }
             return Ok(());
         }
+        let scratch = self.bulk_scratch.get_or_insert_with(BulkScratch::default);
         let BulkScratch {
-            timestamps: mut shifted,
-            windows: mut kept_windows,
-            columns: mut compacted,
-        } = std::mem::take(&mut self.bulk_scratch);
+            timestamps: shifted,
+            windows: kept_windows,
+            columns: compacted,
+        } = scratch;
         shifted.clear();
         shifted.reserve(timestamps.len());
         kept_windows.clear();
@@ -1354,26 +1363,24 @@ impl RangeEvaluator {
                 continue;
             }
             // Like RangeManipulate, any kept sample whose shifted time leaves i64 fails the series.
-            let Some(shifted_timestamp) = timestamp.checked_add(offset_ms) else {
-                self.bulk_scratch = BulkScratch {
-                    timestamps: shifted,
-                    windows: kept_windows,
-                    columns: compacted,
-                };
-                return Err(DataFusionError::Execution(format!(
+            let shifted_timestamp = timestamp.checked_add(offset_ms).ok_or_else(|| {
+                DataFusionError::Execution(format!(
                     "sample timestamp {timestamp} overflows with offset {offset_ms} ms"
-                )));
-            };
+                ))
+            })?;
             shifted.push(shifted_timestamp);
         }
         match stale {
             None => {
                 for (field, values) in self.fields.iter_mut().zip(columns) {
-                    field.push_bulk(&shifted, kept, values);
+                    field.push_bulk(shifted.as_slice(), kept, values);
                 }
             }
             Some(stale) => {
-                compacted.resize_with(columns.len(), Vec::new);
+                if compacted.len() != columns.len() {
+                    let allocator = compacted.allocator().clone();
+                    compacted.resize_with(columns.len(), || Vec::new_in(allocator.clone()));
+                }
                 for (retained, values) in compacted.iter_mut().zip(columns) {
                     retained.clear();
                     retained.extend(
@@ -1384,16 +1391,11 @@ impl RangeEvaluator {
                             .map(|(_, &value)| value),
                     );
                 }
-                for (field, values) in self.fields.iter_mut().zip(&compacted) {
-                    field.push_bulk(&shifted, kept, values);
+                for (field, values) in self.fields.iter_mut().zip(compacted.iter()) {
+                    field.push_bulk(shifted.as_slice(), kept, values);
                 }
             }
         }
-        self.bulk_scratch = BulkScratch {
-            timestamps: shifted,
-            windows: kept_windows,
-            columns: compacted,
-        };
         Ok(())
     }
 
