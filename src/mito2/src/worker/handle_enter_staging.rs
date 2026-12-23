@@ -22,7 +22,7 @@ use store_api::storage::RegionId;
 use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnafu};
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
-use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo};
+use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
     WorkerRequest, WorkerRequestWithTime,
@@ -40,15 +40,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        // If the region is already in staging mode, verify the partition directive matches.
-        if region.is_staging() {
-            let staging_partition_info = region.manifest_ctx.staging_partition_info();
-            // If the partition directive mismatches, return error.
-            if staging_partition_info
-                .as_ref()
-                .map(|info| &info.partition_directive)
-                != Some(&partition_directive)
-            {
+        match region.reenter_staging(&partition_directive) {
+            StagingReentry::Refreshed => {
+                sender.send(Ok(0));
+                return;
+            }
+            StagingReentry::Conflicts(staging_partition_info) => {
                 sender.send(Err(StagingPartitionExprMismatchSnafu {
                     manifest_expr: staging_partition_info
                         .as_ref()
@@ -58,10 +55,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .build()));
                 return;
             }
-
-            // If the partition expr matches, return success.
-            sender.send(Ok(0));
-            return;
+            StagingReentry::NotStaging => {}
         }
         if let Err(e) = region.version().ensure_no_pending_tails() {
             sender.send(Err(e));
@@ -141,10 +135,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // First step: clear all staging manifest files.
         {
             let mut manager = region.manifest_ctx.manifest_manager.write().await;
-            // `set_entering_staging` has already stopped new normal manifest
-            // publications. Wait for an older checkpoint to finish cleanup
-            // before exposing staging to repartition remap readers.
-            manager.wait_for_pending_checkpoint().await;
+            // EnteringStaging fences new checkpoints. An older one that started publication
+            // must finish cleanup before remap can list and fetch its deltas.
+            manager.cancel_pending_checkpoint().await;
             manager
                 .clear_staging_manifest_and_dir()
                 .await

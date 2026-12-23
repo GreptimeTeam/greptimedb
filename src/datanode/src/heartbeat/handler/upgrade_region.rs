@@ -208,7 +208,6 @@ impl UpgradeRegionsHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl InstructionHandler for UpgradeRegionsHandler {
     type Instruction = Vec<UpgradeRegion>;
 

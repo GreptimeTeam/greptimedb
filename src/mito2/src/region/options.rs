@@ -44,6 +44,7 @@ use strum::EnumString;
 use crate::error::{InvalidRegionOptionsSnafu, JsonOptionsSnafu, Result};
 use crate::memtable::bulk::BulkMemtableConfig;
 use crate::sst::FormatType;
+use crate::sst::index::kind::ExtensionIndexKind;
 use crate::sst::parquet::DEFAULT_ROW_GROUP_SIZE;
 
 const DEFAULT_INDEX_SEGMENT_ROW_COUNT: usize = 1024;
@@ -147,6 +148,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_one(value: &usize) -> bool {
+    *value == 1
+}
+
 impl RegionOptions {
     /// Validates options.
     pub fn validate(&self) -> Result<()> {
@@ -194,6 +199,12 @@ impl RegionOptions {
             );
         }
         let CompactionOptions::Twcs(options) = &self.compaction;
+        ensure!(
+            options.experimental_max_groups_per_window > 0,
+            InvalidRegionOptionsSnafu {
+                reason: "compaction.twcs.experimental_max_groups_per_window must be greater than 0",
+            }
+        );
         ensure!(
             options.active_window_l1_merge_trigger >= 2,
             InvalidRegionOptionsSnafu {
@@ -258,6 +269,32 @@ impl RegionOptions {
                 "Narthex storage requires exactly one value field",
             )?;
             crate::series_index::samples::validate_narthex_metadata(metadata)?;
+            // A samples file stores no labels, so compaction can only rebuild a sketch from
+            // the sparse identity and the timestamps. Only the two reserved identity columns
+            // are available for a sketch target.
+            for column in &metadata.column_metadatas {
+                let reserved_identity = column.column_id
+                    == store_api::storage::consts::ReservedColumnId::table_id()
+                    || column.column_id == store_api::storage::consts::ReservedColumnId::tsid();
+                let identity_column =
+                    column.semantic_type == SemanticType::Tag && reserved_identity;
+                for kind in ExtensionIndexKind::ALL {
+                    ensure!(
+                        identity_column
+                            || !column
+                                .column_schema
+                                .metadata()
+                                .contains_key(kind.required_metadata_key()),
+                        InvalidRegionOptionsSnafu {
+                            reason: format!(
+                                "Narthex sketch {} requires column {} to be __table_id or __tsid",
+                                kind.as_str(),
+                                column.column_schema.name
+                            ),
+                        }
+                    );
+                }
+            }
         }
         if self.sst_format == Some(FormatType::Flat)
             && metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
@@ -514,6 +551,12 @@ pub struct TwcsOptions {
     #[serde_as(as = "DisplayFromStr")]
     #[serde(rename = "inactive_window.l1_merge_trigger")]
     pub inactive_window_l1_merge_trigger: usize,
+    /// Maximum independent input groups picked per window in one regular TWCS plan.
+    /// Defaults to one. Additional groups use spare output slots, never split a
+    /// LastNonNull closure, and do not apply to strict-window compaction.
+    #[serde_as(as = "DisplayFromStr")]
+    #[serde(skip_serializing_if = "is_one")]
+    pub experimental_max_groups_per_window: usize,
     /// Compaction time window defined when creating tables.
     #[serde(with = "humantime_serde")]
     pub time_window: Option<Duration>,
@@ -552,6 +595,7 @@ impl Default for TwcsOptions {
             active_window_l1_merge_trigger: 16,
             inactive_window_trigger_file_num: 2,
             inactive_window_l1_merge_trigger: 8,
+            experimental_max_groups_per_window: 1,
             time_window: None,
             max_output_file_size: Some(ReadableSize::mb(512)),
             remote_compaction: false,
@@ -764,6 +808,51 @@ mod tests {
             .collect()
     }
 
+    /// A samples file keeps no labels, so only the sparse identity can be summarized.
+    #[test]
+    fn test_narthex_sketch_target_must_be_an_identity_column() {
+        use datatypes::prelude::ConcreteDataType;
+
+        use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+        let options = RegionOptions {
+            sst_format: Some(FormatType::Narthex),
+            ..Default::default()
+        };
+        for kind in ExtensionIndexKind::ALL {
+            for (column_name, accepted) in
+                [("tag_0", false), ("__table_id", true), ("__tsid", true)]
+            {
+                let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+                // Narthex storage takes one nullable Float64 field.
+                metadata
+                    .column_metadatas
+                    .iter_mut()
+                    .find(|column| column.column_schema.name == "field_0")
+                    .unwrap()
+                    .column_schema
+                    .data_type = ConcreteDataType::float64_datatype();
+                metadata
+                    .column_metadatas
+                    .iter_mut()
+                    .find(|column| column.column_schema.name == column_name)
+                    .unwrap()
+                    .column_schema
+                    .mut_metadata()
+                    .insert(kind.required_metadata_key().into(), "{}".into());
+
+                let result = options.validate_schema(&metadata);
+                assert_eq!(
+                    result.is_ok(),
+                    accepted,
+                    "{} on {column_name}: {:?}",
+                    kind.as_str(),
+                    result.err()
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_empty_region_options() {
         let map = make_map(&[]);
@@ -895,6 +984,7 @@ mod tests {
             ("compaction.twcs.active_window.l1_merge_trigger", "16"),
             ("compaction.twcs.inactive_window.trigger_file_num", "2"),
             ("compaction.twcs.inactive_window.l1_merge_trigger", "12"),
+            ("compaction.twcs.experimental_max_groups_per_window", "3"),
             ("compaction.twcs.time_window", "2h"),
             ("compaction.type", "twcs"),
         ]);
@@ -905,6 +995,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 12,
+                experimental_max_groups_per_window: 3,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 ..Default::default()
             }),
@@ -933,6 +1024,30 @@ mod tests {
         let options = RegionOptions::try_from_options(RegionId::new(0, 0), &map).unwrap();
         let CompactionOptions::Twcs(twcs) = &options.compaction;
         assert_eq!(1, twcs.inactive_window_trigger_file_num);
+    }
+
+    #[test]
+    fn test_legacy_twcs_options_default_to_one_group() {
+        let legacy: Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/meta/twcs_options/compaction.json"
+        ))
+        .unwrap();
+        let options: CompactionOptions = serde_json::from_value(legacy.clone()).unwrap();
+        let CompactionOptions::Twcs(twcs) = &options;
+        assert_eq!(1, twcs.experimental_max_groups_per_window);
+        assert_eq!(legacy, serde_json::to_value(&options).unwrap());
+    }
+
+    #[test]
+    fn test_twcs_max_groups_per_window_requires_positive_integer() {
+        for value in ["0", "-1", "1.5", "not a number", "18446744073709551616"] {
+            let map = make_map(&[
+                ("compaction.type", "twcs"),
+                ("compaction.twcs.experimental_max_groups_per_window", value),
+            ]);
+            let err = RegionOptions::try_from_options(RegionId::new(0, 0), &map).unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, err.status_code(), "{value}");
+        }
     }
 
     #[test]
@@ -1248,6 +1363,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 1,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: Some(ReadableSize::gb(1)),
                 remote_compaction: false,
@@ -1313,6 +1429,7 @@ mod tests {
                 active_window_l1_merge_trigger: 8,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 3,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: None,
                 remote_compaction: false,
@@ -1395,6 +1512,7 @@ mod tests {
                 active_window_l1_merge_trigger: 16,
                 inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 8,
+                experimental_max_groups_per_window: 1,
                 time_window: Some(Duration::from_secs(3600 * 2)),
                 max_output_file_size: Some(ReadableSize::mb(7)),
                 remote_compaction: false,

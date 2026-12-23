@@ -1,0 +1,13 @@
+{
+  "file_id": "00000000-0000-0000-0000-000000000001",
+  "layout": "series_blocks",
+  "timestamp": {"column_id": 3, "name": "ts", "unit": "millisecond"},
+  "fields": [{"column_id": 2, "name": "field_0", "type": "float64"}],
+  "part": {
+    "part_id": 0,
+    "first": {"table_id": 1, "tsid": 1},
+    "last": {"table_id": 1, "tsid": 1},
+    "min_timestamp": 0,
+    "max_timestamp": 0
+  }
+}

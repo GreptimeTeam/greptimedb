@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{Arguments, Debug, Display, Formatter};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType as ArrowDataType;
@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::data_type::DataType;
-use crate::error::{InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu};
+use crate::error::{
+    InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu,
+    UnsupportedJsonNativeTypeSnafu,
+};
 use crate::prelude::ConcreteDataType;
 use crate::scalars::ScalarVectorBuilder;
 use crate::type_id::LogicalTypeId;
@@ -151,11 +154,10 @@ impl JsonNativeType {
             JsonNativeType::Bool | JsonNativeType::Number(_) | JsonNativeType::String
         )
     }
-}
 
-impl From<&ConcreteDataType> for JsonNativeType {
-    fn from(value: &ConcreteDataType) -> Self {
-        match value {
+    /// Defers formatting the path until an unsupported type is found.
+    fn try_from_with_path(value: &ConcreteDataType, path: Arguments<'_>) -> Result<Self> {
+        let native_type = match value {
             ConcreteDataType::Null(_) => JsonNativeType::Null,
             ConcreteDataType::Boolean(_) => JsonNativeType::Bool,
             ConcreteDataType::UInt64(_)
@@ -168,20 +170,42 @@ impl From<&ConcreteDataType> for JsonNativeType {
             | ConcreteDataType::Int8(_) => JsonNativeType::i64(),
             ConcreteDataType::Float64(_) | ConcreteDataType::Float32(_) => JsonNativeType::f64(),
             ConcreteDataType::String(_) => JsonNativeType::String,
-            ConcreteDataType::List(list_type) => {
-                JsonNativeType::Array(Box::new(JsonNativeType::from(list_type.item_type())))
-            }
+            ConcreteDataType::List(list_type) => JsonNativeType::Array(Box::new(
+                Self::try_from_with_path(list_type.item_type(), format_args!("{path}[]"))?,
+            )),
             ConcreteDataType::Struct(struct_type) => JsonNativeType::Object(
                 struct_type
                     .fields()
                     .iter()
-                    .map(|field| (field.name().to_string(), field.data_type().into()))
-                    .collect(),
+                    .map(|field| {
+                        let name = field.name();
+                        let ty = Self::try_from_with_path(
+                            field.data_type(),
+                            format_args!("{path}[{name:?}]"),
+                        )?;
+                        Ok((name.to_string(), ty))
+                    })
+                    .collect::<Result<_>>()?,
             ),
             ConcreteDataType::Json(json_type) => json_type.native_type().clone(),
             ConcreteDataType::Binary(_) => JsonNativeType::Variant,
-            _ => unreachable!(),
-        }
+            data_type => {
+                return UnsupportedJsonNativeTypeSnafu {
+                    data_type: data_type.clone(),
+                    path: path.to_string(),
+                }
+                .fail();
+            }
+        };
+        Ok(native_type)
+    }
+}
+
+impl TryFrom<&ConcreteDataType> for JsonNativeType {
+    type Error = Error;
+
+    fn try_from(value: &ConcreteDataType) -> Result<Self> {
+        Self::try_from_with_path(value, format_args!("$"))
     }
 }
 
@@ -592,6 +616,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn test_native_json_unsupported_field_path() {
+        use crate::types::{StructField, StructType};
+
+        let fields = StructType::from([
+            StructField::new("id", ConcreteDataType::int64_datatype(), false),
+            StructField::new("a\"b", ConcreteDataType::date_datatype(), true),
+        ]);
+        let list =
+            ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::struct_datatype(fields)));
+
+        let err = JsonNativeType::try_from(&list).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::UnsupportedJsonNativeType { path, data_type, .. }
+                if path == r#"$[]["a\"b"]"# && data_type == ConcreteDataType::date_datatype()
+        ));
+    }
 
     #[test]
     fn test_json_type_include() {

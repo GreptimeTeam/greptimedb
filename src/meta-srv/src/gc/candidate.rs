@@ -81,8 +81,18 @@ impl GcScheduler {
                     continue;
                 }
 
-                // Skip regions that are too small
-                if region_stat.approximate_bytes < self.config.min_region_size_threshold {
+                let has_pending_file_removals = matches!(
+                    &region_stat.region_manifest,
+                    RegionManifestInfo::Mito {
+                        file_removed_cnt,
+                        ..
+                    } if *file_removed_cnt > 0
+                );
+
+                // Skip regions that are too small and have no pending file removals
+                if region_stat.approximate_bytes < self.config.min_region_size_threshold
+                    && !has_pending_file_removals
+                {
                     continue;
                 }
 

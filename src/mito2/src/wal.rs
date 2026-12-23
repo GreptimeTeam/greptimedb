@@ -35,7 +35,7 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::entry::Entry;
 use store_api::logstore::provider::Provider;
-use store_api::logstore::{AppendBatchResponse, LogStore, WalReadUpperBound};
+use store_api::logstore::{AppendBatchResponse, AppendTicket, LogStore, WalReadUpperBound};
 use store_api::storage::RegionId;
 use tokio::sync::watch;
 
@@ -59,6 +59,8 @@ pub type WalEntryStream<'a> = BoxStream<'a, Result<(EntryId, WalEntry)>>;
 /// names such an id would skip the entries assigned again after a restart.
 /// A catchup from a remote WAL calls it before it replays, so the entries the
 /// region acknowledged on this node are durable before the replay reads the WAL.
+/// [`MitoEngine::wait_region_durable`](crate::engine::MitoEngine::wait_region_durable)
+/// exposes it to callers outside the engine.
 #[derive(Clone)]
 pub(crate) struct DurabilityBarrier(
     Arc<dyn Fn(EntryId) -> BoxFuture<'static, Result<()>> + Send + Sync>,
@@ -82,6 +84,10 @@ impl std::fmt::Debug for DurabilityBarrier {
         f.write_str("DurabilityBarrier")
     }
 }
+
+/// Returns the [DurabilityBarrier] of any region, without naming the type of the log store.
+pub(crate) type DurabilityBarrierFactory =
+    Arc<dyn Fn(RegionId, &Provider) -> DurabilityBarrier + Send + Sync>;
 
 /// Write ahead log.
 ///
@@ -202,6 +208,11 @@ impl<S: LogStore> Wal<S> {
         }))
     }
 
+    pub(crate) fn durability_barrier_factory(&self) -> DurabilityBarrierFactory {
+        let wal = self.clone();
+        Arc::new(move |region_id, provider| wal.durability_barrier(region_id, provider))
+    }
+
     /// Checks that the log store holds the WAL history of the region through
     /// `entry_id`, the largest replay watermark the region persisted, before
     /// the region is replayed from its persisted state.
@@ -304,8 +315,8 @@ impl<S: LogStore> Wal<S> {
     }
 
     /// Scan entries of specific region starting from `start_id` (inclusive).
-    /// Currently only used in tests.
-    pub fn scan<'a>(
+    #[cfg(test)]
+    pub(crate) fn scan<'a>(
         &'a self,
         region_id: RegionId,
         start_id: EntryId,
@@ -385,6 +396,10 @@ impl<S: LogStore> Wal<S> {
     }
 }
 
+/// Completes with the outcome of a WAL batch submitted by
+/// [`WalWriter::submit_to_wal`].
+pub type WalTicket = AppendTicket<crate::error::Error>;
+
 /// WAL batch writer.
 pub struct WalWriter<S: LogStore> {
     /// Log store of the WAL.
@@ -422,6 +437,21 @@ impl<S: LogStore> WalWriter<S> {
         self.entries.push(entry);
 
         Ok(())
+    }
+
+    /// Submits all buffered entries to the WAL and returns a ticket for the
+    /// outcome, see [LogStore::submit_batch].
+    pub async fn submit_to_wal(&mut self) -> Result<WalTicket> {
+        let entries = mem::take(&mut self.entries);
+        let ticket = self
+            .store
+            .submit_batch(entries)
+            .await
+            .map_err(BoxedError::new)
+            .context(WriteWalSnafu)?;
+        Ok(Box::pin(async move {
+            ticket.await.map_err(BoxedError::new).context(WriteWalSnafu)
+        }))
     }
 
     /// Write all buffered entries to the WAL.
@@ -483,7 +513,8 @@ mod tests {
     use datatypes::arrow::array::{ArrayRef, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::Field;
     use datatypes::arrow_array::StringArray;
-    use futures::TryStreamExt;
+    use futures::{FutureExt, TryStreamExt};
+    use log_store::noop::log_store::NoopLogStore;
     use log_store::raft_engine::log_store::RaftEngineLogStore;
     use log_store::test_util::log_store_util;
     use store_api::storage::SequenceNumber;
@@ -616,6 +647,52 @@ mod tests {
 
         // Test writing multiple region to wal.
         writer.write_to_wal().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_submit_to_wal_returns_completed_ticket() {
+        let entry = WalEntry {
+            mutations: vec![new_mutation(OpType::Put, 1, &[("k1", 1)])],
+            bulk_entries: vec![],
+        };
+        let (a, b) = (RegionId::new(1, 1), RegionId::new(1, 2));
+
+        // Raft Engine appends the batch before it returns the ticket.
+        let env = WalEnv::new().await;
+        let mut writer = env.new_wal().writer();
+        for (region_id, entry_id) in [(a, 1), (b, 1), (b, 2)] {
+            let provider = Provider::raft_engine_provider(region_id.as_u64());
+            writer
+                .add_entry(region_id, entry_id, &entry, &provider)
+                .unwrap();
+        }
+        let ticket = writer.submit_to_wal().await.unwrap();
+        let provider = Provider::raft_engine_provider(b.as_u64());
+        let log_store = env.log_store.as_ref().unwrap();
+        assert_eq!(2, log_store.latest_entry_id(&provider).unwrap());
+        let response = ticket.now_or_never().unwrap().unwrap();
+        assert_eq!(HashMap::from([(a, 1), (b, 2)]), response.last_entry_ids);
+        // An append that fails, here on a gap in the entry ids, completes its
+        // ticket with the error.
+        writer
+            .add_entry(a, 3, &entry, &Provider::raft_engine_provider(a.as_u64()))
+            .unwrap();
+        let ticket = writer.submit_to_wal().await.unwrap();
+        assert!(ticket.now_or_never().unwrap().is_err());
+
+        // Noop's ticket holds the response of a direct append.
+        let wal = Wal::new(Arc::new(NoopLogStore));
+        let mut writer = wal.writer();
+        writer
+            .add_entry(a, 1, &entry, &Provider::noop_provider())
+            .unwrap();
+        let ticket = writer.submit_to_wal().await.unwrap();
+        let submitted = ticket.now_or_never().unwrap().unwrap();
+        writer
+            .add_entry(a, 1, &entry, &Provider::noop_provider())
+            .unwrap();
+        let appended = writer.write_to_wal().await.unwrap();
+        assert_eq!(appended.last_entry_ids, submitted.last_entry_ids);
     }
 
     fn build_record_batch(rows: &[(&str, i64)]) -> DfRecordBatch {

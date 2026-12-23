@@ -50,6 +50,27 @@ lazy_static! {
         "last sent heartbeat lease elapsed",
     )
     .unwrap();
+    /// Time between successful enqueues of periodic and requested region reports.
+    pub static ref HEARTBEAT_REGION_REPORT_INTERVAL: Histogram = register_histogram!(
+        "greptime_datanode_heartbeat_region_report_interval_seconds",
+        "Seconds between successful region report enqueues, excluding mailbox messages and reconnect probes",
+        vec![0.1, 1.0, 2.0, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 30.0, 60.0, 120.0],
+    )
+    .unwrap();
+
+    pub static ref HEARTBEAT_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
+        "greptime_datanode_heartbeat_stage_duration_seconds",
+        "Wall time of individual datanode heartbeat stages in seconds",
+        &["stage"],
+        vec![0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 30.0, 60.0, 120.0],
+    )
+    .unwrap();
+
+    pub static ref HEARTBEAT_STORAGE_STATS_SNAPSHOT_TIMESTAMP: IntGauge = register_int_gauge!(
+        "greptime_datanode_heartbeat_storage_stats_snapshot_timestamp_seconds",
+        "Unix timestamp in seconds when the last completed round of storage statistics collection began, or zero before the first completed round",
+    )
+    .unwrap();
     pub static ref LEASE_EXPIRED_REGION: IntGaugeVec = register_int_gauge_vec!(
         "greptime_lease_expired_region",
         "lease expired region",

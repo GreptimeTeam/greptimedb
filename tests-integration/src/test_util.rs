@@ -175,6 +175,16 @@ impl MockInstanceImpl {
     /// Creates a standalone instance or a three-datanode cluster using local
     /// storage, with the event recorder disabled.
     pub async fn new(name: &str, distributed: bool) -> Self {
+        Self::new_with_otlp_exemplars(name, distributed, false).await
+    }
+
+    /// Creates a standalone instance or a three-datanode cluster with explicit
+    /// OTLP exemplar storage configuration.
+    pub async fn new_with_otlp_exemplars(
+        name: &str,
+        distributed: bool,
+        otlp_store_exemplars: bool,
+    ) -> Self {
         let name = format!(
             "{name}_{}",
             if distributed {
@@ -190,6 +200,7 @@ impl MockInstanceImpl {
                 GreptimeDbClusterBuilder::new(&name)
                     .await
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .with_datanodes(3)
                     .build(false)
                     .await,
@@ -198,6 +209,7 @@ impl MockInstanceImpl {
             Self::Standalone(
                 GreptimeDbStandaloneBuilder::new(&name)
                     .with_event_recorder_options(disabled_event_recorder_options())
+                    .with_otlp_store_exemplars(otlp_store_exemplars)
                     .build()
                     .await,
             )
@@ -750,7 +762,7 @@ pub async fn setup_test_http_app_with_frontend_and_custom_options(
     });
 
     // The memory limiter must be wired before the handlers: routes capture
-    // the builder's limiter at wiring time (mirrors `frontend::server`).
+    // the builder's limiter at wiring time (mirrors `FrontendServerBuilder`).
     let mut http_server = HttpServerBuilder::new(http_opts);
     if let Some(limiter) = memory_limiter {
         http_server = http_server.with_memory_limiter(limiter);
@@ -878,17 +890,27 @@ async fn setup_test_prom_app_with_frontend_inner(
 
 /// Builds Prometheus HTTP routes for either a standalone or distributed frontend.
 /// `memory_limiter` must be set before the handlers are wired (handlers capture
-/// the limiter at wiring time, mirroring production in `frontend::server`).
+/// the limiter at wiring time, mirroring production in `FrontendServerBuilder`).
 pub fn build_test_prom_server(
     frontend_ref: Arc<Instance>,
     enable_batcher: bool,
+    memory_limiter: Option<ServerMemoryLimiter>,
+) -> HttpServerBuilder {
+    build_test_prom_server_with_exemplars(frontend_ref, enable_batcher, false, memory_limiter)
+}
+
+/// Builds Prometheus HTTP routes with explicit exemplar persistence control.
+pub fn build_test_prom_server_with_exemplars(
+    frontend_ref: Arc<Instance>,
+    enable_batcher: bool,
+    store_exemplars: bool,
     memory_limiter: Option<ServerMemoryLimiter>,
 ) -> HttpServerBuilder {
     let http_opts = HttpOptions {
         addr: format!("127.0.0.1:{}", ports::get_port()),
         ..Default::default()
     };
-    // Mirror the production wiring at `frontend::server`: build the batcher from the
+    // Mirror the production wiring at `FrontendServerBuilder`: build the batcher from the
     // instance's managers. A short flush interval keeps the test responsive.
     let pending_rows_batcher = if enable_batcher {
         LogicalTablePendingRowsBatcher::try_new(
@@ -921,6 +943,7 @@ pub fn build_test_prom_server(
             frontend_ref.clone(),
             Some(frontend_ref.clone()),
             true,
+            store_exemplars,
             PromValidationMode::Strict,
             pending_rows_batcher,
         )
@@ -1242,6 +1265,7 @@ async fn start_pg_server(
             fe_instance_ref.clone(),
             Some(fe_instance_ref.clone()),
             true,
+            false,
             Default::default(),
             None,
         ),
@@ -1316,6 +1340,38 @@ async fn prepare_another_catalog_and_schema_with_manager(
         .unwrap();
 }
 
+/// Replays a physical CREATE from an older frontend so readers still exercise
+/// Narthex layouts that new SQL statements can no longer create.
+pub async fn create_legacy_narthex_table(instance: &Instance, sql: &str, ctx: Arc<QueryContext>) {
+    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
+    use operator::statement::ddl::{create_table_info, parse_partitions};
+    use query::parser::{QueryLanguageParser, QueryStatement};
+    use sql::statements::statement::Statement;
+
+    let QueryStatement::Sql(Statement::CreateTable(stmt)) =
+        QueryLanguageParser::parse_sql(sql, &ctx).unwrap()
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let create = operator::expr_helper::create_to_expr(&stmt, &ctx).unwrap();
+    let (rules, keys) = parse_partitions(&create, stmt.partitions, &ctx).unwrap();
+    let info = create_table_info(&create, keys).unwrap();
+    let partitions = rules
+        .iter()
+        .map(|rule| rule.as_pb_partition().unwrap())
+        .collect();
+    let task = DdlTask::new_create_table(create, partitions, info);
+    let executor_ctx = common_meta::procedure_executor::ExecutorContext {
+        query_context: Some(operator::utils::to_meta_query_context(ctx)),
+        ..Default::default()
+    };
+    instance
+        .procedure_executor()
+        .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
+        .await
+        .unwrap();
+}
+
 pub async fn execute_sql(instance: &Arc<Instance>, sql: &str) -> Output {
     SqlQueryHandler::do_query(instance.as_ref(), sql, QueryContext::arc())
         .await
@@ -1336,4 +1392,14 @@ pub async fn execute_sql_and_expect(instance: &Arc<Instance>, sql: &str, expecte
     let output = execute_sql(instance, sql).await;
     let output = output.data.pretty_print().await;
     assert_eq!(output, expected.trim());
+}
+
+/// Creates a temporary local-file test directory inside the standalone test sandbox.
+pub fn create_local_file_test_dir(prefix: &str) -> tempfile::TempDir {
+    let parent = common_test_util::find_workspace_path("target/local-file-tests");
+    std::fs::create_dir_all(&parent).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .unwrap()
 }

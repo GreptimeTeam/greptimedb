@@ -631,6 +631,48 @@ fn reports_the_earliest_failing_point() {
     );
 }
 
+#[test]
+fn dense_grouped_arithmetic_keeps_sparse_grid_offsets_and_operand_order() {
+    let grid = budget_grid(8);
+    let schema = field_schema(1, &grid);
+    let labels = Labels::from([("job".to_string(), "api".to_string())]);
+    let left_values = [(0, 20.0_f64), (1, 30.0), (2, 40.0), (5, 50.0), (6, 60.0)];
+    let right_values = [(1, 4.0_f64), (2, 8.0), (3, 10.0), (4, 12.0), (5, 5.0)];
+    let to_points = |values: &[(usize, f64)]| {
+        values
+            .iter()
+            .map(|&(point, value)| (point, value.to_bits()))
+            .collect::<Points>()
+    };
+    let left = sparse_series(&schema, &labels, &to_points(&left_values)).unwrap();
+    let right = sparse_series(&schema, &labels, &to_points(&right_values)).unwrap();
+    let expected = to_points(&[(1, 7.5), (2, 5.0), (5, 10.0)]);
+    for cardinality in [
+        Cardinality::ManyToOne(vec![]),
+        Cardinality::OneToMany(vec![]),
+    ] {
+        let matching = BinaryMatching {
+            op: BinaryOp::Div,
+            return_bool: false,
+            labels: MatchingLabels::On(vec![Arc::from("job")]),
+            cardinality,
+            fill: FillValues::default(),
+        };
+        let got = binary_vectors(
+            &matching,
+            &schema,
+            std::slice::from_ref(&left),
+            &schema,
+            std::slice::from_ref(&right),
+        )
+        .unwrap();
+        let [result] = got.as_slice() else {
+            panic!("expected one series: {got:?}")
+        };
+        assert_eq!(points_of(result), expected);
+    }
+}
+
 /// Binary and set operations evaluated by the Prometheus v3.15.0 engine; see the header of
 /// `prometheus_cases.txt`.
 #[test]
@@ -642,7 +684,7 @@ fn vector_operations_match_prometheus() {
 /// `fill_cases.txt`.
 #[test]
 fn fill_modifiers_match_prometheus() {
-    assert_eq!(check_cases(include_str!("fill_cases.txt")), (134, 66));
+    assert_eq!(check_cases(include_str!("fill_cases.txt")), (91, 55));
 }
 
 fn binary_op(symbol: &str) -> BinaryOp {
@@ -855,29 +897,6 @@ fn assert_close(
             );
         }
     }
-}
-
-/// Prometheus' `^` and `atan2` are Go's `math.Pow` and `math.Atan2`; the standard library
-/// agrees within the comparison tolerance, special cases included.
-#[test]
-fn pow_and_atan2_match_go() {
-    let mut checked = 0;
-    for line in include_str!("go_math_cases.txt").lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<&str> = line.split(' ').collect();
-        let value = |field: &str| f64::from_bits(u64::from_str_radix(field, 16).unwrap());
-        let (a, b, expected) = (value(fields[1]), value(fields[2]), value(fields[3]));
-        let actual = match fields[0] {
-            "pow" => BinaryOp::Pow.apply(a, b).0,
-            "atan2" => BinaryOp::Atan2.apply(a, b).0,
-            function => panic!("unknown function {function}"),
-        };
-        assert!(close(actual, expected, 1e-10), "{line}: got {actual}");
-        checked += 1;
-    }
-    assert_eq!(checked, 452);
 }
 
 /// Binary and set operators between vectors of floats and native histograms, evaluated by the

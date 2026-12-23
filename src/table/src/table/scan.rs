@@ -38,27 +38,28 @@ use common_recordbatch::{
 use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
-use datafusion::error::Result as DfResult;
-use datafusion::execution::context::TaskContext;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::filter::batch_filter;
-use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
-};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
-    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
-};
+use common_time::Timestamp;
+use datafusion_common::Result as DfResult;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{ColumnStatistics, DataFusionError, Statistics};
+use datafusion_execution::TaskContext;
+use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, is_null,
 };
 use datafusion_physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr, conjunction,
+};
+use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion_physical_plan::filter::batch_filter;
+use datafusion_physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
+use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, apply_expression_roots,
 };
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::compute::SortOptions;
@@ -67,12 +68,16 @@ use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
-use store_api::region_engine::{
-    BoundTag, PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream,
-    RegionScannerRef, SendableRawSeriesStream,
+use store_api::metadata::RegionMetadataRef;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
-use store_api::storage::{ScanRequest, TimeSeriesDistribution};
+use store_api::region_engine::{
+    BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
+    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TableScanProgress,
+    TimeRangeRows,
+};
+use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
 use crate::table::metrics::StreamMetrics;
 
@@ -100,6 +105,8 @@ pub struct RegionScanExec {
     /// Dynamic filters accepted by the scanner and applied to decoded output batches.
     /// The wrappers themselves remain live and are updated by their producers.
     pushed_dyn_filters: Arc<Mutex<Vec<Arc<dyn PhysicalExpr>>>>,
+    /// The request the scanner was built from.
+    request: Arc<ScanRequest>,
 }
 
 impl std::fmt::Debug for RegionScanExec {
@@ -120,16 +127,63 @@ impl std::fmt::Debug for RegionScanExec {
     }
 }
 
+/// Default minimum row count required before opening an additional scan output partition.
+pub const DEFAULT_MIN_ROWS_PER_SCAN_PARTITION: usize = 8_192;
+
+/// Computes the effective balancing weight for a [`PartitionRange`], substituting
+/// `max(range.num_rows, unknown_fallback_weight)` for ranges with unknown row counts
+/// so mixed ranges preserve at least their known row subtotal.
+pub fn effective_partition_range_weight(
+    range: &PartitionRange,
+    unknown_fallback_weight: usize,
+) -> usize {
+    if range.has_unknown_rows() {
+        range.num_rows.max(unknown_fallback_weight)
+    } else {
+        range.num_rows
+    }
+}
+
+/// Computes the fallback balancing weight for unknown-row [`PartitionRange`]s in `ranges`.
+pub fn unknown_partition_range_weight(
+    ranges: &[PartitionRange],
+    min_rows_per_partition: usize,
+) -> usize {
+    let max_known = ranges
+        .iter()
+        .filter(|range| !range.has_unknown_rows())
+        .map(|range| range.num_rows)
+        .max()
+        .unwrap_or(0);
+    max_known.max(min_rows_per_partition).max(1)
+}
+
 /// Distribute [`PartitionRange`]s to each partition.
 ///
 /// Currently we assign ranges to partitions according to their rows so each partition
 /// has similar number of rows. This method always return `expected_partition_num` partitions.
 pub fn assign_partition_ranges(
-    mut ranges: Vec<PartitionRange>,
+    ranges: Vec<PartitionRange>,
     expected_partition_num: usize,
 ) -> Vec<Vec<PartitionRange>> {
+    assign_partition_ranges_with_min_rows(
+        ranges,
+        expected_partition_num,
+        DEFAULT_MIN_ROWS_PER_SCAN_PARTITION,
+    )
+}
+
+/// Distributes [`PartitionRange`]s across `expected_partition_num` partitions using
+/// `(accumulated_weight, partition_range_count, partition_idx)` min-heap ordering so
+/// `ranges.len() >= expected_partition_num` never produces an empty partition.
+pub fn assign_partition_ranges_with_min_rows(
+    mut ranges: Vec<PartitionRange>,
+    expected_partition_num: usize,
+    min_rows_per_partition: usize,
+) -> Vec<Vec<PartitionRange>> {
+    let expected_partition_num = expected_partition_num.max(1);
     if ranges.is_empty() {
-        // Returns a single partition with no range.
+        // Returns empty partitions.
         return vec![vec![]; expected_partition_num];
     }
 
@@ -139,20 +193,32 @@ pub fn assign_partition_ranges(
         return vec;
     }
 
-    // Sort ranges by number of rows in descending order.
-    ranges.sort_by_key(|b| std::cmp::Reverse(b.num_rows));
+    let unknown_weight = unknown_partition_range_weight(&ranges, min_rows_per_partition);
+    // Sort ranges by effective weight in descending order (stable to keep input tie order).
+    ranges.sort_by_key(|b| std::cmp::Reverse(effective_partition_range_weight(b, unknown_weight)));
     let mut partition_ranges = vec![vec![]; expected_partition_num];
 
     #[derive(Eq, PartialEq)]
     struct HeapNode {
-        num_rows: usize,
+        accumulated_weight: usize,
+        range_count: usize,
         partition_idx: usize,
     }
 
     impl Ord for HeapNode {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            // Reverse for min-heap.
-            self.num_rows.cmp(&other.num_rows).reverse()
+            // Reverse for min-heap over `(accumulated_weight, range_count, partition_idx)`.
+            (
+                self.accumulated_weight,
+                self.range_count,
+                self.partition_idx,
+            )
+                .cmp(&(
+                    other.accumulated_weight,
+                    other.range_count,
+                    other.partition_idx,
+                ))
+                .reverse()
         }
     }
 
@@ -164,15 +230,18 @@ pub fn assign_partition_ranges(
 
     let mut part_heap =
         BinaryHeap::from_iter((0..expected_partition_num).map(|partition_idx| HeapNode {
-            num_rows: 0,
+            accumulated_weight: 0,
+            range_count: 0,
             partition_idx,
         }));
 
-    // Assigns the range to the partition with the smallest number of rows.
+    // Assigns each range to the partition with the smallest `(weight, count, idx)`.
     for range in ranges {
         let mut node = part_heap.pop().unwrap();
         let partition_idx = node.partition_idx;
-        node.num_rows = node.num_rows.saturating_add(range.num_rows);
+        let weight = effective_partition_range_weight(&range, unknown_weight);
+        node.accumulated_weight = node.accumulated_weight.saturating_add(weight);
+        node.range_count += 1;
         partition_ranges[partition_idx].push(range);
         part_heap.push(node);
     }
@@ -338,6 +407,7 @@ impl RegionScanExec {
             explain_verbose: false,
             query_memory_tracker,
             pushed_dyn_filters: Arc::new(Mutex::new(Vec::new())),
+            request: Arc::new(request),
         })
     }
 
@@ -362,13 +432,127 @@ impl RegionScanExec {
         scanner.properties().partitions.clone()
     }
 
+    /// Returns the progress of the scan if its ranges are numbered in key order.
+    pub fn table_progress(&self) -> Option<Arc<TableScanProgress>> {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().table_progress().cloned()
+    }
+
     pub fn is_partition_set(&self) -> bool {
         self.is_partition_set
+    }
+
+    /// Returns the number of distinct SST files scanned by this scanner.
+    pub fn num_sst_files(&self) -> usize {
+        self.scanner.lock().unwrap().properties().num_sst_files()
+    }
+
+    pub fn request(&self) -> &ScanRequest {
+        &self.request
+    }
+
+    pub fn scanner_metadata(&self) -> RegionMetadataRef {
+        self.scanner.lock().unwrap().metadata()
+    }
+
+    /// Returns true if the scan reads a metric engine region, either a logical region or
+    /// the physical region shared by logical regions.
+    pub fn reads_metric_region(&self) -> bool {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().is_logical_region()
+            || scanner
+                .metadata()
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .is_some()
+    }
+
+    /// Returns true if dynamic filters were pushed into this scan.
+    pub fn has_pushed_dyn_filters(&self) -> bool {
+        !self.pushed_dyn_filters.lock().unwrap().is_empty()
+    }
+
+    /// See [store_api::region_engine::RegionScanner::time_range_fingerprints].
+    pub fn time_range_fingerprints(&self, ranges: &[(Timestamp, Timestamp)]) -> Vec<TimeRangeRows> {
+        self.scanner.lock().unwrap().time_range_fingerprints(ranges)
     }
 
     pub fn scanner_type(&self) -> String {
         let scanner = self.scanner.lock().unwrap();
         scanner.name().to_string()
+    }
+
+    /// Returns the internal concurrency target configured on the underlying scanner.
+    pub fn scanner_target_partitions(&self) -> usize {
+        self.scanner
+            .lock()
+            .unwrap()
+            .properties()
+            .target_partitions()
+    }
+
+    /// Returns true if static scanner statistics prove this scan produces 0 rows.
+    pub fn is_proven_empty(&self) -> bool {
+        if self.has_pushed_dyn_filters() {
+            return false;
+        }
+        let scanner = self.scanner.lock().unwrap();
+        let rows = scanner.properties().exact_num_rows().or_else(|| {
+            (self.append_mode
+                && scanner.properties().total_rows_is_exact()
+                && !scanner.has_predicate_without_region())
+            .then_some(self.total_rows)
+        });
+        rows == Some(0)
+    }
+
+    /// Updates partition ranges while decoupling DataFusion's output partition count
+    /// (`partitions.len().max(1)`) from the scanner's internal concurrency budget
+    /// (`scanner_target_partitions`).
+    pub fn with_adaptive_partitions(
+        &self,
+        partitions: Vec<Vec<PartitionRange>>,
+        scanner_target_partitions: usize,
+    ) -> Result<Self, BoxedError> {
+        if self.is_partition_set {
+            warn!("Setting partition ranges more than once for RegionScanExec");
+        }
+
+        let output_partitions = partitions.len().max(1);
+        let scanner_target_partitions = scanner_target_partitions.max(output_partitions);
+
+        let mut properties = self.properties.as_ref().clone();
+        let new_partitioning = match properties.partitioning {
+            Partitioning::Hash(ref columns, _) => {
+                Partitioning::Hash(columns.clone(), output_partitions)
+            }
+            _ => Partitioning::UnknownPartitioning(output_partitions),
+        };
+        properties.partitioning = new_partitioning;
+
+        {
+            let mut scanner = self.scanner.lock().unwrap();
+            scanner.prepare(
+                PrepareRequest::default()
+                    .with_ranges(partitions)
+                    .with_target_partitions(scanner_target_partitions),
+            )?;
+        }
+
+        Ok(Self {
+            scanner: self.scanner.clone(),
+            arrow_schema: self.arrow_schema.clone(),
+            output_ordering: self.output_ordering.clone(),
+            metric: self.metric.clone(),
+            properties: Arc::new(properties),
+            append_mode: self.append_mode,
+            total_rows: self.total_rows,
+            is_partition_set: true,
+            distribution: self.distribution,
+            explain_verbose: self.explain_verbose,
+            query_memory_tracker: self.query_memory_tracker.clone(),
+            pushed_dyn_filters: self.pushed_dyn_filters.clone(),
+            request: self.request.clone(),
+        })
     }
 
     /// Update the partition ranges of underlying scanner.
@@ -412,6 +596,7 @@ impl RegionScanExec {
             explain_verbose: self.explain_verbose,
             query_memory_tracker: self.query_memory_tracker.clone(),
             pushed_dyn_filters: self.pushed_dyn_filters.clone(),
+            request: self.request.clone(),
         })
     }
 
@@ -452,12 +637,50 @@ impl RegionScanExec {
         self.explain_verbose = explain_verbose;
     }
 
-    /// Takes the statistics split the scanner prepared for a scalar COUNT.
-    /// Returns the rows counted from metadata and a scan of the residual
-    /// sources with this scan's settings. Returns `None` if there is no split,
-    /// or if the scan was partitioned or received dynamic filters since the
-    /// split was prepared.
-    pub fn take_statistics_split(&self) -> DfResult<Option<(usize, Self)>> {
+    /// Resolves a projected column name against the scanner's physical region
+    /// metadata snapshot.
+    pub fn column_id_by_name(&self, name: &str) -> Option<ColumnId> {
+        self.scanner
+            .lock()
+            .unwrap()
+            .metadata()
+            .column_by_name(name)
+            .map(|col| col.column_id)
+    }
+
+    /// Clones prepared metadata statistics for a complete scan without a
+    /// residual split, provided the scan has not been partitioned or given
+    /// dynamic filters.
+    pub fn peek_complete_metadata_aggr_stats(&self) -> Option<MetadataAggrStats> {
+        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
+            return None;
+        }
+        let scanner = self.scanner.lock().unwrap();
+        if scanner.statistics_split_stats().is_some() {
+            return None;
+        }
+        scanner.properties().metadata_aggr_stats().cloned()
+    }
+
+    /// Clones the metadata statistics of a prepared split without consuming
+    /// the split.
+    pub fn peek_statistics_split_stats(&self) -> Option<MetadataAggrStats> {
+        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
+            return None;
+        }
+        self.scanner
+            .lock()
+            .unwrap()
+            .statistics_split_stats()
+            .cloned()
+    }
+
+    /// Takes the statistics split the scanner prepared for metadata
+    /// aggregation. Returns the proven metadata statistics and a scan of the
+    /// residual sources with this scan's settings. Returns `None` if there is
+    /// no split, or if the scan was partitioned or received dynamic filters
+    /// since the split was prepared.
+    pub fn take_statistics_split(&self) -> DfResult<Option<(MetadataAggrStats, Self)>> {
         if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(None);
         }
@@ -472,7 +695,7 @@ impl RegionScanExec {
         let mut residual = Self::new(split.residual, request, self.query_memory_tracker.clone())?;
         residual.output_ordering = self.output_ordering.clone();
         residual.explain_verbose = self.explain_verbose;
-        Ok(Some((split.exact_rows, residual)))
+        Ok(Some((split.stats, residual)))
     }
 
     /// Adds dynamic filters directly to the underlying region scanner predicate.
@@ -663,7 +886,14 @@ impl RegionScanExec {
         } else {
             label_source.clone()
         };
-        let arrow_schema = raw_series_frame_schema_with_ordering(&schema, &frame_labels, ordering)?;
+        let arrow_schema =
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &schema,
+                    &frame_labels,
+                    ordering,
+                )?);
         let partition_count = scanner.properties().num_partitions().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
@@ -723,6 +953,18 @@ impl SeriesScanExec {
     pub fn label_source(&self) -> &RawLabelSource {
         &self.label_source
     }
+
+    /// Returns true if the underlying scan reads one logical metric region, including a
+    /// physical metric region constrained by a table-ID filter.
+    pub fn is_logical_region(&self) -> bool {
+        self.scan
+            .scanner
+            .lock()
+            .unwrap()
+            .properties()
+            .is_logical_region()
+    }
+
     pub fn series_schema(&self) -> &Arc<SeriesSchema> {
         &self.series_schema
     }
@@ -761,7 +1003,12 @@ impl SeriesScanExec {
         } else {
             FrameLabelMode::Explicit
         };
-        if frame_schema_with(inner.schema(), labels, decode, inner.ordering())? != self.arrow_schema
+        if inner.identity_encoding().declare(frame_schema_with(
+            inner.schema(),
+            labels,
+            decode,
+            inner.ordering(),
+        )?) != self.arrow_schema
         {
             return Err(DataFusionError::Execution(
                 "raw series label representation changed after planning".into(),
@@ -823,7 +1070,13 @@ impl SeriesScanExec {
             self.scan_binding.clone()
         };
         let current_frame =
-            raw_series_frame_schema_with_ordering(&current, &frame_labels, current_ordering)?;
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &current,
+                    &frame_labels,
+                    current_ordering,
+                )?);
         if current_frame != self.arrow_schema
             || scanner.properties().num_partitions().max(1) != partitions
         {
@@ -905,7 +1158,7 @@ impl Stream for RawScanStream {
                     }
                     RawSeriesChunk::try_new(
                         this.inner.schema(),
-                        chunk.primary_key,
+                        chunk.identity,
                         chunk.metric,
                         chunk.time,
                         chunk.fields,
@@ -944,6 +1197,9 @@ fn raw_scan_error(error: impl std::fmt::Display) -> BoxedError {
 }
 
 impl RawSeriesStream for RawScanStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.inner.identity_encoding()
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         self.inner.schema()
     }
@@ -1181,34 +1437,62 @@ impl ExecutionPlan for RegionScanExec {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
-        if args.partition().is_some() {
+        if args.partition().is_some() || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
         }
 
         let scanner = self.scanner.lock().unwrap();
-        let rows = scanner.properties().exact_num_rows().or_else(|| {
+        let metadata = scanner.metadata();
+        let prepared = scanner.properties().metadata_aggr_stats();
+        let rows = prepared.and_then(|stats| stats.exact_rows).or_else(|| {
             (self.append_mode
                 && scanner.properties().total_rows_is_exact()
                 && !scanner.has_predicate_without_region())
             .then_some(self.total_rows)
         });
         let statistics = if let Some(rows) = rows {
-            // Only the row count is known. DataFusion answers `count(col)` as
-            // `num_rows - null_count` and `count(DISTINCT col)` as `distinct_count`
-            // without scanning, so these must stay absent unless the schema
-            // guarantees them. Non-nullable columns (including the time index that
-            // `count(*)` is rewritten to) keep an exact zero null count.
+            // Only publish column statistics that were proved under row-set
+            // equivalence (`exact_rows.is_some()`). DataFusion answers
+            // `count(col)` as `num_rows - null_count` and `count(DISTINCT col)`
+            // as `distinct_count` without scanning, so unproven statistics must
+            // stay absent.
             let column_statistics = self
                 .arrow_schema
                 .fields
                 .iter()
-                .map(|field| ColumnStatistics {
-                    null_count: if field.is_nullable() {
-                        Precision::Absent
-                    } else {
+                .map(|field| {
+                    let col_stats = metadata.column_by_name(field.name()).and_then(|col| {
+                        prepared.and_then(|stats| stats.columns.get(&col.column_id))
+                    });
+                    let null_count = if !field.is_nullable() {
                         Precision::Exact(0)
-                    },
-                    ..Default::default()
+                    } else if let Some(nc) = col_stats.and_then(|cs| cs.null_count) {
+                        Precision::Exact(nc)
+                    } else {
+                        Precision::Absent
+                    };
+                    let min_value = match col_stats.map(|cs| &cs.min_value) {
+                        Some(ExactValueStat::Value(val))
+                            if !val.is_null() && &val.data_type() == field.data_type() =>
+                        {
+                            Precision::Exact(val.clone())
+                        }
+                        _ => Precision::Absent,
+                    };
+                    let max_value = match col_stats.map(|cs| &cs.max_value) {
+                        Some(ExactValueStat::Value(val))
+                            if !val.is_null() && &val.data_type() == field.data_type() =>
+                        {
+                            Precision::Exact(val.clone())
+                        }
+                        _ => Precision::Absent,
+                    };
+                    ColumnStatistics {
+                        null_count,
+                        min_value,
+                        max_value,
+                        ..Default::default()
+                    }
                 })
                 .collect();
             Statistics {
@@ -1230,7 +1514,7 @@ impl ExecutionPlan for RegionScanExec {
         &self,
         _phase: FilterPushdownPhase,
         child_pushdown_result: ChildPushdownResult,
-        _config: &datafusion::config::ConfigOptions,
+        _config: &datafusion_common::config::ConfigOptions,
     ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
         let parent_filters = child_pushdown_result
             .parent_filters
@@ -1579,6 +1863,7 @@ mod test {
                 ),
                 num_rows,
                 identifier: identifier + 1,
+                num_rows_unknown: false,
             })
             .collect();
         let assigned = assign_partition_ranges(ranges.clone(), 2);
@@ -1613,7 +1898,7 @@ mod test {
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>(),
-            vec![vec![4], vec![1], vec![2], vec![], vec![3]]
+            vec![vec![4], vec![2], vec![3], vec![1], vec![]]
         );
         let mut assigned_identifiers = assigned
             .iter()
@@ -1623,7 +1908,82 @@ mod test {
         assigned_identifiers.sort_unstable();
         assert_eq!(assigned_identifiers, vec![1, 2, 3, 4]);
 
+        // Zero-row and unknown-row ranges with R == P must fill all P partitions (`[1, 1, 1, 1]`).
+        for unknown in [false, true] {
+            let zero_ranges: Vec<_> = (0..4)
+                .map(|id| PartitionRange {
+                    start: common_time::Timestamp::new_second(id as i64),
+                    end: common_time::Timestamp::new_second(id as i64 + 1),
+                    num_rows: 0,
+                    identifier: id,
+                    num_rows_unknown: unknown,
+                })
+                .collect();
+            let assigned = assign_partition_ranges(zero_ranges, 4);
+            assert_eq!(
+                assigned.iter().map(Vec::len).collect::<Vec<_>>(),
+                vec![1, 1, 1, 1],
+                "unknown={unknown} must produce 0 empty partitions"
+            );
+        }
+
         assert_eq!(assign_partition_ranges(vec![], 5), vec![vec![]; 5]);
+    }
+
+    #[test]
+    fn test_mixed_unknown_range_preserves_known_subtotal_weight() {
+        let ranges = vec![
+            PartitionRange {
+                start: common_time::Timestamp::new_second(0),
+                end: common_time::Timestamp::new_second(10),
+                num_rows: 8_192,
+                identifier: 0,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(10),
+                end: common_time::Timestamp::new_second(20),
+                num_rows: 1_000_000,
+                identifier: 1,
+                num_rows_unknown: true,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(20),
+                end: common_time::Timestamp::new_second(30),
+                num_rows: 8_192,
+                identifier: 2,
+                num_rows_unknown: false,
+            },
+            PartitionRange {
+                start: common_time::Timestamp::new_second(30),
+                end: common_time::Timestamp::new_second(40),
+                num_rows: 1_000_000,
+                identifier: 3,
+                num_rows_unknown: true,
+            },
+        ];
+
+        let fallback = unknown_partition_range_weight(&ranges, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(fallback, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION);
+        assert_eq!(
+            effective_partition_range_weight(&ranges[1], fallback),
+            1_000_000
+        );
+        assert_eq!(
+            effective_partition_range_weight(&ranges[0], fallback),
+            8_192
+        );
+
+        let assigned = assign_partition_ranges(ranges, 2);
+        let big_per_partition: Vec<usize> = assigned
+            .iter()
+            .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
+            .collect();
+        assert_eq!(
+            big_per_partition,
+            vec![1, 1],
+            "two 1M-row mixed unknown ranges must be placed in separate partitions: {assigned:?}"
+        );
     }
 
     #[test]
@@ -2091,6 +2451,80 @@ mod test {
                 Precision::Absent,
             );
         }
+    }
+
+    #[test]
+    fn test_column_statistics_publish_only_under_row_set_equivalence() {
+        use std::collections::HashMap;
+
+        use datafusion_common::ScalarValue;
+        use store_api::region_engine::ExactColumnStats;
+
+        let (schema, batch, metadata) = dynamic_filter_test_data(5687, true);
+        let ts_id = metadata.time_index_column().column_id;
+        let min_ts = ScalarValue::TimestampMillisecond(Some(100), None);
+        let max_ts = ScalarValue::TimestampMillisecond(Some(900), None);
+        let mut columns = HashMap::new();
+        columns.insert(
+            ts_id,
+            ExactColumnStats {
+                null_count: Some(0),
+                min_value: ExactValueStat::Value(min_ts.clone()),
+                max_value: ExactValueStat::Value(max_ts.clone()),
+            },
+        );
+
+        // Extrema-only proofs (`exact_rows: None`) must never publish row or
+        // column statistics through `ExecutionPlan::statistics_from_inputs`.
+        let extrema_only = Box::new(RepeatableScanner {
+            batches: RecordBatches::try_new(schema.clone(), vec![batch.clone()]).unwrap(),
+            properties: ScannerProperties::default().with_metadata_aggr_stats(Some(
+                MetadataAggrStats {
+                    exact_rows: None,
+                    columns: columns.clone(),
+                },
+            )),
+            metadata: metadata.clone(),
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        });
+        let extrema_plan = RegionScanExec::new(extrema_only, ScanRequest::default(), None).unwrap();
+        let extrema_stats = StatisticsContext::new()
+            .compute(&extrema_plan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(extrema_stats.num_rows, Precision::Absent);
+        assert!(
+            extrema_stats
+                .column_statistics
+                .iter()
+                .all(|c| c.min_value == Precision::Absent && c.max_value == Precision::Absent)
+        );
+
+        // Row-set equivalent proofs publish exact bounds for matching columns.
+        let row_set_exact = Box::new(RepeatableScanner {
+            batches: RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            properties: ScannerProperties::default().with_metadata_aggr_stats(Some(
+                MetadataAggrStats {
+                    exact_rows: Some(3),
+                    columns,
+                },
+            )),
+            metadata,
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        });
+        let exact_plan = RegionScanExec::new(row_set_exact, ScanRequest::default(), None).unwrap();
+        let exact_stats = StatisticsContext::new()
+            .compute(&exact_plan, &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(exact_stats.num_rows, Precision::Exact(3));
+        let [a_stats, ts_stats] = exact_stats.column_statistics.as_slice() else {
+            panic!("unexpected column statistics: {exact_stats:?}");
+        };
+        assert_eq!(a_stats.min_value, Precision::Absent);
+        assert_eq!(a_stats.max_value, Precision::Absent);
+        assert_eq!(ts_stats.min_value, Precision::Exact(min_ts));
+        assert_eq!(ts_stats.max_value, Precision::Exact(max_ts));
     }
 
     #[tokio::test]
@@ -2623,5 +3057,192 @@ mod test {
 
         let result = plan.execute(0, ctx.task_ctx());
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_region_scan_exec_dyn_filter_mask_and_reset_state() {
+        #[derive(Debug)]
+        struct StreamFilteredExactScanner {
+            schema: SchemaRef,
+            metadata: store_api::metadata::RegionMetadataRef,
+            properties: ScannerProperties,
+        }
+
+        impl DisplayAs for StreamFilteredExactScanner {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "StreamFilteredExactScanner")
+            }
+        }
+
+        impl RegionScanner for StreamFilteredExactScanner {
+            fn name(&self) -> &str {
+                "StreamFilteredExactScanner"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn metadata(&self) -> store_api::metadata::RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                _partition: usize,
+            ) -> Result<SendableRecordBatchStream, BoxedError> {
+                Ok(RecordBatches::try_new(self.schema.clone(), vec![])
+                    .unwrap()
+                    .as_stream())
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filters: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Vec<bool> {
+                // Reject scanner pushdown so only `pushed_dyn_filters` guards the stream.
+                vec![false; filters.len()]
+            }
+
+            fn set_logical_region(&mut self, logical_region: bool) {
+                self.properties.set_logical_region(logical_region);
+            }
+
+            fn set_query_load_region_id(&mut self, region_id: RegionId) {
+                self.properties.set_query_load_region_id(region_id);
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(99, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let r0 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(0),
+            end: common_time::Timestamp::new_millisecond(50),
+            num_rows: 2,
+            identifier: 0,
+            num_rows_unknown: false,
+        };
+        let r1 = PartitionRange {
+            start: common_time::Timestamp::new_millisecond(50),
+            end: common_time::Timestamp::new_millisecond(100),
+            num_rows: 1,
+            identifier: 1,
+            num_rows_unknown: false,
+        };
+        let properties =
+            ScannerProperties::new(vec![vec![r0, r1]], true, 3).with_total_rows_is_exact(true);
+        let scanner = Box::new(StreamFilteredExactScanner {
+            schema,
+            metadata,
+            properties,
+        });
+        let plan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+
+        let num_rows = |exec: &dyn ExecutionPlan| {
+            datafusion::physical_plan::StatisticsContext::new()
+                .compute(exec, &StatisticsArgs::new())
+                .unwrap()
+                .num_rows
+        };
+        let pushdown = |exec: &RegionScanExec, filters: Vec<Arc<dyn PhysicalExpr>>| {
+            exec.handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: filters
+                        .into_iter()
+                        .map(|filter| ChildFilterPushdownResult {
+                            filter,
+                            child_results: vec![PushedDown::No],
+                        })
+                        .collect(),
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+
+        // Empty FilterPushdown and rejected static filters preserve exact statistics.
+        pushdown(&plan, vec![]);
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+        let rejected = pushdown(&plan, vec![lit(true)]);
+        assert!(matches!(rejected.filters.as_slice(), [PushedDown::No]));
+        assert_eq!(num_rows(plan.as_ref()), Precision::Exact(3));
+
+        // Stream-wrapper dynamic filter masks statistics to Absent even when scanner returns false.
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            lit(true),
+        ));
+        let accepted = pushdown(&plan, vec![dyn_filter.clone()]);
+        assert!(matches!(accepted.filters.as_slice(), [PushedDown::Yes]));
+        assert_eq!(num_rows(plan.as_ref()), Precision::Absent);
+
+        // Subsequent empty or rejected pushdown calls must not clear the active mask.
+        pushdown(&plan, vec![]);
+        pushdown(&plan, vec![lit(true)]);
+        assert_eq!(num_rows(plan.as_ref()), Precision::Absent);
+
+        // Reordering whole-scan ranges and resetting restores Exact(3).
+        let reordered = Arc::new(
+            plan.with_new_partitions(vec![vec![r1], vec![r0]], 2)
+                .unwrap(),
+        );
+        assert_eq!(num_rows(reordered.as_ref()), Precision::Absent);
+        let reset = Arc::clone(&reordered).reset_state().unwrap();
+        assert_eq!(num_rows(reset.as_ref()), Precision::Exact(3));
+
+        // Subsetting ranges while filtered leaves reset_state() permanently Absent.
+        pushdown(&reordered, vec![dyn_filter]);
+        assert_eq!(num_rows(reordered.as_ref()), Precision::Absent);
+        let narrowed = Arc::new(reordered.with_new_partitions(vec![vec![r0]], 1).unwrap());
+        let reset_narrowed = narrowed.reset_state().unwrap();
+        assert_eq!(num_rows(reset_narrowed.as_ref()), Precision::Absent);
     }
 }

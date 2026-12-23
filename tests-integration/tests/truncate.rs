@@ -303,10 +303,13 @@ async fn test_procedure_state_prepared_and_admin(
     opts.grpc.bind_addr = "127.0.0.1:0".into();
     opts.mysql.addr = "127.0.0.1:0".into();
     opts.postgres.addr = "127.0.0.1:0".into();
-    let mut servers =
-        frontend::server::Services::new(opts, instance.fe_instance().clone(), Default::default())
-            .build()
-            .unwrap();
+    let mut servers = frontend_server::FrontendServerBuilder::new(
+        opts,
+        instance.fe_instance().clone(),
+        Default::default(),
+    )
+    .build()
+    .unwrap();
     servers.start_all().await.unwrap();
     sqlx::any::install_default_drivers();
     let url = format!("{protocol}://{}/public", servers.addr(server_name).unwrap());
