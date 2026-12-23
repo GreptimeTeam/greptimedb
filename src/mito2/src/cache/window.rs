@@ -16,8 +16,9 @@
 //!
 //! A remote cache ranks cache servers by the physical owner of an object and the
 //! window the object's right-most timestamp falls into. TWCS groups SSTs by the
-//! same alignment, so both callers share [align_window_start] and only differ in
-//! how they treat an unrepresentable window.
+//! same alignment, so both callers share `align_window_start` and only differ in
+//! how they treat an unrepresentable window. [route_window_start] is exported
+//! through [super::remote_cache] for the plugin-facing route calculation.
 
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
@@ -40,10 +41,10 @@ pub(crate) fn align_window_start(end: Timestamp, window_secs: i64) -> Option<i64
 
 /// Returns the routing window of an object whose time range ends at `end`.
 ///
-/// Unlike [align_window_start], a window the caller cannot represent routes to
-/// `0`: an unknown window is a stable bucket that every reader of that object
-/// agrees on, while a missing window width must not disable caching by making
-/// the route node-dependent.
+/// Unlike the checked alignment TWCS grouping uses, a window the caller cannot
+/// represent routes to `0`: an unknown window is a stable bucket that every
+/// reader of that object agrees on, while a missing window width must not
+/// disable caching by making the route node-dependent.
 pub fn route_window_start(end: Timestamp, window_secs: i64) -> i64 {
     align_window_start(end, window_secs).unwrap_or(0)
 }

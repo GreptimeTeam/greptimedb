@@ -30,7 +30,7 @@ use common_time::Timestamp;
 use futures::stream::BoxStream;
 use store_api::storage::RegionId;
 
-use crate::cache::window::route_window_start;
+pub use crate::cache::window::route_window_start;
 
 /// Kind of the physical object a [CacheObject] describes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

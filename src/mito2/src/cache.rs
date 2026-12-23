@@ -28,7 +28,7 @@ pub mod remote_cache;
 pub(crate) mod remote_write;
 #[cfg(test)]
 pub(crate) mod test_util;
-pub mod window;
+pub(crate) mod window;
 pub(crate) mod write_cache;
 
 use std::num::NonZeroUsize;
