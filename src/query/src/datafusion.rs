@@ -615,31 +615,18 @@ impl DatafusionQueryEngine {
             use datafusion_expr::{Aggregate, Projection};
 
             /// Whether `expr` holds a value the pinned Substrait codec would change on its way
-            /// to the regions: a timezone-bearing timestamp, whose zone Substrait drops and the
-            /// consumer restores as UTC, or an `IntervalMonthDayNano` literal whose
+            /// to the regions: an `IntervalMonthDayNano` literal whose
             /// `nanoseconds / 1_000_000_000` does not fit the producer's `i32` seconds field.
             fn uses_unsafe_substrait_expr(expr: &datafusion_expr::Expr) -> bool {
-                let is_timezone_timestamp = |data_type: &arrow_schema::DataType| {
-                    matches!(data_type, arrow_schema::DataType::Timestamp(_, Some(_)))
-                };
                 let mut found = false;
                 let _ = expr.apply(|node| {
                     let unsafe_substrait = match node {
-                        datafusion_expr::Expr::Cast(cast) => {
-                            is_timezone_timestamp(cast.field.data_type())
-                        }
-                        datafusion_expr::Expr::TryCast(cast) => {
-                            is_timezone_timestamp(cast.field.data_type())
-                        }
-                        datafusion_expr::Expr::Literal(value, _) => {
-                            is_timezone_timestamp(&value.data_type())
-                                || matches!(
-                                    value,
-                                    datafusion_common::ScalarValue::IntervalMonthDayNano(Some(
-                                        interval
-                                    )) if i32::try_from(interval.nanoseconds / 1_000_000_000).is_err()
-                                )
-                        }
+                        datafusion_expr::Expr::Literal(value, _) => matches!(
+                            value,
+                            datafusion_common::ScalarValue::IntervalMonthDayNano(Some(
+                                interval
+                            )) if i32::try_from(interval.nanoseconds / 1_000_000_000).is_err()
+                        ),
                         _ => false,
                     };
                     if unsafe_substrait {
@@ -663,6 +650,20 @@ impl DatafusionQueryEngine {
                 })
             }
 
+            /// Whether every aggregate expression orders by a plain input column. Substrait drops
+            /// aliases and renames computed sort expressions, so a decoded state wrapper would
+            /// name its nested ordering state fields differently from what the frontend merges.
+            fn orders_by_columns(exprs: &[datafusion_expr::Expr]) -> bool {
+                exprs.iter().all(|expr| {
+                    get_aggr_func(expr).is_some_and(|func| {
+                        func.params
+                            .order_by
+                            .iter()
+                            .all(|sort| matches!(&sort.expr, datafusion_expr::Expr::Column(_)))
+                    })
+                })
+            }
+
             let LogicalPlan::Aggregate(aggregate) = plan else {
                 return None;
             };
@@ -683,6 +684,7 @@ impl DatafusionQueryEngine {
                 || has_grouping_set
                 || ignores_nulls
                 || !is_all_aggr_exprs_steppable(&aggregate.aggr_expr)
+                || !orders_by_columns(&aggregate.aggr_expr)
                 || !safe_regional_exprs(&aggregate.group_expr)
                 || !safe_regional_exprs(&aggregate.aggr_expr)
             {
@@ -710,6 +712,11 @@ impl DatafusionQueryEngine {
                 .node
                 .as_any()
                 .downcast_ref::<MaterializeBroadcastJoin>()?;
+            // Rebuilding the projection over `remote_input` would drop an output schema change
+            // the stage carries, such as a hidden occurrence id or global completion.
+            if stage.schema() != stage.remote_input().schema() {
+                return None;
+            }
             let remote_input = match projection {
                 Some(projection) => {
                     let remote_projection = Projection::try_new(
@@ -6712,7 +6719,7 @@ mod tests {
             .downcast_ref::<DatafusionQueryEngine>()
             .unwrap();
 
-        use datafusion::functions_aggregate::expr_fn::{avg, count, count_distinct};
+        use datafusion::functions_aggregate::expr_fn::{avg, count, count_distinct, last_value};
         use datafusion_expr::expr::NullTreatment;
         use datafusion_expr::{Expr, GroupingSet};
 
@@ -6780,38 +6787,23 @@ mod tests {
                 aggregate(vec![col("build.host")], vec![count(scalar_subquery_expr())]),
             ),
             (
-                "timezone nested cast",
+                "computed order by",
                 aggregate(
                     vec![col("build.host")],
-                    vec![avg(date_part_hour(cast(
-                        cast(
-                            col("probe.number") + col("build.number"),
-                            ArrowDataType::Int64,
-                        ),
-                        timezone_timestamp(),
-                    )))],
+                    vec![last_value(
+                        col("probe.number"),
+                        vec![(col("probe.number") + col("build.number")).sort(true, true)],
+                    )],
                 ),
             ),
             (
-                "timezone try cast",
+                "aliased order by",
                 aggregate(
                     vec![col("build.host")],
-                    vec![avg(date_part_hour(Expr::TryCast(
-                        datafusion_expr::TryCast::new(
-                            Box::new(cast(col("probe.number"), ArrowDataType::Int64)),
-                            timezone_timestamp(),
-                        ),
-                    )))],
-                ),
-            ),
-            (
-                "timezone literal",
-                aggregate(
-                    vec![col("build.host")],
-                    vec![avg(date_part_hour(Expr::Literal(
-                        ScalarValue::TimestampSecond(Some(8 * 3600), Some("+08:00".into())),
-                        None,
-                    )))],
+                    vec![last_value(
+                        col("probe.number"),
+                        vec![col("probe.number").alias("ordered").sort(true, true)],
+                    )],
                 ),
             ),
             (
@@ -6862,6 +6854,79 @@ mod tests {
                 !matches!(broadcast.remote_input(), LogicalPlan::Aggregate(_)),
                 "{name}: the aggregate must stay on the frontend, got:\n{}",
                 broadcast.remote_input().display_indent()
+            );
+        }
+
+        // The pinned Substrait codec preserves zoned timestamp casts and literals, and a plain
+        // column ordering keeps its nested state field names, so these aggregates still move
+        // into the regions.
+        for (name, plan, state) in [
+            (
+                "timezone nested cast",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(date_part_hour(cast(
+                        cast(
+                            col("probe.number") + col("build.number"),
+                            ArrowDataType::Int64,
+                        ),
+                        timezone_timestamp(),
+                    )))],
+                ),
+                "__avg_state(",
+            ),
+            (
+                "timezone try cast",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(date_part_hour(Expr::TryCast(
+                        datafusion_expr::TryCast::new(
+                            Box::new(cast(col("probe.number"), ArrowDataType::Int64)),
+                            timezone_timestamp(),
+                        ),
+                    )))],
+                ),
+                "__avg_state(",
+            ),
+            (
+                "timezone literal",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(date_part_hour(Expr::Literal(
+                        ScalarValue::TimestampSecond(Some(8 * 3600), Some("+08:00".into())),
+                        None,
+                    )))],
+                ),
+                "__avg_state(",
+            ),
+            (
+                "column order by",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![last_value(
+                        col("probe.number"),
+                        vec![col("probe.number").sort(true, true)],
+                    )],
+                ),
+                "__last_value_state(",
+            ),
+        ] {
+            let (ctx, stats) = broadcast_ctx(query_engine);
+            let materialized = query_engine
+                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+                .await
+                .unwrap();
+            let broadcast = assert_materialized_broadcast(&materialized);
+            let LogicalPlan::Aggregate(remote) = broadcast.remote_input() else {
+                panic!(
+                    "{name}: the aggregate must move into the regions, got:\n{}",
+                    broadcast.remote_input().display_indent()
+                );
+            };
+            assert!(
+                remote.aggr_expr[0].to_string().contains(state),
+                "{name}: the regions run the state aggregate, got: {}",
+                remote.aggr_expr[0]
             );
         }
 

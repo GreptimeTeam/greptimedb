@@ -834,6 +834,43 @@ ORDER BY b.b_key NULLS LAST;
 |       |                   | 1           |
 +-------+-------------------+-------------+
 
+-- The `arrow_cast` of the literal timestamp below folds to one constant, so every probe row
+-- carries the same `ts_tz`; `MIN` reports the timestamp itself, not only an hour that can look
+-- right while the raw nanosecond value is wrong.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(date_part('hour', p.ts_tz)) AS avg_hour, MIN(p.ts_tz) AS min_ts_tz
+FROM (SELECT p_id, p_key, p_val,
+             arrow_cast('1970-01-01 08:00:01.002', 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz
+      FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+----------+-------------------------+
+| b_key | avg_hour | min_ts_tz               |
++-------+----------+-------------------------+
+| 10    | 8        | 1970-01-01 00:00:01.002 |
++-------+----------+-------------------------+
+
+-- The ordered aggregates sort by `p.p_val + b.b_val` and then `p.p_id`, a total order on the
+-- group of key 10, so their results do not depend on the order the two probe regions deliver.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key,
+       FIRST_VALUE(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS first_id,
+       LAST_VALUE(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS last_id,
+       ARRAY_AGG(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS p_ids
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
++-------+----------+---------+------------------------------+
+| b_key | first_id | last_id | p_ids                        |
++-------+----------+---------+------------------------------+
+| 10    | 1        | 6       | [1, 1, 2, 101, 2, 101, 6, 6] |
++-------+----------+---------+------------------------------+
+
 DROP TABLE dist_join_probe;
 
 Affected Rows: 0

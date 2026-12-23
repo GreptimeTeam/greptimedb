@@ -173,11 +173,12 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::ScalarValue;
     use datafusion::datasource::{MemTable, provider_as_source};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::functions::datetime::date_part;
     use datafusion::logical_expr::{
-        Cast, Expr, Extension, LogicalPlan, LogicalPlanBuilder, col, lit,
+        Cast, Expr, Extension, LogicalPlan, LogicalPlanBuilder, TryCast, col, lit,
     };
     use datafusion::prelude::SessionContext;
 
@@ -260,9 +261,10 @@ mod tests {
         assert_eq!(scan.filters, expected_filters);
     }
 
-    fn timezone_cast_fixture(
+    fn timezone_fixture(
         table_name: &str,
         input_ms: i64,
+        timestamp: impl FnOnce(&DataType) -> Expr,
     ) -> (SessionContext, LogicalPlan, DataType) {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "ts",
@@ -276,12 +278,12 @@ mod tests {
         .unwrap();
         let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
         let expected_type = DataType::Timestamp(TimeUnit::Nanosecond, Some("+08:00".into()));
-        let cast = Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()));
-        let hour = date_part().call(vec![lit("hour"), cast.clone()]);
+        let timestamp = timestamp(&expected_type);
+        let hour = date_part().call(vec![lit("hour"), timestamp.clone()]);
         let projection =
             LogicalPlanBuilder::scan(table_name, provider_as_source(provider.clone()), None)
                 .unwrap()
-                .project(vec![cast.alias("local_ts"), hour.alias("local_hour")])
+                .project(vec![timestamp.alias("local_ts"), hour.alias("local_hour")])
                 .unwrap()
                 .build()
                 .unwrap();
@@ -294,10 +296,17 @@ mod tests {
         (context, projection, expected_type)
     }
 
-    async fn execute_single_row(
-        context: &SessionContext,
-        plan: LogicalPlan,
-    ) -> (DataType, i64, i32) {
+    async fn substrait_roundtrip(context: &SessionContext, plan: &LogicalPlan) -> LogicalPlan {
+        let bytes = DFLogicalSubstraitConvertor
+            .encode(plan, ExtensionSerializer)
+            .unwrap();
+        DFLogicalSubstraitConvertor
+            .decode(bytes, context.state())
+            .await
+            .unwrap()
+    }
+
+    async fn execute_single_batch(context: &SessionContext, plan: LogicalPlan) -> RecordBatch {
         let batches = context
             .execute_logical_plan(plan)
             .await
@@ -306,8 +315,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(batches.len(), 1);
-        let batch = &batches[0];
+        let batch = batches.into_iter().next().unwrap();
         assert_eq!(batch.num_rows(), 1);
+        batch
+    }
+
+    async fn execute_single_row(
+        context: &SessionContext,
+        plan: LogicalPlan,
+    ) -> (DataType, i64, i32) {
+        let batch = execute_single_batch(context, plan).await;
+        assert!(!batch.column(0).is_null(0));
+        assert!(!batch.column(1).is_null(0));
         let ts = batch
             .column(0)
             .as_any()
@@ -330,39 +349,117 @@ mod tests {
         let table_name = "local_timestamp_input";
         // Wall clock 08:00:01.002: the +08:00 cast shifts the raw value to 1002 ms in nanoseconds.
         let (context, projection, expected_type) =
-            timezone_cast_fixture(table_name, 8 * 3_600_000 + 1_002);
+            timezone_fixture(table_name, 8 * 3_600_000 + 1_002, |expected_type| {
+                Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()))
+            });
         let expected_raw_ns = 1_002_000_000;
         let expected_hour = 8;
+        let expected = (expected_type, expected_raw_ns, expected_hour);
 
-        let bytes = DFLogicalSubstraitConvertor
-            .encode(&projection, ExtensionSerializer)
-            .unwrap();
-        let decoded = DFLogicalSubstraitConvertor
-            .decode(bytes, context.state())
-            .await
-            .unwrap();
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        for (label, plan) in [("native", projection), ("decoded", decoded)] {
+            assert_eq!(
+                execute_single_row(&context, plan).await,
+                expected,
+                "{label} cast type/epoch/hour"
+            );
+        }
+    }
 
-        let native = execute_single_row(&context, projection).await;
-        let decoded = execute_single_row(&context, decoded).await;
-        assert_eq!(
-            native,
-            (expected_type.clone(), expected_raw_ns, expected_hour),
-            "native cast type/epoch/hour"
-        );
-        assert_eq!(
-            decoded,
-            (expected_type, expected_raw_ns, expected_hour),
-            "decoded cast type/epoch/hour"
-        );
+    #[tokio::test]
+    async fn timestamp_timezone_literal_roundtrip_preserves_value_and_hour() {
+        let table_name = "timezone_literal_input";
+        let (context, projection, expected_type) = timezone_fixture(table_name, 0, |_| {
+            lit(ScalarValue::TimestampNanosecond(
+                Some(1_002_000_000),
+                Some("+08:00".into()),
+            ))
+        });
+        let expected_raw_ns = 1_002_000_000;
+        let expected_hour = 8;
+        let expected = (expected_type, expected_raw_ns, expected_hour);
+
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        for (label, plan) in [("native", projection), ("decoded", decoded)] {
+            assert_eq!(
+                execute_single_row(&context, plan).await,
+                expected,
+                "{label} literal type/epoch/hour"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_typed_null_literal_roundtrip_preserves_type() {
+        let table_name = "timezone_typed_null_input";
+        let (context, projection, expected_type) = timezone_fixture(table_name, 0, |_| {
+            lit(ScalarValue::TimestampNanosecond(
+                None,
+                Some("+08:00".into()),
+            ))
+        });
+
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        for plan in [projection, decoded] {
+            let batch = execute_single_batch(&context, plan).await;
+            assert_eq!(batch.schema().field(0).data_type(), &expected_type);
+            assert!(batch.column(0).is_null(0));
+            assert!(batch.column(1).is_null(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_try_cast_roundtrip_preserves_value_and_hour() {
+        let table_name = "timezone_try_cast_input";
+        let (context, projection, expected_type) =
+            timezone_fixture(table_name, 8 * 3_600_000 + 1_002, |expected_type| {
+                Expr::TryCast(TryCast::new(Box::new(col("ts")), expected_type.clone()))
+            });
+        let expected_raw_ns = 1_002_000_000;
+        let expected_hour = 8;
+        let expected = (expected_type, expected_raw_ns, expected_hour);
+
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        for (label, plan) in [("native", projection), ("decoded", decoded)] {
+            assert_eq!(
+                execute_single_row(&context, plan).await,
+                expected,
+                "{label} try cast type/epoch/hour"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timestamp_timezone_try_cast_roundtrip_returns_null_on_invalid() {
+        let table_name = "timezone_try_cast_invalid";
+        let (context, projection, expected_type) =
+            timezone_fixture(table_name, 0, |expected_type| {
+                Expr::TryCast(TryCast::new(
+                    Box::new(lit("not a timestamp")),
+                    expected_type.clone(),
+                ))
+            });
+
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        for plan in [projection, decoded] {
+            let batch = execute_single_batch(&context, plan).await;
+            assert_eq!(batch.schema().field(0).data_type(), &expected_type);
+            assert!(batch.column(0).is_null(0));
+            assert!(batch.column(1).is_null(0));
+        }
     }
 
     #[tokio::test]
     async fn timestamp_timezone_cast_below_extension_roundtrip_preserves_value_and_hour() {
         let table_name = "timezone_cast_under_extension";
         // Naive 00:00:01.002 at +08:00 is the previous UTC day.
-        let (context, projection, expected_type) = timezone_cast_fixture(table_name, 1_002);
+        let (context, projection, expected_type) =
+            timezone_fixture(table_name, 1_002, |expected_type| {
+                Expr::Cast(Cast::new(Box::new(col("ts")), expected_type.clone()))
+            });
         let expected_raw_ns = -28_798_998_000_000;
         let expected_hour = 0;
+        let expected = (expected_type, expected_raw_ns, expected_hour);
 
         let source = RawSeriesSource::try_new(
             Arc::from("timezone_cast_extension"),
@@ -376,19 +473,9 @@ mod tests {
         });
 
         let native = execute_single_row(&context, projection).await;
-        assert_eq!(
-            native,
-            (expected_type.clone(), expected_raw_ns, expected_hour),
-            "native cast type/epoch/hour"
-        );
+        assert_eq!(native, expected, "native cast type/epoch/hour");
 
-        let bytes = DFLogicalSubstraitConvertor
-            .encode(&plan, ExtensionSerializer)
-            .unwrap();
-        let decoded = DFLogicalSubstraitConvertor
-            .decode(bytes, context.state())
-            .await
-            .unwrap();
+        let decoded = substrait_roundtrip(&context, &plan).await;
         let LogicalPlan::Extension(extension) = decoded else {
             panic!("expected restored extension");
         };
@@ -399,10 +486,6 @@ mod tests {
         };
 
         let post = execute_single_row(&context, LogicalPlan::Projection(projection.clone())).await;
-        assert_eq!(
-            post,
-            (expected_type, expected_raw_ns, expected_hour),
-            "decoded cast type/epoch/hour"
-        );
+        assert_eq!(post, expected, "decoded cast type/epoch/hour");
     }
 }
