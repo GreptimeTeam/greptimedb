@@ -82,6 +82,7 @@ impl ArmedPause {
 
 impl Drop for ArmedPause {
     fn drop(&mut self) {
+        self.release();
         let mut armed = lock(&ARMED);
         if armed
             .as_ref()
