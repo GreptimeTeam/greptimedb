@@ -128,12 +128,12 @@ impl VersionControl {
         let version = self.data.read().unwrap().version.clone();
         let region_id = version.metadata.region_id;
         let levels = version.ssts.levels();
-        let l0 = levels.first();
-        let l1 = levels.get(1);
-        let l0_bytes = l0.map_or(0, LevelMeta::total_bytes);
-        let l1_bytes = l1.map_or(0, LevelMeta::total_bytes);
+        // The ratio is defined on the two levels; the gauges follow the level
+        // array so a third level would report without touching this function.
+        let l0_bytes = levels.first().map_or(0, LevelMeta::total_bytes);
+        let l1_bytes = levels.get(1).map_or(0, LevelMeta::total_bytes);
         set_region_compaction_progress(region_id, l1_byte_ratio(l0_bytes, l1_bytes));
-        for level in [l0, l1].into_iter().flatten() {
+        for level in levels {
             set_region_sst_layout(
                 region_id,
                 level.level,

@@ -19,11 +19,11 @@
 //! without a second scrape path.
 
 use lazy_static::lazy_static;
-use prometheus::{GaugeVec, register_gauge_vec};
+use prometheus::{GaugeVec, IntGaugeVec, register_gauge_vec, register_int_gauge_vec};
 use store_api::metrics::REGION_LABEL;
 use store_api::storage::RegionId;
 
-use crate::sst::file::Level;
+use crate::sst::file::{Level, MAX_LEVEL};
 
 const LEVEL_LABEL: &str = "level";
 
@@ -37,14 +37,14 @@ lazy_static! {
     ).unwrap();
 
     /// Number of visible sample SST files per level.
-    pub(crate) static ref REGION_SST_FILES: GaugeVec = register_gauge_vec!(
+    pub(crate) static ref REGION_SST_FILES: IntGaugeVec = register_int_gauge_vec!(
         "greptime_mito_region_sst_files",
         "Number of visible sample SST files of a mito region by level",
         &[REGION_LABEL, LEVEL_LABEL]
     ).unwrap();
 
     /// Total size of the visible sample SST files per level.
-    pub(crate) static ref REGION_SST_BYTES: GaugeVec = register_gauge_vec!(
+    pub(crate) static ref REGION_SST_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "greptime_mito_region_sst_bytes",
         "Total bytes of the visible sample SST files of a mito region by level",
         &[REGION_LABEL, LEVEL_LABEL]
@@ -60,19 +60,30 @@ pub(crate) fn set_region_compaction_progress(region_id: RegionId, progress: f64)
 }
 
 /// Publishes the file count and byte total of one level of `region_id`.
+///
+/// Both values are whole numbers, so they publish as integers; a count beyond
+/// `i64::MAX` saturates rather than wrapping.
 pub(crate) fn set_region_sst_layout(region_id: RegionId, level: Level, files: u64, bytes: u64) {
     let region_id = region_id.as_u64().to_string();
     let level = level.to_string();
     let labels = &[region_id.as_str(), level.as_str()];
-    REGION_SST_FILES.with_label_values(labels).set(files as f64);
-    REGION_SST_BYTES.with_label_values(labels).set(bytes as f64);
+    REGION_SST_FILES
+        .with_label_values(labels)
+        .set(saturating_i64(files));
+    REGION_SST_BYTES
+        .with_label_values(labels)
+        .set(saturating_i64(bytes));
+}
+
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// Removes every series these gauges own for the region. Idempotent.
 pub(crate) fn remove_region_sst_layout_metrics(region_id: RegionId) {
     let region_id = region_id.as_u64().to_string();
     let _ = REGION_COMPACTION_PROGRESS.remove_label_values(&[region_id.as_str()]);
-    for level in [0_u8, 1] {
+    for level in 0..MAX_LEVEL {
         let level = level.to_string();
         let labels = &[region_id.as_str(), level.as_str()];
         let _ = REGION_SST_FILES.remove_label_values(labels);
@@ -116,7 +127,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn gauge_value(gauge: &GaugeVec, region: &str, level: &str) -> Option<f64> {
+    fn gauge_value(gauge: &IntGaugeVec, region: &str, level: &str) -> Option<f64> {
         let samples: Vec<_> = gauge
             .collect()
             .into_iter()
@@ -139,6 +150,17 @@ pub(crate) mod tests {
         labels
             .iter()
             .any(|pair| pair.name() == REGION_LABEL && pair.value() == region)
+    }
+
+    #[test]
+    fn layout_values_saturate_instead_of_wrapping() {
+        let id = RegionId::new(u32::MAX, 62);
+        set_region_sst_layout(id, 0, u64::MAX, u64::MAX);
+        assert_eq!(
+            Some((i64::MAX as f64, i64::MAX as f64)),
+            layout_metric_sample(id, 0)
+        );
+        remove_region_sst_layout_metrics(id);
     }
 
     #[test]
