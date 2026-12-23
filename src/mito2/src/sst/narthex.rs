@@ -399,9 +399,12 @@ impl NarthexSeriesWriter {
 }
 
 /// Writes one nonempty, sorted flat source directly to the destination region directory.
-/// `region_dir` is the full region path, not the table directory. Set `use_file_sequence`
-/// to read every row at the destination's admission sequence. On success the caller owns
+/// `region_dir` is the full region path, not the table directory. On success the caller owns
 /// both artifacts and must publish them together.
+///
+/// `use_file_sequence` must be true, so that every row is read at the destination's admission
+/// sequence. Flush and compaction can give all rows of a file its largest sequence, so rows
+/// admitted later with their own lower sequences would lose to older versions.
 pub async fn write_narthex_pair(
     store: &ObjectStore,
     region_dir: &str,
@@ -414,6 +417,7 @@ pub async fn write_narthex_pair(
 }
 
 /// Writes one nonempty, sorted flat source with a caller-owned row observer.
+/// `use_file_sequence` must be true, see [`write_narthex_pair`].
 ///
 /// The enterprise bulk Remote Write frontend calls this API directly or via
 /// [`write_narthex_pair`]. The frontend exports `greptime_mito_narthex_pair_stage_seconds`.
@@ -432,6 +436,10 @@ pub async fn write_narthex_pair_with_observer(
     use_file_sequence: bool,
     row_observer: Option<&mut dyn SamplesRowObserver>,
 ) -> Result<(SstInfo, FileMeta)> {
+    debug_assert!(
+        use_file_sequence,
+        "imported Narthex samples must use the admission sequence"
+    );
     let region_id = metadata.region_id;
     let samples_id = FileId::random();
     let series_id = FileId::random();

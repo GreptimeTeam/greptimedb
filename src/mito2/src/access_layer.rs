@@ -427,8 +427,7 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// Set `use_file_sequence` when the destination's admission sequence should
-    /// apply to every row, regardless of the input `__sequence` values.
+    /// `use_file_sequence` must be true, see [`write_narthex_pair`].
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,

@@ -857,7 +857,8 @@ fn output_sequence_metadata(
 /// Readers resolve file overrides before merge and dedup, so raising a row's sequence could
 /// promote it above a newer version outside this merge. `filter_deleted` rules that out for
 /// SSTs: none of the others overlap the inputs. Pending memtable rows need their own check,
-/// because an imported SST gets a higher sequence than rows written before the import.
+/// because an imported SST gets a higher sequence than rows written before the import. SSTs
+/// imported later are read at their admission sequence, which is above every input's.
 ///
 /// Limited to Narthex, where nearly random row sequences can outweigh the values.
 fn uniform_output_sequence(

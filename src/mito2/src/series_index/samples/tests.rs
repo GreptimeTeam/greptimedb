@@ -2375,8 +2375,7 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
         false,
     )]);
-    let result =
-        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, false).await;
+    let result = access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, true).await;
     let objects: Vec<_> = store
         .list_with(REGION_DIR)
         .recursive(true)
@@ -4461,7 +4460,7 @@ async fn collision_filter_applies_before_pair_statistics() {
         keyed_batch(&meta, &[other.clone(), other], &[10, 200], true),
     ]);
     let (samples, index) =
-        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, false)
+        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, true)
             .await
             .unwrap();
     assert_eq!((samples.num_rows, samples.num_series), (2, 1));
