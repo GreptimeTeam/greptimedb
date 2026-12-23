@@ -167,6 +167,7 @@ pub(crate) fn native_raw_plan_bounds_region_reads(plan: &Arc<dyn ExecutionPlan>)
 type DiscoveredSelectorMetadata = (Arc<SeriesSchema>, String, Vec<String>, Arc<str>);
 
 /// One prepared occurrence of a selector.
+#[derive(Clone)]
 struct PreparedInput {
     /// The scan or source that feeds the input.
     scan: LogicalPlan,
