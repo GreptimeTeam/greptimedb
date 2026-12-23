@@ -25,8 +25,7 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy',               |
-|             |   sst_format = 'flat'                      |
+|             |   on_physical_table = 'phy'                |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -49,8 +48,7 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new',           |
-|             |   sst_format = 'flat'                      |
+|             |   on_physical_table = 'phy_new'            |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -100,8 +98,7 @@ SHOW CREATE TABLE logical_copy;
 |              |                                             |
 |              | ENGINE=metric                               |
 |              | WITH(                                       |
-|              |   on_physical_table = 'phy_new',            |
-|              |   sst_format = 'flat'                       |
+|              |   on_physical_table = 'phy_new'             |
 |              | )                                           |
 +--------------+---------------------------------------------+
 
@@ -116,46 +113,6 @@ SELECT host, val FROM logical_copy;
 +------+-----+
 | b    | 2.0 |
 +------+-----+
-
--- Replay the displayed DDL against the same physical table under a fresh logical name.
-CREATE TABLE IF NOT EXISTS "logical_replayed_flat" (
-  "host" STRING NULL,
-  "ts" TIMESTAMP(3) NOT NULL,
-  "val" DOUBLE NULL,
-  TIME INDEX ("ts"),
-  PRIMARY KEY ("host")
-)
-ENGINE=metric
-WITH(
-  on_physical_table = 'phy_new',
-  sst_format = 'flat'
-);
-
-Affected Rows: 0
-
-SHOW CREATE TABLE logical_replayed_flat;
-
-+-----------------------+------------------------------------------------------+
-| Table                 | Create Table                                         |
-+-----------------------+------------------------------------------------------+
-| logical_replayed_flat | CREATE TABLE IF NOT EXISTS "logical_replayed_flat" ( |
-|                       |   "host" STRING NULL,                                |
-|                       |   "ts" TIMESTAMP(3) NOT NULL,                        |
-|                       |   "val" DOUBLE NULL,                                 |
-|                       |   TIME INDEX ("ts"),                                 |
-|                       |   PRIMARY KEY ("host")                               |
-|                       | )                                                    |
-|                       |                                                      |
-|                       | ENGINE=metric                                        |
-|                       | WITH(                                                |
-|                       |   on_physical_table = 'phy_new',                     |
-|                       |   sst_format = 'flat'                                |
-|                       | )                                                    |
-+-----------------------+------------------------------------------------------+
-
-DROP TABLE logical_replayed_flat;
-
-Affected Rows: 0
 
 -- Reusing the old physical table name must not re-bind the existing logical table.
 CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
@@ -185,8 +142,7 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new',           |
-|             |   sst_format = 'flat'                      |
+|             |   on_physical_table = 'phy_new'            |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -362,8 +318,7 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new',           |
-|             |   sst_format = 'flat'                      |
+|             |   on_physical_table = 'phy_new'            |
 |             | )                                          |
 +-------------+--------------------------------------------+
 

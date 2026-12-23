@@ -190,14 +190,7 @@ impl StatementExecutor {
     /// the current physical table name), but re-reading the latest `TableInfo` replaces
     /// `table_info` wholesale and drops that refresh. Re-resolve the physical table by
     /// route and return a display copy of `table_info` with `on_physical_table` set to
-    /// the current physical table name and `sst_format` copied from the physical table's
-    /// DDL option, dropping a stale `sst_format` when the physical table is gone.
-    ///
-    /// That `sst_format` is the physical table's declared option, not a read of its data
-    /// region manifest: a physical table created with an explicit `primary_key` retains
-    /// that option even though the metric engine normalizes its new data region to flat,
-    /// and the options alone cannot distinguish that case from a later ALTER to
-    /// `primary_key`.
+    /// the current physical table name and `sst_format` matching its declared option.
     async fn with_current_physical_table_info(
         &self,
         table_name: &TableName,
@@ -228,30 +221,26 @@ impl StatementExecutor {
             .await
             .context(TableMetadataManagerSnafu)?
         else {
-            if table_info
-                .meta
-                .options
-                .extra_options
-                .contains_key(SST_FORMAT_KEY)
-            {
-                Arc::make_mut(&mut table_info)
-                    .meta
-                    .options
-                    .extra_options
-                    .remove(SST_FORMAT_KEY);
-            }
             return Ok(table_info);
         };
 
         let physical_table_info = physical.into_inner().table_info;
-        let sst_format = physical_table_info.meta.options.physical_sst_format();
 
         let extra_options = &mut Arc::make_mut(&mut table_info).meta.options.extra_options;
         extra_options.insert(
             LOGICAL_TABLE_METADATA_KEY.to_string(),
             physical_table_info.name,
         );
-        extra_options.insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
+        if let Some(format) = physical_table_info
+            .meta
+            .options
+            .extra_options
+            .get(SST_FORMAT_KEY)
+        {
+            extra_options.insert(SST_FORMAT_KEY.to_string(), format.clone());
+        } else {
+            extra_options.remove(SST_FORMAT_KEY);
+        }
         Ok(table_info)
     }
 

@@ -333,22 +333,20 @@ impl KvBackendCatalogManager {
 
         // The stored `on_physical_table` is the CREATE-time physical table name; renaming
         // the physical table does not update dependent logical tables' metadata.
-        if let Some(physical_table_name) = new_table_info
+        let extra_options = &mut new_table_info.meta.options.extra_options;
+        if let Some(physical_table_name) = extra_options.get_mut(LOGICAL_TABLE_METADATA_KEY) {
+            *physical_table_name = physical_table_info.name.clone();
+        }
+        if let Some(format) = physical_table_info
             .meta
             .options
             .extra_options
-            .get_mut(LOGICAL_TABLE_METADATA_KEY)
+            .get(SST_FORMAT_KEY)
         {
-            *physical_table_name = physical_table_info.name.clone();
+            extra_options.insert(SST_FORMAT_KEY.to_string(), format.clone());
+        } else {
+            extra_options.remove(SST_FORMAT_KEY);
         }
-        new_table_info.meta.options.extra_options.insert(
-            SST_FORMAT_KEY.to_string(),
-            physical_table_info
-                .meta
-                .options
-                .physical_sst_format()
-                .to_string(),
-        );
 
         let mut phy_part_cols_not_in_logical_table = vec![];
 
@@ -1644,6 +1642,28 @@ mod tests {
         table_info.meta.engine = METRIC_ENGINE_NAME.to_string();
         table_info.meta.partition_key_indices = partition_key_indices;
         table_info
+    }
+
+    #[test]
+    fn test_logical_table_drops_stale_format_when_physical_format_is_absent() {
+        let physical = Arc::new(metric_table_info(2, "physical", vec![]));
+        let mut logical = metric_table_info(1, "logical", vec![]);
+        let options = &mut logical.meta.options.extra_options;
+        options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "physical".to_string(),
+        );
+        options.insert(SST_FORMAT_KEY.to_string(), "narthex".to_string());
+
+        let table = KvBackendCatalogManager::logical_table(Arc::new(logical), &physical);
+        assert!(
+            !table
+                .table_info()
+                .meta
+                .options
+                .extra_options
+                .contains_key(SST_FORMAT_KEY)
+        );
     }
 
     #[tokio::test]

@@ -22,24 +22,6 @@ INSERT INTO logical_copy (ts, val, host) VALUES (2, 2.0, 'b');
 
 SELECT host, val FROM logical_copy;
 
--- Replay the displayed DDL against the same physical table under a fresh logical name.
-CREATE TABLE IF NOT EXISTS "logical_replayed_flat" (
-  "host" STRING NULL,
-  "ts" TIMESTAMP(3) NOT NULL,
-  "val" DOUBLE NULL,
-  TIME INDEX ("ts"),
-  PRIMARY KEY ("host")
-)
-ENGINE=metric
-WITH(
-  on_physical_table = 'phy_new',
-  sst_format = 'flat'
-);
-
-SHOW CREATE TABLE logical_replayed_flat;
-
-DROP TABLE logical_replayed_flat;
-
 -- Reusing the old physical table name must not re-bind the existing logical table.
 CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
 

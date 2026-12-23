@@ -603,8 +603,7 @@ show create table t1;
 |       |                                   |
 |       | ENGINE=metric                     |
 |       | WITH(                             |
-|       |   on_physical_table = 'phy',      |
-|       |   sst_format = 'flat'             |
+|       |   on_physical_table = 'phy'       |
 |       | )                                 |
 +-------+-----------------------------------+
 
