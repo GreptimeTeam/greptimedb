@@ -283,6 +283,25 @@ pub(crate) fn take_reported_decline() -> Option<&'static str> {
     REPORTED_DECLINE.with(|reported| reported.replace(None))
 }
 
+/// The labels each source occurrence of `fused` carries, including `__name__` when the node binds
+/// a metric name.
+pub(crate) fn fused_source_tags(fused: &FusedSeries) -> Vec<Vec<String>> {
+    let binding = fused.binding();
+    let mut tags = binding.tags.clone();
+    if binding.metric_name.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+        tags.push(METRIC_NAME.to_string());
+    }
+    let source_count = fused
+        .tree()
+        .root()
+        .inputs()
+        .into_iter()
+        .map(|input| input.source_index + 1)
+        .max()
+        .unwrap_or_default();
+    vec![tags; source_count]
+}
+
 /// The regional match over `fused`, when it pairs two same-table scans. The result names the
 /// labels its matching determines and both operands and result keep unchanged.
 pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinaryPair> {
@@ -296,20 +315,8 @@ pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinary
     if children.len() != 2 || !same_table_scans(children) {
         return None;
     }
-    let binding = fused.binding();
-    let mut tags = binding.tags.clone();
-    if binding.metric_name.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-        tags.push(METRIC_NAME.to_string());
-    }
-    let root = fused.tree().root();
-    let source_count = root
-        .inputs()
-        .into_iter()
-        .map(|input| input.source_index + 1)
-        .max()
-        .unwrap_or_default();
-    let source_tags = vec![tags; source_count];
-    build_regional_binary_pair(root, &source_tags)
+    let source_tags = fused_source_tags(fused);
+    build_regional_binary_pair(fused.tree().root(), &source_tags)
 }
 
 /// What the native region-local nodes of a plan require of the physical route.
@@ -2015,7 +2022,7 @@ impl PromPlanner {
         let placement =
             if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
                 let mut routes = vec![SelectorRoute::default(); prepared.len()];
-                let mut tables = HashMap::new();
+                let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
                 for (input, (scan, _, metric, _, tags, _, split)) in
                     compiled.inputs.iter().zip(&prepared)
                 {
@@ -2025,13 +2032,14 @@ impl PromPlanner {
                     if *split || metric.is_none() {
                         continue;
                     }
-                    let (proved, colocation) = if let Some(cached) = tables.get(&table.table_name) {
-                        cached.clone()
-                    } else {
-                        let facts = self.table_route_facts(scan, query_engine_state).await?;
-                        tables.insert(table.table_name.clone(), facts.clone());
-                        facts
-                    };
+                    let (proved, colocation) =
+                        if let Some(cached) = tables.get(&table.table_name).cloned() {
+                            cached
+                        } else {
+                            let facts = self.table_route_facts(scan, query_engine_state).await?;
+                            tables.insert(table.table_name.clone(), facts.clone());
+                            facts
+                        };
                     routes[input.source_index] = SelectorRoute {
                         whole_series: proved,
                         keys_survive_metadata_drop: keys_survive_metadata_drop(

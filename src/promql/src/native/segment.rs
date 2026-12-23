@@ -169,32 +169,44 @@ pub fn build_regional_binary_pair(
     })
 }
 
+/// The vector child a pointwise wrapper passes through, when the wrapper is eligible to sit above
+/// a regional pair. `source_tags` is `None` where only the wrapper shape is known.
+fn regional_wrapper_input<'a>(
+    expr: &'a NativeExpr,
+    source_tags: Option<&[Vec<String>]>,
+) -> Option<&'a NativeNode> {
+    match expr {
+        NativeExpr::Map { input, op } => {
+            let eligible = op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                || match source_tags {
+                    Some(tags) => map_writes_only_fresh_ordinary_labels(input, op, tags),
+                    None => true,
+                };
+            eligible.then_some(input.as_ref())
+        }
+        _ => pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input),
+    }
+}
+
 /// The vector match `node` carries, looking through pointwise wrappers that keep existing labels.
 fn regional_match_node<'a>(
     node: &'a NativeNode,
     source_tags: &[Vec<String>],
 ) -> Option<&'a NativeNode> {
+    regional_match_node_with(node, Some(source_tags))
+}
+
+fn regional_match_node_with<'a>(
+    node: &'a NativeNode,
+    source_tags: Option<&[Vec<String>]>,
+) -> Option<&'a NativeNode> {
     match &node.expr {
-        NativeExpr::Binary { left, right, .. } => {
-            if left.output.samples().is_some() && right.output.samples().is_some() {
-                return Some(node);
-            }
-            let (_, input) = pointwise_input(&node.expr, |_, child| child.is_data_free())?;
-            regional_match_node(input, source_tags)
-        }
-        NativeExpr::Map { input, op }
-            if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
-                || map_writes_only_fresh_ordinary_labels(input, op, source_tags) =>
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
         {
-            regional_match_node(input, source_tags)
+            Some(node)
         }
-        NativeExpr::Timestamp { input } => regional_match_node(input, source_tags),
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } if parameters.iter().all(NativeNode::is_data_free) => {
-            regional_match_node(input, source_tags)
-        }
-        _ => None,
+        expr => regional_match_node_with(regional_wrapper_input(expr, source_tags)?, source_tags),
     }
 }
 
@@ -305,18 +317,20 @@ pub fn regional_placement(
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
+        pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, source_tags, cuts, allow_candidates)
+            fold_within_stack(node, pair_node, routes, source_tags, cuts, allow_candidates)
         })
     }
 
     fn fold_within_stack(
         node: &NativeNode,
+        pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
@@ -332,7 +346,16 @@ pub fn regional_placement(
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, source_tags, cuts, child_candidates))
+            .map(|child| {
+                fold(
+                    child,
+                    pair_node,
+                    routes,
+                    source_tags,
+                    cuts,
+                    child_candidates,
+                )
+            })
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
@@ -367,7 +390,9 @@ pub fn regional_placement(
                 .get(index)
                 .map_or(Placement::NotRegionLocal, |(_, placement)| *placement)
         };
-        let regional_pair = if matches!(&node.expr, NativeExpr::Binary { .. }) {
+        let regional_pair = if matches!(&node.expr, NativeExpr::Binary { .. })
+            && pair_node.is_some_and(|pair| std::ptr::eq(pair, node))
+        {
             regional_binary_pair_placement(node, &children, routes, source_tags)
         } else {
             None
@@ -489,8 +514,10 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
+    let pair_node = regional_match_node(tree.root(), source_tags);
     let (root, placement) = fold(
         tree.root(),
+        pair_node,
         routes,
         source_tags,
         &mut cuts,
@@ -523,28 +550,33 @@ pub fn regional_placement(
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
-    let (left, right) = match &root.expr {
-        NativeExpr::Binary { left, right, .. } => match (&left.expr, &right.expr) {
-            (NativeExpr::Scalar(_), NativeExpr::Scalar(_)) => return false,
-            (NativeExpr::Scalar(_), _) => return independent_scan_pair(right),
-            (_, NativeExpr::Scalar(_)) => return independent_scan_pair(left),
-            _ => (left, right),
-        },
-        NativeExpr::Map { input, .. } => return independent_scan_pair(input),
-        NativeExpr::Set { left, right, .. } => {
-            return scan_operand(left) && scan_operand(right);
-        }
-        NativeExpr::Info { base, info, .. } => {
-            return pointwise_operand(base) && pointwise_operand(info);
-        }
-        _ => return false,
-    };
-
-    scan_operand(left) && scan_operand(right)
+    independent_scan_pair_over(root, None)
 }
 
-fn scan_operand(node: &NativeNode) -> bool {
-    pointwise_operand(node) || independent_scan_pair(node)
+/// [`independent_scan_pair`] with the labels each source carries, so a map wrapper that rewrites
+/// labels is judged the same way [`regional_match_node`] judges it.
+pub fn independent_scan_pair_with_tags(root: &NativeNode, source_tags: &[Vec<String>]) -> bool {
+    independent_scan_pair_over(root, Some(source_tags))
+}
+
+fn independent_scan_pair_over(root: &NativeNode, source_tags: Option<&[Vec<String>]>) -> bool {
+    match &root.expr {
+        NativeExpr::Binary { left, right, .. }
+            if left.output.samples().is_some() && right.output.samples().is_some() =>
+        {
+            scan_operand(left, source_tags) && scan_operand(right, source_tags)
+        }
+        NativeExpr::Set { left, right, .. } => {
+            scan_operand(left, source_tags) && scan_operand(right, source_tags)
+        }
+        NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
+        expr => regional_wrapper_input(expr, source_tags)
+            .is_some_and(|input| independent_scan_pair_over(input, source_tags)),
+    }
+}
+
+fn scan_operand(node: &NativeNode, source_tags: Option<&[Vec<String>]>) -> bool {
+    pointwise_operand(node) || independent_scan_pair_over(node, source_tags)
 }
 
 /// Whether `node` answers an evaluated vector, the only thing a segment boundary carries.
