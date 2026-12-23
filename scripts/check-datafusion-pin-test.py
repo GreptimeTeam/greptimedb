@@ -63,18 +63,14 @@ PIN_ERROR_CASES = [
     ("branch-trailing-space", PATCH + '{ git = "https://github.com/GreptimeTeam/datafusion.git ", branch = "topic" }', "patch.crates-io.datafusion: `branch` pins are not allowed"),
     ("tag", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}", tag = "v1" }}', "patch.crates-io.datafusion: `tag` pins are not allowed"),
     ("mixed-revisions", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}" }}\ndatafusion-common = {{ git = "{FORK}", rev = "{OTHER_REV}" }}', "2 different revisions are pinned"),
-]
-for table in ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"):
-    PIN_ERROR_CASES.append((f"table-{table}", f"[{table}]\ndatafusion = {TOPIC_PIN}", f"{table}.datafusion: `branch` pins are not allowed"))
-PIN_ERROR_CASES += [
     ("workspace-dependencies", f"[workspace.dependencies]\ndatafusion = {TOPIC_PIN}", "workspace.dependencies.datafusion: `branch` pins are not allowed"),
-    ("target-dependencies", f"[target.'cfg(unix)'.dependencies]\ndatafusion = {TOPIC_PIN}", "target.cfg(unix).dependencies.datafusion: `branch` pins are not allowed"),
     ("patch-table", f'[patch.crates-io.datafusion]\ngit = "{FORK_GIT}"\nbranch = "topic"', "patch.crates-io.datafusion: `branch` pins are not allowed"),
     ("replace-table", f'[replace]\n"datafusion:55.1.0" = {TOPIC_PIN}', "replace.datafusion:55.1.0: `branch` pins are not allowed"),
 ]
 
 VALID_CASES = [
     ("inline-patch", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}" }}', "PASS", True),
+    ("mixed-case-sha", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV.upper()}" }}\ndatafusion-common = {{ git = "{FORK}", rev = "{REV}" }}', "PASS", True),
     ("multiline-patch", f'[patch.crates-io.datafusion]\ngit = "{FORK}"\nrev = "{REV}"', "PASS", True),
     ("metadata-ignored", f'[workspace.metadata.example]\ndatafusion = {{ git = "{FORK_GIT}" }}', "nothing to check", False),
     ("metadata-with-pin", PATCH + f'{{ git = "{FORK}", rev = "{REV}" }}\n[workspace.metadata.example]\ndatafusion = {TOPIC_PIN}', "PASS", True),

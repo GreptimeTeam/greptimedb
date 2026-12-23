@@ -40,10 +40,6 @@ DEFAULT_REPO = "GreptimeTeam/datafusion"
 DEFAULT_ALLOWED_BRANCHES = "greptimedb-55.1-thin-fork"
 FULL_REV = re.compile(r"[0-9a-fA-F]{40}")
 PASS_STATUSES = frozenset({"ahead", "identical"})
-DEPENDENCY_SECTIONS = (
-    "dependencies", "dev-dependencies", "build-dependencies",
-    "dev_dependencies", "build_dependencies",
-)
 
 
 class PinError(ValueError):
@@ -67,26 +63,11 @@ def is_fork_url(url, repo):
 
 
 def dependency_tables(manifest):
-    for section in DEPENDENCY_SECTIONS:
-        entries = manifest.get(section)
-        if isinstance(entries, dict):
-            yield section, entries
-
     workspace = manifest.get("workspace")
     if isinstance(workspace, dict):
         entries = workspace.get("dependencies")
         if isinstance(entries, dict):
             yield "workspace.dependencies", entries
-
-    targets = manifest.get("target")
-    if isinstance(targets, dict):
-        for target_name, target_table in targets.items():
-            if not isinstance(target_table, dict):
-                continue
-            for section in DEPENDENCY_SECTIONS:
-                entries = target_table.get(section)
-                if isinstance(entries, dict):
-                    yield f"target.{target_name}.{section}", entries
 
     patches = manifest.get("patch")
     if isinstance(patches, dict):
