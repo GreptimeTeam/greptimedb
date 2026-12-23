@@ -76,6 +76,7 @@ impl From<&PickerOutput> for SerializedPickerOutput {
                 filter_deleted: output.filter_deleted,
                 flushed_sequence: output.flushed_sequence,
                 output_time_range: output.output_time_range,
+                unselected_ranges: output.unselected_ranges.clone(),
             })
             .collect();
         let expired_ssts = input
@@ -112,6 +113,7 @@ impl PickerOutput {
                 filter_deleted: output.filter_deleted,
                 flushed_sequence: output.flushed_sequence,
                 output_time_range: output.output_time_range,
+                unselected_ranges: output.unselected_ranges,
             })
             .collect();
 
@@ -231,6 +233,7 @@ mod tests {
                     filter_deleted: false,
                     flushed_sequence: 7,
                     output_time_range: None,
+                    unselected_ranges: None,
                 },
                 CompactionOutput {
                     output_level: 0,
@@ -238,6 +241,7 @@ mod tests {
                     filter_deleted: false,
                     flushed_sequence: 7,
                     output_time_range: None,
+                    unselected_ranges: None,
                 },
             ],
             expired_ssts: expired_ssts_file_handle.clone(),

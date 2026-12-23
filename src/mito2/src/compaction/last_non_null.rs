@@ -191,6 +191,8 @@ fn expand_closure(
     seed_by_file: &HashMap<RegionFileId, usize>,
     remaining_files: &mut FileOverlapIndex<'_>,
 ) -> CompactionOutput {
+    // Computed for the seed's inputs only.
+    output.unselected_ranges = None;
     let mut selected = HashSet::new();
     let inputs = std::mem::take(&mut output.inputs);
     extend_inputs(&mut output, inputs, &mut selected, remaining_files);
@@ -256,6 +258,7 @@ mod tests {
             filter_deleted: false,
             flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         }
     }
 

@@ -22,10 +22,15 @@ use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
+use datatypes::arrow::array::{AsArray, UInt64Array};
+use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
-use snafu::OptionExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::metadata::RegionMetadataRef;
+use store_api::storage::SequenceNumber;
 
 use crate::access_layer::AccessLayerRef;
 use crate::batch_size::{estimate_batch_size, row_group_statistics};
@@ -35,7 +40,9 @@ use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
     Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
 };
-use crate::error::{InvalidRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu};
+use crate::error::{
+    InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu,
+};
 use crate::read::FlatSource;
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::read_columns::ReadColumns;
@@ -43,7 +50,8 @@ use crate::read::scan_region::{PredicateGroup, ScanInput};
 use crate::read::seq_scan::SeqScan;
 use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, FileTimeRange};
+use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
@@ -273,6 +281,65 @@ pub(crate) fn spawn_merge(source: FlatSource) -> FlatSource {
     let schema = source.schema().clone();
     let stream = spawn_compact_stream(source.into_stream(), MERGED_BATCH_CHANNEL_SIZE, None);
     FlatSource::new_stream(schema, stream)
+}
+
+/// Sets the sequence of every row outside `ranges` to `sequence`. The ranges are sorted, disjoint
+/// and inclusive.
+pub(crate) fn replace_sequences_outside(
+    source: FlatSource,
+    sequence: SequenceNumber,
+    ranges: &[FileTimeRange],
+) -> FlatSource {
+    let schema = source.schema().clone();
+    let ranges = ranges.to_vec();
+    let stream = source.into_stream().map(move |batch| {
+        let batch = batch?;
+        replace_batch_sequences_outside(&batch, sequence, &ranges)
+    });
+    FlatSource::new_stream(schema, stream.boxed())
+}
+
+fn replace_batch_sequences_outside(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+    ranges: &[FileTimeRange],
+) -> Result<RecordBatch> {
+    let (timestamps, unit) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .context(InvalidRecordBatchSnafu {
+                reason: "invalid time index column",
+            })?;
+    let unit = TimeUnit::from(&unit);
+    // Rounds outwards. A bound that does not fit the unit extends its range.
+    let ranges = ranges
+        .iter()
+        .map(|(start, end)| {
+            (
+                start.convert_to(unit).map_or(i64::MIN, |ts| ts.value()),
+                end.convert_to_ceil(unit).map_or(i64::MAX, |ts| ts.value()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let sequence_index = sequence_column_index(batch.num_columns());
+    let sequences = batch
+        .column(sequence_index)
+        .as_primitive_opt::<UInt64Type>()
+        .context(InvalidRecordBatchSnafu {
+            reason: "invalid sequence column",
+        })?;
+    let replaced =
+        UInt64Array::from_iter_values(timestamps.values().iter().zip(sequences.values()).map(
+            |(ts, original)| {
+                let next = ranges.partition_point(|(_, end)| end < ts);
+                match ranges.get(next) {
+                    Some((start, _)) if start <= ts => *original,
+                    _ => sequence,
+                }
+            },
+        ));
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_index] = Arc::new(replaced);
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Converts time range to predicates so that rows outside the range will be filtered.

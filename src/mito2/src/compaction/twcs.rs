@@ -44,7 +44,7 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::{CompactionOptions, MergeMode};
-use crate::sst::file::{FileHandle, Level, RegionFileId, overlaps};
+use crate::sst::file::{FileHandle, FileTimeRange, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
 
@@ -146,6 +146,13 @@ impl TwcsCandidates {
                             files,
                             &self.primary_key_mapper,
                         );
+                    let unselected_ranges = (!self.append_mode && !filter_deleted).then(|| {
+                        overlapping_unselected_ranges(
+                            &pick.inputs,
+                            &self.windows,
+                            &self.primary_key_mapper,
+                        )
+                    });
                     if pick.inputs.len() > 1 {
                         log_pick_result(
                             self.region_id,
@@ -163,6 +170,7 @@ impl TwcsCandidates {
                         filter_deleted,
                         flushed_sequence: self.flushed_sequence,
                         output_time_range: None,
+                        unselected_ranges,
                     }
                 })
                 .collect();
@@ -1132,6 +1140,39 @@ fn selected_overlaps_unselected(
         })
 }
 
+/// Returns the coalesced time ranges of the SSTs outside `selected`, in any window, that overlap
+/// at least one selected file. Bounds are inclusive: files that only touch can share a row key.
+fn overlapping_unselected_ranges(
+    selected: &[FileHandle],
+    windows: &BTreeMap<i64, Window>,
+    mapper: &PrimaryKeyRangeMapper,
+) -> Vec<FileTimeRange> {
+    let selected_file_ids = selected
+        .iter()
+        .map(FileHandle::file_id)
+        .collect::<HashSet<_>>();
+    let mut ranges = windows
+        .values()
+        .flat_map(|window| window.files().chain(&window.unavailable_files))
+        .filter(|file| !selected_file_ids.contains(&file.file_id()))
+        .filter(|file| {
+            selected
+                .iter()
+                .any(|selected| files_overlap_inclusive(selected, file, mapper))
+        })
+        .map(Ranged::range)
+        .collect::<Vec<_>>();
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let overlaps = next.0 <= last.1;
+        if overlaps {
+            last.1 = last.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges
+}
+
 fn log_pick_result(
     region_id: RegionId,
     window: i64,
@@ -1465,6 +1506,7 @@ impl TwcsPicker {
                         filter_deleted: false,
                         flushed_sequence: 0,
                         output_time_range: None,
+                        unselected_ranges: None,
                     });
                 }
                 if outputs.len() == slots {
@@ -2031,6 +2073,42 @@ mod tests {
 
         assert_eq!(1, output.expired_ssts.len());
         assert!(output.outputs.is_empty());
+    }
+
+    #[test]
+    fn test_overlapping_unselected_ranges() {
+        let file = |start, end| new_file_handle(FileId::random(), start, end, 0);
+        let selected = [file(1000, 2000), file(5000, 6000)];
+        let busy = file(5500, 5600);
+        busy.set_compacting(true);
+        let files = [
+            selected[0].clone(),
+            selected[1].clone(),
+            // Touches a selected file, then extends into the next window.
+            file(2000, 3000),
+            file(2500, 11_000),
+            // Lies in the gap between the selected files.
+            file(3500, 4000),
+            busy,
+            file(5550, 5700),
+            file(7000, 8000),
+        ];
+        let mapper = primary_key_mapper_for_test();
+        let ranges = |files: &[FileHandle]| {
+            let windows = super::assign_to_windows(files.iter(), 10, &mapper, &HashSet::new());
+            overlapping_unselected_ranges(&selected, &windows, &mapper)
+        };
+        let range = |start, end| {
+            (
+                Timestamp::new_millisecond(start),
+                Timestamp::new_millisecond(end),
+            )
+        };
+        assert_eq!(vec![range(2000, 11_000)], ranges(&files));
+        assert_eq!(
+            vec![range(2000, 3000), range(5500, 5700)],
+            ranges(&[&files[..3], &files[4..]].concat())
+        );
     }
 
     #[tokio::test]

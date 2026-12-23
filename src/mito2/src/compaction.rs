@@ -53,7 +53,7 @@ use store_api::mito_engine_options::{TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_T
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{GetSchemaMetadataSnafu, Result, TimeoutSnafu};
-use crate::sst::file::{FileHandle, FileMeta, Level};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange, Level};
 
 /// Finds compaction options and TTL together with a single metadata fetch to reduce RTT.
 pub(crate) async fn find_dynamic_options(
@@ -149,10 +149,14 @@ pub struct CompactionOutput {
     pub inputs: Vec<FileHandle>,
     /// Whether to remove deletion markers.
     pub filter_deleted: bool,
-    /// Flushed sequence of the Version that `filter_deleted` was decided on. Zero if unknown.
+    /// Flushed sequence of the Version that `filter_deleted` and `unselected_ranges` were decided
+    /// on. Zero if unknown.
     pub flushed_sequence: SequenceNumber,
     /// Compaction output time range. Only windowed compaction specifies output time range.
     pub output_time_range: Option<TimestampRange>,
+    /// Sorted, disjoint and inclusive time ranges of the other SSTs that overlap the inputs. Only
+    /// output rows inside them can have another version in an SST. `None` if unknown.
+    pub unselected_ranges: Option<Vec<FileTimeRange>>,
 }
 
 /// SerializedCompactionOutput is a serialized version of [CompactionOutput] by replacing [FileHandle] with [FileMeta].
@@ -165,6 +169,9 @@ pub struct SerializedCompactionOutput {
     #[serde(default)]
     flushed_sequence: SequenceNumber,
     output_time_range: Option<TimestampRange>,
+    /// Missing in jobs from older datanodes.
+    #[serde(default)]
+    unselected_ranges: Option<Vec<FileTimeRange>>,
 }
 
 /// Returns the printable reason carried by a caught panic payload.

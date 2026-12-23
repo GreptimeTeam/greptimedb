@@ -91,6 +91,7 @@ fn submission(
             filter_deleted: false,
             flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         })
         .collect();
     let unit = CompactionUnit {
