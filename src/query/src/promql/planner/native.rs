@@ -770,8 +770,7 @@ impl PromPlanner {
             let physical_info = physical.table.table_info();
             let table_meta = &physical_info.meta;
             let partitioned = table_meta.partition_column_names().next().is_some();
-            let reads_rows = table_meta.engine == FILE_ENGINE;
-            if !reads_rows && !supports_native_raw_series(&table_meta.engine) {
+            if !supports_native_raw_series(&table_meta.engine) {
                 return Ok(declined("engine_without_raw_series_scanner"));
             }
             if tags.iter().any(|tag| tag == METRIC_NAME) {
@@ -817,8 +816,7 @@ impl PromPlanner {
             discovered_split_series |= split_series;
             selector_tags.extend(tags.iter().cloned());
             selector_tags.push(METRIC_NAME.to_string());
-            let key = (!reads_rows
-                && physical_info.meta.engine == METRIC_ENGINE_NAME
+            let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
                 && physical_info.is_physical_table()
                 && !reads_non_nullable_string_tag)
                 .then_some(physical_info.ident.table_id);
