@@ -24465,9 +24465,9 @@ async fn native_promql_sub_millisecond_histogram_rate_and_sum_over_time_boundari
     let instance = standalone.fe_instance().clone();
 
     let points = [
-        (299_001_500_i64, 2_u64, 4.0),
-        (299_999_500, 6, 12.0),
-        (300_000_001, 100, 200.0),
+        (299_001_500_i64, 0_i64, 2_u64, 4.0),
+        (299_999_500, 0, 6, 12.0),
+        (300_000_000, 1, 100, 200.0),
     ];
     for (metric, physical, data_type, tick_scale, job) in [
         (
@@ -24524,8 +24524,8 @@ async fn native_promql_sub_millisecond_histogram_rate_and_sum_over_time_boundari
         .await
         .unwrap();
 
-        let timestamp = |tick_us: i64| {
-            let tick = tick_us * tick_scale;
+        let timestamp = |tick_us: i64, extra_ticks: i64| {
+            let tick = tick_us * tick_scale + extra_ticks;
             if data_type == ColumnDataType::TimestampMicrosecond {
                 ValueData::TimestampMicrosecondValue(tick)
             } else {
@@ -24555,7 +24555,7 @@ async fn native_promql_sub_millisecond_histogram_rate_and_sum_over_time_boundari
         ];
         let rows = points
             .iter()
-            .map(|&(tick_us, count, sum)| {
+            .map(|&(tick_us, extra_ticks, count, sum)| {
                 let histogram = encode_native_histogram(&Histogram {
                     count: Some(Count::CountInt(count)),
                     sum,
@@ -24571,7 +24571,7 @@ async fn native_promql_sub_millisecond_histogram_rate_and_sum_over_time_boundari
                 Row {
                     values: vec![
                         Value {
-                            value_data: Some(timestamp(tick_us)),
+                            value_data: Some(timestamp(tick_us, extra_ticks)),
                         },
                         Value {
                             value_data: Some(histogram),

@@ -1183,6 +1183,59 @@ fn a_single_histogram_with_a_start_timestamp_answers_a_rate() {
     }
 }
 
+/// `i64::MAX` as the range puts the window start below `i64::MIN`; a start timestamp or a
+/// pair of samples still lies inside that window, and `increase` answers from them.
+#[test]
+fn increase_with_i64_max_range_keeps_windows_starting_below_i64_min() {
+    let schema = raw_schema(1);
+    let evaluate = |samples: &[(i64, f64, Option<i64>)]| {
+        let mut evaluator = RangeEvaluator::try_new(
+            &schema,
+            grid(-2, 1_000, 1),
+            RangeWindow {
+                range_ms: i64::MAX,
+                offset_ms: 0,
+                anchor_ms: None,
+                modifier: None,
+            },
+            RangeFunction::Increase,
+        )
+        .unwrap()
+        .with_raw_time_unit(RawTimeUnit::Microsecond);
+        let chunks: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(index, &(tick, count, start_timestamp))| {
+                histogram_chunk_with(
+                    &schema,
+                    tick,
+                    count,
+                    start_timestamp,
+                    index + 1 == samples.len(),
+                )
+            })
+            .collect();
+        let chunks = collect_chunks(&mut evaluator, &chunks);
+        let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
+        evaluator.finish().unwrap();
+        match series.fields.as_slice()[0].cursor().at(0) {
+            SampleRef::Histogram(view) => {
+                assert_eq!(view.reset_hint, CounterResetHint::Gauge);
+                view.count
+            }
+            other => panic!("expected a histogram, got {}", describe_sample(Some(other))),
+        }
+    };
+
+    let single = evaluate(&[(-2_500, 4.0, Some(-3))]);
+    assert!(
+        (single - 4.0).abs() < 1e-12,
+        "single sample answered {single}"
+    );
+    let pair = evaluate(&[(-3_000, 2.0, None), (-2_500, 4.0, None)]);
+    assert!((pair - 3.0).abs() < 1e-12, "two samples answered {pair}");
+}
+
 #[test]
 fn multi_sample_histogram_increase_includes_synthetic_zero() {
     let schema = raw_schema(1);
