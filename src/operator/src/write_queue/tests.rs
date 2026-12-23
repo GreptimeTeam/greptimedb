@@ -90,7 +90,7 @@ pub(crate) fn record(exclusive_bytes: u64) -> Record {
     record_with(
         RecordCharge::Estimated {
             exclusive_bytes,
-            record_bytes: 0,
+            record_bytes: BASE_RECORD_METADATA_BYTES,
             shared: Vec::new(),
         },
         |_| {},
@@ -144,10 +144,21 @@ pub(crate) fn plan_meta_with_binary_default(payload: Bytes) -> PlanMeta {
     }
 }
 
-/// Conservative estimate of the exclusive metadata allocations in one value
-/// returned by [`plan_meta_with_binary_default`]: the column vector, the
-/// column schema and its name. The binary payload allocation itself is
-/// accounted for separately.
+/// Conservative estimate of the exclusive metadata allocations made by the
+/// generic [`record_init`] fixture: the `first_peer.addr` and
+/// `replay_policy.engine` heap strings, plus the backing buffer of the
+/// fixture's one-element shared-guard vector when it has one. The fixture's
+/// empty column vector, default attribution span vector and empty shared-guard
+/// vector allocate nothing; fixed inline state is covered by admission's
+/// `RECORD_STATE_ALLOWANCE`, not by this estimate. Allocations covered by a
+/// `SharedCharge` and extra exclusive metadata added by a test are excluded.
+pub(crate) const BASE_RECORD_METADATA_BYTES: u64 = 128;
+
+/// Conservative estimate of the extra exclusive metadata allocations in one
+/// value returned by [`plan_meta_with_binary_default`], beyond
+/// [`BASE_RECORD_METADATA_BYTES`]: the column vector, the column schema and
+/// its name. The shared binary payload allocation itself is accounted for
+/// separately by a `SharedCharge`.
 pub(crate) const BINARY_DEFAULT_METADATA_BYTES: u64 = 256;
 
 /// The real payload backing allocation with an observable destruction probe.
@@ -201,7 +212,8 @@ impl Drop for MetadataDropProbe {
     }
 }
 
-/// Bytes one admission with the given record estimates reserves.
+/// Bytes one admission with the given request estimate and complete record
+/// metadata estimate reserves.
 pub(crate) fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64) -> u64 {
     exclusive_bytes
         + REQUEST_HANDLE_ALLOWANCE
@@ -210,10 +222,10 @@ pub(crate) fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64
         + COMPLETION_STATE_ALLOWANCE
 }
 
-/// Bytes one admission of a record with `exclusive_bytes` and zero metadata
-/// estimate reserves.
+/// Bytes one admission of a record returned by [`record`] with
+/// `exclusive_bytes` reserves.
 pub(crate) fn admitted_bytes(exclusive_bytes: u64) -> u64 {
-    admitted_bytes_with_record(exclusive_bytes, 0)
+    admitted_bytes_with_record(exclusive_bytes, BASE_RECORD_METADATA_BYTES)
 }
 
 /// Completion observers and admission retry deadlines use the Tokio clock.
@@ -269,6 +281,8 @@ fn test_admission_charges_components_and_drop_releases_all() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
 
+    // Symbolic estimates: this checks that the two caller-supplied estimates
+    // are charged independently, not how the fixture is allocated.
     let admitted = admission
         .admit(record_with(
             RecordCharge::Estimated {
@@ -301,10 +315,12 @@ fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() 
     // completion charges are still alive, after the rejected request guard
     // was released.
     let existing_request_bytes = 10 + REQUEST_HANDLE_ALLOWANCE;
-    // The probe's backing buffer is exclusive to this record's metadata, so
-    // its estimate adds a small conservative allowance to the column fixture.
+    // The probe's owner and backing buffer are exclusive to this record's
+    // metadata, so its estimate adds a small conservative allowance to the
+    // base and column fixtures.
     const METADATA_PROBE_BYTES: u64 = 128;
-    let record_bytes = BINARY_DEFAULT_METADATA_BYTES + METADATA_PROBE_BYTES;
+    let record_bytes =
+        BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES + METADATA_PROBE_BYTES;
     let metadata_expected_bytes =
         existing_request_bytes + record_bytes + RECORD_STATE_ALLOWANCE + COMPLETION_STATE_ALLOWANCE;
     let metadata_dropped = Arc::new(AtomicBool::new(false));
@@ -372,7 +388,7 @@ fn test_admission_rejection_releases_the_consumed_records_last_shared_charge() {
     let offered = record_with(
         RecordCharge::Estimated {
             exclusive_bytes: EXCLUSIVE_BYTES,
-            record_bytes: 0,
+            record_bytes: BASE_RECORD_METADATA_BYTES,
             shared: vec![Arc::clone(&shared)],
         },
         |_| {},
@@ -415,7 +431,7 @@ async fn test_zero_retry_budget_closes_window_at_admission() {
     let record = record_with(
         RecordCharge::Estimated {
             exclusive_bytes: 10,
-            record_bytes: 0,
+            record_bytes: BASE_RECORD_METADATA_BYTES,
             shared: Vec::new(),
         },
         |init| init.retry_budget = Duration::ZERO,
@@ -436,7 +452,7 @@ fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
     let record = record_with(
         RecordCharge::Estimated {
             exclusive_bytes: 10,
-            record_bytes: 0,
+            record_bytes: BASE_RECORD_METADATA_BYTES,
             shared: Vec::new(),
         },
         |init| init.retry_budget = Duration::from_secs(30),
@@ -512,7 +528,7 @@ async fn test_settle_releases_record_charges_before_publishing() {
         .admit(record_with(
             RecordCharge::Estimated {
                 exclusive_bytes: 10,
-                record_bytes: 20,
+                record_bytes: BASE_RECORD_METADATA_BYTES,
                 shared: Vec::new(),
             },
             |_| {},
@@ -556,6 +572,64 @@ async fn test_settle_releases_record_charges_before_publishing() {
 }
 
 #[tokio::test]
+async fn test_settle_preserves_outcome_when_record_drop_panics() {
+    struct PanicOnDropOwner {
+        data: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for PanicOnDropOwner {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for PanicOnDropOwner {
+        fn drop(&mut self) {
+            panic!("record metadata destructor panicked");
+        }
+    }
+
+    let budget = MemoryBudget::new(u64::MAX, 1);
+    let admission = Admission::new(budget.clone());
+    let payload = Bytes::from_owner(PanicOnDropOwner { data: vec![7; 32] });
+    let record_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
+    let mut admitted = admission
+        .admit(record_with(
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                record_bytes,
+                shared: Vec::new(),
+            },
+            |init| init.plan_meta = plan_meta_with_binary_default(payload),
+        ))
+        .unwrap();
+    let completion = admitted.take_completion().unwrap();
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        admitted.settle(FinalSettlement::StaleTarget);
+    }))
+    .expect_err("record metadata destruction must panic during settle");
+    let message = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    assert_eq!(message, Some("record metadata destructor panicked"));
+
+    assert_eq!(
+        completion
+            .wait(completion_deadline(Duration::from_secs(60)))
+            .await,
+        CompletionWait::Settled(FinalSettlement::StaleTarget)
+    );
+    assert_eq!(budget.retained_bytes(), COMPLETION_STATE_ALLOWANCE);
+    assert_eq!(budget.retained_records(), 1);
+
+    drop(completion);
+    assert_eq!(budget.retained_bytes(), 0);
+    assert_eq!(budget.retained_records(), 0);
+}
+
+#[tokio::test]
 async fn test_drop_fallback_settles_replay_not_sent_for_every_first_round_outcome() {
     for outcome in [
         FirstRoundOutcome::NotSubmitted,
@@ -568,7 +642,7 @@ async fn test_drop_fallback_settles_replay_not_sent_for_every_first_round_outcom
             .admit(record_with(
                 RecordCharge::Estimated {
                     exclusive_bytes: 10,
-                    record_bytes: 0,
+                    record_bytes: BASE_RECORD_METADATA_BYTES,
                     shared: Vec::new(),
                 },
                 |init| init.first_round_outcome = outcome,
@@ -685,8 +759,9 @@ fn test_real_shared_payload_and_charge_lifetimes() {
     let shared_weak = Arc::downgrade(&shared);
     let exclusive_bytes = 64;
     // The shared charge covers the binary payload allocation; each record
-    // accounts only for its own exclusive column metadata.
-    let record_bytes = BINARY_DEFAULT_METADATA_BYTES;
+    // accounts for the generic fixture metadata plus its own exclusive column
+    // metadata.
+    let record_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
 
     let mut first = admission
         .admit(record_with(

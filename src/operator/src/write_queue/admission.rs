@@ -118,23 +118,27 @@ pub(crate) struct Admission {
 ///
 /// # Drop fallback
 ///
-/// Dropping this value publishes [`FinalSettlement::ReplayNotSent`]
-/// unconditionally unless [`Self::settle`] already published the owner's
-/// outcome, so explicit settlement and drop fallback cannot both publish. The
-/// fallback runs only after the record, its charge and the retained-request
-/// handle have been released: [`CompletionOwner`] is declared after those
-/// fields and Rust drops fields in declaration order.
+/// Dropping this value publishes the settlement stored by [`CompletionOwner`]:
+/// [`FinalSettlement::ReplayNotSent`] unless [`Self::settle`] set another
+/// outcome. Because the owner publishes only its stored value when it drops,
+/// an explicit outcome and the default fallback cannot both publish.
 ///
-/// That fallback is valid only for this replay-free core, which starts no
-/// replay and tracks no authorization, invocation phase or submission state.
-/// See the settlement contract in [`crate::write_queue`] for when
+/// Publication runs only after the record, its charge and the retained-request
+/// handle have been released: [`CompletionOwner`] is declared after those
+/// fields and Rust drops fields in declaration order. If a resource destructor
+/// panics, the owner still attempts to publish its stored settlement during
+/// unwind.
+///
+/// The default fallback is valid only for this replay-free core, which starts
+/// no replay and tracks no authorization, invocation phase or submission
+/// state. See the settlement contract in [`crate::write_queue`] for when
 /// `ReplayNotSent` is valid.
 #[must_use = "dropping without settling publishes ReplayNotSent; call settle when the outcome is known"]
 pub(crate) struct AdmittedRecord {
     /// The record accepted by admission.
     record: Record,
     /// Keeps the admitted record's retained state charged until settlement.
-    record_charge: ChargeGuard,
+    _record_charge: ChargeGuard,
     /// The retained-request handle and its clones of the shared guards.
     retained_request: Arc<RetainedRequest>,
     /// Entry id assigned by the accepting admission.
@@ -149,30 +153,25 @@ pub(crate) struct AdmittedRecord {
     completion: Option<CompletionHandle>,
 }
 
-/// Publishes the drop fallback for an [`AdmittedRecord`].
+/// Publishes the stored settlement for an [`AdmittedRecord`].
 ///
+/// The stored outcome defaults to [`FinalSettlement::ReplayNotSent`] and is
+/// replaced by [`AdmittedRecord::settle`] when the caller knows the outcome.
 /// Declared after the resource fields so implicit drop releases them before
-/// this field publishes the fallback.
+/// this field publishes; if one of those destructors panics, this owner still
+/// attempts to publish its stored settlement during unwind.
 struct CompletionOwner {
-    entry: Option<Arc<CompletionEntry>>,
-}
-
-impl CompletionOwner {
-    /// Takes the entry so the caller can publish an explicit settlement.
-    fn take(&mut self) -> Option<Arc<CompletionEntry>> {
-        self.entry.take()
-    }
+    entry: Arc<CompletionEntry>,
+    settlement: FinalSettlement,
 }
 
 impl Drop for CompletionOwner {
     fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
-            // An explicit settlement already published the terminal state.
-            return;
-        };
-        // Drop fallback for an unsettled record; see the `AdmittedRecord`
-        // drop fallback contract.
-        let _ = entry.settle(FinalSettlement::ReplayNotSent);
+        // The completion entry is still unpublished here: the admitted
+        // record's owner is its only settler and completion handles cannot
+        // publish. The entry keeps its own guard for the single-publication
+        // invariant; the returned value is not a public failure mode.
+        let _ = self.entry.settle(self.settlement);
     }
 }
 
@@ -379,11 +378,14 @@ impl Admission {
 
         Ok(AdmittedRecord {
             record,
-            record_charge,
+            _record_charge: record_charge,
             retained_request,
             entry_id,
             retry_deadline,
-            owner: CompletionOwner { entry: Some(entry) },
+            owner: CompletionOwner {
+                entry,
+                settlement: FinalSettlement::ReplayNotSent,
+            },
             completion: Some(handle),
         })
     }
@@ -435,35 +437,22 @@ impl AdmittedRecord {
         Arc::clone(&self.retained_request)
     }
 
-    /// Consumes this value and publishes `settlement` after releasing the
-    /// record and this value's resource references.
+    /// Consumes this value and sets `settlement` as its final outcome.
     ///
-    /// Those releases happen before the completion entry is taken and the
-    /// explicit settlement is published. External retained-request clones and
-    /// retained completion handles may hold their own resources independently.
-    /// Publication does not depend on the drop fallback.
+    /// [`CompletionOwner`] publishes the stored settlement after the record
+    /// and this value's resource fields are released. The owner is declared
+    /// after those fields, so Rust drops them first in declaration order. If a
+    /// resource destructor panics, the owner still attempts to publish
+    /// `settlement` during unwind.
+    ///
+    /// External retained-request clones and retained completion handles may
+    /// hold their own resources independently. The retained completion handle
+    /// keeps its own entry reference, and the entry's charges, during
+    /// notification.
     ///
     /// Extract bounded metadata with [`Self::record`] before settlement.
     pub(crate) fn settle(mut self, settlement: FinalSettlement) {
-        // Release before taking the entry. Moving the fields out one at a
-        // time lets a panic here unwind the remaining fields in declaration
-        // order before the owner publishes. The record's shared-guard clones
-        // are separate from the request handle's, so dropping the record does
-        // not release a charge that a retained handle can still reach.
-        drop(self.record);
-        drop(self.record_charge);
-        drop(self.retained_request);
-        if let Some(entry) = self.owner.take() {
-            // This consuming method is the entry's only explicit settler and
-            // completion handles cannot publish, so the entry is still
-            // unpublished here. The entry keeps its own guard for the
-            // single-publication invariant; the returned value is not a public
-            // failure mode.
-            let _ = entry.settle(settlement);
-        }
-        // The retained completion handle and the emptied owner drop after
-        // publication, so the handle keeps its own entry reference, and the
-        // entry's charges, during the notification.
+        self.owner.settlement = settlement;
     }
 }
 
@@ -476,7 +465,7 @@ mod tests {
     use super::*;
     use crate::write_queue::record::RecordCharge;
     use crate::write_queue::tests::{
-        admitted_bytes, admitted_bytes_with_record, record, record_with,
+        BASE_RECORD_METADATA_BYTES, admitted_bytes, admitted_bytes_with_record, record, record_with,
     };
 
     fn admission(max_bytes: u64, max_records: u64) -> (MemoryBudget, Admission) {
@@ -616,6 +605,8 @@ mod tests {
     #[test]
     fn test_admission_counts_record_metadata_bytes() {
         let exclusive_bytes = 10;
+        // Symbolic metadata estimate: this exercises the exact-byte accounting
+        // boundary, not the fixture's real allocation coverage.
         let record_bytes = 300;
         let budget =
             MemoryBudget::new(admitted_bytes_with_record(exclusive_bytes, record_bytes), 4);
@@ -663,7 +654,7 @@ mod tests {
         let offered = record_with(
             RecordCharge::Estimated {
                 exclusive_bytes: 10,
-                record_bytes: 20,
+                record_bytes: BASE_RECORD_METADATA_BYTES,
                 shared: Vec::new(),
             },
             |init| init.retry_budget = Duration::MAX,
@@ -689,7 +680,7 @@ mod tests {
         let record = record_with(
             RecordCharge::Estimated {
                 exclusive_bytes: 10,
-                record_bytes: 0,
+                record_bytes: BASE_RECORD_METADATA_BYTES,
                 shared: Vec::new(),
             },
             |init| init.plan_meta.table.table_id += 1,
@@ -710,7 +701,7 @@ mod tests {
         let record = record_with(
             RecordCharge::Estimated {
                 exclusive_bytes: 10,
-                record_bytes: 0,
+                record_bytes: BASE_RECORD_METADATA_BYTES,
                 shared: vec![Arc::clone(&shared)],
             },
             |_| {},

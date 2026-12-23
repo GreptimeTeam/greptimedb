@@ -545,7 +545,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::write_queue::ledger::{MemoryBudget, ReservedComponents};
     use crate::write_queue::tests::{
-        BINARY_DEFAULT_METADATA_BYTES, insert_request, plan_meta_with_binary_default, record_init,
+        BASE_RECORD_METADATA_BYTES, BINARY_DEFAULT_METADATA_BYTES, insert_request,
+        plan_meta_with_binary_default, record_init,
     };
 
     const TEST_TABLE_ID: u32 = 1024;
@@ -741,7 +742,8 @@ pub(crate) mod tests {
         for (name, mut init, expected_error) in cases {
             let ledger = MemoryBudget::new(u64::MAX, 10);
             let shared = Arc::new(ledger.reserve(50).unwrap());
-            init.charge = estimated_charge(10, 20, shared_guard_vec(&shared));
+            init.charge =
+                estimated_charge(10, BASE_RECORD_METADATA_BYTES, shared_guard_vec(&shared));
 
             assert_eq!(Record::new(init).unwrap_err(), expected_error, "{name}");
             // Rejection consumes the initializer, which drops its shared guard.
@@ -1099,6 +1101,8 @@ pub(crate) mod tests {
             plan_meta: plan_meta.clone(),
             replay_policy: replay_policy.clone(),
             retry_budget: Duration::from_secs(60),
+            // The three-column fixture carries more exclusive metadata than
+            // the base fixture; 1024 is its conservative metadata estimate.
             charge: estimated_charge(10, 1024, Vec::new()),
         };
 
@@ -1139,7 +1143,7 @@ pub(crate) mod tests {
         let mut init = record_init(
             estimated_charge(
                 10,
-                BINARY_DEFAULT_METADATA_BYTES,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
                 // The passed charge is the guard's only owner. An extra clone
                 // would keep the reservation alive and hide a wrong order.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
@@ -1177,7 +1181,7 @@ pub(crate) mod tests {
         let mut init = record_init(
             estimated_charge(
                 10,
-                BINARY_DEFAULT_METADATA_BYTES,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
                 // The passed charge is the guard's only owner. An extra clone
                 // would keep the reservation alive and hide a wrong order.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
@@ -1210,10 +1214,11 @@ pub(crate) mod tests {
     fn test_retain_request_transfers_request_and_shared_charges_once() {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
-        let mut record = record_with_shared(10, 20, shared_guard_vec(&shared));
+        let mut record =
+            record_with_shared(10, BASE_RECORD_METADATA_BYTES, shared_guard_vec(&shared));
         assert_eq!(record.shared_charges().len(), 1);
         assert_eq!(record.exclusive_bytes(), Some(10));
-        assert_eq!(record.record_bytes(), Some(20));
+        assert_eq!(record.record_bytes(), Some(BASE_RECORD_METADATA_BYTES));
         assert_eq!(Arc::strong_count(&shared), 2);
 
         // Model admission: the request charge covers the request estimate plus
@@ -1238,7 +1243,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
         assert_eq!(record.exclusive_bytes(), Some(10));
-        assert_eq!(record.record_bytes(), Some(20));
+        assert_eq!(record.record_bytes(), Some(BASE_RECORD_METADATA_BYTES));
         assert_eq!(record.shared_charges().len(), 1);
         assert_eq!(Arc::strong_count(&shared), 3);
 
@@ -1291,14 +1296,22 @@ pub(crate) mod tests {
         });
 
         let mut first_init = record_init(
-            estimated_charge(10, BINARY_DEFAULT_METADATA_BYTES, shared_guard_vec(&shared)),
+            estimated_charge(
+                10,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
+                shared_guard_vec(&shared),
+            ),
             Duration::from_secs(60),
             Some(TEST_PARTITION_EXPR_VERSION),
         );
         first_init.plan_meta = plan_meta_with_binary_default(payload.clone());
         let mut first = Record::new(first_init).unwrap();
         let mut second_init = record_init(
-            estimated_charge(10, BINARY_DEFAULT_METADATA_BYTES, shared_guard_vec(&shared)),
+            estimated_charge(
+                10,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
+                shared_guard_vec(&shared),
+            ),
             Duration::from_secs(60),
             Some(TEST_PARTITION_EXPR_VERSION),
         );
@@ -1366,19 +1379,20 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let dropped = Arc::new(AtomicBool::new(false));
         let request_bytes = 10 + TEST_REQUEST_ALLOWANCE;
-        let record_bytes = BINARY_DEFAULT_METADATA_BYTES + TEST_RECORD_ALLOWANCE;
+        let metadata_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
+        let record_charge_bytes = metadata_bytes + TEST_RECORD_ALLOWANCE;
         let payload = Bytes::from_owner(BudgetProbePayload {
             data: vec![7_u8; 32],
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
             // The shared guard, request charge and record charge are still
             // reserved when the metadata payload drops.
-            expected_retained_bytes: 50 + request_bytes + record_bytes,
+            expected_retained_bytes: 50 + request_bytes + record_charge_bytes,
         });
         let mut init = record_init(
             estimated_charge(
                 10,
-                BINARY_DEFAULT_METADATA_BYTES,
+                metadata_bytes,
                 // The retained handle below becomes the guard's remaining owner
                 // after the record drops.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
@@ -1389,16 +1403,22 @@ pub(crate) mod tests {
         init.plan_meta = plan_meta_with_binary_default(payload);
         let mut record = Record::new(init).unwrap();
         let request_charge = ledger.reserve(request_bytes).unwrap();
-        let record_charge = ledger.reserve(record_bytes).unwrap();
+        let record_charge = ledger.reserve(record_charge_bytes).unwrap();
         let retained = record.retain_request(request_charge).unwrap();
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
         assert!(!dropped.load(Ordering::SeqCst));
 
         // Dropping the record destroys metadata while the retained handle
         // still owns the request allocation and its shared guards.
         drop(record);
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
         assert!(retained.request().body.is_some());
 
         // The owner releases the record charge after the record is gone.
@@ -1415,16 +1435,17 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
         let request_bytes = 10 + TEST_REQUEST_ALLOWANCE;
-        let record_bytes = BINARY_DEFAULT_METADATA_BYTES + TEST_RECORD_ALLOWANCE;
+        let metadata_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
+        let record_charge_bytes = metadata_bytes + TEST_RECORD_ALLOWANCE;
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = Bytes::from_owner(BudgetProbePayload {
             data: vec![7_u8; 32],
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
-            expected_retained_bytes: 50 + record_bytes,
+            expected_retained_bytes: 50 + record_charge_bytes,
         });
         let mut init = record_init(
-            estimated_charge(10, BINARY_DEFAULT_METADATA_BYTES, shared_guard_vec(&shared)),
+            estimated_charge(10, metadata_bytes, shared_guard_vec(&shared)),
             Duration::from_secs(60),
             Some(TEST_PARTITION_EXPR_VERSION),
         );
@@ -1438,26 +1459,29 @@ pub(crate) mod tests {
             completion,
             record_slot,
         } = ledger
-            .reserve_components(request_bytes, record_bytes, 0)
+            .reserve_components(request_bytes, record_charge_bytes, 0)
             .unwrap();
         drop(completion);
         drop(record_slot);
         let retained = record.retain_request(request).unwrap();
         let request_weak = retained.request_weak();
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
 
         // The retained handle can end first: its request charge is released
         // while the record still owns its metadata and shared guard.
         drop(retained);
         assert_eq!(request_weak.strong_count(), 0);
-        assert_eq!(ledger.retained_bytes(), 50 + record_bytes);
+        assert_eq!(ledger.retained_bytes(), 50 + record_charge_bytes);
         assert!(!dropped.load(Ordering::SeqCst));
 
         // Dropping the record destroys metadata while its shared guard is
         // still reserved, then releases the record's shared guard.
         drop(record);
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(ledger.retained_bytes(), record_bytes);
+        assert_eq!(ledger.retained_bytes(), record_charge_bytes);
 
         drop(record_charge);
         assert_eq!(ledger.retained_bytes(), 0);
