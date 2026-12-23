@@ -332,6 +332,8 @@ pub(crate) mod test_util {
         queries: Mutex<Vec<RemoteObjectInfo>>,
         /// Slices the cache answered with bytes.
         hits: std::sync::atomic::AtomicUsize,
+        /// When set, the next write stream waits for it before taking any frame.
+        hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     impl Default for InMemoryRemoteCache {
@@ -342,6 +344,7 @@ pub(crate) mod test_util {
                 answering: Mutex::new(true),
                 queries: Mutex::new(Vec::new()),
                 hits: std::sync::atomic::AtomicUsize::new(0),
+                hold: Mutex::new(None),
             }
         }
     }
@@ -372,6 +375,16 @@ pub(crate) mod test_util {
         /// Returns the frames of every opened write stream.
         pub(crate) fn streams(&self) -> Vec<Vec<WriteFrame>> {
             self.streams.lock().unwrap().clone()
+        }
+
+        /// Holds the next write stream until the returned sender fires.
+        ///
+        /// A held stream takes no frame, so a test can fill the writer's queue
+        /// without depending on task scheduling.
+        pub(crate) fn hold_puts(&self) -> tokio::sync::oneshot::Sender<()> {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            *self.hold.lock().unwrap() = Some(receiver);
+            sender
         }
 
         /// Returns every published object with its path.
@@ -479,6 +492,11 @@ pub(crate) mod test_util {
         }
 
         async fn put_object(&self, obj: &CacheObject<'_>, mut frames: BoxWriteFrameStream) {
+            // Take the receiver before awaiting so the guard does not cross it.
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
             let mut recorded = Vec::new();
             let mut bytes = Vec::new();
             let mut finished = false;
@@ -491,11 +509,13 @@ pub(crate) mod test_util {
                 }
                 recorded.push(frame);
             }
-            self.streams.lock().unwrap().push(recorded);
             // A stream without a valid Finish is abandoned, like a real receiver.
             if finished {
                 self.insert_by_object(obj, Bytes::from(bytes));
             }
+            // Recorded last, so a test that waits for the stream also sees the
+            // published object.
+            self.streams.lock().unwrap().push(recorded);
         }
     }
 

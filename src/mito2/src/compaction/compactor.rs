@@ -820,6 +820,10 @@ pub trait Compactor: Send + Sync + 'static {
     /// A cancelled plan returns the outputs that completed before cancellation, together with
     /// the expired SSTs. Callers decide from the task state whether such a partial result may be
     /// published, because the inputs of the skipped outputs are not in `files_to_remove`.
+    ///
+    /// `picker_output.cache_window_start` authorizes sharing this plan's outputs
+    /// with a remote cache. A remote executor restores it from its job; local
+    /// execution goes through `merge_unit` and carries no authorization.
     async fn merge_ssts(
         &self,
         compaction_region: &CompactionRegion,
@@ -1209,7 +1213,11 @@ impl<M: SstMerger> DefaultCompactor<M> {
     ) -> Result<MergeOutput> {
         context.warn_missing_index_handlers(unit.inputs.iter());
         let mut context = context.clone();
-        context.cache_window_start = unit.cache_window_start;
+        // The unit carries the window the picker chose so a remote scheduler can
+        // submit it. Local execution, including a fallback after a rejected
+        // remote submission, authorizes no write-through: only a remote executor
+        // restores the window from its job.
+        context.cache_window_start = None;
         context.time_window_size = unit.time_window_size;
         context
             .prepare_index_inputs(
@@ -2406,6 +2414,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Records the write authorization of every output it is asked to merge.
+    #[derive(Clone, Default)]
+    struct RecordingAuthorizationMerger {
+        seen: Arc<Mutex<Vec<Option<i64>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SstMerger for RecordingAuthorizationMerger {
+        async fn merge_single_output(
+            &self,
+            context: CompactionContext,
+            _output: CompactionOutput,
+            _write_opts: WriteOptions,
+            _cancellation: CancellationToken,
+        ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
+            self.seen.lock().unwrap().push(context.cache_window_start);
+            Ok((vec![dummy_file_meta()], Vec::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_unit_execution_authorizes_no_write_through() {
+        // A picker sets the window for the remote scheduler. Executing the same
+        // unit locally, which includes a fallback after a rejected submission,
+        // must not inherit that authorization.
+        let context = CompactionContext::try_from(&new_test_compaction_region().await).unwrap();
+        let unit = CompactionUnit {
+            inputs: vec![new_file_handle(dummy_file_meta())],
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: vec![new_file_handle(dummy_file_meta())],
+                filter_deleted: false,
+                output_time_range: None,
+            }],
+            time_window_size: 3600,
+            max_file_size: None,
+            cache_window_start: Some(3600),
+        };
+        let merger = RecordingAuthorizationMerger::default();
+        let seen = merger.seen.clone();
+        DefaultCompactor::with_merger(merger)
+            .merge_unit(&context, &unit)
+            .await
+            .unwrap();
+
+        assert_eq!(vec![None], *seen.lock().unwrap());
     }
 
     #[tokio::test]

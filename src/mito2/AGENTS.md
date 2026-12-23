@@ -94,11 +94,15 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 - **Remote cache** (`cache/remote_cache.rs`): a plugin may install a
   `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
-  write cache misses, one `get_batch` per file, and fall back to the object
-  store for the ranges it cannot answer. A merge output is shared only when the
-  picker authorized a window: `PickerOutput.cache_window_start` reaches
-  `CompactionUnit` and `CompactionJob`, and `CompactionContext` turns it into a
-  `RemoteWriteContext` that bypasses each `ParquetWriter` file to the cache.
+  write cache misses, each range-read batch querying the cache once for one
+  physical object, and fall back to the object store for the ranges it cannot
+  answer. A merge output is shared only when the picker authorized a window:
+  `PickerOutput.cache_window_start` reaches `CompactionUnit` and
+  `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
+  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
+  cache. Local unit execution, including a fallback after a rejected remote
+  submission, authorizes nothing. Read routing may report an unknown window as
+  `0`, but a write authorization only matches a successfully aligned window.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and

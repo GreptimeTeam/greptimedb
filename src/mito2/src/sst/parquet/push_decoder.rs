@@ -439,13 +439,25 @@ impl ParquetRangeReader<'_> {
             return Ok(data);
         }
 
+        let Some(target) = &fetcher.remote else {
+            // No shared cache: keep the direct read, including its byte
+            // accounting for the read ranges.
+            let _timer = READ_STAGE_ELAPSED
+                .with_label_values(&["cache_miss_read"])
+                .start_timer();
+            let start = self.remote.as_ref().map(|_| Instant::now());
+            let data = fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), ranges)
+                .await
+                .context(OpenDalSnafu)?;
+            if let (Some(metrics), Some(start)) = (&self.remote, start) {
+                metrics.lock().unwrap().record(ranges.len(), bytes, start);
+            }
+            return Ok(data);
+        };
+
         // Only the ranges the shared cache cannot answer reach the object
         // store. A cache that answers nothing leaves every slot empty.
-        let mut shared: Vec<Option<Bytes>> = if let Some(target) = &fetcher.remote {
-            read_data_ranges(&target.cache, &target.object, ranges).await
-        } else {
-            vec![None; ranges.len()]
-        };
+        let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
         let missing = ranges
             .iter()
             .enumerate()
@@ -462,8 +474,9 @@ impl ParquetRangeReader<'_> {
                     .await
                     .context(OpenDalSnafu)?;
             if let (Some(metrics), Some(start)) = (&self.remote, start) {
-                let bytes: u64 = missing.iter().map(|range| range.end - range.start).sum();
-                metrics.lock().unwrap().record(missing.len(), bytes, start);
+                // Report the merged fetch size, like an uncached read does.
+                let merged = compute_total_range_size(&missing).1;
+                metrics.lock().unwrap().record(missing.len(), merged, start);
             }
             let mut fetched = data.into_iter();
             for slot in shared.iter_mut() {
@@ -798,6 +811,120 @@ mod tests {
             fetcher.fetch_bytes_with_cache(&[0..3, 3..6]).await.unwrap(),
             vec![Bytes::from_static(b"rem"), Bytes::from_static(b"ote")]
         );
+    }
+
+    #[tokio::test]
+    async fn test_cached_ranges_are_read_before_the_object_store() {
+        use std::sync::Arc;
+
+        use bytes::Bytes;
+        use object_store::services::Memory;
+        use store_api::storage::{FileId, RegionId};
+
+        use crate::cache::remote_cache::RemoteCacheRef;
+        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
+        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let contents = b"abcdefghijkl";
+        store
+            .write("remote.parquet", contents.as_slice())
+            .await
+            .unwrap();
+        let region_id = RegionId::new(1, 1);
+        let id = RegionFileId::new(region_id, FileId::random());
+
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let cache: RemoteCacheRef = memory.clone();
+        let object = RemoteObjectInfo {
+            storage_name: None,
+            path: "remote.parquet".to_string(),
+            file_size: contents.len() as u64,
+            physical_region_id: region_id,
+            time_window_start: 0,
+            logical_region_id: Some(region_id),
+            object_kind: ObjectKind::Parquet,
+        };
+        // The cache holds only the first half: [8, 12) must miss.
+        memory.insert(&object, Bytes::from_static(b"abcdefgh"));
+        let fetcher = SstParquetRangeFetcher::new(
+            id,
+            "remote.parquet".into(),
+            store.clone(),
+            CacheStrategy::Disabled,
+            None,
+        )
+        .with_remote_read(Some(RemoteReadTarget {
+            cache,
+            object: object.clone(),
+        }));
+
+        // A fully cached request succeeds even with the object store object gone,
+        // so the read did not fall back.
+        store.delete("remote.parquet").await.unwrap();
+        assert_eq!(
+            fetcher.fetch_bytes_with_cache(&[0..4]).await.unwrap(),
+            vec![Bytes::from_static(b"abcd")]
+        );
+
+        // Reassembly keeps request order across a hit and a miss.
+        store
+            .write("remote.parquet", contents.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(
+            fetcher
+                .fetch_bytes_with_cache(&[8..12, 0..4])
+                .await
+                .unwrap(),
+            vec![Bytes::from_static(b"ijkl"), Bytes::from_static(b"abcd")]
+        );
+
+        // The missed range is what reaches the object store: with the object
+        // gone, only a request containing it fails.
+        store.delete("remote.parquet").await.unwrap();
+        assert!(
+            fetcher
+                .fetch_bytes_with_cache(&[0..4, 8..12])
+                .await
+                .is_err(),
+            "an uncached range must be fetched from the object store"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_object_identity_ignores_the_observing_region() {
+        use common_time::Timestamp;
+        use store_api::storage::RegionId;
+
+        use crate::cache::remote_cache::RemoteObjectInfo;
+
+        // A physical SST is read by several logical regions after a split or
+        // merge. Only the observer differs; routing inputs stay identical.
+        let physical_owner = RegionId::new(1024, 1);
+        let one = RemoteObjectInfo::parquet(
+            Some("S3"),
+            "region_id=1024/file_id=7".to_string(),
+            4096,
+            physical_owner,
+            Timestamp::new_second(120),
+            Some(60),
+            Some(RegionId::new(1024, 1)),
+        );
+        let two = RemoteObjectInfo::parquet(
+            Some("s3"),
+            "region_id=1024/file_id=7".to_string(),
+            4096,
+            physical_owner,
+            Timestamp::new_second(120),
+            Some(60),
+            Some(RegionId::new(1024, 2)),
+        );
+        assert_eq!(one.storage_name, two.storage_name);
+        assert_eq!(one.path, two.path);
+        assert_eq!(one.physical_region_id, two.physical_region_id);
+        assert_eq!(one.time_window_start, two.time_window_start);
+        assert_ne!(one.logical_region_id, two.logical_region_id);
     }
 
     #[tokio::test]

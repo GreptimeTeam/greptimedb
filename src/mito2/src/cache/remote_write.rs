@@ -16,9 +16,10 @@
 //!
 //! The writer keeps the object store as the primary destination and hands the
 //! same encoded bytes to a bounded queue. A background task forwards them, so a
-//! slow or failing cache never delays the write. Anything that goes wrong drops
-//! the queue without [WriteFrame::Finish], and the receiver discards its staged
-//! bytes.
+//! slow or failing cache never delays the write. Anything that goes wrong closes
+//! the queue without [WriteFrame::Finish] and cancels the forwarding task, so
+//! the receiver drops its staged bytes instead of holding them until the plugin
+//! resumes.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,9 +29,10 @@ use common_time::Timestamp;
 use futures::StreamExt;
 use store_api::storage::RegionId;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
-use crate::cache::window::route_window_start;
+use crate::cache::window::align_window_start;
 
 struct BypassState {
     /// `None` once the stream is closed, finished or abandoned.
@@ -44,6 +46,8 @@ pub(crate) struct RemoteSstBypass {
     state: Mutex<BypassState>,
     /// Bytes the receiver has not taken yet.
     pending: Arc<AtomicUsize>,
+    /// Stops the forwarding task, which drops the stream and every queued frame.
+    cancel: CancellationToken,
     max_pending_bytes: usize,
     cache_window_start: i64,
     window_secs: i64,
@@ -70,9 +74,11 @@ impl RemoteSstBypass {
             object_kind: ObjectKind::Parquet,
         };
         let pending = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
         let (sender, receiver) = mpsc::channel(ctx.queue_capacity.max(1));
         let cache = ctx.cache.clone();
         let consumer_pending = pending.clone();
+        let consumer_cancel = cancel.clone();
         common_runtime::spawn_global(async move {
             let object = object.object();
             let frames = futures::stream::unfold(receiver, move |mut receiver| {
@@ -87,7 +93,13 @@ impl RemoteSstBypass {
                 }
             })
             .boxed();
-            cache.put_object(&object, frames).await;
+            // Dropping the future drops the stream, so an abandoned output
+            // releases its queued frames immediately instead of when the plugin
+            // next polls the stream.
+            tokio::select! {
+                _ = cache.put_object(&object, frames) => {}
+                _ = consumer_cancel.cancelled() => {}
+            }
         });
 
         Arc::new(Self {
@@ -96,6 +108,7 @@ impl RemoteSstBypass {
                 sent_bytes: 0,
             }),
             pending,
+            cancel,
             max_pending_bytes: ctx.max_pending_bytes.max(1),
             cache_window_start: ctx.cache_window_start,
             window_secs: ctx.window_secs,
@@ -114,17 +127,17 @@ impl RemoteSstBypass {
             return;
         };
         if len > self.max_pending_bytes {
-            state.sender = None;
+            self.abandon_locked(&mut state);
             return;
         }
         if self.pending.fetch_add(len, Ordering::Relaxed) + len > self.max_pending_bytes {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            state.sender = None;
+            self.abandon_locked(&mut state);
             return;
         }
         if sender.try_send(WriteFrame::Chunk(bytes.clone())).is_err() {
             self.pending.fetch_sub(len, Ordering::Relaxed);
-            state.sender = None;
+            self.abandon_locked(&mut state);
             return;
         }
         state.sent_bytes = state.sent_bytes.saturating_add(len as u64);
@@ -139,11 +152,18 @@ impl RemoteSstBypass {
             return;
         };
         if state.sent_bytes != file_size {
+            self.cancel.cancel();
             return;
         }
-        if route_window_start(file_time_end, self.window_secs) != self.cache_window_start {
+        // The authorization holds only for the exact window it named. A window
+        // the caller cannot represent proves nothing, so only a successful
+        // alignment equal to the approved start may publish.
+        if align_window_start(file_time_end, self.window_secs) != Some(self.cache_window_start) {
+            self.cancel.cancel();
             return;
         }
+        // A successful finish leaves the stream to the receiver: dropping the
+        // sender after the frame ends it normally.
         let _ = sender.try_send(WriteFrame::Finish {
             file_size,
             // Layout hints arrive with Phase 2 prefetch.
@@ -151,24 +171,35 @@ impl RemoteSstBypass {
         });
     }
 
-    /// Closes the stream without completing it.
+    /// Closes the stream without completing it and stops the forwarding task.
     pub(crate) fn abandon(&self) {
-        self.state.lock().unwrap().sender = None;
+        let mut state = self.state.lock().unwrap();
+        self.abandon_locked(&mut state);
+    }
+
+    fn abandon_locked(&self, state: &mut BypassState) {
+        state.sender = None;
+        self.cancel.cancel();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use bytes::Bytes;
     use common_time::Timestamp;
+    use futures::future::pending;
     use store_api::storage::RegionId;
     use tokio::time::timeout;
 
     use super::*;
     use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
-    use crate::cache::remote_cache::{DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY};
+    use crate::cache::remote_cache::{
+        BoxBytesStream, CacheObject, CacheSlice, DEFAULT_BYPASS_PENDING_BYTES,
+        DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteCache,
+    };
 
     fn context(cache: crate::cache::remote_cache::RemoteCacheRef) -> RemoteWriteContext {
         RemoteWriteContext {
@@ -206,6 +237,23 @@ mod tests {
         cache.streams()
     }
 
+    /// Asserts no output becomes visible.
+    ///
+    /// A cancelled bypass may drop the receiver before it records its stream, so
+    /// publication is the only witness that holds on every interleaving.
+    async fn assert_not_published(cache: &InMemoryRemoteCache) {
+        // Publication only follows a Finish frame, which these paths never send.
+        // The wait lets a wrong publication surface as a failure.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cache.published().is_empty(), "nothing may be published");
+    }
+
+    fn has_finish(stream: &[WriteFrame]) -> bool {
+        stream
+            .iter()
+            .any(|frame| matches!(frame, WriteFrame::Finish { .. }))
+    }
+
     #[tokio::test]
     async fn test_bypass_publishes_bytes_only_after_finish() {
         let cache = Arc::new(InMemoryRemoteCache::default());
@@ -218,21 +266,16 @@ mod tests {
 
         let recorded = wait_streams(&cache, 1).await;
         assert_eq!(recorded.len(), 1);
-        assert!(matches!(
-            recorded[0].last(),
-            Some(WriteFrame::Finish { file_size: 6, .. })
-        ));
-        let published = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(bytes) = cache.object(&object("p1")) {
-                    return bytes;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(&published[..], b"abcdef");
+        assert!(
+            matches!(
+                recorded[0].last(),
+                Some(WriteFrame::Finish { file_size: 6, .. })
+            ),
+            "the bypass must finish with the uploaded size"
+        );
+        // Publication precedes the recording of the stream, so a visible stream
+        // already implies a visible object.
+        assert_eq!(cache.object(&object("p1")).as_deref(), Some(&b"abcdef"[..]));
     }
 
     #[tokio::test]
@@ -244,66 +287,173 @@ mod tests {
         // 125s belongs to the window starting at 120s; 180s does not.
         bypass.finish(4, Timestamp::new_second(180));
 
-        let recorded = wait_streams(&cache, 1).await;
-        assert_eq!(recorded.len(), 1);
-        assert!(
-            !recorded[0]
-                .iter()
-                .any(|frame| matches!(frame, WriteFrame::Finish { .. }))
-        );
+        assert_not_published(&cache).await;
         assert!(cache.object(&object("p2")).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bypass_rejects_epoch_output_with_unrepresentable_window() {
+        // The epoch window is a valid authorization. A timestamp whose window
+        // cannot be aligned must not be mistaken for it: `route_window_start`
+        // would report 0 here, which equals the authorized start.
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let ctx = RemoteWriteContext {
+            cache_window_start: 0,
+            window_secs: 3,
+            ..context(cache.clone())
+        };
+        let bypass = RemoteSstBypass::open(&ctx, "p3".to_string(), cache_owner());
+        bypass.write(&Bytes::from_static(b"abcd"));
+        // i64::MIN seconds is not divisible by 3, and aligning it down overflows.
+        assert!(align_window_start(Timestamp::new_second(i64::MIN), 3).is_none());
+        bypass.finish(4, Timestamp::new_second(i64::MIN));
+
+        assert_not_published(&cache).await;
+        assert!(cache.object(&object("p3")).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bypass_accepts_a_normal_epoch_output() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let ctx = RemoteWriteContext {
+            cache_window_start: 0,
+            window_secs: 60,
+            ..context(cache.clone())
+        };
+        let bypass = RemoteSstBypass::open(&ctx, "p4".to_string(), cache_owner());
+        bypass.write(&Bytes::from_static(b"abcd"));
+        bypass.finish(4, Timestamp::new_second(59));
+
+        let recorded = wait_streams(&cache, 1).await;
+        assert!(has_finish(&recorded[0]));
+        assert_eq!(cache.object(&object("p4")).as_deref(), Some(&b"abcd"[..]));
+    }
+
+    #[tokio::test]
+    async fn test_bypass_drops_writes_after_the_queue_fills() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        // Hold the consumer so the queue cannot drain while the test writes.
+        let release = cache.hold_puts();
+        let ctx = RemoteWriteContext {
+            queue_capacity: 1,
+            ..context(cache.clone())
+        };
+        let bypass = RemoteSstBypass::open(&ctx, "p5".to_string(), cache_owner());
+        bypass.write(&Bytes::from_static(b"abcd"));
+        // The single queue slot is taken, so this write abandons the bypass.
+        bypass.write(&Bytes::from_static(b"ef"));
+        bypass.write(&Bytes::from_static(b"gh"));
+        bypass.finish(6, Timestamp::new_second(125));
+        let _ = release.send(());
+
+        assert_not_published(&cache).await;
+        assert!(cache.object(&object("p5")).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bypass_drops_a_chunk_larger_than_the_byte_budget() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let ctx = RemoteWriteContext {
+            max_pending_bytes: 2,
+            ..context(cache.clone())
+        };
+        let bypass = RemoteSstBypass::open(&ctx, "p6".to_string(), cache_owner());
+        bypass.write(&Bytes::from_static(b"abcd"));
+        bypass.finish(4, Timestamp::new_second(125));
+
+        assert_not_published(&cache).await;
+        assert!(cache.object(&object("p6")).is_none());
     }
 
     #[tokio::test]
     async fn test_bypass_abandon_and_size_mismatch_never_finish() {
         let cache = Arc::new(InMemoryRemoteCache::default());
         let abandoned =
-            RemoteSstBypass::open(&context(cache.clone()), "p3".to_string(), cache_owner());
+            RemoteSstBypass::open(&context(cache.clone()), "p7".to_string(), cache_owner());
         abandoned.write(&Bytes::from_static(b"abcd"));
         abandoned.abandon();
         abandoned.finish(4, Timestamp::new_second(125));
 
-        let short = RemoteSstBypass::open(&context(cache.clone()), "p4".to_string(), cache_owner());
+        let short = RemoteSstBypass::open(&context(cache.clone()), "p8".to_string(), cache_owner());
         short.write(&Bytes::from_static(b"abcd"));
         // The object store accepted fewer bytes than the bypass sent.
         short.finish(2, Timestamp::new_second(125));
 
-        let recorded = wait_streams(&cache, 2).await;
-        assert_eq!(recorded.len(), 2);
-        for stream in recorded {
-            assert!(
-                !stream
-                    .iter()
-                    .any(|frame| matches!(frame, WriteFrame::Finish { .. }))
-            );
+        assert_not_published(&cache).await;
+        assert!(cache.object(&object("p7")).is_none());
+        assert!(cache.object(&object("p8")).is_none());
+    }
+
+    /// Records whether the receiver future is still alive.
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
         }
-        assert!(cache.object(&object("p3")).is_none());
-        assert!(cache.object(&object("p4")).is_none());
+    }
+
+    /// A cache whose writes never make progress until they are cancelled.
+    struct BlockingCache {
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteCache for BlockingCache {
+        async fn get(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice) -> Option<Bytes> {
+            None
+        }
+
+        async fn get_batch(
+            &self,
+            _obj: &CacheObject<'_>,
+            slices: &[CacheSlice],
+            _prefetch: &[CacheSlice],
+        ) -> Vec<Option<Bytes>> {
+            vec![None; slices.len()]
+        }
+
+        async fn get_stream(
+            &self,
+            _obj: &CacheObject<'_>,
+            _slice: &CacheSlice,
+        ) -> Option<BoxBytesStream> {
+            None
+        }
+
+        async fn put(&self, _obj: &CacheObject<'_>, _slice: &CacheSlice, _value: Bytes) {}
+
+        async fn put_object(
+            &self,
+            _obj: &CacheObject<'_>,
+            _frames: crate::cache::remote_cache::BoxWriteFrameStream,
+        ) {
+            let _probe = DropProbe(self.dropped.clone());
+            pending::<()>().await;
+        }
     }
 
     #[tokio::test]
-    async fn test_bypass_drops_writes_after_the_queue_fills() {
-        let cache = Arc::new(InMemoryRemoteCache::default());
-        let ctx = RemoteWriteContext {
-            queue_capacity: 1,
-            max_pending_bytes: 8,
-            ..context(cache.clone())
-        };
-        let bypass = RemoteSstBypass::open(&ctx, "p5".to_string(), cache_owner());
+    async fn test_abandon_cancels_the_forwarding_task() {
+        // A plugin that stops polling must not keep an abandoned file's queue and
+        // future alive until it recovers.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cache: crate::cache::remote_cache::RemoteCacheRef = Arc::new(BlockingCache {
+            dropped: dropped.clone(),
+        });
+        let bypass = RemoteSstBypass::open(&context(cache), "p9".to_string(), cache_owner());
         bypass.write(&Bytes::from_static(b"abcd"));
-        // Exceeds the remaining budget: the stream is dropped from here on.
-        bypass.write(&Bytes::from_static(b"efgh"));
-        bypass.write(&Bytes::from_static(b"ij"));
-        bypass.finish(10, Timestamp::new_second(125));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!dropped.load(Ordering::Relaxed), "the write must still run");
 
-        let recorded = wait_streams(&cache, 1).await;
-        assert_eq!(recorded.len(), 1);
-        assert!(
-            !recorded[0]
-                .iter()
-                .any(|frame| matches!(frame, WriteFrame::Finish { .. }))
-        );
-        assert!(cache.object(&object("p5")).is_none());
+        bypass.abandon();
+        timeout(Duration::from_secs(5), async {
+            while !dropped.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("abandoning must cancel the forwarding task");
     }
 
     fn cache_owner() -> RegionId {

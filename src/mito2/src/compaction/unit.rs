@@ -35,8 +35,9 @@ pub(crate) struct CompactionUnit {
     pub(crate) time_window_size: i64,
     /// Maximum physical output SST size in bytes.
     pub(crate) max_file_size: Option<usize>,
-    /// Window a shared cache may accept this unit's outputs in, in seconds.
-    /// Splitting a plan does not change the window the picker chose.
+    /// Window the plan may write through, in seconds, carried for the remote
+    /// scheduler. Splitting a plan does not change the window the picker chose.
+    /// Executing the unit locally does not authorize it.
     pub(crate) cache_window_start: Option<i64>,
 }
 
