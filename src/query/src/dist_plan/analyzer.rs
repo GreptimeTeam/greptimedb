@@ -272,7 +272,7 @@ impl DistPlannerAnalyzer {
     /// Use fallback plan rewriter to rewrite the plan and only push down table scan nodes
     fn use_fallback(&self, plan: LogicalPlan) -> DfResult<LogicalPlan> {
         let mut rewriter = fallback::FallbackPlanRewriter;
-        let result = plan.rewrite(&mut rewriter)?.data;
+        let result = plan.rewrite_with_subqueries(&mut rewriter)?.data;
         Self::assign_merge_scan_remote_dyn_filter_producer_ids(result)
     }
 

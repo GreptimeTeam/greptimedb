@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use api::v1::SemanticType;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -693,6 +694,7 @@ fn convert_batch(
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
+    metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
     let mut samples = Vec::new();
@@ -727,12 +729,17 @@ pub(crate) async fn open_sources(
     const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
     // Consume readers in input order to preserve source order during the merge.
     let mut opened = stream::iter(indices)
-        .map(|i| open_samples(context, &context.input.files[i]))
+        .map(|i| async move {
+            let file = &context.input.files[i];
+            open_samples(context, file, metrics)
+                .await
+                .map(|reader| (file.file_id(), reader))
+        })
         .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
-    while let Some(reader) = opened.try_next().await? {
+    while let Some((file_id, reader)) = opened.try_next().await? {
         samples.push(PreparedSamplesSource {
             reader: Arc::new(reader),
-            clips_time_range: true,
+            file_id: Some(file_id),
         });
     }
     let mut seen = BTreeSet::new();
@@ -759,7 +766,7 @@ pub(crate) async fn open_sources(
                 series.push_back((Box::new(discovery), None));
                 samples.push(PreparedSamplesSource {
                     reader,
-                    clips_time_range: false,
+                    file_id: None,
                 });
             }
         }
@@ -770,8 +777,9 @@ pub(crate) async fn open_sources(
 pub(super) async fn open_samples(
     context: &StreamContext,
     file: &crate::sst::file::FileHandle,
+    metrics: Option<&crate::read::scan_util::PartitionMetrics>,
 ) -> Result<NarthexSamplesReader> {
-    let reader = SamplesReader::open_cached(
+    let reader = SamplesReader::open_for_scan(
         context.input.access_layer.object_store().clone(),
         file.clone(),
         &context
@@ -779,6 +787,7 @@ pub(super) async fn open_samples(
             .access_layer
             .build_region_dir(file.region_id()),
         context.input.cache_strategy.columnar_metadata(),
+        metrics.cloned(),
     )
     .await?;
     let sequence = reader.sequence_override(context.input.region_metadata().region_id);
@@ -925,9 +934,11 @@ impl FormatReader for MemtableSeriesReader {
         let codec = SparsePrimaryKeyCodec::schemaless();
         let mut key_filter = (!key_filters.is_empty())
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
-        let mut stream = self
-            .samples
-            .read_series_keys(request.table_id, Some(self.pool.clone()))?;
+        let mut stream = self.samples.read_series_keys(
+            request.table_id,
+            Some(self.pool.clone()),
+            request.metrics.clone(),
+        )?;
         Ok(Box::pin(async_stream::try_stream! {
             let mut previous = None;
             let mut keys = Vec::with_capacity(1024);
@@ -953,9 +964,9 @@ impl FormatReader for MemtableSeriesReader {
             }
             if !keys.is_empty() { yield series_batch(&schema, &tags, &keys, &request)?; }
             if duplicates != 0 {
-                crate::metrics::COLUMNAR_READ_COUNT
-                    .with_label_values(&["prepare_fallback_duplicate_keys"])
-                    .inc_by(duplicates);
+                let mut reporter = crate::read::scan_util::PreparationMetrics::for_scan(request.metrics.as_ref());
+                let metrics = &mut reporter.data;
+                metrics.prepare_fallback_duplicate_keys += duplicates;
             }
         }))
     }
@@ -1053,17 +1064,62 @@ struct NarthexMemtableReader {
     schema: SchemaRef,
 }
 
+struct MemReport(
+    Option<(
+        crate::read::scan_util::PartitionMetrics,
+        crate::memtable::MemScanMetrics,
+    )>,
+);
+
+impl Drop for MemReport {
+    fn drop(&mut self) {
+        if let Some((partition, metrics)) = &self.0 {
+            partition.report_mem_scan_metrics(&metrics.data());
+        }
+    }
+}
+
+/// Encoded blocks bypass the ordinary memtable iterator. Local totals survive early stream drops.
+struct EncodedMemIter<I> {
+    batches: I,
+    partition: crate::read::scan_util::PartitionMetrics,
+    data: crate::memtable::MemScanMetricsData,
+}
+
+impl<I: Iterator<Item = Result<SamplesBatch>>> Iterator for EncodedMemIter<I> {
+    type Item = Result<SamplesBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = Instant::now();
+        let next = self.batches.next();
+        self.data.scan_cost += start.elapsed();
+        if let Some(Ok(batch)) = &next {
+            self.data.num_rows += batch.num_rows();
+            self.data.num_batches += 1;
+        }
+        next
+    }
+}
+
+impl<I> Drop for EncodedMemIter<I> {
+    fn drop(&mut self) {
+        self.partition.report_mem_scan_metrics(&self.data);
+    }
+}
+
 impl NarthexMemtableReader {
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
         table_id: Option<u32>,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
+        metrics: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read(SamplesReadRequest {
             selection: crate::series_index::format::SampleSelection::LegacyKeys,
             table_id,
             memory_pool,
+            metrics,
             ..Default::default()
         })?;
         Ok(Box::pin(stream.and_then(|batch| async move {
@@ -1081,7 +1137,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
 
     fn read(
         &self,
-        request: SamplesReadRequest,
+        mut request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
         if let Some(part) = &self.encoded {
             let projection = projection_indices(&self.schema, &request.projection)?;
@@ -1090,10 +1146,20 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     .project(&projection)
                     .context(ComputeArrowSnafu)?,
             );
-            return Ok(Box::pin(futures::stream::iter(
-                part.selected(schema, request),
-            )));
+            let partition = request.metrics.take();
+            let batches = part.selected(schema, request);
+            let Some(partition) = partition else {
+                return Ok(Box::pin(stream::iter(batches)));
+            };
+            let measured = EncodedMemIter {
+                batches,
+                partition,
+                data: Default::default(),
+            };
+            return Ok(Box::pin(stream::iter(measured)));
         }
+        // This shortcut emits synthetic rows for series identities, so it contributes
+        // to discovery time without counting them as memtable samples.
         if request.projection.is_empty()
             && let Some(keys) = self.range.primary_keys()
         {
@@ -1112,8 +1178,15 @@ impl SamplesFormatReader for NarthexMemtableReader {
                 }
             }));
         }
-        let iter = self.range.build_record_batch_iter(None, None)?;
+        let mem_metrics = request
+            .metrics
+            .as_ref()
+            .map(|_| crate::memtable::MemScanMetrics::default());
+        let iter = self
+            .range
+            .build_record_batch_iter(None, mem_metrics.clone())?;
         Ok(Box::pin(async_stream::try_stream! {
+            let _report = MemReport(request.metrics.clone().zip(mem_metrics));
             for batch in iter {
                 let batch = batch?;
                 let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
