@@ -1597,9 +1597,11 @@ mod tests {
         ));
     }
 
+    type RequestMutation = fn(&mut ScanRequest);
+
     #[test]
     fn test_full_flow_snapshot_binding_rejects_incremental_and_special_reads() {
-        let cases: [(&str, fn(&mut ScanRequest)); 4] = [
+        let cases: [(&str, RequestMutation); 4] = [
             ("lower", |request| request.memtable_min_sequence = Some(5)),
             ("sst_lower", |request| request.sst_min_sequence = Some(5)),
             ("skip_sst", |request| request.skip_sst_files = true),

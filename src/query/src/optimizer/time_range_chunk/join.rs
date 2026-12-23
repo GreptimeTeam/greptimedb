@@ -60,10 +60,9 @@ use store_api::storage::ScanReadPolicy;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::dist_plan::MergeScanExec;
+use crate::optimizer::time_range_chunk::throttle::ThrottleExec;
+use crate::optimizer::time_range_chunk::{JOIN_EXEC_NAME, TimeRangeChunkSourceExec};
 use crate::options::{FlowQueryExtensions, scan_read_policy};
-
-use super::throttle::ThrottleExec;
-use super::{JOIN_EXEC_NAME, TimeRangeChunkSourceExec};
 
 /// Fixed FE join window. The DN chunker independently splits the received
 /// range into fixed one-hour segments.
