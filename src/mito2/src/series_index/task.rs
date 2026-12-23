@@ -2754,19 +2754,25 @@ mod tests {
         let mut env = TestEnv::new().await;
         let engine = env
             .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
                 schedule_compaction_after_edit: false,
                 ..Default::default()
             })
             .await;
         let region_id = RegionId::new(1024, 0);
+        let create = sparse_metric_create_request("narthex");
+        let options = create.options.clone();
         engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
+            .handle_request(region_id, RegionRequest::Create(create))
             .await
             .unwrap();
+        let old_region = engine.get_region(region_id).unwrap();
+        let table_dir = old_region.access_layer.table_dir().to_string();
+        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
         let region = engine.get_region(region_id).unwrap();
+        assert!(!Arc::ptr_eq(&old_region, &region));
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
         let regions = Arc::new(RegionMap::default());
         regions.insert_region(region.clone());
@@ -2784,26 +2790,39 @@ mod tests {
         let mut task =
             test_series_index_task(resources.clone(), receiver, Duration::from_secs(3600));
 
+        // The manual request belongs to the replaced instance, so this pass prunes it and
+        // has to keep the background trigger it was queued with.
+        let (stale_tx, stale_rx) = oneshot::channel();
+        task.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(PendingManual {
+                origin: Arc::downgrade(&old_region),
+                sender: stale_tx,
+            });
         task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
-        let busy = task.dispatch_semaphore.clone().try_acquire_owned().unwrap();
         task.try_schedule_ready(None);
-        assert!(task.drivers.is_empty());
-        assert_eq!(task.ready.len(), 1);
-        let wake = task.ready_wakes.get(&region_id).unwrap();
-        assert!(wake.manual, "the requeued pass keeps the manual request");
-        assert_eq!(
-            wake.background,
-            Some(MaintenanceTrigger::Periodic),
-            "a manual request must not drop the background wake"
-        );
 
-        // Clearing a request that belonged to a replaced instance keeps that wake.
-        task.pending_manual.remove(&region_id);
-        drop(busy);
-        task.try_schedule_ready(None);
-        assert!(task.ready.is_empty());
-        assert!(task.ready_wakes.is_empty());
+        assert!(matches!(
+            stale_rx.await.unwrap(),
+            Err(Error::InvalidRequest { .. })
+        ));
+        assert!(
+            !task.pending_manual.contains_key(&region_id),
+            "the stale request is removed from the queue"
+        );
+        assert_eq!(
+            task.drivers.len(),
+            1,
+            "the background trigger still runs a pass for the current instance"
+        );
+        assert!(!task.ready.contains(&region_id));
+        assert!(
+            task.attempts.values().next().unwrap().manual.is_none(),
+            "the dispatched attempt is the background pass, not the pruned request"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
     }
 
