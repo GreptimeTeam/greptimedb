@@ -81,7 +81,7 @@ use crate::manifest::storage::delta_file;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
-use crate::region::{MitoRegion, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegion, RegionState};
 use crate::request::{BackgroundNotify, WorkerRequest};
 use crate::sst::file::RegionFileId;
 use crate::sst::location::region_dir_from_table_dir;
@@ -1872,19 +1872,19 @@ async fn test_commit_notice_of_replaced_instance_changes_nothing() {
 }
 
 /// Moves a writable leader to `busy`, Altering or Editing.
-fn set_busy(region: &MitoRegion, busy: RegionLeaderState) {
+fn set_busy(region: &MitoRegion, busy: LeaderState) {
     match busy {
-        RegionLeaderState::Altering => region.set_altering(),
-        _ => region.set_editing(RegionLeaderState::Writable),
+        LeaderState::ALTERING => region.begin_alter(),
+        _ => region.begin_edit().map(|_| ()),
     }
     .unwrap();
 }
 
 #[rstest]
-#[case::altering(RegionLeaderState::Altering)]
-#[case::editing(RegionLeaderState::Editing)]
+#[case::altering(LeaderState::ALTERING)]
+#[case::editing(LeaderState::EDITING)]
 #[tokio::test]
-async fn test_replay_backs_off_while_busy(#[case] busy: RegionLeaderState) {
+async fn test_replay_backs_off_while_busy(#[case] busy: LeaderState) {
     let region = TestRegion::new("tail-replay-busy", false, None).await;
     region
         .reopen_with_tails(vec![own_tail(0, region.entries[1], UptoKind::Reported)])
@@ -1899,7 +1899,7 @@ async fn test_replay_backs_off_while_busy(#[case] busy: RegionLeaderState) {
     region.listener.hold_from(0);
     wait_until(|| region.listener.commits() == 2).await;
     assert!(region.has_pending_tails());
-    mito_region.switch_state_to_writable(busy);
+    mito_region.finish_operation(busy);
     region.wait_until_replayed().await;
 
     assert_eq!(6, count_rows(&region.engine, region.region_id).await);
@@ -1927,10 +1927,10 @@ async fn test_replay_round_keeps_no_flushed_memtables() {
 }
 
 #[rstest]
-#[case::altering(RegionLeaderState::Altering)]
-#[case::editing(RegionLeaderState::Editing)]
+#[case::altering(LeaderState::ALTERING)]
+#[case::editing(LeaderState::EDITING)]
 #[tokio::test]
-async fn test_promotion_replays_tails_of_region_busy_meanwhile(#[case] busy: RegionLeaderState) {
+async fn test_promotion_replays_tails_of_region_busy_meanwhile(#[case] busy: LeaderState) {
     let region = TestRegion::new("tail-replay-promote-busy", false, None).await;
     region
         .reopen_with_tails(vec![own_tail(0, region.entries[1], UptoKind::Reported)])
@@ -1942,10 +1942,10 @@ async fn test_promotion_replays_tails_of_region_busy_meanwhile(#[case] busy: Reg
     region
         .engine
         .inner
-        .notify_if_became_writable(&mito_region, Some(RegionRoleState::Follower));
+        .notify_if_became_writable(&mito_region, Some(RegionState::Follower));
 
     wait_until(|| region.listener.commits() > 0).await;
-    mito_region.switch_state_to_writable(busy);
+    mito_region.finish_operation(busy);
     region.wait_until_replayed().await;
 }
 
@@ -2635,12 +2635,10 @@ async fn test_discard_after_unapplied_replay_commit_is_busy() {
 
 #[rstest]
 #[case::follower(None)]
-#[case::altering(Some(RegionLeaderState::Altering))]
-#[case::editing(Some(RegionLeaderState::Editing))]
+#[case::altering(Some(LeaderState::ALTERING))]
+#[case::editing(Some(LeaderState::EDITING))]
 #[tokio::test]
-async fn test_discard_on_unwritable_region_changes_nothing(
-    #[case] busy: Option<RegionLeaderState>,
-) {
+async fn test_discard_on_unwritable_region_changes_nothing(#[case] busy: Option<LeaderState>) {
     let region = TestRegion::new("tail-discard-unwritable", false, None).await;
     let tails = vec![own_tail(0, region.entries[1], UptoKind::Reported)];
     region.reopen_with_tails(tails.clone()).await;
@@ -5461,7 +5459,7 @@ async fn test_other_migration_preserves_in_flight_edit() {
     let guard = ctx.manifest_manager.write().await;
     let engine = region.engine.clone();
     let edit = tokio::spawn(async move { engine.edit_region(id, edit).await });
-    let editing = RegionRoleState::Leader(RegionLeaderState::Editing);
+    let editing = RegionState::Leader(LeaderState::EDITING);
     wait_until(|| owner.state() == editing).await;
 
     let catchup = region.spawn_catchup_of(region.entries[1], None, CANDIDATE_LEASE_ID + 1);
@@ -5524,10 +5522,7 @@ async fn test_other_migration_preserves_downgrade_flush() {
         .unwrap()
         .unwrap_err();
     assert_eq!(StatusCode::RegionBusy, error.status_code(), "{error:?}");
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Downgrading),
-        owner.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::DOWNGRADING), owner.state());
     region.listener.park_flush.release();
     flush.await.unwrap();
     region.reopen().await;

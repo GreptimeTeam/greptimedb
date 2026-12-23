@@ -908,7 +908,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     let destination = engine.get_region(target).unwrap();
     let after = destination.manifest_ctx.manifest().await;
     assert_eq!(after.files.len(), 2);
-    assert_eq!(after.committed_sequence, if remap { Some(1) } else { None });
+    assert_eq!(after.committed_sequence, Some(if remap { 1 } else { 2 }));
     for file in after.files.values() {
         assert_eq!(
             file.sequence.map(|s| s.get()),
@@ -1478,4 +1478,70 @@ async fn test_region_storage_format_admission(
     assert!(after.files.is_empty());
     assert!(after.series_indexes.is_empty());
     assert_eq!(sequence, region.version_control.current().last_sequence);
+}
+
+/// The target numbers its writes from its own start, below the sequences stored in copied rows.
+#[tokio::test]
+async fn test_narthex_copy_keeps_later_writes_above_copied_rows() {
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{flush_region, sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let request = sparse_metric_create_request("narthex");
+    for region in [source, target] {
+        engine
+            .handle_request(region, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let metadata = engine.get_region(source).unwrap().metadata();
+    let put = async |region, ts, value| {
+        let key = new_sparse_primary_key(&["a"], &metadata, 42, 7);
+        engine
+            .handle_request(region, sparse_metric_put(key, ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for (ts, value) in [(1000, 1.0), (2000, 2.0)] {
+        put(source, ts, value).await;
+        flush_region(&engine, source, None).await;
+    }
+    engine
+        .copy_region_from(
+            target,
+            MitoCopyRegionFromRequest {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    put(target, 2000, 20.0).await;
+
+    let stream = engine
+        .scan_to_stream(target, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 20.0], values);
 }

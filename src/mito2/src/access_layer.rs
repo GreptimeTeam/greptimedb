@@ -60,8 +60,9 @@ use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
 pub use crate::sst::narthex::{
-    NarthexSeriesWriter, SamplesRowObserver, write_narthex_pair, write_narthex_pair_with_observer,
-    write_narthex_samples,
+    NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
+    write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
+    write_narthex_pair_with_observer_and_cache, write_narthex_samples,
 };
 
 pub type AccessLayerRef = Arc<AccessLayer>;
@@ -428,8 +429,7 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// Set `use_file_sequence` when the destination's admission sequence should
-    /// apply to every row, regardless of the input `__sequence` values.
+    /// `use_file_sequence` must be true, see [`write_narthex_pair`].
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
@@ -472,10 +472,12 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
+        #[cfg(feature = "enterprise")]
+        let remote_write = context.remote_write.clone();
         if request.sst_write_format == FormatType::Narthex {
-            return crate::sst::narthex::write_samples(self, request, context, false)
+            return crate::sst::narthex::write_samples(self, request, context, false, None)
                 .await
-                .map(|(samples, _)| samples);
+                .map(|output| output.samples);
         }
         let override_sequence = request.sequence_override();
         let guard = context.guard.clone();
@@ -536,6 +538,8 @@ impl AccessLayer {
             .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
             .with_cancellation(cancellation);
+            #[cfg(feature = "enterprise")]
+            let writer = writer.with_remote_write(remote_write);
             let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
@@ -776,7 +780,7 @@ pub struct SstWriteRequest {
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
     /// The caller must supply a safe upper bound for the merged input source.
-    /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
+    /// `None` retains input sequences: LastNonNull flushes and most compactions need them.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
 
@@ -1376,6 +1380,7 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    ..Default::default()
                 },
             )
             .await;

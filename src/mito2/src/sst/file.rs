@@ -41,6 +41,7 @@ use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
@@ -419,6 +420,11 @@ pub struct FileMeta {
     /// read guarantee rather than a statement about the encoded bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Sequence that every row of a copied Narthex file had in the source region, if it was
+    /// not the encoded one. It only orders row versions: unlike [`Self::sequence`], it says
+    /// nothing about when this region admitted the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_row_sequence: Option<NonZeroU64>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -505,6 +511,9 @@ impl Debug for FileMeta {
         }
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
+        }
+        if let Some(sequence) = &self.copied_row_sequence {
+            debug_struct.field("copied_row_sequence", sequence);
         }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
@@ -1397,6 +1406,11 @@ pub(crate) enum NarthexFileKind {
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
+    /// Reuse records of the encoded parts this job wrote, keyed by every file they name.
+    ///
+    /// A record is dropped when one of its files is deleted and when the edit that references
+    /// them is published, so it never outlives what it names.
+    series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
 }
@@ -1435,6 +1449,7 @@ impl UncommittedSsts {
         Self {
             region_id,
             files: Arc::new(Mutex::new(HashMap::new())),
+            series_index_records: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
         }
@@ -1477,6 +1492,18 @@ impl UncommittedSsts {
         }
     }
 
+    /// Ties the retry record of `file` to the file itself.
+    pub(crate) fn track_series_index_record(
+        &self,
+        file_id: FileId,
+        record: NarthexFlushOutputsHandle,
+    ) {
+        self.series_index_records
+            .lock()
+            .unwrap()
+            .insert(file_id, record);
+    }
+
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
     pub(crate) fn track_before_upload(&self, file_id: FileId, with_index: bool) {
         self.files.lock().unwrap().insert(
@@ -1494,6 +1521,17 @@ impl UncommittedSsts {
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
         self.files.lock().unwrap().clear();
+    }
+
+    /// Drops the retry records of the series indexes a published edit references.
+    ///
+    /// A published index is committed and applied, so no retry reuses it. Dropping the record
+    /// also releases the rows it kept and the reservation they still held.
+    pub(crate) fn release_series_index_records(&self) {
+        let records = std::mem::take(&mut *self.series_index_records.lock().unwrap());
+        for record in records.into_values() {
+            record.clear();
+        }
     }
 
     #[cfg(test)]
@@ -1554,6 +1592,13 @@ impl UncommittedSsts {
                             location::narthex_samples_dir(&region_dir, id)
                         }
                         NarthexFileKind::SeriesIndex => {
+                            // A record that outlived the file it names would let a retry publish
+                            // a missing object.
+                            if let Some(record) =
+                                self.series_index_records.lock().unwrap().remove(&id)
+                            {
+                                record.clear();
+                            }
                             // Cancellation can leave the initial Puffin before its metadata is returned.
                             let index_id =
                                 RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);

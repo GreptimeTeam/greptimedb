@@ -45,7 +45,7 @@ use crate::gc::{DeletableFiles, GcConfig, LocalGcWorker, should_delete_file};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList, RemovedFile};
 use crate::manifest::storage::{delta_file, gen_path};
 use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
-use crate::region::{MitoRegionRef, RegionLeaderState};
+use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
 use crate::sst::location;
 use crate::test_util::{
@@ -318,8 +318,8 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
     for meta in [env.meta.clone(), current_meta] {
         env.region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![meta.into()],
                     files_to_remove: vec![],
@@ -330,7 +330,6 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
                     committed_sequence: None,
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -1122,13 +1121,12 @@ impl RegionHook for ChangeOnFirstBatch {
                 };
                 self.region
                     .manifest_ctx
-                    .update_manifest(
-                        RegionLeaderState::Writable,
+                    .update_committed(
+                        LeaderState::NORMAL,
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                             series_indexes_to_add: vec![file.into()],
                             ..Default::default()
                         })),
-                        false,
                     )
                     .await?;
             }

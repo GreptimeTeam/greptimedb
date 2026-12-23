@@ -23,7 +23,7 @@ use crate::error::{RegionNotFoundSnafu, Result, StagingPartitionExprMismatchSnaf
 use crate::flush::FlushReason;
 use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange};
 use crate::region::opener::ensure_object_store_requirements;
-use crate::region::{MitoRegionRef, RegionLeaderState, StagingPartitionInfo, StagingReentry};
+use crate::region::{MitoRegionRef, StagingPartitionInfo, StagingReentry};
 use crate::request::{
     BackgroundNotify, DdlRequest, EnterStagingResult, OptionOutputTx, SenderDdlRequest,
     WorkerRequest, WorkerRequestWithTime,
@@ -194,7 +194,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             RegionMetaActionList::with_action(RegionMetaAction::PartitionExprChange(change));
         region
             .manifest_ctx
-            .update_manifest(RegionLeaderState::EnteringStaging, action_list, true)
+            .update_manifest_for_enter_staging(action_list)
             .await?;
 
         Ok(())
@@ -300,7 +300,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.switch_state_to_writable(RegionLeaderState::EnteringStaging);
+                region.cancel_entering_staging();
                 Err(e)
             }
         };
