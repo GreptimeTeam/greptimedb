@@ -3540,6 +3540,7 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
 #[tokio::test]
 async fn concurrent_ipc_reads_share_cached_pages() {
     use crate::cache::{CacheManager, CacheStrategy};
+    use crate::read::scan_util::PartitionMetrics;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     let store = store();
@@ -3599,6 +3600,27 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         }
         assert_eq!(expected_reads, reads.lock().unwrap().len());
         reads.lock().unwrap().clear();
+    }
+
+    // Without a time filter, one series reads its whole group in a single window.
+    let metrics = PartitionMetrics::new(
+        m.region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let mut request = full_request();
+    request.selection = select_ids(1, [0]);
+    request.memory_pool = Some(pool.clone());
+    request.metrics = Some(metrics.clone());
+    let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{metrics:?}");
+    assert!(report.contains("\"payload_cache_hits\""), "{report}");
+    for loaded in ["payload_cache_misses", "payload_reads", "fetched"] {
+        assert!(!report.contains(&format!("\"{loaded}\"")), "{report}");
     }
     assert_eq!(0, pool.reserved());
 }
