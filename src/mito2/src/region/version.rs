@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use common_telemetry::info;
 use snafu::ensure;
+use store_api::compaction_progress::l1_byte_ratio;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
@@ -37,12 +38,12 @@ use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
 use crate::metrics::compaction_progress::{
-    remove_region_compaction_progress, set_region_compaction_progress,
+    remove_region_sst_layout_metrics, set_region_compaction_progress, set_region_sst_layout,
 };
 use crate::region::options::RegionOptions;
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
-use crate::sst::version::{SstVersion, SstVersionRef};
+use crate::sst::version::{LevelMeta, SstVersion, SstVersionRef};
 use crate::wal::EntryId;
 
 /// Controls metadata and sequence numbers for a region.
@@ -52,13 +53,13 @@ use crate::wal::EntryId;
 #[derive(Debug)]
 pub(crate) struct VersionControl {
     data: RwLock<VersionControlData>,
-    /// Publication state of this instance's compaction progress gauge.
-    file_progress: Mutex<FileProgressPublication>,
+    /// Publication state of this instance's sample SST layout gauges.
+    sst_layout: Mutex<SstLayoutPublication>,
 }
 
-/// Publication state of one instance's file-count progress gauge.
+/// Publication state of one instance's sample SST layout gauges.
 #[derive(Debug, Default)]
-struct FileProgressPublication {
+struct SstLayoutPublication {
     /// Whether this instance is the one in the live map.
     active: bool,
     /// Whether this instance wrote the time series and must remove it.
@@ -79,53 +80,67 @@ impl VersionControl {
                 last_entry_id: flushed_entry_id,
                 is_dropped: false,
             }),
-            file_progress: Mutex::new(FileProgressPublication::default()),
+            sst_layout: Mutex::new(SstLayoutPublication::default()),
         }
     }
 
-    /// Grants gauge publication to this instance and publishes its current value.
+    /// Grants gauge publication to this instance and publishes the installed
+    /// sample SST layout.
     ///
     /// Only the instance in the live map publishes, so a region that is reopened
-    /// or replaced keeps a single time series.
-    pub(crate) fn activate_file_progress_metric(&self) {
-        let mut publication = self.lock_file_progress();
+    /// or replaced keeps a single set of time series.
+    pub(crate) fn activate_sst_layout_metrics(&self) {
+        let mut publication = self.lock_sst_layout();
         publication.active = true;
-        self.write_file_progress(&mut publication);
+        self.write_sst_layout(&mut publication);
     }
 
     /// Revokes publication and removes the time series this instance wrote.
-    pub(crate) fn deactivate_file_progress_metric(&self) {
-        let mut publication = self.lock_file_progress();
+    pub(crate) fn deactivate_sst_layout_metrics(&self) {
+        let mut publication = self.lock_sst_layout();
         publication.active = false;
         if publication.published {
             publication.published = false;
-            remove_region_compaction_progress(self.region_id());
+            remove_region_sst_layout_metrics(self.region_id());
         }
     }
 
-    fn lock_file_progress(&self) -> std::sync::MutexGuard<'_, FileProgressPublication> {
+    fn lock_sst_layout(&self) -> std::sync::MutexGuard<'_, SstLayoutPublication> {
         // Metrics must keep working after an unrelated panic poisons the lock.
-        self.file_progress
+        self.sst_layout
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Publishes the installed progress when this instance may publish.
+    /// Publishes the installed layout when this instance may publish.
     ///
     /// Callers must have dropped the data lock. The installed version is read
     /// while the publication lock is held, so a value computed from an older
     /// version can never overwrite a newer one.
-    fn publish_file_progress(&self) {
-        let mut publication = self.lock_file_progress();
+    fn publish_sst_layout(&self) {
+        let mut publication = self.lock_sst_layout();
         if publication.active {
-            self.write_file_progress(&mut publication);
+            self.write_sst_layout(&mut publication);
         }
     }
 
-    fn write_file_progress(&self, publication: &mut FileProgressPublication) {
+    fn write_sst_layout(&self, publication: &mut SstLayoutPublication) {
         let version = self.data.read().unwrap().version.clone();
-        let progress = crate::compaction::progress::region_progress(&version.ssts);
-        set_region_compaction_progress(version.metadata.region_id, progress);
+        let region_id = version.metadata.region_id;
+        let levels = version.ssts.levels();
+        let l0 = levels.first();
+        let l1 = levels.get(1);
+        let l0_bytes = l0.map_or(0, LevelMeta::total_bytes);
+        let l1_bytes = l1.map_or(0, LevelMeta::total_bytes);
+        set_region_compaction_progress(region_id, l1_byte_ratio(l0_bytes, l1_bytes));
+        for level in [l0, l1].into_iter().flatten() {
+            set_region_sst_layout(
+                region_id,
+                level.level,
+                level.file_count(),
+                level.total_bytes(),
+            );
+        }
         publication.published = true;
     }
 
@@ -244,7 +259,7 @@ impl VersionControl {
         version_data.version = new_version;
         drop(version_data);
         if sample_files_changed {
-            self.publish_file_progress();
+            self.publish_sst_layout();
         }
     }
 
@@ -367,7 +382,7 @@ impl VersionControl {
                 self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
-        self.publish_file_progress();
+        self.publish_sst_layout();
     }
 
     /// Discards all memtables while preserving persisted SST files.
@@ -398,7 +413,7 @@ impl VersionControl {
         version_data.last_sequence = version_data.last_sequence.max(version.flushed_sequence);
         version_data.version = version;
         drop(version_data);
-        self.publish_file_progress();
+        self.publish_sst_layout();
     }
 
     fn new_mutable_from_version(

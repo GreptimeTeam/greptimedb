@@ -15,10 +15,12 @@
 //! Schema and inspection entries of `information_schema.compaction_progress`.
 //!
 //! One entry describes one time window of the visible sample SSTs of a physical
-//! region. Progress is the share of the window's files that already sit in
-//! level 1: `l1_files / (l0_files + l1_files)`. A window therefore stays below
-//! 1 while any level-0 file is visible, even when the scheduler has no runnable
-//! work.
+//! region. Progress is the share of the window's bytes that already sit in
+//! level 1: `l1_bytes / (l0_bytes + l1_bytes)`. Bytes stay in proportion when a
+//! merge reshards the same data into a different number of files, while the
+//! file counts beside them still show whether small files are piling up. A
+//! window therefore stays below 1 while any level-0 data is visible, even when
+//! the scheduler has no runnable work.
 
 use std::sync::Arc;
 
@@ -57,10 +59,10 @@ pub const WINDOW_START_SECONDS: &str = "window_start_seconds";
 
 /// Layout progress of one time window.
 ///
-/// `l0_*` and `l1_*` count every visible file of that level in the window,
+/// `l0_*` and `l1_*` cover every visible file of that level in the window,
 /// including zero-byte, expired, append-exempt and in-flight files. The window
 /// is assigned by the files' maximum timestamp, so each file belongs to exactly
-/// one window.
+/// one window. Bytes carry the progress; the counts show fragmentation.
 #[derive(Debug, Clone)]
 pub struct CompactionProgressEntry {
     /// Physical region that references the files.
@@ -88,9 +90,9 @@ pub struct CompactionProgressEntry {
 }
 
 impl CompactionProgressEntry {
-    /// Share of the window's files already at level 1, in `[0.0, 1.0]`.
+    /// Share of the window's bytes already at level 1, in `[0.0, 1.0]`.
     pub fn compaction_progress(&self) -> f64 {
-        l1_file_ratio(self.l0_files, self.l1_files)
+        l1_byte_ratio(self.l0_bytes, self.l1_bytes)
     }
 
     /// Exclusive end of the window, or `None` when the sum overflows.
@@ -182,16 +184,18 @@ pub fn window_seconds_to_nanos(seconds: i64) -> Option<i64> {
         .map(|ts| ts.value())
 }
 
-/// Returns the share of the sample files already at level 1.
+/// Returns the share of the sample bytes already at level 1.
 ///
-/// A layout without a single visible sample file is converged.
-pub fn l1_file_ratio(l0_files: u64, l1_files: u64) -> f64 {
+/// A layout without a single visible sample byte is converged. Only visible
+/// sample SSTs enter the ratio: memtables, series indexes and uninstalled
+/// compaction outputs stay out of it.
+pub fn l1_byte_ratio(l0_bytes: u64, l1_bytes: u64) -> f64 {
     // Convert before adding so the sum cannot wrap at `u64::MAX`.
-    let total = l0_files as f64 + l1_files as f64;
+    let total = l0_bytes as f64 + l1_bytes as f64;
     if total == 0.0 {
         1.0
     } else {
-        l1_files as f64 / total
+        l1_bytes as f64 / total
     }
 }
 
@@ -278,30 +282,33 @@ mod tests {
             window_start_seconds: 60,
             window_seconds: 60,
             l0_files: 3,
-            l0_bytes: 300,
+            l0_bytes: 30,
             l1_files: 1,
-            l1_bytes: 100,
+            l1_bytes: 70,
             is_compacting: false,
             region_role: "Leader".into(),
         }
     }
 
     #[test]
-    fn test_l1_file_ratio() {
+    fn test_l1_byte_ratio() {
         // An empty layout is converged.
-        assert_eq!(1.0, l1_file_ratio(0, 0));
-        assert_eq!(0.0, l1_file_ratio(1, 0));
-        assert_eq!(1.0, l1_file_ratio(0, 1));
-        assert_eq!(0.5, l1_file_ratio(1, 1));
-        assert_eq!(0.75, l1_file_ratio(1, 3));
-        // File counts drive the ratio, not the byte sizes of the files.
-        assert_eq!(0.5, l1_file_ratio(u64::MAX, u64::MAX));
+        assert_eq!(1.0, l1_byte_ratio(0, 0));
+        assert_eq!(0.0, l1_byte_ratio(1, 0));
+        assert_eq!(1.0, l1_byte_ratio(0, 1));
+        assert_eq!(0.5, l1_byte_ratio(1, 1));
+        assert_eq!(0.75, l1_byte_ratio(1, 3));
+        // A heavy level 0 stays below 1 however many files level 1 holds.
+        assert_eq!(0.1, l1_byte_ratio(900, 100));
+        // The sum of two maxima cannot wrap.
+        assert_eq!(0.5, l1_byte_ratio(u64::MAX, u64::MAX));
     }
 
     #[test]
     fn test_progress_and_bounds() {
         let entry = entry();
-        assert_eq!(0.25, entry.compaction_progress());
+        // Bytes decide the share, not the three-to-one file count.
+        assert_eq!(0.7, entry.compaction_progress());
         assert_eq!(Some(120), entry.window_end_seconds());
         assert_eq!(
             Some(

@@ -425,6 +425,7 @@ async fn test_compaction_progress_scan_and_pushdown() {
     assert_eq!(3600, window.window_seconds);
     assert_eq!(2, window.l0_files);
     assert_eq!(0, window.l1_files);
+    assert!(window.l0_bytes > 0);
     assert!(!window.is_compacting);
     assert_eq!(0.0, window.compaction_progress());
     // A test engine has no reporting node identity.
@@ -451,6 +452,7 @@ async fn test_compaction_progress_scan_and_pushdown() {
     let window = &entries[0];
     assert_eq!(0, window.l0_files);
     assert_eq!(1, window.l1_files);
+    assert_eq!(0, window.l0_bytes);
     assert!(window.l1_bytes > 0);
     assert_eq!(1.0, window.compaction_progress());
     // The heartbeat sample reads the same installed layout.

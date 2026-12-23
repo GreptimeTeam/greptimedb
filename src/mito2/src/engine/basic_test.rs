@@ -3056,7 +3056,9 @@ async fn test_cancel_compaction_task(#[case] commit_gate: bool) {
 
 #[tokio::test]
 async fn test_compaction_progress_follows_the_installed_files() {
-    use crate::metrics::compaction_progress::tests::progress_metric_sample;
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
     use store_api::region_request::RegionTruncateRequest;
 
     let mut env = TestEnv::new().await;
@@ -3077,6 +3079,8 @@ async fn test_compaction_progress_follows_the_installed_files() {
     };
     assert_eq!(Some(1.0), progress(&engine));
     assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
 
     put_rows(
         &engine,
@@ -3092,6 +3096,11 @@ async fn test_compaction_progress_follows_the_installed_files() {
     // One visible level-0 file is pending even below the merge trigger.
     assert_eq!(Some(0.0), progress(&engine));
     assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    // The raw levels behind the ratio are published beside it.
+    let (l0_files, l0_bytes) = layout_metric_sample(region_id, 0).unwrap();
+    assert!(l0_files >= 1.0);
+    assert!(l0_bytes > 0.0);
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
 
     // A second flush keeps the ratio at zero.
     put_rows(
@@ -3116,18 +3125,22 @@ async fn test_compaction_progress_follows_the_installed_files() {
         .unwrap();
     assert_eq!(Some(1.0), progress(&engine));
     assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
 }
 
 #[tokio::test]
-async fn test_region_compaction_progress_metric_lifecycle() {
-    use crate::metrics::compaction_progress::remove_region_compaction_progress;
-    use crate::metrics::compaction_progress::tests::progress_metric_sample;
+async fn test_sst_layout_metric_lifecycle() {
+    use crate::metrics::compaction_progress::remove_region_sst_layout_metrics;
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
     use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
 
     let mut env = TestEnv::with_prefix("compaction-progress-metric").await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(u32::MAX, 14);
-    remove_region_compaction_progress(region_id);
+    remove_region_sst_layout_metrics(region_id);
     let request = CreateRequestBuilder::new().build();
     let table_dir = request.table_dir.clone();
     engine
@@ -3135,6 +3148,7 @@ async fn test_region_compaction_progress_metric_lifecycle() {
         .await
         .unwrap();
     assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
 
     let old_region = engine.get_region(region_id).unwrap();
     engine
@@ -3145,15 +3159,18 @@ async fn test_region_compaction_progress_metric_lifecycle() {
         .await
         .unwrap();
     assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
     // Releasing an instance that already released its series is harmless.
-    old_region.deactivate_region_compaction_progress_metric();
+    old_region.deactivate_sst_layout_metrics();
     assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
 
     reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
     assert_eq!(Some(1.0), progress_metric_sample(region_id));
     // The closed instance can no longer remove the reopened instance's series.
-    old_region.deactivate_region_compaction_progress_metric();
+    old_region.deactivate_sst_layout_metrics();
     assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
 
     // A layout install of the live instance publishes its new value.
     put_rows(
@@ -3167,9 +3184,13 @@ async fn test_region_compaction_progress_metric_lifecycle() {
     .await;
     flush_region(&engine, region_id, None).await;
     assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    assert!(
+        layout_metric_sample(region_id, 0)
+            .is_some_and(|(files, bytes)| files >= 1.0 && bytes > 0.0)
+    );
 
     let drop_id = RegionId::new(u32::MAX, 15);
-    remove_region_compaction_progress(drop_id);
+    remove_region_sst_layout_metrics(drop_id);
     engine
         .handle_request(
             drop_id,
@@ -3190,9 +3211,10 @@ async fn test_region_compaction_progress_metric_lifecycle() {
         .await
         .unwrap();
     assert_eq!(None, progress_metric_sample(drop_id));
+    assert_eq!(None, layout_metric_sample(drop_id, 0));
 
     let stop_id = RegionId::new(u32::MAX, 16);
-    remove_region_compaction_progress(stop_id);
+    remove_region_sst_layout_metrics(stop_id);
     engine
         .handle_request(
             stop_id,
@@ -3203,4 +3225,5 @@ async fn test_region_compaction_progress_metric_lifecycle() {
     assert_eq!(Some(1.0), progress_metric_sample(stop_id));
     engine.stop().await.unwrap();
     assert_eq!(None, progress_metric_sample(stop_id));
+    assert_eq!(None, layout_metric_sample(stop_id, 0));
 }

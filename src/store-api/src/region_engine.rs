@@ -1191,7 +1191,7 @@ pub struct RegionStatistic {
     /// when false.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub has_pending_tails: bool,
-    /// Share of the region's visible sample SST files that already sit in level 1,
+    /// Share of the region's visible sample SST bytes that already sit in level 1,
     /// in `[0.0, 1.0]`. Absent for engines that do not report compaction progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_progress: Option<f64>,

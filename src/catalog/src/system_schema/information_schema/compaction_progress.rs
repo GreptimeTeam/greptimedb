@@ -35,9 +35,9 @@ use crate::system_schema::utils;
 /// Information schema table for the compaction progress of every time window.
 ///
 /// Unlike `compaction_tasks`, which reports live cycles, this table reports the
-/// installed layout: which share of each window's visible sample SST files still
-/// sits at level 0. A region can therefore stay below 1.0 while no compaction is
-/// runnable.
+/// installed layout: which share of each window's visible sample bytes still
+/// sits at level 0, beside the file counts and bytes of both levels. A region
+/// can therefore stay below 1.0 while no compaction is runnable.
 pub struct InformationSchemaCompactionProgress {
     schema: SchemaRef,
     catalog_manager: Weak<dyn CatalogManager>,

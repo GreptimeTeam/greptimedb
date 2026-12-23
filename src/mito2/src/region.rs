@@ -566,15 +566,15 @@ impl MitoRegion {
     }
 
     /// Grants gauge publication when this instance enters the live map.
-    pub(crate) fn activate_region_compaction_progress_metric(&self) {
+    pub(crate) fn activate_sst_layout_metrics(&self) {
         if self.compaction_progress_enabled() {
-            self.version_control.activate_file_progress_metric();
+            self.version_control.activate_sst_layout_metrics();
         }
     }
 
     /// Revokes gauge publication before removal or replacement of this instance.
-    pub(crate) fn deactivate_region_compaction_progress_metric(&self) {
-        self.version_control.deactivate_file_progress_metric();
+    pub(crate) fn deactivate_sst_layout_metrics(&self) {
+        self.version_control.deactivate_sst_layout_metrics();
     }
 
     /// Whether this region takes part in the progress views.
@@ -664,7 +664,7 @@ impl MitoRegion {
     /// instance may outlive a reopen and must not clear the new counters on drop.
     pub(crate) fn deactivate_region_metrics(&self) {
         self.deactivate_region_manifest_size_metric();
-        self.deactivate_region_compaction_progress_metric();
+        self.deactivate_sst_layout_metrics();
 
         let region_id = region_query_load_label(self.region_id);
         let labels = &[region_id.as_str()];
@@ -1506,7 +1506,7 @@ impl MitoRegion {
         }
     }
 
-    /// Share of the region's visible sample files already at level 1.
+    /// Share of the region's visible sample bytes already at level 1.
     ///
     /// The value comes from the installed version, so it follows a version
     /// install. Metadata regions of the metric engine report nothing.

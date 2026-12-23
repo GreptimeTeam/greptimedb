@@ -88,7 +88,7 @@ const INIT_CAPACITY: usize = 42;
 /// - `region_role`: The region role.
 /// - `min_timestamp`: Earliest timestamp of the region's data.
 /// - `max_timestamp`: Latest timestamp of the region's data.
-/// - `compaction_progress`: Share of the region's visible sample SST files that
+/// - `compaction_progress`: Share of the region's visible sample SST bytes that
 ///   already sit in level 1, in `[0.0, 1.0]`. It describes the installed layout,
 ///   so it can stay below 1.0 while no compaction is runnable. `NULL` for
 ///   engines that do not report progress.

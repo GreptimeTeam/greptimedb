@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! File-count progress of the visible sample SSTs.
+//! Byte progress of the visible sample SSTs.
 //!
-//! Progress is the share of the visible sample files that already sit in level
-//! 1: `l1_files / (l0_files + l1_files)`. The region value reads the two level
-//! maps directly, so a heartbeat sample costs nothing beyond two `len()` calls.
-//! Per-window detail groups the same files by their maximum timestamp and is
-//! only built when the inspection table is queried.
+//! Progress is the share of the visible sample bytes that already sit in level
+//! 1: `l1_bytes / (l0_bytes + l1_bytes)`. Each level keeps its byte total in
+//! step with its file map, so a heartbeat sample costs two counter reads. Bytes
+//! keep their proportion when a merge reshards the same data into a different
+//! number of files; the level file counts published beside them show whether
+//! small files are piling up. Per-window detail groups the same files by their
+//! maximum timestamp and is only built when the inspection table is queried.
 //!
 //! The metric describes the installed layout: a region can stay below 1.0 while
 //! its scheduler is idle, and a running compaction changes nothing until its
@@ -28,20 +30,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use store_api::compaction_progress::{CompactionProgressEntry, l1_file_ratio};
+use store_api::compaction_progress::{CompactionProgressEntry, l1_byte_ratio};
 use store_api::storage::RegionId;
 
 use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::twcs::time_window_start;
 use crate::sst::file::FileHandle;
-use crate::sst::version::SstVersion;
+use crate::sst::version::{LevelMeta, SstVersion};
 
-/// Returns the progress of the whole region from the installed file counts.
+/// Returns the progress of the whole region from the installed level bytes.
 pub(crate) fn region_progress(ssts: &SstVersion) -> f64 {
     let levels = ssts.levels();
-    let l0_files = levels.first().map_or(0, |level| level.files.len() as u64);
-    let l1_files = levels.get(1).map_or(0, |level| level.files.len() as u64);
-    l1_file_ratio(l0_files, l1_files)
+    let l0_bytes = levels.first().map_or(0, LevelMeta::total_bytes);
+    let l1_bytes = levels.get(1).map_or(0, LevelMeta::total_bytes);
+    l1_byte_ratio(l0_bytes, l1_bytes)
 }
 
 /// Converts a configured window into whole seconds usable for window alignment.
@@ -148,22 +150,62 @@ mod tests {
     }
 
     #[test]
-    fn test_region_progress_counts_files() {
+    fn test_region_progress_uses_level_bytes() {
         // An empty layout is converged.
         assert_eq!(1.0, region_progress(&sst_version(vec![])));
-        // A visible level-0 file stays pending regardless of its size.
-        assert_eq!(0.0, region_progress(&sst_version(vec![file(0, 1, 0)])));
+        // A visible level-0 byte keeps the region below 1.
+        assert_eq!(0.0, region_progress(&sst_version(vec![file(0, 1, 10)])));
         assert_eq!(1.0, region_progress(&sst_version(vec![file(1, 1, 100)])));
-        // File counts decide the ratio; bytes never enter it.
+        assert_eq!(
+            0.25,
+            region_progress(&sst_version(vec![file(0, 1, 300), file(1, 1, 100)]))
+        );
+        // One large level-0 file outweighs three small level-1 files, which the
+        // three-to-one file count alone would report as converged.
         assert_eq!(
             0.25,
             region_progress(&sst_version(vec![
-                file(0, 1, 1),
-                file(0, 1, 1),
-                file(0, 1, 1),
-                file(1, 1, 100_000),
+                file(0, 1, 2304),
+                file(1, 1, 256),
+                file(1, 1, 256),
+                file(1, 1, 256),
             ]))
         );
+    }
+
+    #[test]
+    fn test_region_progress_follows_installed_edits() {
+        let mut ssts = sst_version(vec![file(0, 1, 100), file(1, 2, 300)]);
+        assert_eq!(0.75, region_progress(&ssts));
+
+        // A level-1 file replaced by a larger one of the same identity moves the share.
+        let mut replacement = ssts.levels()[1]
+            .files()
+            .next()
+            .map(|handle| handle.meta_ref().clone())
+            .unwrap();
+        replacement.file_size = 900;
+        replacement.index_version += 1;
+        ssts.add_files(new_noop_file_purger(), [replacement].into_iter());
+        assert_eq!(0.9, region_progress(&ssts));
+        assert_eq!(900, ssts.levels()[1].total_bytes());
+
+        // Removing it leaves only level 0, which is not converged.
+        let removed = ssts.levels()[1]
+            .files()
+            .next()
+            .map(|handle| handle.meta_ref().clone())
+            .unwrap();
+        ssts.remove_files([removed].into_iter());
+        assert_eq!(0.0, region_progress(&ssts));
+        assert_eq!(0, ssts.levels()[1].total_bytes());
+
+        // Every level counter agrees with a fresh sum over its files.
+        for level in ssts.levels() {
+            let sum: u64 = level.files().map(FileHandle::size).sum();
+            assert_eq!(sum, level.total_bytes());
+            assert_eq!(level.files.len() as u64, level.file_count());
+        }
     }
 
     #[test]
@@ -189,7 +231,8 @@ mod tests {
         assert_eq!(2, first.l0_bytes);
         assert_eq!(1, first.l1_files);
         assert_eq!(998, first.l1_bytes);
-        assert_eq!(0.5, first.compaction_progress());
+        // Bytes decide the window share, so one small level-0 file barely counts.
+        assert_eq!(0.998, first.compaction_progress());
         assert!(!first.is_compacting);
 
         assert_eq!(3600, entries[1].window_start_seconds);
