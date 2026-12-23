@@ -231,7 +231,7 @@ fn regional_binary_pair_placement(
     else {
         return None;
     };
-    if left_prefix.boundary != 0 || right_prefix.boundary != 0 {
+    if left_prefix.boundary != 0 || right_prefix.boundary != 0 || !independent_scan_pair(node) {
         return None;
     }
     let (Some(left_route), Some(right_route)) = (

@@ -3830,6 +3830,59 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_keeps_subquery_window_and_selector_cuts() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = r#"last_over_time(pair_metric{tag_1="a"}[5m:1m]) + ignoring(tag_1) pair_metric{tag_1="b"}"#;
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+
+        let producers = fused_series_nodes(&plan)
+            .into_iter()
+            .filter(|producer| matches!(producer.children(), [LogicalPlan::TableScan(_)]))
+            .collect::<Vec<_>>();
+        assert!(
+            producers.iter().any(|producer| {
+                producer.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Window { input, op }
+                            if matches!(op.function, RangeFunction::LastOverTime)
+                                && op.input_grid.is_some()
+                                && matches!(
+                                    &input.expr,
+                                    promql::native::plan::NativeExpr::Instant { .. }
+                                )
+                    )
+            }),
+            "{query}: the region window stays an evaluated producer: {display}"
+        );
+        assert!(
+            producers.iter().any(|producer| {
+                producer.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Instant { .. }
+                    )
+            }),
+            "{query}: the selector stays an evaluated producer: {display}"
+        );
+
+        let state = engine.engine_state().session_state();
+        state.create_physical_plan(&plan).await.unwrap();
+    }
+
     /// Physical planning revalidates the complete route by the retained key: a route that still
     /// matches the captured layout and table shape is refused when one leader is staging, and a
     /// missing route never falls back locally.
