@@ -16,7 +16,7 @@ use core::pin::pin;
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_PARTITIONS_TABLE_ID;
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_PARTITIONS_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -34,6 +34,7 @@ use datatypes::vectors::{
 };
 use futures::TryStreamExt;
 use partition::manager::PartitionInfo;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 use table::metadata::{TableInfo, TableType};
@@ -48,6 +49,7 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, PARTITIONS, Predicates,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const TABLE_CATALOG: &str = "table_catalog";
 const TABLE_SCHEMA: &str = "table_schema";
@@ -66,14 +68,20 @@ pub(super) struct InformationSchemaPartitions {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaPartitions {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -165,6 +173,7 @@ impl InformationSchemaPartitions {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -213,6 +222,7 @@ struct InformationSchemaPartitionsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -230,11 +240,13 @@ impl InformationSchemaPartitionsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -254,6 +266,12 @@ impl InformationSchemaPartitionsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
 
         let catalog_manager = catalog_manager
             .as_any()
@@ -282,7 +300,13 @@ impl InformationSchemaPartitionsBuilder {
 
                 // The enumeration path below skips temporary tables, keep the
                 // behavior identical.
-                if table_info.table_type != TableType::Temporary {
+                if table_info.table_type != TableType::Temporary
+                    && visibility.is_visible(MetadataObject::table(
+                        &catalog_name,
+                        &table_info.schema_name,
+                        &table_info,
+                    ))?
+                {
                     let mut table_partitions = partition_manager
                         .batch_find_table_partitions(&[table_info.table_id()])
                         .await
@@ -314,10 +338,19 @@ impl InformationSchemaPartitionsBuilder {
             let batches = catalog_manager.sequential_table_batches(&catalog_name, &schema_name);
             let mut batches = pin!(batches);
             while let Some(tables) = batches.try_next().await? {
-                let table_infos: Vec<_> = tables
-                    .map(|table| table.table_info())
-                    .filter(|info| info.table_type != TableType::Temporary)
-                    .collect();
+                let mut table_infos = Vec::new();
+                for table in tables {
+                    let info = table.table_info();
+                    if info.table_type != TableType::Temporary
+                        && visibility.is_visible(MetadataObject::table(
+                            &catalog_name,
+                            &schema_name,
+                            &info,
+                        ))?
+                    {
+                        table_infos.push(info);
+                    }
+                }
                 if table_infos.is_empty() {
                     continue;
                 }
@@ -478,7 +511,11 @@ mod tests {
     use api::v1::meta::Peer;
     use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME};
-    use common_meta::cache::{CacheRegistry, CacheRegistryBuilder, LayeredCacheRegistryBuilder};
+    use common_meta::cache::{
+        CacheRegistry, CacheRegistryBuilder, LayeredCacheRegistryBuilder, TableRoute,
+        TableRouteCache,
+    };
+    use common_meta::instruction::CacheIdent;
     use common_meta::key::schema_name::SchemaNameKey;
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::kv_backend::memory::MemoryKvBackend;
@@ -486,11 +523,13 @@ mod tests {
     use common_meta::wal_provider::RegionWalOptions;
     use datafusion::logical_expr::{BinaryExpr, Expr, Operator, col, lit};
     use futures::TryStreamExt;
+    use session::context::QueryContext;
     use store_api::storage::RegionId;
 
     use super::*;
     use crate::information_schema::NoopInformationExtension;
     use crate::kvbackend::KvBackendCatalogManagerBuilder;
+    use crate::system_schema::visibility::MetadataVisibilityProvider;
 
     const SCHEMA_1: &str = "partitions_schema_1";
     const SCHEMA_2: &str = "partitions_schema_2";
@@ -550,8 +589,8 @@ mod tests {
     ///
     /// - `SCHEMA_1.PARTITIONED_TABLE` has two regions.
     /// - `SCHEMA_2.PARTITIONED_TABLE` has one region.
-    async fn setup_catalog() -> Arc<KvBackendCatalogManager> {
-        let manager = kv_catalog_manager(CacheRegistryBuilder::default().build());
+    async fn setup_catalog(overrides: CacheRegistry) -> Arc<KvBackendCatalogManager> {
+        let manager = kv_catalog_manager(overrides);
         let metadata = manager.table_metadata_manager_ref().clone();
 
         for schema in [SCHEMA_1, SCHEMA_2] {
@@ -594,7 +633,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 INFORMATION_SCHEMA_NAME,
                 PARTITIONS,
-                None,
+                Some(&QueryContext::with(DEFAULT_CATALOG_NAME, SCHEMA_1)),
             )
             .await
             .unwrap()
@@ -632,13 +671,80 @@ mod tests {
         ))
     }
 
+    struct PartitionVisibility;
+
+    impl MetadataVisibilityProvider for PartitionVisibility {
+        fn is_visible(
+            &self,
+            ctx: &QueryContext,
+            object: MetadataObject<'_>,
+        ) -> std::result::Result<bool, BoxedError> {
+            Ok(matches!(
+                object,
+                MetadataObject::Table { schema, is_physical_metric_table: false, .. }
+                    if schema == ctx.current_schema()
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hidden_partitions_skip_route_lookups() {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reads = requested.clone();
+        let routes = TableRouteCache::new(
+            "test_routes".into(),
+            moka::future::Cache::new(16),
+            Arc::new(move |&id| {
+                reads.lock().unwrap().push(id);
+                Box::pin(async move {
+                    let routes = TableRouteValue::physical(vec![
+                        region_route(id, REGION_NUMBER_1),
+                        region_route(id, REGION_NUMBER_2),
+                    ]);
+                    Ok(Some(Arc::new(TableRoute::from(routes))))
+                })
+            }),
+            CacheIdent::table_id_key,
+        );
+        let manager = setup_catalog(
+            CacheRegistryBuilder::default()
+                .add_cache(Arc::new(routes))
+                .build(),
+        )
+        .await;
+        manager.set_metadata_visibility_provider(Arc::new(PartitionVisibility));
+        let catalog: Arc<dyn CatalogManager> = manager;
+        let pinned = |schema| {
+            vec![
+                eq_filter(TABLE_SCHEMA, schema),
+                eq_filter(TABLE_NAME, PARTITIONED_TABLE),
+            ]
+        };
+
+        let (rows, output) = scan_partitions(&catalog, pinned(SCHEMA_2)).await;
+        assert_eq!(rows, 0, "{output}");
+        assert!(requested.lock().unwrap().is_empty());
+
+        let visible = scan_partitions(&catalog, pinned(SCHEMA_1)).await;
+        assert_eq!(visible.0, 2, "{}", visible.1);
+        assert_eq!(*requested.lock().unwrap(), [TABLE_ID_1]);
+        assert_eq!(scan_partitions(&catalog, vec![]).await, visible);
+        assert!(!requested.lock().unwrap().contains(&TABLE_ID_2));
+    }
+
     #[tokio::test]
     async fn test_full_scan_finishes_route_load_for_next_batch() {
+        for hide_physical in [false, true] {
+            check_full_scan_across_batches(hide_physical).await;
+        }
+    }
+
+    async fn check_full_scan_across_batches(hide_physical: bool) {
         use std::time::Duration;
 
-        use common_meta::cache::{TableRoute, TableRouteCache};
-        use common_meta::instruction::CacheIdent;
-        use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+        use store_api::metric_engine_consts::{
+            LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+        };
         use tokio::sync::Notify;
 
         const LOGICAL: TableId = 10_000;
@@ -696,8 +802,18 @@ mod tests {
                 info.table_type = TableType::Temporary;
             }
             let route = if id == LOGICAL {
+                info.meta.options.extra_options.insert(
+                    LOGICAL_TABLE_METADATA_KEY.into(),
+                    format!("table_{PHYSICAL}"),
+                );
                 TableRouteValue::logical(PHYSICAL)
             } else {
+                if id == PHYSICAL {
+                    info.meta
+                        .options
+                        .extra_options
+                        .insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+                }
                 TableRouteValue::physical(vec![])
             };
             metadata
@@ -706,6 +822,9 @@ mod tests {
                 .unwrap();
         }
 
+        if hide_physical {
+            manager.set_metadata_visibility_provider(Arc::new(PartitionVisibility));
+        }
         let catalog: Arc<dyn CatalogManager> = manager;
         let (rows, output) =
             tokio::time::timeout(Duration::from_secs(5), scan_partitions(&catalog, vec![]))
@@ -713,15 +832,18 @@ mod tests {
                 .expect(
                     "partition scan must finish while reading a logical table's physical route",
                 );
-        assert_eq!(rows, 2, "{output}");
-        for id in [LOGICAL, PHYSICAL] {
-            assert!(output.contains(&format!("table_{id}")), "{output}");
-        }
+        assert_eq!(rows, if hide_physical { 1 } else { 2 }, "{output}");
+        assert!(output.contains(&format!("table_{LOGICAL}")), "{output}");
+        assert_eq!(
+            output.contains(&format!("table_{PHYSICAL}")),
+            !hide_physical,
+            "{output}"
+        );
     }
 
     #[tokio::test]
     async fn test_scan_pinned_table_skips_catalog_enumeration() {
-        let manager: Arc<dyn CatalogManager> = setup_catalog().await;
+        let manager: Arc<dyn CatalogManager> = setup_catalog(CacheRegistry::default()).await;
 
         // No predicates: every partitioned table is listed.
         let (rows, output) = scan_partitions(&manager, vec![]).await;
@@ -793,7 +915,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_equality_under_disjunction_falls_back_to_enumeration() {
-        let manager: Arc<dyn CatalogManager> = setup_catalog().await;
+        let manager: Arc<dyn CatalogManager> = setup_catalog(CacheRegistry::default()).await;
 
         // `table_schema = SCHEMA_1 OR table_name = PARTITIONED_TABLE` matches
         // the tables in both schemas: equality nested under a disjunction must

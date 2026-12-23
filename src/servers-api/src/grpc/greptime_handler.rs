@@ -37,20 +37,28 @@ use common_session::ReadPreference;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::timezone::parse_timezone;
-use futures_util::{FutureExt as _, StreamExt};
+use futures_util::{FutureExt as _, Stream, StreamExt, future, stream};
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
 use session::hints::{INSERT_SKIP_WAL_HINT, READ_PREFERENCE_HINT, is_reserved_extension_key};
 use snafu::{OptionExt, ResultExt};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
-use crate::error::{AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu};
+use crate::error::{
+    AuthSnafu, InvalidQuerySnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
+};
+use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::flight::PutRecordBatchRequestStream;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
 use crate::query_handler::grpc::ServerGrpcQueryHandlerRef;
+
+/// Responses a DoPut stream holds for a client that has not read them; past this the stream
+/// ends with `ResourceExhausted`. A queued response is 32 bytes (`Status` is boxed), so this
+/// caps a stream at about 32 KiB plus the messages of queued errors.
+const MAX_PENDING_PUT_RESPONSES: usize = 1024;
 
 #[derive(Clone)]
 pub struct GreptimeRequestHandler {
@@ -163,12 +171,12 @@ impl GreptimeRequestHandler {
         let handler = self.handler.clone();
         let runtime = self.runtime.clone();
         // SQL can contain writes or DDL; only explicit read-query variants are cancellable.
-        let cancel_on_drop = matches!(
-            &query,
+        let policy = match &query {
             QueryRequest::Query(ApiQueryRequest {
                 query: Some(Query::LogicalPlan(_) | Query::PromRangeQuery(_)),
-            })
-        );
+            }) => TaskDropPolicy::Abort,
+            _ => TaskDropPolicy::Detach,
+        };
         let request_type = request_type(&query).to_string();
         let timer = RequestTimer::new(query_ctx.clone(), request_type);
         let tracing_context = TracingContext::from_current_span();
@@ -194,17 +202,7 @@ impl GreptimeRequestHandler {
             };
 
             let result = match runtime {
-                Some(runtime) => {
-                    let task = runtime.spawn(result_future);
-                    let result = if cancel_on_drop {
-                        AbortOnDropHandle::new(task).await
-                    } else {
-                        // Writes must outlive the RPC to avoid cancellation between state updates.
-                        // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
-                        task.await
-                    };
-                    result.context(JoinTaskSnafu).flatten()
-                }
+                Some(runtime) => await_request_task(runtime.spawn(result_future), policy).await,
                 None => match AssertUnwindSafe(result_future).catch_unwind().await {
                     Ok(result) => result,
                     Err(payload) => {
@@ -223,12 +221,17 @@ impl GreptimeRequestHandler {
         }
     }
 
-    pub(crate) async fn put_record_batches(
+    /// Returns an initial ack followed by one response per handled batch.
+    pub(crate) fn put_record_batches(
         &self,
         stream: PutRecordBatchRequestStream,
-        result_sender: mpsc::Sender<TonicResult<DoPutResponse>>,
         query_ctx: QueryContextRef,
-    ) {
+    ) -> impl Stream<Item = TonicResult<DoPutResponse>> + Send + 'static {
+        let (result_sender, result_receiver) = mpsc::channel(MAX_PENDING_PUT_RESPONSES);
+        let (exhausted_sender, exhausted_receiver) = oneshot::channel();
+        // Ack immediately when the stream is created successfully (in Init state).
+        let _ = result_sender.try_send(Ok(DoPutResponse::new(0, 0, 0.0)));
+
         let handler = self.handler.clone();
         let runtime = self
             .runtime
@@ -248,14 +251,32 @@ impl GreptimeRequestHandler {
                     }
                 }
 
-                if let Err(e) = result_sender.try_send(result.map_err(Status::from))
-                    && let TrySendError::Closed(_) = e
-                {
-                    warn!(r#""DoPut" client maybe unreachable, abort handling its message"#);
-                    break;
+                match result_sender.try_send(result.map_err(Status::from)) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        warn!(r#""DoPut" client stopped reading responses, abort handling its message"#);
+                        let _ = exhausted_sender.send(Status::from(
+                            UnreadPutResponsesSnafu {
+                                pending: MAX_PENDING_PUT_RESPONSES,
+                            }
+                            .build(),
+                        ));
+                        break;
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        warn!(r#""DoPut" client maybe unreachable, abort handling its message"#);
+                        break;
+                    }
                 }
             }
         });
+
+        // The queue ends when the task above drops its sender, so the terminal error, if
+        // any, always comes after every queued response.
+        ReceiverStream::new(result_receiver).chain(
+            stream::once(exhausted_receiver)
+                .filter_map(|status| future::ready(status.ok().map(Err))),
+        )
     }
 }
 
@@ -402,6 +423,7 @@ mod tests {
     use snafu::ResultExt;
     use tokio::sync::Notify;
     use tokio::time::timeout;
+    use tokio_util::task::AbortOnDropHandle;
     use tonic::Code;
 
     use super::*;
@@ -731,6 +753,139 @@ mod tests {
         assert_eq!(
             timer_sample_count(&db, req_type, StatusCode::Unexpected),
             before_unexpected
+        );
+    }
+
+    struct PutResponsesHandler {
+        ok_responses: i64,
+        fail_last: bool,
+        stream_dropped: Arc<Notify>,
+    }
+
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for PutResponsesHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            unreachable!()
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            let guard = NotifyOnDrop(self.stream_dropped.clone());
+            let responses = (1..=self.ok_responses).map(|id| Ok(DoPutResponse::new(id, 1, 0.0)));
+            let error = self.fail_last.then(|| {
+                InvalidParameterSnafu {
+                    reason: "bad batch",
+                }
+                .fail()
+            });
+            Box::pin(
+                stream::iter(responses)
+                    .chain(stream::iter(error))
+                    .map(move |response| {
+                        let _ = &guard;
+                        response
+                    }),
+            )
+        }
+    }
+
+    /// Runs `put_record_batches` with no reader until the handler drops its stream, then
+    /// returns the request id of each OK response and each error.
+    async fn put_responses_read_late(
+        ok_responses: i64,
+        fail_last: bool,
+    ) -> (Vec<i64>, Vec<Status>) {
+        let stream_dropped = Arc::new(Notify::new());
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(PutResponsesHandler {
+                ok_responses,
+                fail_last,
+                stream_dropped: stream_dropped.clone(),
+            }),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let requests = PutRecordBatchRequestStream::new(
+            stream::empty::<TonicResult<arrow_flight::FlightData>>(),
+            DEFAULT_CATALOG_NAME.to_string(),
+            DEFAULT_SCHEMA_NAME.to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+        let responses = handler.put_record_batches(requests, QueryContext::arc());
+
+        timeout(Duration::from_secs(5), stream_dropped.notified())
+            .await
+            .expect("the handler waited for the client to read responses");
+
+        let mut ok_ids = Vec::new();
+        let mut errors = Vec::new();
+        let responses = timeout(Duration::from_secs(5), responses.collect::<Vec<_>>())
+            .await
+            .unwrap();
+        for response in responses {
+            match response {
+                Ok(response) => ok_ids.push(response.request_id()),
+                Err(status) => errors.push(status),
+            }
+        }
+        (ok_ids, errors)
+    }
+
+    #[tokio::test]
+    async fn test_put_record_batches_does_not_wait_for_a_late_reader() {
+        let (ok_ids, errors) = put_responses_read_late(40, true).await;
+        assert_eq!(ok_ids, (0..=40).collect::<Vec<_>>());
+        assert_eq!(
+            errors.iter().map(Status::code).collect::<Vec<_>>(),
+            vec![Code::InvalidArgument]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_put_record_batches_ends_with_resource_exhausted_over_budget() {
+        let (ok_ids, errors) =
+            put_responses_read_late(MAX_PENDING_PUT_RESPONSES as i64 + 100, false).await;
+        assert_eq!(
+            ok_ids,
+            (0..MAX_PENDING_PUT_RESPONSES as i64).collect::<Vec<_>>()
+        );
+        let [status] = errors.as_slice() else {
+            panic!("expected one terminal error, got {errors:?}");
+        };
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        // Clients read the status code from metadata and mask the message of anything
+        // without one as an internal error.
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                .unwrap(),
+            &(StatusCode::RateLimited as u32).to_string()
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap(),
+            "non_retryable"
+        );
+        assert_eq!(
+            status.message(),
+            format!("DoPut client has {MAX_PENDING_PUT_RESPONSES} unread responses")
         );
     }
 
