@@ -17,6 +17,7 @@ use std::hash::Hash;
 use std::mem;
 use std::sync::Arc;
 
+use datatypes::arrow::datatypes::FieldRef;
 use datatypes::types::json_type::JsonNativeType;
 use store_api::storage::ColumnId;
 
@@ -31,6 +32,8 @@ pub(crate) type JsonTargetTypes = Arc<BTreeMap<ColumnId, JsonNativeType>>;
 pub struct ReadColumns {
     pub col_ids: Vec<ColumnId>,
     json_target_types: JsonTargetTypes,
+    /// Validated scan layouts keyed by the root column ID.
+    pub(crate) physical_field_overrides: Arc<BTreeMap<ColumnId, FieldRef>>,
 }
 
 impl ReadColumns {
@@ -43,7 +46,7 @@ impl ReadColumns {
     {
         Self {
             col_ids: col_ids.into_iter().collect(),
-            json_target_types: Arc::default(),
+            ..Default::default()
         }
     }
 
@@ -80,6 +83,11 @@ impl ReadColumns {
     pub fn estimated_size(&self) -> usize {
         self.col_ids.capacity() * mem::size_of::<ColumnId>()
             + self.col_ids.len() * mem::size_of::<ColumnId>()
+            + self
+                .physical_field_overrides
+                .values()
+                .map(|field| size_of::<ColumnId>() + field.size())
+                .sum::<usize>()
             + self.json_target_types.len() * (size_of::<ColumnId>() + size_of::<JsonNativeType>())
     }
 }

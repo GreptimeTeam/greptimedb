@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use api::v1::SemanticType;
 use arrow_schema::SortOptions;
@@ -23,13 +24,14 @@ use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit as CommonTimeUnit;
-use datafusion::datasource::DefaultTableSource;
+use datafusion::datasource::{DefaultTableSource, provider_as_source};
 use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
-use datafusion_common::{Column, Result};
+use datafusion_common::{Column, ExprSchema, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
-use datafusion_expr::{Expr, LogicalPlan, utils};
+use datafusion_expr::{Aggregate, Expr, LogicalPlan, TableScan, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
+use datatypes::schema::STRING_DICTIONARY_TYPE;
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
@@ -42,6 +44,8 @@ use store_api::storage::{
 use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
+use crate::optimizer::apply_scan_type_hint;
+use crate::optimizer::json_type_concretize::json_dictionary_hint;
 
 /// This rule will traverse the plan to collect necessary hints for leaf
 /// table scan node and set them in [`ScanRequest`]. Hints include:
@@ -139,27 +143,86 @@ impl ScanHintRule {
         plan.rewrite_with_subqueries(&mut rewriter)
     }
 
-    /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
-    /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
-    /// over a `matches_term` conjunction on the scan (see
-    /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
-    /// to this use-site. Other residual filters, joins, limits and computed
-    /// projections are deliberately excluded.
-    fn set_metadata_aggr_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn group_hint<'a>(
+        agg: &'a Aggregate,
+        scan: &TableScan,
+    ) -> Result<Option<(&'a Column, DataType)>> {
+        let [group] = agg.group_expr.as_slice() else {
+            return Ok(None);
+        };
+        let group = match group {
+            Expr::Alias(alias) => alias.expr.as_ref(),
+            expr => expr,
+        };
+        let Expr::ScalarFunction(marker) = group else {
+            return Ok(None);
+        };
+        if marker.name() != "to_low_cardinality" || !scan.filters.is_empty() || scan.fetch.is_some()
+        {
+            return Ok(None);
+        }
+        let [key] = marker.args.as_slice() else {
+            return Ok(None);
+        };
+        let (root, ty) = match key {
+            Expr::Column(root)
+                if scan
+                    .projected_schema
+                    .field_from_column(root)?
+                    .data_type()
+                    .is_string() =>
+            {
+                (root, STRING_DICTIONARY_TYPE.clone())
+            }
+            Expr::ScalarFunction(_) => {
+                let Some(hint) = json_dictionary_hint(key)? else {
+                    return Ok(None);
+                };
+                hint
+            }
+            _ => return Ok(None),
+        };
+        if agg
+            .aggr_expr
+            .iter()
+            .any(|expr| expr.column_refs().contains(root))
+        {
+            return Ok(None);
+        }
+        Ok(Some((root, ty)))
+    }
+
+    /// Request dictionary keys for grouping directly over a scan. Ungrouped
+    /// aggregates can also request metadata for a matches_term filter.
+    fn set_aggregate_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(mut aggregate) = plan else {
             return Ok(Transformed::no(plan));
         };
         let (scan, term_filtered) = match aggregate.input.as_ref() {
             LogicalPlan::TableScan(scan) => (scan, false),
-            input => match scan_under_term_filter(input) {
+            input if aggregate.group_expr.is_empty() => match scan_under_term_filter(input) {
                 Some(scan) => (scan, true),
                 None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
             },
+            _ => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
         };
-        if !aggregate.group_expr.is_empty()
-            || aggregate.aggr_expr.is_empty()
-            || scan.fetch.is_some()
-        {
+        if !aggregate.group_expr.is_empty() {
+            let Some((root, ty)) = Self::group_hint(&aggregate, scan)? else {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            };
+            let mut scan = scan.clone();
+            let changed = apply_scan_type_hint(&mut scan, |p| {
+                p.with_physical_type_hint(root.name.clone(), ty)
+            })?;
+            if changed {
+                aggregate.input = Arc::new(LogicalPlan::TableScan(scan));
+            }
+            return Ok(Transformed::new_transformed(
+                LogicalPlan::Aggregate(aggregate),
+                changed,
+            ));
+        }
+        if aggregate.aggr_expr.is_empty() || scan.fetch.is_some() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
         let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
@@ -226,10 +289,10 @@ impl ScanHintRule {
         if hint.is_empty() {
             return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
         }
-        let provider = provider.clone_for_scan();
+        let provider = provider.clone_for_scan()?;
         provider.with_metadata_aggr_hint(hint);
         let mut scan = scan.clone();
-        scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
+        scan.source = provider_as_source(Arc::new(provider));
         let scan = LogicalPlan::TableScan(scan);
         let input = if term_filtered {
             replace_scan(&aggregate.input, scan)?
@@ -290,7 +353,7 @@ impl ScanHintRule {
         // for every hinted use-site before applying hints, rather than mutating
         // the shared catalog provider. This keeps order and aggregate hints
         // local as well as the new LastRow hint.
-        let adapter = original.clone_for_scan();
+        let adapter = original.clone_for_scan()?;
         Self::apply_hints(&adapter, rewriter);
         if fused_series_input.per_series {
             // The scan below a `FusedSeries` node reads packs of raw series, which a region only
@@ -308,8 +371,7 @@ impl ScanHintRule {
                 after_merge: true,
             });
         }
-        table_scan.source =
-            std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(adapter)));
+        table_scan.source = provider_as_source(Arc::new(adapter));
         Ok(Transformed::yes(LogicalPlan::TableScan(table_scan)))
     }
 
@@ -614,7 +676,7 @@ impl TreeNodeRewriter for ScanHintRewriter {
             }
         }
 
-        let counted = ScanHintRule::set_metadata_aggr_hint(node)?;
+        let counted = ScanHintRule::set_aggregate_hint(node)?;
         let hinted = ScanHintRule::set_hints(counted.data, self, fused_series_input)?;
         Ok(Transformed::new(
             hinted.data,

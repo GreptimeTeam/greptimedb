@@ -642,24 +642,31 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if let Some(schema) = view_schema {
-            arrow_reader_options = arrow_reader_options.with_schema(schema);
-        } else if !read_format
+        let has_json = read_format
             .arrow_schema()
             .fields()
             .iter()
-            .any(is_json2_extension_type)
-        {
-            // Read `__primary_key` as Binary when it's too large for dictionary
-            // encoding; convert_batch wraps it back to a DictionaryArray.
-            let schema_for_reader =
-                if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
-                    read_format.set_pk_as_binary(output_schema.clone());
-                    override_pk_field_to_binary(read_format.arrow_schema())
-                } else {
-                    read_format.arrow_schema().clone()
-                };
-            arrow_reader_options = arrow_reader_options.with_schema(schema_for_reader);
+            .any(is_json2_extension_type);
+        // JSON2 needs the file's concrete structure, including unprojected siblings.
+        let base = if has_json {
+            file_schema
+        } else {
+            read_format.arrow_schema()
+        };
+        let hint = read_format.dictionary_read_schema(
+            base,
+            &output_schema,
+            parquet_meta.file_metadata().schema_descr(),
+        );
+        if !has_json {
+            let mut schema = hint.unwrap_or_else(|| read_format.arrow_schema().clone());
+            if read_format.has_fixed_columns() && should_read_pk_as_binary(&parquet_meta) {
+                read_format.set_pk_as_binary(output_schema.clone());
+                schema = override_pk_field_to_binary(&schema);
+            }
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if let Some(schema) = hint.or(view_schema) {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
         }
         let arrow_metadata =
             ArrowReaderMetadata::try_new(parquet_meta.clone(), arrow_reader_options)

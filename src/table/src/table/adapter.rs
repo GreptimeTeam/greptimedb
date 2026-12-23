@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::stream::{StreamFactoryRef, StreamScanAdapter};
@@ -37,13 +37,35 @@ use store_api::storage::ScanRequest;
 use crate::error::TablesRecordBatchSnafu;
 use crate::table::{TableRef, TableType};
 
+/// Type hints scoped to an independent table scan. Setters report whether the hint changed.
+pub trait ScanTypeHintTarget {
+    fn with_json_type_hint(&self, types: HashMap<String, JsonNativeType>) -> DfResult<bool>;
+    fn with_physical_type_hint(&self, name: String, ty: DataType) -> DfResult<bool>;
+}
+
 /// Adapt greptime's [TableRef] to DataFusion's [TableProvider].
 pub struct DfTableProviderAdapter {
     table: TableRef,
     scan_req: Arc<Mutex<ScanRequest>>,
 }
 
+impl ScanTypeHintTarget for DfTableProviderAdapter {
+    fn with_json_type_hint(&self, types: HashMap<String, JsonNativeType>) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_json_type_hint(types))
+    }
+
+    fn with_physical_type_hint(&self, name: String, ty: DataType) -> DfResult<bool> {
+        Ok(self.lock_request()?.set_physical_type_hint(name, ty))
+    }
+}
+
 impl DfTableProviderAdapter {
+    fn lock_request(&self) -> DfResult<MutexGuard<'_, ScanRequest>> {
+        self.scan_req
+            .lock()
+            .map_err(|_| internal_datafusion_err!("Scan request lock is poisoned"))
+    }
+
     pub fn new(table: TableRef) -> Self {
         let preserve_pk_dictionary_encoding =
             supports_pk_dictionary_encoding(&table.table_info().meta.engine);
@@ -66,17 +88,10 @@ impl DfTableProviderAdapter {
 
     /// Copies existing scan hints into an independent request for this scan.
     pub fn clone_for_scan(&self) -> DfResult<Self> {
-        let request = self.scan_req.lock().map_err(|_| {
-            internal_datafusion_err!("Cannot clone scan request: request lock is poisoned")
-        })?;
         Ok(Self {
             table: self.table.clone(),
-            scan_req: Arc::new(Mutex::new(request.clone())),
+            scan_req: Arc::new(Mutex::new(self.lock_request()?.clone())),
         })
-    }
-
-    pub fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
-        self.scan_req.lock().unwrap().json_type_hint = hint;
     }
 
     #[cfg(feature = "testing")]
