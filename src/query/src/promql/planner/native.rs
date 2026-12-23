@@ -680,8 +680,8 @@ impl PromPlanner {
         )))
     }
 
-    /// Whether every series of `scan` stays in one region, and the plain-layout route it proves:
-    /// its table identity and physical partition keys.
+    /// Whether every series of `scan` stays in one region, and the route it proves: its table
+    /// identity and physical partition keys, which are empty when the complete route is one region.
     async fn table_route_facts(
         &self,
         scan: &LogicalPlan,
@@ -703,7 +703,7 @@ impl PromPlanner {
         if !proved {
             return Ok((false, None));
         }
-        let Ok((physical_table_id, _)) = partition_rule_manager
+        let Ok((physical_table_id, physical_table_route)) = partition_rule_manager
             .find_physical_table_route_with_id(info.ident.table_id)
             .await
         else {
@@ -712,8 +712,16 @@ impl PromPlanner {
         if physical_table_id != info.ident.table_id {
             return Ok((true, None));
         }
-        let Some(partition_keys) = regional_routing_keys(info.as_ref()) else {
-            return Ok((true, None));
+        let partition_keys = if crate::dist_plan::physical_route_single_region(
+            physical_table_id,
+            &physical_table_route.region_routes,
+        ) {
+            Vec::new()
+        } else {
+            let Some(partition_keys) = regional_routing_keys(info.as_ref()) else {
+                return Ok((true, None));
+            };
+            partition_keys
         };
         Ok((
             true,

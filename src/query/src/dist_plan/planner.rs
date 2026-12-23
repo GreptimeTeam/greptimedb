@@ -1175,7 +1175,10 @@ fn physical_regions_disjoint(
 }
 
 /// Whether the complete physical route has exactly one region, which owns every row.
-fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+pub(crate) fn physical_route_single_region(
+    physical_table_id: TableId,
+    routes: &[RegionRoute],
+) -> bool {
     let [route] = routes else {
         return false;
     };

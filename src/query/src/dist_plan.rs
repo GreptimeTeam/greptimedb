@@ -47,8 +47,8 @@ pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
 pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
 pub use merge_scan::MergeScanExec;
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
-pub(crate) use planner::table_series_disjoint;
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};
+pub(crate) use planner::{physical_route_single_region, table_series_disjoint};
 pub(crate) use predicate_extractor::PredicateExtractor;
 pub use region_pruner::ConstraintPruner;
 pub use remote_dyn_filter_receiver::{
