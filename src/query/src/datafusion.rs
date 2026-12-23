@@ -2440,18 +2440,12 @@ mod tests {
     #[tokio::test]
     async fn query_options_apply_to_engine_context_without_mutating_defaults() {
         let engine = create_test_engine().await;
-        let defaults = engine
-            .engine_context(QueryContext::arc())
-            .unwrap()
-            .state()
-            .config_options()
-            .clone();
 
         let mut ctx = QueryContextBuilder::default().build();
         ctx.configuration_parameter()
             .set_query_option(
                 "datafusion.optimizer.enable_dynamic_filter_pushdown",
-                "true",
+                "false",
             )
             .unwrap();
         ctx.configuration_parameter()
@@ -2459,12 +2453,12 @@ mod tests {
             .unwrap();
         ctx.configuration_parameter().set_allow_query_fallback(true);
         ctx.set_extension("query_parallelism", "3");
-        ctx.set_extension("datafusion.optimizer.filter_null_join_keys", "false");
+        ctx.set_extension("datafusion.optimizer.filter_null_join_keys", "true");
 
         let engine_ctx = engine.engine_context(Arc::new(ctx)).unwrap();
         let config = engine_ctx.state().config_options();
-        assert!(config.optimizer.enable_dynamic_filter_pushdown);
-        assert!(!config.optimizer.filter_null_join_keys);
+        assert!(!config.optimizer.enable_dynamic_filter_pushdown);
+        assert!(config.optimizer.filter_null_join_keys);
         assert_eq!(engine_ctx.state().config().target_partitions(), 3);
         assert!(
             config
@@ -2480,14 +2474,8 @@ mod tests {
             .state()
             .config_options()
             .clone();
-        assert_eq!(
-            fresh.optimizer.enable_dynamic_filter_pushdown,
-            defaults.optimizer.enable_dynamic_filter_pushdown
-        );
-        assert_eq!(
-            fresh.optimizer.filter_null_join_keys,
-            defaults.optimizer.filter_null_join_keys
-        );
+        assert!(fresh.optimizer.enable_dynamic_filter_pushdown);
+        assert!(!fresh.optimizer.filter_null_join_keys);
     }
 
     #[tokio::test]

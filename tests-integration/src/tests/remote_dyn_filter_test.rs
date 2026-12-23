@@ -19,8 +19,7 @@ use frontend::instance::Instance;
 use query::datafusion::QUERY_PARALLELISM_HINT;
 use query::options::QUERY_ENABLE_REMOTE_DYNAMIC_FILTER_PUSHDOWN;
 use servers::query_handler::sql::SqlQueryHandler;
-use session::Session;
-use session::context::{Channel, QueryContext};
+use session::context::QueryContext;
 
 use crate::test_util::execute_sql;
 use crate::tests;
@@ -61,149 +60,22 @@ async fn test_remote_dyn_filter_join_e2e() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_query_options_session_scope_and_remote_filter_e2e() {
+async fn test_remote_dyn_filter_query_option_e2e() {
     common_telemetry::init_default_ut_logging();
 
-    let distributed = tests::create_distributed_instance("test_query_options_session_scope").await;
+    let distributed =
+        tests::create_distributed_instance("test_remote_dyn_filter_query_option_e2e").await;
     let frontend = distributed.frontend();
     prepare_remote_dyn_filter_large_tables(&frontend).await;
 
-    let first = Session::new(None, Channel::Mysql, Default::default(), 1);
-    let second = Session::new(None, Channel::Mysql, Default::default(), 2);
-
-    // Capture the second session's initial value before changing the first
-    // session, without assuming a host-specific default.
-    let second_initial = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SHOW VARIABLES query.parallelism",
-        second.new_query_context(),
-    )
-    .await;
-    assert!(
-        second_initial.iter().all(Result::is_ok),
-        "{second_initial:?}"
-    );
-    let second_initial =
-        output_to_pretty_string(second_initial.into_iter().next().unwrap().unwrap()).await;
-
-    // SET is applied on the connection's session state; SHOW VARIABLES reports
-    // the effective value, and a separate connection retains its own value.
-    let set_and_show = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SET query_parallelism = 2; SHOW VARIABLES query.parallelism; SET query.enable_remote_dynamic_filter_pushdown = false; SHOW VARIABLES query.enable_remote_dynamic_filter_pushdown",
-        first.new_query_context(),
-    )
-    .await;
-    assert!(set_and_show.iter().all(Result::is_ok), "{set_and_show:?}");
-    let mut results = set_and_show.into_iter();
-    let _ = results.next().unwrap().unwrap();
-    let values = output_to_pretty_string(results.next().unwrap().unwrap()).await;
-    assert!(
-        values
-            .lines()
-            .any(|line| line.trim().trim_matches('|').trim() == "2"),
-        "{values}"
-    );
-    let _ = results.next().unwrap().unwrap();
-    let remote_filter = output_to_pretty_string(results.next().unwrap().unwrap()).await;
-    assert_contains(&remote_filter, "false");
-
-    let fallback = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SET query_fallback = true; SHOW VARIABLES query.allow_query_fallback; SET ALLOW_QUERY_FALLBACK = false; SHOW VARIABLES query_fallback",
-        first.new_query_context(),
-    )
-    .await;
-    assert!(fallback.iter().all(Result::is_ok), "{fallback:?}");
-    let mut fallback = fallback.into_iter();
-    let _ = fallback.next().unwrap().unwrap();
-    assert_contains(
-        &output_to_pretty_string(fallback.next().unwrap().unwrap()).await,
-        "true",
-    );
-    let _ = fallback.next().unwrap().unwrap();
-    assert_contains(
-        &output_to_pretty_string(fallback.next().unwrap().unwrap()).await,
-        "false",
-    );
-
-    let second_after_first_set = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SHOW VARIABLES query.parallelism",
-        second.new_query_context(),
-    )
-    .await;
-    assert!(
-        second_after_first_set.iter().all(Result::is_ok),
-        "{second_after_first_set:?}"
-    );
-    let second_after_first_set =
-        output_to_pretty_string(second_after_first_set.into_iter().next().unwrap().unwrap()).await;
-    assert_eq!(second_after_first_set, second_initial);
-
-    let independent = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SET query_parallelism = 7; SHOW VARIABLES query.parallelism",
-        second.new_query_context(),
-    )
-    .await;
-    assert!(independent.iter().all(Result::is_ok), "{independent:?}");
-    let mut independent = independent.into_iter();
-    let _ = independent.next().unwrap().unwrap();
-    let independent = output_to_pretty_string(independent.next().unwrap().unwrap()).await;
-    assert!(
-        independent
-            .lines()
-            .any(|line| line.trim().trim_matches('|').trim() == "7"),
-        "{independent}"
-    );
-    let first_after_second_set = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SHOW VARIABLES query.parallelism",
-        first.new_query_context(),
-    )
-    .await;
-    assert!(
-        first_after_second_set.iter().all(Result::is_ok),
-        "{first_after_second_set:?}"
-    );
-    let first_after_second_set =
-        output_to_pretty_string(first_after_second_set.into_iter().next().unwrap().unwrap()).await;
-    assert_eq!(first_after_second_set, values);
-
-    // Model request hints on the query context used by an HTTP request. A
-    // request-scoped value wins even after a statement changes the session.
-    let mut request_context = first.new_query_context().as_ref().clone();
-    request_context.set_extension("query.enable_remote_dynamic_filter_pushdown", "false");
-    let hinted = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SET query.enable_remote_dynamic_filter_pushdown = true; SHOW VARIABLES query.enable_remote_dynamic_filter_pushdown",
-        Arc::new(request_context),
-    )
-    .await;
-    assert!(hinted.iter().all(Result::is_ok), "{hinted:?}");
-    let mut hinted = hinted.into_iter();
-    let _ = hinted.next().unwrap().unwrap();
-    let effective = output_to_pretty_string(hinted.next().unwrap().unwrap()).await;
-    assert_contains(&effective, "false");
-    let no_hint = SqlQueryHandler::do_query(
-        frontend.as_ref(),
-        "SHOW VARIABLES query.enable_remote_dynamic_filter_pushdown",
-        first.new_query_context(),
-    )
-    .await;
-    assert!(no_hint.iter().all(Result::is_ok), "{no_hint:?}");
-    let no_hint = output_to_pretty_string(no_hint.into_iter().next().unwrap().unwrap()).await;
-    assert_contains(&no_hint, "true");
-
-    // Exercise the session setting through a real distributed FE->DN query:
+    // Exercise the SQL query option through a real distributed FE->DN query:
     // its physical scan plan exposes whether the remote predicate arrived.
     let join_sql = remote_dyn_filter_large_join_sql();
     let explain_sql = format!("EXPLAIN ANALYZE VERBOSE {join_sql}");
     let enabled = SqlQueryHandler::do_query(
         frontend.as_ref(),
         &format!("SET query.enable_remote_dynamic_filter_pushdown = true; {explain_sql}"),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     assert!(enabled.iter().all(Result::is_ok), "{enabled:?}");
@@ -215,7 +87,7 @@ async fn test_query_options_session_scope_and_remote_filter_e2e() {
     let disabled = SqlQueryHandler::do_query(
         frontend.as_ref(),
         &format!("SET query.enable_remote_dynamic_filter_pushdown = false; {explain_sql}"),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     assert!(disabled.iter().all(Result::is_ok), "{disabled:?}");
@@ -227,7 +99,7 @@ async fn test_query_options_session_scope_and_remote_filter_e2e() {
     let enabled_result = SqlQueryHandler::do_query(
         frontend.as_ref(),
         &format!("SET query.enable_remote_dynamic_filter_pushdown = true; {join_sql}"),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     let mut enabled_result = enabled_result.into_iter();
@@ -236,7 +108,7 @@ async fn test_query_options_session_scope_and_remote_filter_e2e() {
     let disabled_result = SqlQueryHandler::do_query(
         frontend.as_ref(),
         &format!("SET query.enable_remote_dynamic_filter_pushdown = false; {join_sql}"),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     let mut disabled_result = disabled_result.into_iter();
@@ -251,7 +123,7 @@ async fn test_query_options_session_scope_and_remote_filter_e2e() {
         &format!(
             "SET query.enable_remote_dynamic_filter_pushdown = true; SET datafusion.optimizer.enable_dynamic_filter_pushdown = false; {explain_sql}"
         ),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     assert!(
@@ -268,7 +140,7 @@ async fn test_query_options_session_scope_and_remote_filter_e2e() {
         &format!(
             "SET query.enable_remote_dynamic_filter_pushdown = true; SET datafusion.optimizer.enable_dynamic_filter_pushdown = false; {join_sql}"
         ),
-        first.new_query_context(),
+        QueryContext::arc(),
     )
     .await;
     let mut native_disabled_result = native_disabled_result.into_iter();

@@ -149,6 +149,7 @@ mod tests {
             .is_err()
         );
     }
+
     #[test]
     fn test_unknown_or_malformed_query_options_fail() {
         for (key, value) in [
@@ -159,6 +160,23 @@ mod tests {
         ] {
             assert!(validate_public_hints(vec![(key.into(), value.into())]).is_err());
         }
+    }
+
+    #[test]
+    fn test_legacy_zero_parallelism_hint_is_skipped() {
+        let hints = validate_public_hints(vec![
+            ("ttl".into(), "1d".into()),
+            ("query_parallelism".into(), "0".into()),
+            ("query.parallelism".into(), "4".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            hints,
+            vec![
+                ("ttl".to_string(), "1d".to_string()),
+                ("query.parallelism".to_string(), "4".to_string()),
+            ]
+        );
     }
 
     #[test]

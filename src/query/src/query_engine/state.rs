@@ -1859,7 +1859,7 @@ mod tests {
         let query_ctx = QueryContextBuilder::default().build();
         query_ctx
             .configuration_parameter()
-            .set_query_option("datafusion.optimizer.filter_null_join_keys", "false")
+            .set_query_option("datafusion.optimizer.filter_null_join_keys", "true")
             .unwrap();
         query_ctx
             .configuration_parameter()
@@ -1874,7 +1874,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*observed.lock().unwrap(), Some((false, 2)));
+        assert_eq!(*observed.lock().unwrap(), Some((true, 2)));
     }
 
     struct TestRuntimeProvider {

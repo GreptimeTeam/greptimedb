@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_standalone_queries_only_forward_positive_parallelism() {
+    async fn test_standalone_queries_forward_parallelism() {
         let parallelism = 17;
         let expected = Some("17");
         let captured_context = Arc::new(Mutex::new(None));

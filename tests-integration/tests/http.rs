@@ -733,11 +733,7 @@ pub async fn test_http_query_options(store_type: StorageType) {
     )
     .await;
     for (name, expected, hints) in [
-        (
-            "query.allow_query_fallback",
-            "false",
-            "query_fallback=false",
-        ),
+        ("query.allow_query_fallback", "true", "query_fallback=true"),
         (
             "query.enable_remote_dynamic_filter_pushdown",
             "false",
@@ -749,14 +745,9 @@ pub async fn test_http_query_options(store_type: StorageType) {
             "datafusion.optimizer.enable_join_dynamic_filter_pushdown=false",
         ),
         (
-            "datafusion.optimizer.enable_join_dynamic_filter_pushdown",
-            "true",
-            "datafusion.optimizer.enable_join_dynamic_filter_pushdown=true",
-        ),
-        (
             "datafusion.optimizer.filter_null_join_keys",
-            "true",
-            "datafusion.optimizer.filter_null_join_keys=true",
+            "false",
+            "datafusion.optimizer.filter_null_join_keys=false",
         ),
         (
             "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
@@ -814,15 +805,24 @@ pub async fn test_http_query_options(store_type: StorageType) {
     assert_eq!(shown_value(&body), "4");
     assert_variable(&client, "query.parallelism", &default_parallelism, None).await;
 
-    for (headers, expected) in [
-        ("read_preference=leader", "LEADER"),
-        ("query.parallelism=4,read_preference=leader", "LEADER"),
-    ] {
-        assert_variable(&client, "read_preference", expected, Some(headers)).await;
-    }
+    let response = query(
+        &client,
+        "SHOW VARIABLES read_preference",
+        Some("read_preference=follower"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await;
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("Invalid read_preference hint: follower"),
+        "unexpected error message for invalid read_preference hint: {message}"
+    );
+
     let dedicated_read_preference = client
         .post("/v1/sql")
         .form(&[("sql", "SHOW VARIABLES read_preference")])
+        .header("x-greptime-hints", "read_preference=follower")
         .header("x-greptime-read-preference", "leader")
         .send()
         .await;

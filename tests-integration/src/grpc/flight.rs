@@ -1517,7 +1517,7 @@ mod test {
             "request-scoped hint changed the subsequent default result"
         );
         for (variable, hint_value, expected) in [
-            ("query.allow_query_fallback", "false", "false"),
+            ("query.allow_query_fallback", "true", "true"),
             (
                 "query.enable_remote_dynamic_filter_pushdown",
                 "false",
@@ -1528,7 +1528,11 @@ mod test {
                 "false",
                 "false",
             ),
-            ("datafusion.optimizer.filter_null_join_keys", "true", "true"),
+            (
+                "datafusion.optimizer.filter_null_join_keys",
+                "false",
+                "false",
+            ),
             (
                 "datafusion.optimizer.enable_topk_dynamic_filter_pushdown",
                 "false",
