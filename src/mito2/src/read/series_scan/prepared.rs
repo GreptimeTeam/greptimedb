@@ -299,19 +299,6 @@ struct Candidate {
     metric: Option<SeriesLabels>,
 }
 
-/// IPC run ends are cumulative u16 row offsets, including the final page row count.
-/// Bound even repeated plain Utf8 values, not just the distinct dictionary entries.
-fn page_tags_fit(candidates: &[Candidate]) -> bool {
-    const MAX_TAG_BYTES: usize = i32::MAX as usize / u16::MAX as usize;
-    candidates.iter().all(|candidate| {
-        candidate
-            .tags
-            .values()
-            .flatten()
-            .all(|tag| tag.len() <= MAX_TAG_BYTES)
-    })
-}
-
 impl Candidate {
     /// Bytes this candidate owns outside its slot in a candidate vector.
     fn heap_bytes(&self) -> usize {
@@ -931,8 +918,7 @@ impl PreparedData {
                     // Tagged pages can reserve more memory than the per-series path.
                     // A wrapper may report an infinite limit but enforce a parent budget.
                     && scan_pool.is::<UnboundedMemoryPool>()
-                    && samples.iter().any(|source| source.reader.supports_page_batches())
-                    && page_tags_fit(sample_candidates)));
+                    && output_keeps_tag_dictionary(&context)));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -1373,6 +1359,27 @@ pub(crate) async fn compact_samples(
     SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
 }
 
+/// Tagged pages share one dictionary per page. Expanding that dictionary to plain
+/// UTF-8 for the output can overflow Arrow string offsets, so pages are only safe
+/// when every projected string tag keeps its dictionary encoding.
+fn output_keeps_tag_dictionary(context: &StreamContext) -> bool {
+    let metadata = context.input.region_metadata();
+    context
+        .input
+        .mapper
+        .output_schema()
+        .arrow_schema()
+        .fields()
+        .iter()
+        .all(|field| {
+            metadata.column_by_name(field.name()).is_none_or(|column| {
+                column.semantic_type != SemanticType::Tag
+                    || !column.column_schema.data_type.is_string()
+                    || matches!(field.data_type(), DataType::Dictionary(_, _))
+            })
+        })
+}
+
 fn page_to_flat(
     batch: RecordBatch,
     schema: &SchemaRef,
@@ -1389,13 +1396,7 @@ fn page_to_flat(
                 resolved = Some(resolve_page_labels(&batch, candidates)?);
             }
             let (row_keys, entries) = resolved.as_ref().unwrap();
-            page_tag_column(
-                row_keys,
-                entries,
-                candidates,
-                column.column_id,
-                field.data_type(),
-            )?
+            page_tag_column(row_keys, entries, candidates, column.column_id)?
         } else if let Some(array) = batch.column_by_name(field.name()) {
             array.clone()
         } else if field.is_nullable() {
@@ -1463,7 +1464,6 @@ fn page_tag_column(
     entries: &[usize],
     candidates: &[Candidate],
     column_id: u32,
-    data_type: &DataType,
 ) -> Result<ArrayRef> {
     if column_id == ReservedColumnId::table_id() {
         return Ok(Arc::new(UInt32Array::from_iter_values(
@@ -1491,33 +1491,23 @@ fn page_tag_column(
                 .ok_or_else(|| invalid("missing series tag"))
         })
         .collect::<Result<Vec<_>>>()?;
-    tag_page_array(&entry_tags, row_keys, data_type)
+    tag_page_array(&entry_tags, row_keys)
 }
 
-fn tag_page_array(
-    entry_tags: &[Option<&str>],
-    row_keys: &UInt32Array,
-    data_type: &DataType,
-) -> Result<ArrayRef> {
-    if let DataType::Dictionary(key, dictionary_value) = data_type
-        && matches!(key.as_ref(), DataType::UInt32)
-        && matches!(dictionary_value.as_ref(), DataType::Utf8)
-    {
-        let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
-        for &key in row_keys.values() {
-            match entry_tags[key as usize] {
-                Some(value) => builder.append_value(value),
-                None => builder.append_null(),
-            }
-        }
-        return Ok(Arc::new(builder.finish()));
+fn tag_page_array(entry_tags: &[Option<&str>], row_keys: &UInt32Array) -> Result<ArrayRef> {
+    // Dictionary values share one i32 offset buffer; the builder panics if it overflows.
+    let bytes = entry_tags
+        .iter()
+        .flatten()
+        .fold(0_usize, |bytes, tag| bytes.saturating_add(tag.len()));
+    if bytes > i32::MAX as usize {
+        return Err(invalid("sample tag values exceed i32::MAX bytes"));
     }
-    Ok(Arc::new(StringArray::from_iter(
-        row_keys
-            .values()
-            .iter()
-            .map(|&key| entry_tags[key as usize]),
-    )))
+    let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+    for run in row_keys.values().chunk_by(|a, b| a == b) {
+        builder.append_options(entry_tags[run[0] as usize], run.len());
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Materializes a tag column that holds one value for the whole block: one dictionary value and an

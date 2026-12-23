@@ -2103,19 +2103,6 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
     engine.stop().await.unwrap();
 }
 
-#[test]
-fn page_tags_fit_at_utf8_offset_boundary() {
-    let mut candidates = [tsid_candidate(1), tsid_candidate(2)];
-    candidates[0].tags.insert(1, None);
-    // 32 KiB per row fits even at the largest representable IPC row count.
-    candidates[1].tags.insert(1, Some("é".repeat(16 * 1024)));
-    assert!(page_tags_fit(&candidates));
-    candidates[1]
-        .tags
-        .insert(2, Some("a".repeat(32 * 1024 + 1)));
-    assert!(!page_tags_fit(&candidates));
-}
-
 #[tokio::test]
 async fn explicit_ipc_pages_keep_label_rows() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -2128,11 +2115,25 @@ async fn explicit_ipc_pages_keep_label_rows() {
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
-    for (pool, expect_pages) in [
-        (QueryScanContext::default().memory_pool, true),
-        (Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)), false),
+    for (dictionary, pool, expect_pages) in [
+        (true, QueryScanContext::default().memory_pool, true),
+        (
+            true,
+            Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)),
+            false,
+        ),
+        (false, QueryScanContext::default().memory_pool, false),
     ] {
-        let scan = scanner(&region);
+        let projection = (0..region.metadata().column_metadatas.len()).collect::<Vec<_>>();
+        let mut input = scan_input(&region, projection.clone());
+        if dictionary {
+            input.mapper = Arc::new(
+                FlatProjectionMapper::new(&region.metadata(), projection)
+                    .unwrap()
+                    .with_pk_dictionary_encoding(),
+            );
+        }
+        let scan = SeriesScan::new(input);
         let prepare_set = ExecutionPlanMetricsSet::new();
         let prepare_metrics = crate::read::series_scan::new_partition_metrics(
             &scan.stream_ctx,
