@@ -275,13 +275,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to find table repartition metadata for table id {}", table_id))]
-    TableRepartNotFound {
-        table_id: TableId,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -477,13 +470,6 @@ pub enum Error {
     #[snafu(display("Table not found: '{}'", table_name))]
     TableNotFound {
         table_name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Region not found: {}", region_id))]
-    RegionNotFound {
-        region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1412,7 +1398,6 @@ impl ErrorExt for Error {
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
             | TableRouteNotFound { .. }
-            | TableRepartNotFound { .. }
             | RegionOperatingRace { .. }
             | SerializeWalOptions { .. }
             | BuildKafkaClient { .. }
@@ -1465,9 +1450,7 @@ impl ErrorExt for Error {
             FlowRouteNotFound { .. } => StatusCode::Unexpected,
             FlowAlreadyExists { .. } => StatusCode::FlowAlreadyExists,
 
-            ViewNotFound { .. } | TableNotFound { .. } | RegionNotFound { .. } => {
-                StatusCode::TableNotFound
-            }
+            ViewNotFound { .. } | TableNotFound { .. } => StatusCode::TableNotFound,
             ViewAlreadyExists { .. }
             | TableAlreadyExists { .. }
             | TableNameTombstoneConflict { .. } => StatusCode::TableAlreadyExists,
