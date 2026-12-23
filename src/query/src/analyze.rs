@@ -42,7 +42,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlparser::ast::AnalyzeFormat;
 
-use crate::dist_plan::MergeScanExec;
+use crate::dist_plan::{MergeScanExec, RemotePlan};
 
 const STAGE: &str = "stage";
 const NODE: &str = "node";
@@ -127,12 +127,10 @@ pub fn analyze_plan_metrics_to_json_value(
 
     let _ = input.apply(|plan| {
         if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>() {
-            for (node, metric) in merge_scan.sub_stage_metrics().into_iter().enumerate() {
-                stages.push(json!({
-                    "stage": 1,
-                    "node": node,
-                    "plan": JsonMetrics::from_record_batch_metrics(metric),
-                }));
+            for (node, remote) in merge_scan.analyze_regions(verbose).into_iter().enumerate() {
+                if let Some(plan) = remote.into_json() {
+                    stages.push(json!({"stage": 1, "node": node, "plan": plan}));
+                }
             }
         }
         Ok(TreeNodeRecursion::Continue)
@@ -300,6 +298,19 @@ fn create_output_batch(
 ) -> DfResult<DfRecordBatch> {
     let mut builder = AnalyzeOutputBuilder::new(schema);
 
+    // Freeze each verbose scan before formatting the parent. A buffered
+    // partition may still be completing a poll after its consumer stopped.
+    let mut remote_plans = Vec::new();
+    input.apply(|plan| {
+        if let Some(scan) = plan.downcast_ref::<MergeScanExec>() {
+            if verbose {
+                scan.finish_analyze();
+            }
+            remote_plans.extend(scan.analyze_regions(verbose).into_iter().enumerate());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
     // Treat the current stage as stage 0. Fetch its metrics
     let mut collector = MetricCollector::new(verbose);
     // Safety: metric collector won't return error
@@ -309,23 +320,53 @@ fn create_output_batch(
     // Append the metrics of the current stage
     builder.append_metric(0, 0, metrics_to_string(stage_0_metrics, format)?);
 
-    // Find merge scan and append its sub_stage_metrics
-    input.apply(|plan| {
-        if let Some(merge_scan) = plan.downcast_ref::<MergeScanExec>() {
-            let sub_stage_metrics = merge_scan.sub_stage_metrics();
-            for (node, metric) in sub_stage_metrics.into_iter().enumerate() {
-                builder.append_metric(1, node as _, metrics_to_string(metric, format)?);
-            }
-            // might have multiple merge scans, so continue
-            return Ok(TreeNodeRecursion::Continue);
+    for (node, remote) in remote_plans {
+        if let Some(content) = remote.render(format)? {
+            builder.append_metric(1, node as _, content);
         }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
+    }
 
     // Write total rows
     builder.append_total_rows(total_rows);
 
     builder.finish()
+}
+
+impl RemotePlan {
+    /// Only the text report has a row for a missing plan. Every JSON plan must
+    /// remain a real operator tree. Its absence is explicit in Stage 0 instead.
+    fn into_json(self) -> Option<Value> {
+        match self {
+            Self::Available(metrics) => Some(json!(JsonMetrics::from_record_batch_metrics(
+                Arc::unwrap_or_clone(metrics)
+            ))),
+            Self::Partial(region, metrics) => {
+                let mut plan = json!(JsonMetrics::from_record_batch_metrics(
+                    Arc::unwrap_or_clone(metrics)
+                ));
+                plan["region_id"] = json!(region.to_string());
+                plan["metrics_status"] = json!("partial");
+                Some(plan)
+            }
+            Self::Unavailable(_) => None,
+        }
+    }
+
+    fn render(self, format: AnalyzeFormat) -> DfResult<Option<String>> {
+        match (format, self) {
+            (AnalyzeFormat::TEXT, Self::Partial(region, metrics)) => Ok(Some(format!(
+                "region_id={region} metrics_status=partial\n{metrics}"
+            ))),
+            (AnalyzeFormat::TEXT, Self::Unavailable(region)) => Ok(Some(format!(
+                "region_id={region} metrics_status=unavailable"
+            ))),
+            (AnalyzeFormat::TEXT, Self::Available(metrics)) => Ok(Some(metrics.to_string())),
+            (_, Self::Available(metrics)) => {
+                metrics_to_string(Arc::unwrap_or_clone(metrics), format).map(Some)
+            }
+            (_, remote) => Ok(remote.into_json().map(|plan| plan.to_string())),
+        }
+    }
 }
 
 fn metrics_to_string(metrics: RecordBatchMetrics, format: AnalyzeFormat) -> DfResult<String> {
