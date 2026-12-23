@@ -160,10 +160,11 @@ impl LocalFileCache {
             }
             .fail();
         }
-        let display = root.display().to_string();
         let path = root
             .to_str()
-            .context(NonUtf8PathSnafu { path: display })?
+            .with_context(|| NonUtf8PathSnafu {
+                path: root.display().to_string(),
+            })?
             .to_owned();
         let capacity_bytes = options.capacity.as_bytes();
         // One task owns the lock, the cleanup and the recovery. A caller that stops waiting
@@ -256,9 +257,13 @@ impl LocalFileCache {
             self.check_fits(key, size)?;
         }
         // The slot frees the name if this future is dropped before the writer exists.
-        let slot = self.inner.ledger.begin_write(key).context(ExistsSnafu {
-            key: key.to_string(),
-        })?;
+        let slot = self
+            .inner
+            .ledger
+            .begin_write(key)
+            .with_context(|| ExistsSnafu {
+                key: key.to_string(),
+            })?;
         let root = self.inner.directory.root.clone();
         let stage = match common_runtime::global_runtime()
             .spawn_blocking(move || Stage::new(&root))
@@ -362,7 +367,7 @@ async fn initialize(
     let root_path = directory
         .root
         .to_str()
-        .context(NonUtf8PathSnafu {
+        .with_context(|| NonUtf8PathSnafu {
             path: directory.root.display().to_string(),
         })?
         .to_owned();
