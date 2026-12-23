@@ -40,7 +40,6 @@ use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUn
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::series::time::GridSpec;
 use frontend::instance::Instance;
-use promql::range_eval::{RangeWindow, subquery_grid};
 use query::datafusion::{QUERY_FALLBACK_HINT, QUERY_PARALLELISM_HINT};
 use query::dist_plan::MergeScanExec;
 use query::options::QueryOptions;
@@ -22148,12 +22147,14 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
 /// A distributed subquery window exports the cheaper of its two grids.
 ///
 /// `subquery_grid_probe` samples every 30s and adds `scale * step_index` per step, so its selected
-/// sample rises strictly and its 5m rate is `scale * (step_index - 4) / 30`. The statement range
-/// holds the same two outer grids in both directions: a 120s statement grid has two points where
-/// a 30s subquery grid has fourteen, and a 30s statement grid has five points where a 2m subquery
-/// grid has four. The first exports the evaluated outer grid, the second keeps the inner
-/// evaluated cut. A `rate` inner is not safe to place under the window, so it keeps the
-/// whole-series inner cut even when its grid is longer.
+/// sample rises strictly and its 5m rate is `scale * (step_index - 4) / 30`. A subquery grid starts
+/// at the first inner-step multiple after `statement start - range` and ends at the last statement
+/// point: over 600..720s a 120s statement grid has 2 points where its 5m/30s subquery grid has 14,
+/// and a 30s statement grid has 5 where its 5m/2m subquery grid has 4. The first folds the window
+/// into the regions and exports the outer grid, the second keeps the inner evaluated cut. A `rate`
+/// inner is not safe to place under the window, so it keeps the whole-series inner cut even when
+/// its grid is longer. Over 600..690s a 10s statement grid and a 210s/30s subquery grid both have
+/// 10 points, and the tie exports the outer grid.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
     common_telemetry::init_default_ut_logging();
@@ -22184,9 +22185,6 @@ async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
     .await;
 
     const STEP_MS: i64 = 30_000;
-    const RANGE_MS: i64 = 300_000;
-    const START_S: i64 = 600;
-    const END_S: i64 = 720;
     const BASE: f64 = 1_000_000.0;
     const SERIES: [(&str, &str, f64); 4] = [
         ("api", "0", 1.0),
@@ -22220,30 +22218,24 @@ async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
     )
     .await;
 
-    let sample_value = |scale: f64, ts_ms: i64| {
-        let index = ts_ms / STEP_MS;
-        BASE + scale * (index * (index + 1) / 2) as f64
-    };
-    let rate_value = |scale: f64, ts_ms: i64| {
-        let index = ts_ms / STEP_MS;
-        scale * (index - 4) as f64 / 30.0
-    };
-    let expected_rows = |inner: GridSpec, outer: GridSpec, rate_inner: bool| {
-        let mut rows: Vec<(i64, BTreeMap<String, String>, f64)> = Vec::new();
+    let expected_rows = |outer: GridSpec, inner: GridSpec, range_ms: i64, rate_inner: bool| {
+        let mut rows = Vec::new();
         for position in 0..outer.len {
             let ts = outer.start_ms + position as i64 * outer.step_ms;
-            // Both series are monotonic, so the fold's maximum is the latest aligned inner point.
+            // Both the samples and the rates rise with the inner index, so the fold's maximum is
+            // the latest aligned inner point.
             let index = (ts - inner.start_ms) / inner.step_ms;
             let latest = inner.start_ms + index * inner.step_ms;
             assert!(
-                (0..inner.len as i64).contains(&index) && latest > ts - RANGE_MS,
+                (0..inner.len as i64).contains(&index) && latest > ts - range_ms,
                 "the inner grid covers outer point {ts}"
             );
+            let sample = latest / STEP_MS;
             for &(job, instance, scale) in &SERIES {
                 let value = if rate_inner {
-                    rate_value(scale, latest)
+                    scale * (sample - 4) as f64 / 30.0
                 } else {
-                    sample_value(scale, latest)
+                    BASE + scale * (sample * (sample + 1) / 2) as f64
                 };
                 let labels = BTreeMap::from([
                     ("job".to_string(), job.to_string()),
@@ -22255,58 +22247,58 @@ async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
         rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
         rows
     };
-    let window = RangeWindow {
-        range_ms: RANGE_MS,
-        offset_ms: 0,
-        anchor_ms: None,
-        modifier: None,
-    };
 
-    for (variant, outer_step_ms, inner_step_ms, rate_inner, expect_outer_grid) in [
+    // Literal fixture grids: the statement grid spans (start, end) at the statement step, and the
+    // subquery grid starts at the first inner-step multiple after `start - range` through `end`.
+    for (variant, outer, inner, range_ms, rate_inner, expect_outer_grid) in [
         (
             "the inner grid is longer than the outer grid",
-            120_000i64,
-            30_000i64,
+            GridSpec::try_new(600_000, 120_000, 2).unwrap(),
+            GridSpec::try_new(330_000, 30_000, 14).unwrap(),
+            300_000,
             false,
             true,
         ),
         (
             "the inner grid is smaller than the outer grid",
-            30_000,
-            120_000,
+            GridSpec::try_new(600_000, 30_000, 5).unwrap(),
+            GridSpec::try_new(360_000, 120_000, 4).unwrap(),
+            300_000,
             false,
             false,
         ),
         (
             "a rate inner keeps the whole-series inner cut",
-            120_000,
-            30_000,
+            GridSpec::try_new(600_000, 120_000, 2).unwrap(),
+            GridSpec::try_new(330_000, 30_000, 14).unwrap(),
+            300_000,
             true,
             false,
         ),
+        (
+            "the equal-length grids export the outer grid",
+            GridSpec::try_new(600_000, 10_000, 10).unwrap(),
+            GridSpec::try_new(420_000, 30_000, 10).unwrap(),
+            210_000,
+            false,
+            true,
+        ),
     ] {
-        let outer = GridSpec::try_from_range(START_S * 1000, END_S * 1000, outer_step_ms)
-            .expect("the statement grid is valid");
-        let inner = subquery_grid(outer, window, inner_step_ms)
-            .expect("the subquery grid is valid")
-            .expect("the subquery grid names points");
-        assert_eq!(
-            inner.len > outer.len,
-            expect_outer_grid || rate_inner,
-            "{variant}: the fixture grids must differ in the direction the case states"
-        );
         let exported = if expect_outer_grid { outer } else { inner };
         let inner_expr = if rate_inner {
-            "rate(subquery_grid_probe[5m])".to_string()
+            "rate(subquery_grid_probe[5m])"
         } else {
-            "subquery_grid_probe".to_string()
+            "subquery_grid_probe"
         };
+        let start_s = outer.start_ms / 1000;
+        let end_s = start_s + (outer.step_ms / 1000) * (outer.len as i64 - 1);
         let sql = format!(
-            "TQL EVAL ({START_S}, {END_S}, '{}s') max_over_time({inner_expr}[5m:{}s])",
-            outer_step_ms / 1000,
-            inner_step_ms / 1000
+            "TQL EVAL ({start_s}, {end_s}, '{}s') max_over_time({inner_expr}[{}s:{}s])",
+            outer.step_ms / 1000,
+            range_ms / 1000,
+            inner.step_ms / 1000,
         );
-        let expected = expected_rows(inner, outer, rate_inner);
+        let expected = expected_rows(outer, inner, range_ms, rate_inner);
 
         let before = cluster
             .datanode_rpc_stats
@@ -22358,15 +22350,15 @@ async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
             "{variant}: the regions fold max_over_time only when they export the outer grid: \
              {remote}"
         );
-        if rate_inner {
+        if !expect_outer_grid {
+            let inner_op = if rate_inner {
+                "function: Rate"
+            } else {
+                "Instant"
+            };
             assert!(
-                remote.contains("function: Rate"),
-                "{variant}: the inner rate is the evaluated cut: {remote}"
-            );
-        } else if !expect_outer_grid {
-            assert!(
-                remote.contains("Instant"),
-                "{variant}: the inner instant selection is the evaluated cut: {remote}"
+                remote.contains(inner_op),
+                "{variant}: the inner evaluated cut carries {inner_op}: {remote}"
             );
         }
 
@@ -22389,7 +22381,7 @@ async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
             );
             assert!(
                 frontend.contains(&format!(
-                    "Window: max_over_time [{RANGE_MS}ms] offset 0 anchor - on grid {outer_grid}"
+                    "Window: max_over_time [{range_ms}ms] offset 0 anchor - on grid {outer_grid}"
                 )),
                 "{variant}: the frontend folds max_over_time on the statement grid: {frontend}"
             );
