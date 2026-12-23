@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use common_telemetry::debug;
@@ -33,6 +33,7 @@ use crate::read::range::{FileRangeBuilder, RowGroupIndex};
 use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead};
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{FileScanMetrics, PartitionMetrics, new_filter_metrics};
+use crate::read::stream::AbortOnDrop;
 use crate::sst::parquet::file_range::{FileRange, PreFilterMode};
 use crate::sst::parquet::reader::ReaderMetrics;
 
@@ -325,9 +326,14 @@ impl PartitionPruner {
 
 /// A pruner that prunes files for all partitions of a scanner.
 pub struct Pruner {
-    /// Channels to send requests to workers.
-    worker_senders: Vec<mpsc::Sender<PruneRequest>>,
+    /// Worker senders paired with their task abort guards, initialized on first use.
+    worker_senders: OnceLock<Vec<WorkerHandle>>,
     inner: Arc<PrunerInner>,
+}
+
+struct WorkerHandle {
+    sender: mpsc::Sender<PruneRequest>,
+    _abort: AbortOnDrop,
 }
 
 struct PrunerInner {
@@ -347,6 +353,14 @@ struct PrunerInner {
     static_manifest_kept_files: Vec<AtomicBool>,
     #[cfg(test)]
     manifest_check_count: AtomicUsize,
+    #[cfg(test)]
+    test_worker_hook: Mutex<Option<TestWorkerHook>>,
+}
+
+#[cfg(test)]
+struct TestWorkerHook {
+    entered: oneshot::Sender<()>,
+    dropped: oneshot::Sender<()>,
 }
 
 impl Drop for PrunerInner {
@@ -433,10 +447,11 @@ struct PruneRequest {
 }
 
 impl Pruner {
-    /// Creates a new Pruner with N worker tasks.
+    /// Creates a new Pruner with N workers.
     ///
     /// Initially all file_entries have `remaining_ranges = 0`.
-    /// Call `add_partition_ranges()` to initialize ref counts.
+    /// Call `add_partition_ranges()` to initialize ref counts. Workers start
+    /// on the first prune request.
     pub fn new(stream_ctx: Arc<StreamContext>, num_workers: usize) -> Self {
         let num_files = stream_ctx.input.num_files();
         let file_entries: Vec<_> = (0..num_files)
@@ -450,14 +465,6 @@ impl Pruner {
             .collect();
         let manifest_pruned_files: Vec<AtomicBool> =
             (0..num_files).map(|_| AtomicBool::new(false)).collect();
-        // Create channels and collect senders
-        let mut worker_senders = Vec::with_capacity(num_workers);
-        let mut receivers = Vec::with_capacity(num_workers);
-        for _ in 0..num_workers {
-            let (tx, rx) = mpsc::channel::<PruneRequest>(64);
-            worker_senders.push(tx);
-            receivers.push(rx);
-        }
 
         let inner = Arc::new(PrunerInner {
             num_workers,
@@ -467,22 +474,39 @@ impl Pruner {
             static_manifest_kept_files: (0..num_files).map(|_| AtomicBool::new(false)).collect(),
             #[cfg(test)]
             manifest_check_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_worker_hook: Mutex::new(None),
         });
 
-        // Keep pruning and prefetching on the runtime of the originating workload.
-        for (worker_id, rx) in receivers.into_iter().enumerate() {
-            let worker = Self::worker_loop(worker_id, rx, inner.clone());
-            if inner.stream_ctx.input.compaction {
-                common_runtime::spawn_compact(worker);
-            } else {
-                common_runtime::spawn_query(worker);
-            }
-        }
-
         Self {
-            worker_senders,
+            worker_senders: OnceLock::new(),
             inner,
         }
+    }
+
+    /// Returns the worker handles, starting the workers on first use.
+    fn worker_senders(&self) -> &[WorkerHandle] {
+        let inner = &self.inner;
+        self.worker_senders
+            .get_or_init(|| {
+                let mut handles = Vec::with_capacity(inner.num_workers);
+                for worker_id in 0..inner.num_workers {
+                    let (sender, rx) = mpsc::channel::<PruneRequest>(64);
+                    // Keep pruning and prefetching on the runtime of the originating workload.
+                    let worker = Self::worker_loop(worker_id, rx, inner.clone());
+                    let task = if inner.stream_ctx.input.compaction {
+                        common_runtime::spawn_compact(worker)
+                    } else {
+                        common_runtime::spawn_query(worker)
+                    };
+                    handles.push(WorkerHandle {
+                        sender,
+                        _abort: AbortOnDrop(task.abort_handle()),
+                    });
+                }
+                handles
+            })
+            .as_slice()
     }
 
     /// Adds reference counts for partition ranges that the caller will scan.
@@ -591,7 +615,8 @@ impl Pruner {
             partition_metrics: Some(partition_metrics.clone()),
         };
 
-        let result = if self.worker_senders[worker_idx].send(request).await.is_err() {
+        let sender = &self.worker_senders()[worker_idx].sender;
+        let result = if sender.send(request).await.is_err() {
             common_telemetry::warn!("Worker channel closed, falling back to direct pruning");
             // Worker channel closed, falls back to direct pruning
             self.prune_file_directly(file_index, pre_filter_mode, reader_metrics)
@@ -650,7 +675,7 @@ impl Pruner {
         };
 
         // Sends request to worker
-        let _ = self.worker_senders[worker_idx].try_send(request);
+        let _ = self.worker_senders()[worker_idx].sender.try_send(request);
     }
 
     fn get_worker_idx(&self, file_id: FileId) -> usize {
@@ -717,6 +742,16 @@ impl Pruner {
         mut rx: mpsc::Receiver<PruneRequest>,
         inner: Arc<PrunerInner>,
     ) {
+        #[cfg(test)]
+        {
+            let hook = inner.test_worker_hook.lock().unwrap().take();
+            if let Some(TestWorkerHook { entered, dropped }) = hook {
+                let _dropped = dropped;
+                let _ = entered.send(());
+                std::future::pending::<()>().await;
+            }
+        }
+
         let mut worker_cache_hit = 0;
         let mut worker_cache_miss = 0;
         let mut pruned_files = Vec::new();
@@ -867,6 +902,11 @@ impl Pruner {
             .unwrap()
             .builder
             .is_some()
+    }
+
+    /// Returns whether the worker senders have been initialized (test-only).
+    pub(crate) fn test_workers_initialized(&self) -> bool {
+        self.worker_senders.get().is_some()
     }
 
     /// Returns the manifest-pruned flag for a file (test-only).
@@ -1025,6 +1065,50 @@ mod tests {
             false,
             &metrics_set,
         )
+    }
+
+    #[tokio::test]
+    async fn worker_senders_initialize_on_first_background_request() {
+        let (_env, pruner) = make_test_pruner(1).await;
+        assert!(!pruner.test_workers_initialized());
+
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        pruner.get_file_builder_background(0, PreFilterMode::SkipFields, None);
+        assert!(pruner.test_workers_initialized());
+    }
+
+    #[tokio::test]
+    async fn dropping_last_pruner_cancels_pending_worker() {
+        let (_env, pruner) = make_test_pruner(1).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = oneshot::channel();
+        *pruner.inner.test_worker_hook.lock().unwrap() = Some(TestWorkerHook {
+            entered: entered_tx,
+            dropped: dropped_tx,
+        });
+
+        let ranges = pruner.inner.stream_ctx.partition_ranges();
+        pruner.add_partition_ranges(&ranges);
+        pruner.get_file_builder_background(0, PreFilterMode::SkipFields, None);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("worker did not start")
+            .unwrap();
+        let active = pruner.clone();
+        drop(pruner);
+        assert!(matches!(
+            dropped_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(active);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
+                .await
+                .expect("worker task was not cancelled")
+                .is_err()
+        );
     }
 
     #[test]
