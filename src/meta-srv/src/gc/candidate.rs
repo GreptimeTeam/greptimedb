@@ -102,9 +102,9 @@ impl GcScheduler {
     /// The base score alone decides eligibility: the `base_score > 0` gate runs before
     /// the age term is added, so aging can never promote a region with nothing to collect.
     ///
-    /// Only dispatchable regions reach this pool: the caller,
-    /// [`GcScheduler::restrict_to_dispatchable_regions`], drops the regions the table
-    /// route cannot reach before they get here.
+    /// Only dispatchable regions reach this pool: [`GcScheduler::trigger_gc`] drops the
+    /// regions the table route cannot reach before selection, via
+    /// [`GcScheduler::restrict_to_dispatchable_regions`].
     pub(crate) async fn select_gc_candidates(
         &self,
         table_to_region_stats: &HashMap<TableId, Vec<RegionStat>>,
