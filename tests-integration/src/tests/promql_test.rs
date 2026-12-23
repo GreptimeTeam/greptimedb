@@ -22872,9 +22872,13 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
 
     // Histogram-valued prefixes publish from the regions when the route proves every series stays
     // whole, and reassemble raw samples above the regions when time partitioning splits them.
-    for (template, region_node) in [
-        ("{metric}", "Instant:"),
-        ("last_over_time({metric}[5m])", "Window: last_over_time"),
+    for (template, region_node, region_debug) in [
+        ("{metric}", "Instant:", "op: BoundInstant"),
+        (
+            "last_over_time({metric}[5m])",
+            "Window: last_over_time",
+            "function: LastOverTime",
+        ),
     ] {
         for metric in ["hist_probe", "hist_split"] {
             let expression = template.replace("{metric}", metric);
@@ -22960,7 +22964,7 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
                     "{sql}: named series cross the wire: {display}"
                 );
                 assert!(
-                    remote.contains("FusedSeries") && remote.contains(region_node),
+                    remote.contains("FusedSeries") && remote.contains(region_debug),
                     "{sql}: the regions run `{region_node}` and ship evaluated frames: {remote}"
                 );
                 assert!(
