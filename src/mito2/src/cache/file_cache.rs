@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
-use common_cache::metrics::CacheSizeRegistration;
+use common_cache::metrics::{CacheSizeMetrics, CacheSizeRegistration};
 use common_runtime::Runtime;
 use common_telemetry::{debug, error, info, warn};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -492,6 +492,25 @@ impl FileCache {
         index_cache_percent: Option<u8>,
         enable_background_worker: bool,
     ) -> FileCache {
+        Self::new_with_metrics(
+            local_store,
+            capacity,
+            ttl,
+            index_cache_percent,
+            enable_background_worker,
+            &CACHE_BYTES,
+        )
+    }
+
+    /// Creates a new file cache that reports its bytes to `metrics`.
+    fn new_with_metrics(
+        local_store: ObjectStore,
+        capacity: ReadableSize,
+        ttl: Option<Duration>,
+        index_cache_percent: Option<u8>,
+        enable_background_worker: bool,
+        metrics: &CacheSizeMetrics,
+    ) -> FileCache {
         // Validate and use the provided percent or default
         let index_percent = index_cache_percent
             .filter(|&percent| percent > 0 && percent < 100)
@@ -515,6 +534,7 @@ impl FileCache {
             ttl,
             None,
             FileType::Parquet.metric_label(),
+            metrics,
         );
         let puffin_index = Self::build_cache(
             local_store.clone(),
@@ -522,6 +542,7 @@ impl FileCache {
             ttl,
             None,
             FileType::Puffin(0).metric_label(),
+            metrics,
         );
 
         // Create inner cache shared with background worker
@@ -600,6 +621,7 @@ impl FileCache {
             ttl,
             Some(ledger.clone()),
             FileType::Parquet.metric_label(),
+            &CACHE_BYTES,
         );
         let puffin_index = Self::build_cache(
             local_store.clone(),
@@ -607,6 +629,7 @@ impl FileCache {
             ttl,
             Some(ledger.clone()),
             FileType::Puffin(0).metric_label(),
+            &CACHE_BYTES,
         );
         info!(
             "Initializing a data-only file cache with capacity {}",
@@ -632,12 +655,13 @@ impl FileCache {
         ttl: Option<Duration>,
         ledger: Option<Arc<dyn FileCacheLedger>>,
         label: &str,
+        metrics: &CacheSizeMetrics,
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
         // The gauge is sampled from this instance, so dropping the cache withdraws its bytes
         // instead of leaving them behind for the next instance on the same directory.
         let bytes = Arc::new(AtomicU64::new(0));
-        let metric = CACHE_BYTES.bind(&[label]).register({
+        let metric = metrics.bind(&[label]).register({
             let sampled = bytes.clone();
             move || sampled.load(Ordering::Relaxed)
         });
@@ -711,15 +735,6 @@ impl FileCache {
             .policy()
             .max_capacity()
             .is_some_and(|capacity| capacity > 0)
-    }
-
-    /// Bytes this instance reports through the size metric.
-    #[cfg(test)]
-    pub(crate) fn metric_bytes(&self) -> u64 {
-        self.inner
-            .parquet_index
-            .bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Processes pending evictions, including expired entries.
@@ -1950,44 +1965,66 @@ mod tests {
         assert_eq!(ReadableSize::gb(1).as_bytes(), puffin_capacity);
     }
 
-    #[tokio::test]
-    async fn test_metric_bytes_follow_the_instance_index() {
-        let dir = create_temp_dir("");
-        let store = new_fs_store(dir.path().to_str().unwrap());
-        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
-        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
-        store
-            .write(&cache.cache_file_path(key), b"hello".as_slice())
-            .await
-            .unwrap();
+    #[cfg(test)]
+    impl FileCache {
+        /// Creates a file cache that reports its bytes to `metrics`.
+        fn new_with_metrics_for_test(
+            local_store: ObjectStore,
+            capacity: ReadableSize,
+            metrics: &CacheSizeMetrics,
+        ) -> FileCache {
+            FileCache::new_with_metrics(local_store, capacity, None, None, false, metrics)
+        }
+    }
 
-        assert_eq!(cache.metric_bytes(), 0);
-        cache.put(key, IndexValue::new(5)).await;
-        assert_eq!(cache.metric_bytes(), 5);
+    /// Sums the bytes the collector samples for `metrics`.
+    fn sampled_bytes(metrics: &CacheSizeMetrics) -> f64 {
+        use prometheus::core::Collector;
 
-        // Removing the entry takes its bytes out of this instance's contribution.
-        cache.remove(key).await;
-        assert_eq!(cache.metric_bytes(), 0);
+        metrics
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .map(|metric| metric.get_gauge().value())
+            .sum()
     }
 
     #[tokio::test]
-    async fn test_metric_bytes_are_per_instance() {
-        let dir = create_temp_dir("");
-        let store = new_fs_store(dir.path().to_str().unwrap());
-        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
-        let path = crate::cache::file_cache::cache_file_path(FILE_DIR, key);
-        store.write(&path, b"hello".as_slice()).await.unwrap();
+    async fn test_metric_follows_the_live_instances_through_the_collector() {
+        let metrics = CacheSizeMetrics::new(
+            prometheus::Opts::new("test_file_cache_bytes", "test gauge"),
+            &["type"],
+        )
+        .unwrap();
+        let capacity = ReadableSize::mb(10);
+        let first_dir = create_temp_dir("");
+        let first_store = new_fs_store(first_dir.path().to_str().unwrap());
+        let first = FileCache::new_with_metrics_for_test(first_store.clone(), capacity, &metrics);
+        let first_key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
+        first_store
+            .write(&first.cache_file_path(first_key), b"hello".as_slice())
+            .await
+            .unwrap();
+        first.put(first_key, IndexValue::new(5)).await;
+        assert_eq!(sampled_bytes(&metrics), 5.0);
 
-        // A second instance over the same directory reports its own bytes instead of adding the
-        // first instance's contribution again.
-        let first = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
-        first.recover_files().await.unwrap();
-        assert_eq!(first.metric_bytes(), 5);
-        let second = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
-        second.recover_files().await.unwrap();
-        assert_eq!(second.metric_bytes(), 5);
+        // Two instances over two directories are sampled as one sum.
+        let second_dir = create_temp_dir("");
+        let second_store = new_fs_store(second_dir.path().to_str().unwrap());
+        let second = FileCache::new_with_metrics_for_test(second_store.clone(), capacity, &metrics);
+        let second_key = IndexKey::new(RegionId::new(2000, 1), FileId::random(), FileType::Parquet);
+        second_store
+            .write(&second.cache_file_path(second_key), b"hello".as_slice())
+            .await
+            .unwrap();
+        second.put(second_key, IndexValue::new(5)).await;
+        assert_eq!(sampled_bytes(&metrics), 10.0);
+
+        // Dropping an instance withdraws its contribution.
         drop(first);
-        assert_eq!(second.metric_bytes(), 5);
+        assert_eq!(sampled_bytes(&metrics), 5.0);
+        drop(second);
+        assert_eq!(sampled_bytes(&metrics), 0.0);
     }
 
     #[test]
