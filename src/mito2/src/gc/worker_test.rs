@@ -1206,7 +1206,7 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
             .file_cache()
             .put(
                 IndexKey::new(region_id, id, FileType::Series(part)),
-                IndexValue { file_size: 1 },
+                IndexValue::new(1),
             )
             .await;
     }

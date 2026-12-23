@@ -1311,14 +1311,7 @@ mod tests {
 
         // Once that index is cached there is nothing left to fetch.
         let (index_key, _) = downloadable_index(&oversized_data_meta).unwrap();
-        cache
-            .put(
-                index_key,
-                IndexValue {
-                    file_size: small_index,
-                },
-            )
-            .await;
+        cache.put(index_key, IndexValue::new(small_index)).await;
         assert_eq!(
             PreloadStatus::Cached,
             preload_status(cache.as_ref(), &oversized_data_meta)
@@ -1339,9 +1332,7 @@ mod tests {
         cache
             .put(
                 IndexKey::new(region_id, small_meta.file_id, FileType::Parquet),
-                IndexValue {
-                    file_size: small_index,
-                },
+                IndexValue::new(small_index),
             )
             .await;
         assert_eq!(
