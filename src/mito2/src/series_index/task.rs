@@ -38,7 +38,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::cache::write_cache::WriteCacheRef;
+use crate::cache::columnar::NarthexCache;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
 use crate::error::{
@@ -49,8 +49,7 @@ use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
 use crate::region::{
-    MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
-    SeriesIndexPublishFailure,
+    LeaderState, MitoRegion, MitoRegionRef, RegionMapRef, RegionState, SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -60,6 +59,7 @@ use crate::schedule::remote_job_scheduler::{
     RemoteJobSchedulerRef, SeriesIndexMergeError, SubmissionFailure,
 };
 use crate::schedule::{CancellableTaskState, RequestCancelResult};
+use crate::series_index::coverage::MERGE_BUCKET_SECONDS;
 use crate::series_index::{
     MERGE_FAN_IN, SeriesIndexMergeInput, SeriesIndexMergeOutput, is_sparse_metric_metadata,
     validate_remote_removed,
@@ -229,13 +229,15 @@ impl SeriesIndexTaskState {
 
 struct SeriesTaskResources {
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     local_semaphore: Arc<Semaphore>,
+    /// Cache the flush path fills; an expired window can no longer admit a skip.
+    series_index_cache: Option<Arc<crate::series_index::cache::SeriesIndexCache>>,
     #[cfg(test)]
     periodic_maintenance_runs: AtomicUsize,
 }
@@ -244,7 +246,7 @@ struct SeriesTaskResources {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_series_index_tasks(
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
@@ -254,16 +256,18 @@ pub(crate) fn spawn_series_index_tasks(
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     dispatch_semaphore: Arc<Semaphore>,
+    series_index_cache: Option<Arc<crate::series_index::cache::SeriesIndexCache>>,
 ) -> JoinHandle<()> {
     let resources = Arc::new(SeriesTaskResources {
         worker_id,
-        write_cache,
+        merge_cache,
         regions,
         schema_metadata_manager,
         state,
         plugins,
         unknown_file_lingering_time,
         local_semaphore: Arc::new(Semaphore::new(1)),
+        series_index_cache,
         #[cfg(test)]
         periodic_maintenance_runs: AtomicUsize::new(0),
     });
@@ -343,15 +347,14 @@ struct SeriesIndexTask {
     time_provider: TimeProviderRef,
 }
 
-const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
 const REMOTE_MERGE_BUDGET_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_MERGE_BUDGET_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Returns the bucket containing the whole inclusive file range.
 fn index_bucket(file: &FileHandle) -> Option<i64> {
     let (first, last) = file.time_range();
-    let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
-    let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    let first = first.split().0.div_euclid(MERGE_BUCKET_SECONDS);
+    let last = last.split().0.div_euclid(MERGE_BUCKET_SECONDS);
     (first == last).then_some(first)
 }
 
@@ -825,7 +828,7 @@ impl SeriesIndexTask {
                         Ok(()) => RegionStateSnafu {
                             region_id,
                             state: region.state(),
-                            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                            expect: RegionState::Leader(LeaderState::NORMAL),
                         }
                         .build(),
                         Err(error) => error,
@@ -1300,7 +1303,26 @@ impl SeriesIndexTask {
             None,
             None,
         )
-        .await
+        .await?;
+        // The evidence of a skip is the index file itself, so the windows it covered can no
+        // longer admit one.
+        if let Some(cache) = &self.resources.series_index_cache {
+            let end = expired
+                .iter()
+                .map(|file| file.time_range().1)
+                .max()
+                .unwrap_or(now);
+            cache.invalidate_buckets(
+                crate::series_index::cache::region_owner(region.region_id),
+                |bucket| {
+                    cache
+                        .bucket()
+                        .bounds(bucket, common_time::timestamp::TimeUnit::Second)
+                        .is_none_or(|bounds| bounds.end_inclusive <= end)
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn maintain_all(&mut self) {
@@ -1640,7 +1662,7 @@ async fn merge_local_series(
     let id = RegionFileId::new(region_id, FileId::random());
     let result = narthex::merge_series(
         layer,
-        resources.write_cache.as_ref(),
+        resources.merge_cache.as_ref(),
         attempt.metadata.clone(),
         &attempt.inputs,
         id.file_id(),
@@ -1796,10 +1818,9 @@ async fn publish_series_index_edit(
             .map(|()| RegionEditOutcome::Written)
             .map_err(Arc::new),
         waiters: Waiters::one(tx),
-        is_staging: false,
         preload_sst_cache: false,
         published_at: None,
-        update_region_state: false,
+        editing: None,
     });
     worker
         .send(WorkerRequestWithTime::new(WorkerRequest::Background {
@@ -1847,7 +1868,7 @@ fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) 
         RegionStateSnafu {
             region_id,
             state: current.state(),
-            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+            expect: RegionState::Leader(LeaderState::NORMAL),
         }
     );
     let version = current.version();
@@ -1919,7 +1940,7 @@ mod tests {
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
     use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
-    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::region::{LeaderState, RegionMap};
     use crate::sst::file::FileMeta;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
@@ -2193,7 +2214,7 @@ mod tests {
     #[test]
     fn test_pick_index_merge_rotates_between_buckets() {
         let file = timed_file;
-        let bucket = INDEX_BUCKET_SECONDS;
+        let bucket = MERGE_BUCKET_SECONDS;
         let mixed = [
             file(1, -1, -1),
             file(2, -2, -2),
@@ -2251,10 +2272,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2266,13 +2286,14 @@ mod tests {
         regions.insert_region(region.clone());
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state: state.clone(),
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
@@ -2358,10 +2379,9 @@ mod tests {
         };
         old_region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2373,13 +2393,14 @@ mod tests {
         regions.insert_region(old_region);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state,
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2652,10 +2673,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2680,13 +2700,14 @@ mod tests {
 
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager,
             state: Arc::new(state),
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2714,13 +2735,14 @@ mod tests {
         let state = Arc::new(state);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions: Arc::new(RegionMap::default()),
             schema_metadata_manager,
             state: state.clone(),
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources.clone(), receiver, Duration::from_secs(30));

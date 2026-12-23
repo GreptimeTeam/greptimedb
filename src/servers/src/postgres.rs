@@ -34,7 +34,6 @@ use std::sync::atomic::AtomicBool;
 
 use ::auth::{UserInfoRef, UserProviderRef};
 pub use copy_in::COPY_IN_MAX_PAYLOAD_BYTES;
-use derive_builder::Builder;
 use pgwire::api::auth::{AuthDriver, ServerParameterProvider, StartupHandler};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::{ClientInfo, ErrorHandler, PgWireServerHandlers};
@@ -118,24 +117,17 @@ pub struct PostgresServerHandlerInner {
     copy_in_state: tokio::sync::Mutex<Option<copy_in::CopyInState>>,
 }
 
-#[derive(Builder)]
+#[derive(Clone)]
 pub(crate) struct MakePostgresServerHandler {
     query_handler: ServerSqlQueryHandlerRef,
     copy_in_handler: CopyInHandlerRef,
-    #[builder(default)]
     influxdb_handler: Option<InfluxdbLineProtocolHandlerRef>,
-    #[builder(default)]
     otlp_handler: Option<OpenTelemetryProtocolHandlerRef>,
-    #[builder(default)]
     otlp_with_metric_engine: bool,
-    #[builder(default)]
     memory_limiter: ServerMemoryLimiter,
-    #[builder(default = "COPY_IN_MAX_PAYLOAD_BYTES")]
     max_copy_in_payload: u64,
-    #[builder(default)]
     prom_write_state: Option<crate::http::prom_store::PromStoreState>,
     user_provider: Option<UserProviderRef>,
-    #[builder(default = "Arc::new(GreptimeDBStartupParameters::new())")]
     param_provider: Arc<GreptimeDBStartupParameters>,
     force_tls: bool,
 }

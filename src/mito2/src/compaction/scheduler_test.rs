@@ -45,7 +45,7 @@ use crate::config::MitoConfig;
 use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, ManifestContext, RegionState};
 use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, Scheduler};
@@ -123,10 +123,12 @@ fn picker_output_with_files(
     expired_ssts: Vec<FileHandle>,
 ) -> PickerOutput {
     PickerOutput {
+        cache_window_start: None,
         outputs: vec![CompactionOutput {
             output_level: 1,
             inputs: output_files,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
         }],
         expired_ssts,
@@ -1513,7 +1515,7 @@ mod remote_units {
             ..Default::default()
         }));
         manifest
-            .update_manifest(RegionLeaderState::Writable, seed, false)
+            .update_committed(LeaderState::NORMAL, seed)
             .await
             .unwrap();
         let (reply, mut parent) = oneshot::channel();
@@ -1769,6 +1771,71 @@ mod remote_units {
                 .unwrap();
             Ok(id)
         }
+    }
+
+    #[tokio::test]
+    async fn test_enter_staging_releases_uncommitted_remote_unit_before_callback() {
+        let env = SchedulerEnv::new().await;
+        let (tx, mut worker) = mpsc::channel(8);
+        let mut scheduler = env.mock_compaction_scheduler(tx);
+        let (submitted, mut jobs) = mpsc::unbounded_channel();
+        scheduler
+            .plugins
+            .insert::<RemoteJobSchedulerRef>(Arc::new(HoldingRemoteScheduler(submitted)));
+        let mut builder = VersionControlBuilder::new();
+        for _ in 0..5 {
+            builder.push_l0_file(0, 1_000);
+        }
+        let version = Arc::new(builder.build());
+        let id = version.region_id();
+        let (mut pick, manifest, schemas) =
+            begin_pick_result(&env, &mut scheduler, &mut worker, &version).await;
+        let CompactionPlanningResult::Prepared(plan) = &mut pick.result else {
+            unreachable!()
+        };
+        let CompactionOptions::Twcs(twcs) = &mut plan.compaction_region.region_options.compaction;
+        twcs.remote_compaction = true;
+        twcs.fallback_to_local = false;
+        scheduler
+            .handle_compaction_pick_finished(pick, &manifest, schemas.clone())
+            .await;
+        let held = recv(jobs.recv()).await;
+        let (reply, response) = oneshot::channel();
+        scheduler
+            .try_cancel_and_add_ddl(id, reply.into(), (), |_| {
+                DdlRequest::EnterStaging(store_api::region_request::EnterStagingRequest {
+                    partition_directive:
+                        store_api::region_request::StagingPartitionDirective::RejectAllWrites,
+                })
+            })
+            .unwrap();
+        assert!(scheduler.blocks_region_edits(id));
+        let (_, result, next) =
+            acknowledge_unit(&mut scheduler, &mut worker, id, &manifest, schemas).await;
+        assert_matches!(
+            result.unwrap_err().as_ref(),
+            Error::CompactionCancelled { .. }
+        );
+        let CompactionTransition::DdlReady(mut ddls) = next else {
+            panic!("staging should not wait for the remote result")
+        };
+        assert_eq!(1, ddls.len());
+        assert!(
+            held.job
+                .compaction_region
+                .remote_publication
+                .as_ref()
+                .unwrap()
+                .revoke()
+        );
+        ddls.pop().unwrap().sender.send(Ok(0));
+        let (generation, index) = recv_ddl_completion(&mut worker).await;
+        scheduler.on_ddl_complete(id, generation, index);
+        response.await.unwrap().unwrap();
+        held.finish(Ok(RegionEdit::default())).await;
+        assert!(!scheduler.blocks_region_edits(id));
+        assert!(!scheduler.is_compacting(id));
+        assert!(worker.try_recv().is_err());
     }
 
     #[rstest::rstest]
@@ -2813,10 +2880,10 @@ async fn test_scheduler_env_submits_compactions_to_injected_executor() {
 }
 
 #[rstest::rstest]
-#[case::staging(RegionLeaderState::Staging)]
-#[case::ending_staging(RegionLeaderState::EndingStaging)]
+#[case::staging(LeaderState::STAGING)]
+#[case::ending_staging(LeaderState::ENDING_STAGING)]
 #[tokio::test]
-async fn test_compaction_bypass_in_staging_mode(#[case] state: RegionLeaderState) {
+async fn test_compaction_bypass_in_staging_mode(#[case] state: LeaderState) {
     let env = SchedulerEnv::new().await;
     let (tx, _rx) = mpsc::channel(4);
     let mut scheduler = env.mock_compaction_scheduler(tx);
@@ -2848,7 +2915,7 @@ async fn test_compaction_bypass_in_staging_mode(#[case] state: RegionLeaderState
         .unwrap();
         Arc::new(ManifestContext::new(
             manager,
-            RegionRoleState::Leader(state),
+            RegionState::Leader(state),
             None,
             Default::default(),
         ))
@@ -4056,6 +4123,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
         output_level: 1,
         inputs,
         filter_deleted: false,
+        flushed_sequence: 0,
         output_time_range: Some(TimestampRange::from((
             std::ops::Bound::Included(Timestamp::new_millisecond(start)),
             std::ops::Bound::Excluded(Timestamp::new_millisecond(end)),
