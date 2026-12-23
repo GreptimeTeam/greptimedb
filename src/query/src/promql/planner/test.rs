@@ -2813,7 +2813,7 @@ async fn native_metric_discovery_redeclares_the_value_field_two_tables_name_diff
         .as_any()
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the second metric has no re-declaration: {display}"));
-    assert_eq!(Some("temperature"), redeclare.field(), "{display}");
+    assert_eq!("temperature", redeclare.field(), "{display}");
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
         panic!("the re-declaration does not sit on one source: {display}");
     };
@@ -3438,13 +3438,13 @@ async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_un
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
     assert_eq!(
-        None,
+        "value",
         redeclare.field(),
-        "the widening renames no field: {display}"
+        "the widening keeps the shared field name: {display}"
     );
     assert_eq!(
-        RawTimeUnit::Microsecond,
-        redeclare.published_time_unit(RawTimeUnit::Millisecond),
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
         "{display}"
     );
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
@@ -3459,84 +3459,6 @@ async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_un
         matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<RawSeriesSource>()),
         "the microsecond source needs no conversion: {display}"
-    );
-    assert!(
-        display.contains("time_unit=millisecond->microsecond"),
-        "{display}"
-    );
-}
-
-/// A multi-field layout every discovered source shares is widened without renaming any of its
-/// fields, keeping each frame's declaration.
-#[tokio::test]
-async fn native_metric_discovery_widens_multi_field_frames_that_share_a_layout() {
-    let plan = build_native_fused_plan_with_provider(
-        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
-        true,
-        value_fields_provider_with_units(&[
-            (
-                "sensor_a",
-                &["temperature", "pressure"],
-                ConcreteDataType::timestamp_millisecond_datatype(),
-            ),
-            (
-                "sensor_b",
-                &["temperature", "pressure"],
-                ConcreteDataType::timestamp_microsecond_datatype(),
-            ),
-        ])
-        .await,
-    )
-    .await;
-    let display = plan.display_indent().to_string();
-    assert_eq!(None, take_reported_decline(), "{display}");
-    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
-    for input in fused.tree().root().inputs() {
-        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
-    }
-
-    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
-    assert_eq!(2, union.inputs.len(), "{display}");
-    for child in &union.inputs {
-        assert_eq!(
-            vec!["temperature".to_string(), "pressure".to_string()],
-            frame_value_fields(child),
-            "{display}"
-        );
-    }
-    let LogicalPlan::Extension(extension) = union.inputs[0].as_ref() else {
-        panic!("the millisecond source is not re-declared: {display}");
-    };
-    let redeclare = extension
-        .node
-        .as_any()
-        .downcast_ref::<FrameRedeclare>()
-        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
-    assert_eq!(
-        None,
-        redeclare.field(),
-        "widening a shared multi-field layout renames nothing: {display}"
-    );
-    assert_eq!(
-        RawTimeUnit::Microsecond,
-        redeclare.published_time_unit(RawTimeUnit::Millisecond),
-        "{display}"
-    );
-    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
-        panic!("the widening does not sit on one source: {display}");
-    };
-    assert!(
-        source.node.as_any().is::<RawSeriesSource>(),
-        "the widening does not sit on the source: {display}"
-    );
-    assert!(
-        matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
-            if extension.node.as_any().is::<RawSeriesSource>()),
-        "the microsecond source needs no conversion: {display}"
-    );
-    assert!(
-        display.contains("fields=[temperature, pressure]"),
-        "{display}"
     );
     assert!(
         display.contains("time_unit=millisecond->microsecond"),
@@ -3593,10 +3515,10 @@ async fn native_metric_discovery_renames_and_widens_one_field_together() {
         .as_any()
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
-    assert_eq!(Some("value"), redeclare.field(), "{display}");
+    assert_eq!("value", redeclare.field(), "{display}");
     assert_eq!(
-        RawTimeUnit::Microsecond,
-        redeclare.published_time_unit(RawTimeUnit::Millisecond),
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
         "{display}"
     );
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
@@ -3619,35 +3541,33 @@ async fn native_metric_discovery_bounds_each_source_in_its_own_unit() {
     let plan = mixed_time_unit_discovery_plan().await;
     let display = plan.display_indent().to_string();
     assert_eq!(None, take_reported_decline(), "{display}");
-    let mut filters = table_scans(&plan)
-        .iter()
+    let bounds = table_scans(&plan)
+        .into_iter()
         .map(|scan| {
-            scan.filters
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" AND ")
-        })
-        .collect::<Vec<_>>();
-    filters.sort();
-    assert_eq!(2, filters.len(), "{display}");
-    assert!(
-        filters.iter().any(|filter| {
-            filter.contains(
-                "timestamp > TimestampMillisecond(-1000, None) \
-                 AND timestamp <= TimestampMillisecond(100000000, None)",
+            (
+                scan.table_name.table().to_string(),
+                scan.filters
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
             )
-        }),
-        "{filters:?}\n{display}"
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(2, bounds.len(), "{display}");
+    assert!(
+        bounds["sensor_a_phy"].contains(
+            "timestamp > TimestampMillisecond(-1000, None) \
+             AND timestamp <= TimestampMillisecond(100000000, None)",
+        ),
+        "{bounds:?}\n{display}"
     );
     assert!(
-        filters.iter().any(|filter| {
-            filter.contains(
-                "timestamp > TimestampMicrosecond(-1000000, None) \
-                 AND timestamp <= TimestampMicrosecond(100000000000, None)",
-            )
-        }),
-        "{filters:?}\n{display}"
+        bounds["sensor_b_phy"].contains(
+            "timestamp > TimestampMicrosecond(-1000000, None) \
+             AND timestamp <= TimestampMicrosecond(100000000000, None)",
+        ),
+        "{bounds:?}\n{display}"
     );
 }
 

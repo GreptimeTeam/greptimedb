@@ -1390,11 +1390,14 @@ impl PromPlanner {
                         if !tags.iter().any(|tag| tag == METRIC_NAME) {
                             tags.push(METRIC_NAME.to_string());
                         }
-                        let fields = schema
-                            .fields
-                            .iter()
-                            .map(|field| field.name.to_string())
-                            .collect();
+                        let [field] = schema.fields.as_ref() else {
+                            return Err(DataFusionError::Internal(format!(
+                                "discovered metric {metric} publishes {} value fields, not one",
+                                schema.fields.len()
+                            )))
+                            .context(DataFusionPlanningSnafu);
+                        };
+                        let field = field.name.to_string();
                         let LogicalPlan::TableScan(table_scan) = &scan else {
                             return Err(DataFusionError::Internal(
                                 "a discovered selector's scan is not a table scan".to_string(),
@@ -1407,28 +1410,23 @@ impl PromPlanner {
                                 RawSeriesSource::try_new(
                                     metric.clone(),
                                     tags.clone(),
-                                    fields,
+                                    vec![field.clone()],
                                     scan,
                                 )
                                 .context(DataFusionPlanningSnafu)?,
                             ),
                         });
-                        let mut redeclared = None;
-                        if let Some((first_schema, _, union_tags, _)) = &mut selector_metadata {
-                            if first_schema.fields != schema.fields {
-                                // A differing layout is one value field named otherwise, which
-                                // this source re-declares under the first metric's name.
-                                redeclared = Some(first_schema.fields[0].name.to_string());
-                            }
+                        if let Some((_, _, union_tags, _)) = &mut selector_metadata {
                             union_tags.extend(tags);
                         } else {
                             selector_metadata = Some((schema, time, tags, metric));
                         }
-                        sources.push((source, redeclared, time_unit));
+                        sources.push((source, field, time_unit));
                     }
                     let Some((schema, time, mut tags, single_metric)) = selector_metadata else {
                         return Ok(declined("discovered_selectors_disagree_on_their_layout"));
                     };
+                    let target_field = schema.fields[0].name.to_string();
                     tags.sort();
                     tags.dedup();
                     // The union hands the node above it one unit, so it states the finest unit the
@@ -1439,12 +1437,13 @@ impl PromPlanner {
                         .unwrap_or_default();
                     let sources = sources
                         .into_iter()
-                        .map(|(source, redeclared, unit): (LogicalPlan, _, RawTimeUnit)| {
+                        .map(|(source, field, unit): (LogicalPlan, String, RawTimeUnit)| {
                             let time_unit = (unit != union_unit).then_some((unit, union_unit));
-                            if redeclared.is_none() && time_unit.is_none() {
+                            if field == target_field && time_unit.is_none() {
                                 return Ok(source);
                             }
-                            let redeclare = FrameRedeclare::try_new(source, redeclared, time_unit)?;
+                            let redeclare =
+                                FrameRedeclare::try_new(source, target_field.clone(), time_unit)?;
                             Ok(LogicalPlan::Extension(Extension {
                                 node: Arc::new(redeclare),
                             }))
@@ -1708,7 +1707,7 @@ impl PromPlanner {
             } else if let LogicalPlan::Union(union) = scan {
                 // Discovered metrics may name their time columns differently, so each source is
                 // bounded on its own column.
-                let mut union_unit: Option<RawTimeUnit> = None;
+                let mut union_unit = None;
                 for child in &mut union.inputs {
                     // A child that re-declares its value field reads through the same source
                     // below the re-declaration.
@@ -1755,26 +1754,7 @@ impl PromPlanner {
                     // Each source is bounded in its own unit, which is the unit its scan stores.
                     let unit = self.scan_time_unit(table_scan)?;
                     let stored = RawTimeUnit::from(unit);
-                    // The child publishes the unit the union states: its own, or the finest one the
-                    // planner widened it into above its scan. A child that publishes another is one
-                    // the planner did not unite, and reading it as the union's would place its
-                    // samples at the wrong times.
-                    let published = match &redeclare {
-                        Some(wrapper) => wrapper
-                            .as_any()
-                            .downcast_ref::<FrameRedeclare>()
-                            .map_or(stored, |redeclare| redeclare.published_time_unit(stored)),
-                        None => stored,
-                    };
-                    let union_published = *union_unit.get_or_insert(published);
-                    if union_published != published {
-                        return Err(DataFusionError::Internal(format!(
-                            "discovered Union child at {index} publishes {} timestamps, not the {} the union states",
-                            published.as_str(),
-                            union_published.as_str()
-                        )))
-                        .context(DataFusionPlanningSnafu);
-                    }
+                    union_unit = RawTimeUnit::finest(union_unit.into_iter().chain([stored]));
                     let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
                     let replacement = source_extension
