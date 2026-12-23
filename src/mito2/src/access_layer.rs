@@ -882,8 +882,8 @@ impl TempFileCleaner {
                 [
                     IndexKey::new(self.region_id, file_id, FileType::Parquet).to_string(),
                     IndexKey::new(self.region_id, file_id, FileType::Puffin(0)).to_string(),
-                    format!("{file_id}.parquet"),
-                    format!("{file_id}.puffin"),
+                    location::sst_file_name(file_id),
+                    location::index_file_name(file_id, 0),
                 ]
             })
             .collect();
@@ -897,7 +897,7 @@ impl TempFileCleaner {
         .await;
     }
 
-    /// Removes the files whose names match from the local atomic dir.
+    /// Removes the files whose names satisfy `should_remove` from the local atomic dir.
     pub(crate) async fn clean_atomic_dir_files(
         local_store: &ObjectStore,
         should_remove: impl Fn(&str) -> bool,
