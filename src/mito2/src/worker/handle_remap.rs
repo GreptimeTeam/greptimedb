@@ -21,16 +21,18 @@ use common_error::ext::BoxedError;
 use common_telemetry::{debug, info, warn};
 use futures::future::{join_all, try_join_all};
 use partition::expr::PartitionExpr;
+use serde::Serialize;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::storage::RegionId;
 use tokio::sync::mpsc;
 
 use crate::error::{self, FetchManifestsSnafu, InvalidRequestSnafu, MissingManifestSnafu, Result};
-use crate::manifest::action::RegionManifest;
+use crate::manifest::action::{RegionManifest, RemapStagingBlob};
+use crate::manifest::codec;
 use crate::manifest::storage::staging::StagingBlobStorage;
 use crate::manifest::storage::utils::CHUNK_SIZE;
 use crate::region::{MitoRegionRef, RegionMetadataLoader};
-use crate::remap_manifest::RemapManifest;
+use crate::remap_manifest::{RemapManifest, StagingManifests};
 use crate::request::RemapManifestsRequest;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
@@ -100,6 +102,7 @@ impl<S> RegionWorkerLoop<S> {
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
+                request.use_remap_staging_blob,
             )
             .await;
 
@@ -118,6 +121,7 @@ impl<S> RegionWorkerLoop<S> {
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
+        use_remap_staging_blob: bool,
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
@@ -151,10 +155,11 @@ impl<S> RegionWorkerLoop<S> {
                 .collect::<Result<_>>()?
         };
         let load = now.elapsed();
-        let mut mapper = RemapManifest::new(manifests, new_partition_exprs, region_mapping);
-        let remap_result = common_runtime::spawn_blocking_compact(move || mapper.remap_manifests())
-            .await
-            .context(error::JoinSnafu)??;
+        let mapper = RemapManifest::new(manifests, new_partition_exprs, region_mapping);
+        let remap_result =
+            common_runtime::spawn_blocking_compact(move || mapper.into_staging_manifests())
+                .await
+                .context(error::JoinSnafu)??;
 
         // Cleanup and retries take the same lock. No upload may outlive the guard.
         let waiting = Instant::now();
@@ -181,7 +186,8 @@ impl<S> RegionWorkerLoop<S> {
         let storage = manifest_manager.store();
         let paths = stage_manifests(
             storage.staging_storage().blob_storage(),
-            remap_result.new_manifests,
+            remap_result,
+            use_remap_staging_blob,
         )
         .await?;
         info!(
@@ -235,33 +241,88 @@ async fn run_remap_targets<V>(
 
 async fn stage_manifests(
     storage: &StagingBlobStorage,
-    manifests: HashMap<RegionId, RegionManifest>,
+    manifests: StagingManifests,
+    use_remap_staging_blob: bool,
 ) -> Result<HashMap<RegionId, String>> {
-    let can_stream = storage.object_store().info().capability().write_can_multi();
-    let uploads = manifests
-        .into_iter()
-        .map(|(region_id, manifest)| stage_manifest(storage, region_id, manifest, can_stream));
-    run_remap_targets(uploads).await
+    match manifests {
+        StagingManifests::PerTargetFiles(targets) => {
+            let uploads = targets.into_iter().map(|(id, target)| async move {
+                if use_remap_staging_blob {
+                    stage_manifest(storage, id, RemapStagingBlob::blob_key(id), move || {
+                        RemapStagingBlob::from_target(target)
+                    })
+                    .await
+                } else {
+                    stage_manifest(storage, id, legacy_manifest_key(&id), move || Ok(target)).await
+                }
+            });
+            run_remap_targets(uploads).await
+        }
+        StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests,
+        } if use_remap_staging_blob => {
+            let id = source_manifest.metadata.region_id;
+            let key = RemapStagingBlob::blob_key(id);
+            let paths = target_manifests
+                .keys()
+                .map(|id| (*id, key.clone()))
+                .collect();
+            stage_manifest(storage, id, key, move || {
+                RemapStagingBlob::from_split(&source_manifest, &target_manifests)
+            })
+            .await?;
+            Ok(paths)
+        }
+        StagingManifests::SharedFiles {
+            source_manifest,
+            target_manifests,
+        } => {
+            // A retry must not encode another copy of the files while waiting for the lock.
+            let blobs = common_runtime::spawn_blocking_compact(move || {
+                source_manifest.encode_shared_files(target_manifests)
+            })
+            .await
+            .context(error::JoinSnafu)??;
+            let uploads = blobs.into_iter().map(|(region_id, blob)| async move {
+                let key = legacy_manifest_key(&region_id);
+                let mut writer = storage.writer(&key).await?;
+                let result = async {
+                    writer.write(blob).await.context(error::OpenDalSnafu)?;
+                    writer.close().await.context(error::OpenDalSnafu)?;
+                    Ok((region_id, key))
+                }
+                .await;
+                if result.is_err()
+                    && let Err(e) = writer.abort().await
+                {
+                    warn!(e; "Failed to abort staging upload, target: {region_id}");
+                }
+                result
+            });
+            run_remap_targets(uploads).await
+        }
+    }
 }
 
-async fn stage_manifest(
+// Materialize file lists on the encoder thread, not the async worker.
+async fn stage_manifest<T: Serialize>(
     storage: &StagingBlobStorage,
     region_id: RegionId,
-    manifest: RegionManifest,
-    can_stream: bool,
+    key: String,
+    prepare: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(RegionId, String)> {
-    let key = remap_manifest_key(&region_id);
-    let (encode, upload) = if can_stream {
-        stream_manifest(storage, &key, region_id, manifest).await?
+    let (encode, upload) = if storage.object_store().info().capability().write_can_multi() {
+        stream_manifest(storage, &key, region_id, prepare).await?
     } else {
         let (bytes, encode) = common_runtime::spawn_blocking_compact(move || {
             let start = Instant::now();
-            let bytes = serde_json::to_vec(&manifest);
-            (bytes, start.elapsed())
+            let bytes =
+                codec::encode(&prepare()?).context(error::SerializeManifestSnafu { region_id })?;
+            Ok::<_, error::Error>((bytes, start.elapsed()))
         })
         .await
-        .context(error::JoinSnafu)?;
-        let bytes = bytes.context(error::SerializeManifestSnafu { region_id })?;
+        .context(error::JoinSnafu)??;
         let start = Instant::now();
         storage.put(&key, bytes).await?;
         (encode, start.elapsed())
@@ -270,11 +331,11 @@ async fn stage_manifest(
     Ok((region_id, key))
 }
 
-async fn stream_manifest(
+async fn stream_manifest<T: Serialize>(
     storage: &StagingBlobStorage,
     key: &str,
     region_id: RegionId,
-    manifest: RegionManifest,
+    prepare: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(Duration, Duration)> {
     let start = Instant::now();
     let writer = storage.writer(key).await?;
@@ -284,14 +345,14 @@ async fn stream_manifest(
     let encoder = common_runtime::spawn_blocking_global(move || {
         let mut output = ManifestChunkWriter::<CHUNK_SIZE> {
             sender,
-            bytes: Vec::new(),
-            blocked: Duration::ZERO,
+            buffer: Vec::new(),
+            send_elapsed: Duration::ZERO,
         };
         let start = Instant::now();
-        serde_json::to_writer(&mut output, &manifest)
+        codec::encode_to(&mut output, &prepare()?)
             .and_then(|()| output.flush().map_err(serde_json::Error::io))
             .context(error::SerializeManifestSnafu { region_id })?;
-        Ok::<_, error::Error>(start.elapsed() - output.blocked)
+        Ok::<_, error::Error>(start.elapsed() - output.send_elapsed)
     });
 
     upload_manifest_chunks(region_id, writer, upload, chunks, encoder).await
@@ -336,33 +397,33 @@ async fn upload_manifest_chunks(
 /// Splits serde's synchronous writes at chunk boundaries, including inside a JSON string.
 struct ManifestChunkWriter<const SIZE: usize> {
     sender: mpsc::Sender<Vec<u8>>,
-    bytes: Vec<u8>,
-    blocked: Duration,
+    buffer: Vec<u8>,
+    send_elapsed: Duration,
 }
 
 impl<const SIZE: usize> Write for ManifestChunkWriter<SIZE> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let len = bytes.len().min(SIZE - self.bytes.len());
-        self.bytes.extend_from_slice(&bytes[..len]);
-        if self.bytes.len() == SIZE {
+        let len = bytes.len().min(SIZE - self.buffer.len());
+        self.buffer.extend_from_slice(&bytes[..len]);
+        if self.buffer.len() == SIZE {
             self.flush()?;
         }
         Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.bytes.is_empty() {
+        if !self.buffer.is_empty() {
             let start = Instant::now();
             self.sender
-                .blocking_send(std::mem::take(&mut self.bytes))
+                .blocking_send(std::mem::take(&mut self.buffer))
                 .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            self.blocked += start.elapsed();
+            self.send_elapsed += start.elapsed();
         }
         Ok(())
     }
 }
 
-fn remap_manifest_key(region_id: &RegionId) -> String {
+fn legacy_manifest_key(region_id: &RegionId) -> String {
     format!("remap_manifest_{}", region_id.as_u64())
 }
 
@@ -461,8 +522,8 @@ mod tests {
         let (sender, mut chunks) = mpsc::channel(8);
         let mut output = ManifestChunkWriter::<5> {
             sender,
-            bytes: Vec::new(),
-            blocked: Duration::ZERO,
+            buffer: Vec::new(),
+            send_elapsed: Duration::ZERO,
         };
         let value = "abc日本語\n\"def";
         serde_json::to_writer(&mut output, value).unwrap();

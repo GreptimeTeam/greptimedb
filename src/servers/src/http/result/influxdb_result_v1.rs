@@ -26,16 +26,6 @@ use crate::http::result::HttpOutputWriter;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::{Epoch, HttpResponse, ResponseFormat};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct SqlQuery {
-    pub db: Option<String>,
-    // Returns epoch timestamps with the specified precision.
-    // Both u and µ indicate microseconds.
-    // epoch = [ns,u,µ,ms,s],
-    pub epoch: Option<String>,
-    pub sql: Option<String>,
-}
-
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 pub struct InfluxdbRecordsOutput {
     // The SQL query does not return the table name, but in InfluxDB,
@@ -199,10 +189,6 @@ impl InfluxdbV1Response {
 
     pub fn results(&self) -> &[InfluxdbOutput] {
         &self.results
-    }
-
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
     }
 }
 

@@ -52,7 +52,7 @@ pub enum Error {
 
     #[snafu(display("General catalog error"))]
     Catalog {
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -120,15 +120,6 @@ pub enum Error {
         raw: String,
         #[snafu(source)]
         error: chrono::ParseError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to parse float number `{}`", raw))]
-    ParseFloat {
-        raw: String,
-        #[snafu(source)]
-        error: std::num::ParseFloatError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -428,7 +419,6 @@ impl ErrorExt for Error {
             | UnknownTable { .. }
             | TimeIndexNotFound { .. }
             | ParseTimestamp { .. }
-            | ParseFloat { .. }
             | MissingRequiredField { .. }
             | BuildRegex { .. }
             | ConvertSchema { .. }

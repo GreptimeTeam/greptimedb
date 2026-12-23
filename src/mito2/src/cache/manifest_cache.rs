@@ -24,8 +24,8 @@ use futures::{FutureExt, TryStreamExt};
 use moka::future::Cache;
 use moka::notification::RemovalCause;
 use moka::policy::EvictionPolicy;
-use object_store::ObjectStore;
 use object_store::util::join_path;
+use object_store::{Buffer, ObjectStore};
 use snafu::ResultExt;
 
 use crate::cache::cache_size::{
@@ -266,12 +266,14 @@ impl ManifestCache {
     }
 
     /// Caches the object-store payload verbatim, before decompression.
-    pub(crate) async fn put_file(&self, key: String, data: Vec<u8>) {
+    pub(crate) async fn put_file(&self, key: String, data: impl Into<Buffer>) {
         let cache_file_path = self.cache_file_path(&key);
+        let data = data.into();
+        let file_size = data.len() as u64;
 
         if let Err(e) = self
             .local_store
-            .write_with(&cache_file_path, data.clone())
+            .write_with(&cache_file_path, data)
             .chunk(CHUNK_SIZE)
             .await
         {
@@ -279,7 +281,6 @@ impl ManifestCache {
             return;
         }
 
-        let file_size = data.len() as u64;
         self.put(key, IndexValue { file_size }).await;
     }
 

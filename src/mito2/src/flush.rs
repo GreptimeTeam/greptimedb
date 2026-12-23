@@ -67,7 +67,10 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, FileMetaRef, RowSequenceProvenance, UncommittedSsts};
+use crate::series_index::samples::NarthexFlushOutputs;
+use crate::sst::file::{
+    FileMeta, FileMetaRef, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::registry::IndexRegistry;
@@ -186,11 +189,7 @@ impl WriteBufferManager for WriteBufferManagerImpl {
         }
 
         let memory_usage = self.memory_used.load(Ordering::Relaxed);
-        if memory_usage >= self.global_write_buffer_size {
-            return true;
-        }
-
-        false
+        memory_usage >= self.global_write_buffer_size
     }
 
     fn should_stall(&self) -> bool {
@@ -701,7 +700,7 @@ impl MemtableSstWriter {
             return Ok(None);
         };
         let registry = IndexRegistry::from_config(&self.engine_config, Some(provider.clone()))?;
-        let plan = registry.plan_series_indexes(
+        let plan = registry.plan_narthex_sample_indexes(
             &version.metadata,
             &self.index_options,
             crate::sst::index::IndexBuildType::Flush,
@@ -1098,37 +1097,51 @@ impl MemtableSstWriter {
                             )
                             .await?;
                         metrics.write_batch = start.elapsed();
-                        if preserve_encoded_ssts && let Some(index) = part.flush_series_index() {
-                            Some(index)
-                        } else {
-                            let mut index = crate::sst::narthex::write_bulk_series(
-                                &access_layer,
-                                cache_manager.write_cache(),
-                                metadata,
-                                part,
-                                encoded.sst_info.time_range,
-                                &uncommitted,
-                            )
-                            .await?;
-                            if let (Some(inputs), Some(params)) =
-                                (sample_indexes, index_build_params)
-                            {
-                                let start = Instant::now();
-                                crate::sst::narthex::build_part_indexes(
+                        // Both artifacts come from the attempt that uploaded this part, so a
+                        // retry reuses that attempt's outputs instead of rebuilding them.
+                        let cached = preserve_encoded_ssts
+                            .then(|| part.flush_outputs())
+                            .flatten();
+                        let (index, samples_index) = match cached {
+                            Some(outputs) => (outputs.series_index, outputs.samples_index),
+                            None => {
+                                let samples_index = match (sample_indexes, index_build_params) {
+                                    (Some(inputs), Some(params)) => {
+                                        let start = Instant::now();
+                                        let output = crate::sst::narthex::build_part_indexes(
+                                            &access_layer,
+                                            params,
+                                            inputs,
+                                            RegionFileId::new(region_id, part.file_id()),
+                                            part,
+                                        )
+                                        .await?;
+                                        metrics.update_index = start.elapsed();
+                                        Some(output)
+                                    }
+                                    _ => None,
+                                };
+                                let index = crate::sst::narthex::write_bulk_series(
                                     &access_layer,
-                                    params,
-                                    inputs,
-                                    index.file_id(),
+                                    cache_manager.write_cache(),
+                                    metadata,
                                     part,
+                                    encoded.sst_info.time_range,
+                                    &uncommitted,
                                 )
-                                .await?
-                                .apply_to(&mut index)?;
-                                metrics.update_index = start.elapsed();
+                                .await?;
+                                part.set_flush_outputs(NarthexFlushOutputs {
+                                    series_index: Some(index.clone()),
+                                    samples_index: samples_index.clone(),
+                                });
+                                uncommitted.track_series_index(&index);
+                                (Some(index), samples_index)
                             }
-                            part.set_flush_series_index(index.clone());
-                            uncommitted.track_series_index(&index);
-                            Some(index)
+                        };
+                        if let Some(samples_index) = samples_index {
+                            encoded.sst_info.index_metadata = samples_index;
                         }
+                        index
                     }
                     EncodedData::Parquet(data) => {
                         access_layer

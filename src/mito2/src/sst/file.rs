@@ -240,7 +240,7 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    fn is_parquet(&self) -> bool {
+    pub(crate) fn is_parquet(&self) -> bool {
         matches!(self, Self::Parquet)
     }
 }
@@ -1563,7 +1563,17 @@ impl UncommittedSsts {
                         }
                     }
                     match kind {
-                        NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
+                        NarthexFileKind::Samples => {
+                            // The samples writer may have created its sidecar before the
+                            // index metadata reached the caller, so cleanup always covers
+                            // the initial Puffin of an uncommitted samples file.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_samples_dir(&region_dir, id)
+                        }
                         NarthexFileKind::SeriesIndex => {
                             // Cancellation can leave the initial Puffin before its metadata is returned.
                             let index_id =

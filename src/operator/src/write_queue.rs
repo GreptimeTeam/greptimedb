@@ -14,18 +14,60 @@
 
 //! Foundation of the process-local write retry queue.
 //!
-//! This module contains only the layers that do not depend on record,
-//! completion or admission ownership:
+//! The queue is built in layers, each depending only on the layers below it:
 //!
 //! - `ledger` tracks the retained-memory budget and hands out charge guards.
 //! - `state` models the one-way queue lifecycle transitions.
 //! - `settlement` defines the terminal replay settlement and the evidence used
 //!   to derive it.
+//! - `record` holds the retry record, its retained request handle and the
+//!   planning metadata replay needs.
+//! - `completion` publishes a record's terminal settlement once and lets
+//!   observers wait for it.
 //!
-//! The dependency direction is one-way: the record, completion and admission
-//! layers depend on these primitives; the primitives never depend on them.
-//! This foundation provides no queue store, replay runtime, worker, transport
-//! submission or frontend integration, and the queue is not operational yet.
+//! The dependency direction is one-way: `record` depends on `ledger` and on
+//! the shared `write_request` row attribution and region lookup, while
+//! record-specific single-region insert validation stays in `record`;
+//! `completion` depends on `ledger` and `settlement`. `write_queue` does not
+//! depend on `write_dispatcher`; request facts shared by the queue and the
+//! dispatcher live in `write_request`. The lower layers never depend on the
+//! layers above them. This foundation provides no queue store, replay runtime,
+//! worker, transport submission or frontend integration, and the queue is not
+//! operational yet.
+//!
+//! # Completion
+//!
+//! The completion entry publishes a record's terminal settlement exactly once
+//! and makes it observable to every waiter. A completion handle only observes
+//! settlement: waiting never settles, cancels or changes the record.
+//!
+//! A settlement is classified by the `settled_at` instant recorded when it was
+//! published, not by the time a waiter resumes execution. It is observed as
+//! [`CompletionWait::Settled`](completion::CompletionWait::Settled) only when
+//! `settled_at < completion_deadline`; an instant at or after that deadline, or
+//! a deadline that expires with no settlement, yields
+//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). Each
+//! waiter, and each wait call on the same handle, classifies the same
+//! settlement independently against its own completion deadline. The
+//! completion deadline is independent of the record's retry deadline.
+//!
+//! The settlement state is mutex-protected, and recording the settlement and
+//! its publication instant in one state-lock critical section is the
+//! publication's linearization point. A waiter creates its notification future
+//! before observing the state. Publication notifies waiters only after
+//! releasing the state lock, so a woken waiter can observe the state without
+//! waiting for the publisher.
+//!
+//! A wait wakes to re-check the entry's settlement state; the notification is
+//! not the settlement result. Timing out or cancelling a wait only ends that
+//! wait operation and leaves the entry's settlement state unchanged for other
+//! or later waiters.
+//!
+//! The completion entry owns the completion charge and the record-slot charge
+//! passed when it is created, and releases them when its last owner is
+//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
+//! both accounted after the record itself is settled. Waiting does not change
+//! this ownership or resource lifetime.
 //!
 //! # Memory accounting
 //!
@@ -39,20 +81,26 @@
 //! or underestimated retained allocation is not detected by the ledger and
 //! can cause actual retained memory to exceed the configured limit.
 //!
-//! The following costs are outside the budget's estimate:
+//! Allocator metadata, usable-size and size-class rounding are outside the
+//! estimate. Container spare capacity and per-node overhead are outside the
+//! estimate only for containers owned by the queue store itself, such as a
+//! queue store's `VecDeque` or `HashMap` index; callers must size retained
+//! buffers by retained capacity, including any spare capacity. Timer-heap
+//! entries, channel buffers and per-task allocations added by other components
+//! are also outside the estimate: those components account for their own
+//! memory, and the budget reserves no placeholder for storage that does not
+//! exist yet.
+//! Because sizes are layout estimates, the budget can reject earlier than the
+//! actual retained bytes require.
 //!
-//! - allocator metadata and usable-size or size-class rounding;
-//! - container capacity and per-node overhead in a queue store's `VecDeque` or
-//!   `HashMap` index;
-//! - timer-heap entries, channel buffers and per-task allocations added by a
-//!   later scheduler or worker.
-//!
-//! Components that add those costs account for their own memory when they are
-//! added; the budget does not reserve a placeholder charge for storage that
-//! does not exist yet. An allocation shared by several owners is charged once
-//! through one guard the owners share, and that charge is released when the
-//! last owner drops the guard. Because sizes are layout estimates, the budget
-//! can reject earlier than the actual retained bytes require.
+//! An allocation shared by several owners is charged once through one guard
+//! that all owners share. The charge is not rebilled when the guard is cloned,
+//! and it is released when the last owner drops the guard. Every owner able to
+//! reach the shared allocation must hold a clone for as long as it can reach
+//! it; an owner outside the queue must retain its own clone. An allocation
+//! reachable from several records but charged as if exclusive is
+//! over-accounted, whereas an allocation reachable through a clone without a
+//! matching guard is under-reported.
 //!
 //! # Settlement
 //!
@@ -83,10 +131,8 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
-//! The later record/completion layer is responsible for publishing exactly
-//! one settlement per record and making that settlement observable to every
-//! waiter. When several facts hold at once, the earliest variant in this
-//! order is the settlement.
+//! When several facts hold at once, the earliest variant in this order is the
+//! settlement.
 //!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
 //! terminal-result evidence used by this precedence in four typed fields;
@@ -98,7 +144,7 @@
 //! the fields it actually means, and an evidence value with every fact unset
 //! asserts `ReplayNotSent`. This foundation neither executes nor submits a
 //! replay, so `ReplayNotSent` is the only settlement the queue derives on
-//! its own; the other variants are published by an explicit owner settlement.
+//! its own; other variants require explicit caller-supplied evidence.
 //!
 //! Authorization does not mean the request was submitted. `ReplayNotSent` is
 //! valid when the queue can prove that no replay was submitted and that no
@@ -117,6 +163,8 @@
 //! The settlement owner's drop fallback and its limitations belong to the
 //! admission layer, which is not part of this foundation.
 
+mod completion;
 mod ledger;
+mod record;
 mod settlement;
 mod state;

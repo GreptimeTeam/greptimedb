@@ -49,7 +49,7 @@ use store_api::region_request::{PathType, RegionRequirements};
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Semaphore;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
 use crate::config::MitoConfig;
@@ -66,9 +66,7 @@ use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
-use crate::metrics::{
-    CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES, WRITE_CACHE_INFLIGHT_DOWNLOAD,
-};
+use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
@@ -94,8 +92,6 @@ use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
 use crate::wal::{EntryId, Wal};
-
-use crate::worker::WorkerListener;
 
 const PARQUET_META_PRELOAD_CONCURRENCY: usize = 8;
 
@@ -1202,52 +1198,18 @@ fn normalize_replayed_rows(
 /// A task to load and fill the region file cache.
 pub(crate) enum RegionLoadCacheTask {
     Open(MitoRegionRef),
-    NarthexEdit {
-        permit: tokio::sync::OwnedSemaphorePermit,
-        layer: AccessLayerRef,
-        files: Vec<FileHandle>,
-        listener: WorkerListener,
-    },
+    /// A test-only barrier that completes after every earlier queued task ran.
+    #[cfg(test)]
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
 impl RegionLoadCacheTask {
     pub(crate) async fn fill_cache(self, file_cache: &FileCache) {
         match self {
             Self::Open(region) => Self::fill_region_indexes(&region, file_cache).await,
-            Self::NarthexEdit {
-                permit: _permit,
-                layer,
-                files,
-                listener,
-            } => {
-                for handle in files {
-                    let file = handle.meta_ref();
-                    let inventory =
-                        IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
-                    let mut downloaded = false;
-                    for (key, path, size) in &inventory {
-                        match file_cache
-                            .download_if_absent(*key, path, layer.object_store(), *size)
-                            .await
-                        {
-                            Ok(new) => downloaded |= new,
-                            Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", path);
-                                downloaded = false;
-                                break;
-                            }
-                        }
-                    }
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.dec();
-                    if downloaded
-                        && inventory
-                            .iter()
-                            .all(|(key, _, _)| file_cache.contains_key(key))
-                    {
-                        listener.on_file_cache_filled(file.file_id);
-                    }
-                }
+            #[cfg(test)]
+            Self::Barrier(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -1349,7 +1311,7 @@ impl RegionLoadCacheTask {
             }
 
             match file_cache
-                .download(index_key, &path, object_store, file_size)
+                .download_preload(index_key, &path, object_store, file_size, None)
                 .await
             {
                 Ok(true) => {
@@ -1360,7 +1322,7 @@ impl RegionLoadCacheTask {
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
                 }
-                Ok(false) => files_skipped_for_capacity += 1,
+                Ok(false) => {}
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
@@ -1725,7 +1687,6 @@ fn can_load_cache(state: RegionRoleState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
@@ -1775,7 +1736,7 @@ mod tests {
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
             metadata: Arc::new(sst_region_metadata()),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: RemovedFilesRecord::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,

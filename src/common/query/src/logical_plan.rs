@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod expr;
+mod materialized_input;
+mod merge_scan;
 
 use std::sync::Arc;
 
@@ -26,6 +28,8 @@ use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 pub use expr::{
     build_filter_from_timestamp, build_same_type_ts_filter, is_lossless_substrait_type,
 };
+pub use materialized_input::MaterializedInput;
+pub use merge_scan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 
 use crate::error::Result;
 

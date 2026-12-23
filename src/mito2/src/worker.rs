@@ -225,6 +225,8 @@ impl WorkerGroup {
         let compact_job_pool = Arc::new(CompactionCoordinator::new_local(
             config.max_background_compactions,
         ));
+        let series_dispatch_semaphore =
+            Arc::new(Semaphore::new(config.max_background_compactions.max(1)));
         let memtable_compact_dispatcher =
             Arc::new(CompactDispatcher::new(config.max_background_compactions));
         let flush_semaphore = Arc::new(Semaphore::new(config.max_background_flushes));
@@ -293,6 +295,7 @@ impl WorkerGroup {
                     index_build_job_pool: index_build_job_pool.clone(),
                     flush_job_pool: flush_job_pool.clone(),
                     compact_job_pool: compact_job_pool.clone(),
+                    series_dispatch_semaphore: series_dispatch_semaphore.clone(),
                     purge_scheduler: purge_scheduler.clone(),
                     memtable_compact_dispatcher: memtable_compact_dispatcher.clone(),
                     listener: WorkerListener::default(),
@@ -350,6 +353,11 @@ impl WorkerGroup {
         self.compact_job_pool.stop().await?;
         // Stops the scheduler gracefully.
         self.flush_job_pool.stop(true).await?;
+        // Cancels queued edit preloads and their workers before stopping the purge scheduler,
+        // so dropping their last FileHandle can still schedule a retired SST purge.
+        if let Some(cache) = self.cache_manager.write_cache() {
+            cache.stop_edit_preload().await;
+        }
         // Stops the purge scheduler gracefully.
         self.purge_scheduler.stop(true).await?;
         // Stops the index build job pool gracefully.
@@ -549,6 +557,8 @@ impl WorkerGroup {
         let compact_job_pool = Arc::new(CompactionCoordinator::new_local(
             config.max_background_compactions,
         ));
+        let series_dispatch_semaphore =
+            Arc::new(Semaphore::new(config.max_background_compactions.max(1)));
         let flush_semaphore = Arc::new(Semaphore::new(config.max_background_flushes));
         let tail_replay_limits = TailReplayLimits::new(&config);
         let purge_scheduler = Arc::new(LocalScheduler::new(config.max_background_flushes));
@@ -622,6 +632,7 @@ impl WorkerGroup {
                     index_build_job_pool: index_build_job_pool.clone(),
                     flush_job_pool: flush_job_pool.clone(),
                     compact_job_pool: compact_job_pool.clone(),
+                    series_dispatch_semaphore: series_dispatch_semaphore.clone(),
                     purge_scheduler: purge_scheduler.clone(),
                     memtable_compact_dispatcher: memtable_compact_dispatcher.clone(),
                     listener: WorkerListener::new(listener.clone()),
@@ -745,7 +756,11 @@ pub async fn write_cache_from_config(
         config.manifest_cache_size,
     )
     .await?
-    .with_upload_store_wrapper(upload_store_wrapper);
+    .with_upload_store_wrapper(upload_store_wrapper)
+    .with_edit_preload(
+        config.ingested_file_preload_concurrency,
+        config.ingested_file_preload_max_bandwidth,
+    );
     Ok(Some(Arc::new(cache)))
 }
 
@@ -771,6 +786,8 @@ struct WorkerStarter<S> {
     object_store_manager: ObjectStoreManagerRef,
     write_buffer_manager: WriteBufferManagerRef,
     compact_job_pool: Arc<CompactionCoordinator>,
+    /// Node-wide admission limit for in-flight series-index merges.
+    series_dispatch_semaphore: Arc<Semaphore>,
     index_build_job_pool: SchedulerRef,
     flush_job_pool: SchedulerRef,
     purge_scheduler: SchedulerRef,
@@ -824,9 +841,11 @@ impl<S: LogStore> WorkerStarter<S> {
             self.schema_metadata_manager.clone(),
             series_index_task_state.clone(),
             series_index_receiver,
-            index_registry(&self.config, self.plugins.get())?,
             self.config.experimental_series_index_maintenance_interval,
             self.time_provider.clone(),
+            self.plugins.clone(),
+            self.config.gc.unknown_file_lingering_time,
+            self.series_dispatch_semaphore.clone(),
         );
         let now = self.time_provider.current_time_millis();
         let id_string = self.id.to_string();
@@ -1401,6 +1420,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Publishes a loaded region together with its resident compaction state.
     fn register_region(&mut self, region: MitoRegionRef) {
         if let Some(old) = self.regions.get_region(region.region_id) {
+            if !Arc::ptr_eq(&old, &region) {
+                self.series_index_task_state.cancel_instance(&old);
+                self.series_index_task_state.forget_wake(region.region_id);
+            }
             old.deactivate_region_manifest_size_metric();
             self.cancel_tail_replay(region.region_id);
         }
@@ -2170,7 +2193,7 @@ impl<S> RegionWorkerLoop<S> {
         // Closes remaining regions.
         let regions = self.regions.list_regions();
         for region in &regions {
-            region.deactivate_region_manifest_size_metric();
+            region.deactivate_region_metrics();
             region.stop().await;
         }
         // Another engine may open these regions from the same storage after the stop. Regions

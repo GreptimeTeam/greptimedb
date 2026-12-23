@@ -66,6 +66,22 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
+record batch stream without a table watermark decode and encode as before the field existed,
+and that a watermark only adds its own key:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in
@@ -123,6 +139,9 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
+verifies that neither layout writes key frames, and reads legacy samples after
+corrupting only their key frames.
 `legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
 frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
 reads retain the physical sequences even when they are all zero.

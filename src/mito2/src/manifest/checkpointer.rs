@@ -66,25 +66,25 @@ struct Inner {
 /// Poll every 64 KiB to stop long encodes promptly without locking the token on every field.
 const CANCEL_CHECK_INTERVAL: usize = 64 * 1024;
 
-struct CheckpointWriter<'a> {
-    bytes: Vec<u8>,
-    next_cancel_check_at: usize,
+struct CancellableCheckpointWriter<'a> {
+    buffer: Vec<u8>,
+    next_cancel_check_offset: usize,
     state: &'a CancellableTaskState,
 }
 
-impl Write for CheckpointWriter<'_> {
+impl Write for CancellableCheckpointWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.bytes.len() >= self.next_cancel_check_at {
+        if self.buffer.len() >= self.next_cancel_check_offset {
             if self.state.is_cancelled() {
                 return Err(io::Error::other("checkpoint cancelled"));
             }
-            self.next_cancel_check_at = self.bytes.len() + CANCEL_CHECK_INTERVAL;
+            self.next_cancel_check_offset = self.buffer.len() + CANCEL_CHECK_INTERVAL;
         }
-        self.bytes.write(buf)
+        self.buffer.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.bytes.flush()
+        self.buffer.flush()
     }
 }
 
@@ -154,13 +154,13 @@ impl Inner {
         state: CancellableTaskState,
     ) -> Result<Vec<u8>> {
         common_runtime::spawn_blocking_global(move || {
-            let mut writer = CheckpointWriter {
-                bytes: Vec::new(),
-                next_cancel_check_at: 0,
+            let mut writer = CancellableCheckpointWriter {
+                buffer: Vec::new(),
+                next_cancel_check_offset: 0,
                 state: &state,
             };
             checkpoint.encode_to(&mut writer)?;
-            Ok(writer.bytes)
+            Ok(writer.buffer)
         })
         .await
         .context(JoinSnafu)?
@@ -367,9 +367,9 @@ mod tests {
     #[test]
     fn test_checkpoint_writer_cancels_at_next_interval() {
         let state = CancellableTaskState::new();
-        let mut writer = CheckpointWriter {
-            bytes: Vec::new(),
-            next_cancel_check_at: 0,
+        let mut writer = CancellableCheckpointWriter {
+            buffer: Vec::new(),
+            next_cancel_check_offset: 0,
             state: &state,
         };
         // Start the encode with JSON whitespace so the next poll falls inside the object.
@@ -383,7 +383,7 @@ mod tests {
             checkpoint: None,
         };
         assert!(checkpoint.encode_to(&mut writer).is_err());
-        assert_eq!(CANCEL_CHECK_INTERVAL, writer.bytes.len());
+        assert_eq!(CANCEL_CHECK_INTERVAL, writer.buffer.len());
         assert!(!state.mark_commit_started());
     }
 }

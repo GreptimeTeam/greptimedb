@@ -1180,6 +1180,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1201,6 +1202,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
             sender,
         };
 
@@ -1652,6 +1654,7 @@ pub(crate) enum RegionEditKind {
 /// Request to edit a region directly.
 #[derive(Debug)]
 pub(crate) struct RegionEditRequest {
+    pub(crate) stage_started: Instant,
     pub(crate) region_id: RegionId,
     pub(crate) kind: RegionEditKind,
     pub(crate) edit: RegionEdit,
@@ -1675,6 +1678,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
+            stage_started: Instant::now(),
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
@@ -1698,6 +1702,8 @@ pub(crate) enum RegionEditOutcome {
 /// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
+    /// End of the direct edit task, before notifying the worker.
+    pub(crate) published_at: Option<Instant>,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Prevents a delayed completion from mutating a reopened region with the same id.
@@ -1708,7 +1714,7 @@ pub(crate) struct RegionEditResult {
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
-    /// Whether to preload Narthex SST files after applying the edit.
+    /// Whether to preload files added by the edit into the write cache after applying it.
     pub(crate) preload_sst_cache: bool,
     /// Whether region state need to be set to Writable after handling this request.
     pub(crate) update_region_state: bool,
@@ -1783,6 +1789,7 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
+    pub(crate) use_remap_staging_blob: bool,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.

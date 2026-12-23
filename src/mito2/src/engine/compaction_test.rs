@@ -1111,7 +1111,7 @@ impl object_store::layers::mock::Write for FailingUnitSstWriter {
     ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
         let previous = self
             .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if previous == Ok(1) {
             return Err(object_store::layers::mock::Error::new(
                 object_store::layers::mock::ErrorKind::Unexpected,
@@ -2175,7 +2175,7 @@ async fn preview_regular_compaction(
     engine: &MitoEngine,
     region_id: RegionId,
 ) -> crate::compaction::picker::PickerOutput {
-    use crate::compaction::compactor::CompactionRegion;
+    use crate::compaction::compactor::{CompactionRegion, CompactionRegionBase};
     use crate::compaction::picker::new_picker;
 
     let region = engine.get_region(region_id).unwrap();
@@ -2188,19 +2188,21 @@ async fn preview_regular_compaction(
         false,
     );
     let compaction_region = CompactionRegion {
-        region_id,
-        region_options: version.options.clone(),
-        engine_config: Arc::new(MitoConfig::default()),
-        region_metadata: version.metadata.clone(),
+        base: CompactionRegionBase {
+            region_id,
+            region_options: version.options.clone(),
+            engine_config: Arc::new(MitoConfig::default()),
+            region_metadata: version.metadata.clone(),
+            access_layer: region.access_layer.clone(),
+            manifest_ctx: region.manifest_ctx.clone(),
+            plugins: common_base::Plugins::new(),
+        },
         cache_manager: engine.cache_manager(),
-        access_layer: region.access_layer.clone(),
-        manifest_ctx: region.manifest_ctx.clone(),
         current_version: version.into(),
         file_purger: None,
         ttl: None,
         remote_publication: None,
         max_parallelism: 1,
-        plugins: common_base::Plugins::new(),
     };
     picker.pick(&compaction_region).await.unwrap().unwrap()
 }
