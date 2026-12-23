@@ -428,3 +428,74 @@ DROP TABLE low_cardinality_regions;
 
 Affected Rows: 0
 
+-- SeqScan must deduplicate overlapping timestamps across SSTs before counting.
+CREATE TABLE json2_seq_count (
+    payload JSON2(max_auto_expanded_paths = 0, event.kind String),
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'false', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_seq_count VALUES
+    ('{"event":{"kind":"old"}}', 1), ('{"event":{"kind":"like"}}', 2), ('{}', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('json2_seq_count');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('json2_seq_count') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+INSERT INTO json2_seq_count VALUES
+    ('{"event":{"kind":"post"}}', 1), ('{"event":{"kind":"post"}}', 4);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('json2_seq_count');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('json2_seq_count') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| post  | 2 |
+| like  | 1 |
+|       | 1 |
++-------+---+
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| post  | 2 |
+| like  | 1 |
+|       | 1 |
++-------+---+
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*SeqScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary seq scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+PositionCountExec
+Dictionary seq scan
+
+
+DROP TABLE json2_seq_count;
+
+Affected Rows: 0
+

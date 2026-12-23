@@ -487,13 +487,9 @@ impl ScanRegion {
 
     /// Unordered scan.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    pub(crate) async fn unordered_scan(mut self) -> Result<UnorderedScan> {
+    pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
         let keep_fixed_columns = self.keep_fixed_columns;
-        let hints = std::mem::take(&mut self.request.physical_type_hints);
         let mut input = self.scan_input().await?;
-        for (name, ty) in hints {
-            input.try_apply_physical_type(&name, &ty);
-        }
         // The projection mapper only reads the projected columns; nothing else in an
         // unordered scan reads the fixed columns under these conditions.
         input.skip_fixed_columns = !keep_fixed_columns
@@ -613,8 +609,9 @@ impl ScanRegion {
         // Only SeqScan, and UnorderedScan for term counts, consume a split.
         // Other scanners can still use a full count when every source is
         // covered.
+        let series_scan = self.use_series_scan();
         let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !series_scan;
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -888,6 +885,13 @@ impl ScanRegion {
                 Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
                 Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
                 None => {}
+            }
+        }
+
+        // Apply hints only after metadata planning has decided whether to split the scan.
+        if !series_scan {
+            for (name, ty) in &self.request.physical_type_hints {
+                input.try_apply_physical_type(name, ty);
             }
         }
         Ok(input)
