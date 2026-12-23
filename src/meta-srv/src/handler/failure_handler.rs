@@ -112,6 +112,7 @@ mod tests {
             min_timestamp: None,
             max_timestamp: None,
             has_pending_tails: false,
+            compaction_progress: None,
         }
     }
 

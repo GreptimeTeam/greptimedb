@@ -19,6 +19,7 @@ mod last_non_null;
 pub mod memory_manager;
 mod overlap;
 pub mod picker;
+pub(crate) mod progress;
 mod reader;
 #[cfg(test)]
 pub(crate) use reader::CompactionSstReaderBuilder;
@@ -49,7 +50,7 @@ pub use scheduler::{CompactionGuard, CompactionRequest};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 use store_api::mito_engine_options::{TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM};
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{GetSchemaMetadataSnafu, Result, TimeoutSnafu};
 use crate::sst::file::{FileHandle, FileMeta, Level};
@@ -148,6 +149,8 @@ pub struct CompactionOutput {
     pub inputs: Vec<FileHandle>,
     /// Whether to remove deletion markers.
     pub filter_deleted: bool,
+    /// Flushed sequence of the Version that `filter_deleted` was decided on. Zero if unknown.
+    pub flushed_sequence: SequenceNumber,
     /// Compaction output time range. Only windowed compaction specifies output time range.
     pub output_time_range: Option<TimestampRange>,
 }
@@ -158,6 +161,9 @@ pub struct SerializedCompactionOutput {
     output_level: Level,
     inputs: Vec<FileMeta>,
     filter_deleted: bool,
+    /// Missing in jobs from older datanodes.
+    #[serde(default)]
+    flushed_sequence: SequenceNumber,
     output_time_range: Option<TimestampRange>,
 }
 

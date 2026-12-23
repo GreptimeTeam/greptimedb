@@ -19,29 +19,24 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common_telemetry::warn;
 use common_time::util::current_time_millis;
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, ensure};
+use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::storage::{FileId, RegionId};
 
 use crate::access_layer::AccessLayer;
+use crate::cache::columnar::NarthexCache;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::compaction::compactor::CompactionRegionBase;
-use crate::error::{
-    BuildIndexAsyncSnafu, InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu,
-};
+use crate::error::{InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu};
 use crate::manifest::action::RegionManifest;
-use crate::region::options::{IndexOptions, RegionOptions};
+use crate::region::options::RegionOptions;
 use crate::region::parse_partition_expr;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, PartitionExprRef, RegionFileId};
 use crate::sst::file_purger::NoopFilePurger;
-use crate::sst::index::IndexBuildType;
-use crate::sst::index::handler::IndexKindProviderRef;
-use crate::sst::index::registry::IndexRegistry;
 use crate::sst::narthex;
 
 /// Serialized input of one remote series-index merge attempt.
@@ -134,17 +129,10 @@ pub async fn merge_series_indexes_for_compaction(
     );
     let handles = validate_merge_input(&manifest, region_id, input)?;
     let metadata = manifest.metadata.clone();
-    let index_options = base.region_options.index_options.clone();
-    let registry = IndexRegistry::from_config(
-        &base.engine_config,
-        base.plugins.get::<IndexKindProviderRef>(),
-    )?;
     let new_index = write_merged_series_index(
         &base.access_layer,
         None,
         metadata,
-        index_options,
-        &registry,
         &handles,
         input.output_file_id,
         Some(input.expires_at_millis),
@@ -175,8 +163,6 @@ pub(crate) async fn write_merged_series_index(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
     metadata: RegionMetadataRef,
-    index_options: IndexOptions,
-    registry: &IndexRegistry,
     inputs: &[FileHandle],
     output_file_id: FileId,
     expires_at_millis: Option<i64>,
@@ -185,74 +171,25 @@ pub(crate) async fn write_merged_series_index(
     if let Some(expires_at_millis) = expires_at_millis {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
-    registry.warn_missing_compaction_handlers(&metadata, inputs.iter().map(FileHandle::meta_ref));
     let scope: Option<PartitionExprRef> =
         parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
-    let output_id = RegionFileId::new(region_id, output_file_id);
-    let plan = registry.plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
-    if let Err(error) = plan.check_success() {
-        warn!(
-            "Skipping merged series-index sidecar for region {region_id}, file_id {output_file_id}: {error}"
-        );
-        let mut indexer = crate::sst::index::Indexer::default();
-        let Some(mut new_index) = narthex::merge_series(
-            layer,
-            cache,
-            metadata,
-            inputs,
-            output_file_id,
-            scope.as_ref(),
-            &mut indexer,
-        )
-        .await?
-        else {
-            indexer.abort().await;
-            return Ok(None);
-        };
-        if let Some(expires_at_millis) = expires_at_millis {
-            ensure_not_expired(region_id, expires_at_millis)?;
-        }
-        new_index.partition_expr = scope;
-        return Ok(Some(new_index));
-    }
-    let can_merge = inputs.iter().all(|file| {
-        let meta = file.meta_ref();
-        meta.partition_expr == scope && meta.exists_index()
-    });
-    let mut indexer = narthex::series_indexer(
-        layer,
-        metadata.clone(),
-        index_options,
-        plan,
-        if can_merge { inputs } else { &[] },
-        output_id,
-    )
-    .await;
+    // A merged series file holds labels only, so the merge neither reads nor writes a sidecar.
     let Some(mut new_index) = narthex::merge_series(
         layer,
-        cache,
+        NarthexCache::maintenance(cache).as_ref(),
         metadata,
         inputs,
         output_file_id,
         scope.as_ref(),
-        &mut indexer,
     )
     .await?
     else {
-        indexer.abort().await;
         return Ok(None);
     };
     if let Some(expires_at_millis) = expires_at_millis {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
     new_index.partition_expr = scope;
-    let output = narthex::finalize_series_index(layer, output_id, &mut indexer).await;
-    indexer
-        .check_success()
-        .context(BuildIndexAsyncSnafu { region_id })?;
-    if !output.entries.is_empty() {
-        output.apply_to(&mut new_index)?;
-    }
     Ok(Some(new_index))
 }
 
@@ -405,73 +342,16 @@ where
             reason: "Series-index merge output time range does not cover its inputs",
         }
     );
-    if new_index.exists_index() {
-        ensure!(
-            new_index.index_file_size > 0,
-            InvalidRequestSnafu {
-                region_id: target_region_id,
-                reason: "Series-index merge output advertises an empty sidecar",
-            }
-        );
-        let scope =
-            parse_partition_expr(manifest.metadata.partition_expr.as_deref())?.map(Into::into);
-        ensure!(
-            new_index.partition_expr == scope,
-            InvalidRequestSnafu {
-                region_id: target_region_id,
-                reason: "Series-index merge output sketch has an unexpected partition scope",
-            }
-        );
-        let mut advertised = HashSet::new();
-        for index in &new_index.indexes {
-            for &kind in &index.created_indexes {
-                ensure!(
-                    new_index.available_indexes.contains(&kind),
-                    InvalidRequestSnafu {
-                        region_id: target_region_id,
-                        reason: "Series-index merge output sketch metadata is inconsistent",
-                    }
-                );
-                advertised.insert(kind);
-                let supported_by_inputs = inputs.iter().all(|input| {
-                    let input = input.borrow();
-                    input.indexes.iter().any(|candidate| {
-                        candidate.column_id == index.column_id
-                            && candidate.json_path == index.json_path
-                            && candidate.created_indexes.contains(&kind)
-                    })
-                });
-                ensure!(
-                    supported_by_inputs,
-                    InvalidRequestSnafu {
-                        region_id: target_region_id,
-                        reason: "Series-index merge output sketch is not supported by every input",
-                    }
-                );
-            }
+    // A merged series file describes labels only, so it never advertises a sidecar.
+    ensure!(
+        !new_index.exists_index()
+            && new_index.index_file_size == 0
+            && new_index.json_path_index_skips.is_empty(),
+        InvalidRequestSnafu {
+            region_id: target_region_id,
+            reason: "Series-index merge output must not carry index metadata",
         }
-        ensure!(
-            advertised.len() == new_index.available_indexes.len()
-                && new_index
-                    .available_indexes
-                    .iter()
-                    .all(|kind| advertised.contains(kind)),
-            InvalidRequestSnafu {
-                region_id: target_region_id,
-                reason: "Series-index merge output available indexes do not match sketch metadata",
-            }
-        );
-    } else {
-        ensure!(
-            new_index.index_file_size == 0
-                && new_index.indexes.is_empty()
-                && new_index.json_path_index_skips.is_empty(),
-            InvalidRequestSnafu {
-                region_id: target_region_id,
-                reason: "Series-index merge output has sketch metadata without an advertised index",
-            }
-        );
-    }
+    );
     Ok(())
 }
 

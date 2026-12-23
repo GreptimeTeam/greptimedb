@@ -15,9 +15,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
@@ -41,6 +42,150 @@ use crate::metrics::MANIFEST_OP_ELAPSED;
 use crate::region::ManifestStats;
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::sst::{FormatType, file};
+
+// Scope entries to one executor (including its metadata interner). The pointer is
+// read on *every* open. Never share a replayed manifest or the mutable manager.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct CheckpointKey {
+    storage: Option<String>,
+    directory: String,
+    version: ManifestVersion,
+    checksum: u32,
+    decoded_bytes: usize,
+}
+
+struct CachedCheckpoint {
+    snapshot: RegionCheckpoint,
+    stored_bytes: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct DecodedCheckpointCache {
+    entries: moka::future::Cache<CheckpointKey, Option<Arc<CachedCheckpoint>>>,
+}
+
+fn checkpoint_cache_capacity() -> u64 {
+    const ENV: &str = "GREPTIME_COMPACTION_CHECKPOINT_CACHE_CAPACITY";
+    const LIMIT: ReadableSize = ReadableSize::gb(2);
+
+    if let Ok(value) = std::env::var(ENV) {
+        match value.parse::<ReadableSize>() {
+            Ok(size) if !value.trim_start().starts_with('-') => return size.as_bytes(),
+            _ => warn!("Invalid {ENV}={value:?}, using default checkpoint cache capacity"),
+        }
+    }
+
+    // Budget 5% of available memory per executor, up to 2 GiB.
+    common_stat::get_total_memory_readable()
+        .map(|memory| (memory / 20).min(LIMIT))
+        .unwrap_or(LIMIT)
+        .as_bytes()
+}
+
+fn checkpoint_cache_idle_timeout() -> Duration {
+    const ENV: &str = "GREPTIME_COMPACTION_CHECKPOINT_CACHE_TTL";
+    // Moka panics when given an expiration longer than 1000 years.
+    const MAX_IDLE: Duration = Duration::from_secs(1000 * 365 * 24 * 3600);
+
+    if let Ok(value) = std::env::var(ENV) {
+        match humantime::parse_duration(&value) {
+            Ok(duration) if duration <= MAX_IDLE => return duration,
+            _ => warn!("Invalid {ENV}={value:?}, using default checkpoint cache idle timeout"),
+        }
+    }
+    Duration::from_secs(60)
+}
+
+impl DecodedCheckpointCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: moka::future::Cache::builder()
+                // Weight in uncompressed JSON bytes, not an RSS guarantee.
+                .max_capacity(checkpoint_cache_capacity())
+                .weigher(|key: &CheckpointKey, _: &Option<Arc<CachedCheckpoint>>| {
+                    u32::try_from(key.decoded_bytes).unwrap_or(u32::MAX).max(1)
+                })
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .time_to_idle(checkpoint_cache_idle_timeout())
+                .build(),
+        }
+    }
+
+    async fn load(
+        &self,
+        store: &mut ManifestObjectStore,
+        storage: &Option<String>,
+        interner: &FileMetadataInternerRef,
+    ) -> Result<Option<RegionCheckpoint>> {
+        use crate::metrics::{CACHE_HIT, CACHE_MISS};
+        use snafu::ResultExt;
+
+        let Some(metadata) = store
+            .checkpoint_storage()
+            .read_last_checkpoint_metadata()
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Old pointers without a checksum cannot identify replaced content.
+        let Some(checksum) = metadata.checksum else {
+            let Some((version, data)) = store.load_pointed_checkpoint(metadata).await? else {
+                return Ok(None);
+            };
+            store.retain_manifest_size_after(version);
+            let mut snapshot = RegionCheckpoint::decode(&data)?;
+            Self::intern(&mut snapshot, interner);
+            return Ok(Some(snapshot));
+        };
+        let key = CheckpointKey {
+            storage: storage.clone(),
+            directory: store.manifest_dir().to_owned(),
+            version: metadata.version,
+            checksum,
+            decoded_bytes: metadata.size,
+        };
+        let mut loaded = false;
+        let cached = self
+            .entries
+            .try_get_with(key.clone(), async {
+                loaded = true;
+                CACHE_MISS
+                    .with_label_values(&["compaction_checkpoint"])
+                    .inc();
+                let Some((_, data)) = store.load_pointed_checkpoint(metadata).await? else {
+                    return Ok::<_, crate::error::Error>(None);
+                };
+                let mut snapshot = RegionCheckpoint::decode(&data)?;
+                Self::intern(&mut snapshot, interner);
+                Ok(Some(Arc::new(CachedCheckpoint {
+                    snapshot,
+                    stored_bytes: store.total_manifest_size(),
+                })))
+            })
+            .await
+            .context(crate::error::OpenRegionSnafu)?;
+        let Some(cached) = cached else {
+            self.entries.invalidate(&key).await;
+            return Ok(None);
+        };
+        if !loaded {
+            CACHE_HIT
+                .with_label_values(&["compaction_checkpoint"])
+                .inc();
+        }
+        store.account_open_checkpoint(key.version, cached.stored_bytes);
+        // Clone the per-job maps for delta replay, sharing immutable FileMetaRefs.
+        Ok(Some(cached.snapshot.clone()))
+    }
+
+    fn intern(snapshot: &mut RegionCheckpoint, interner: &FileMetadataInternerRef) {
+        if let Some(m) = snapshot.checkpoint.as_mut() {
+            for meta in m.files.values_mut().chain(m.series_indexes.values_mut()) {
+                interner.intern_in_place(meta);
+            }
+        }
+    }
+}
 
 /// Options for [RegionManifestManager].
 #[derive(Debug, Clone)]
@@ -107,7 +252,13 @@ pub struct RemoveFileOptions {
 // trait MetaAction -> struct RegionMetaActionList
 // trait MetaActionIterator -> struct MetaActionIteratorImpl
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+/// Destination of a manifest update. Staged actions stay in memory until end staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManifestTarget {
+    Committed,
+    Staged,
+}
+
 /// Manage region's manifest. Provide APIs to access (create/modify/recover) region's persisted
 /// metadata.
 ///
@@ -168,6 +319,7 @@ pub struct RemoveFileOptions {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
+#[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,
@@ -321,6 +473,14 @@ impl RegionManifestManager {
         options: RegionManifestOptions,
         stats: &ManifestStats,
     ) -> Result<Option<Self>> {
+        Self::open_with_cache(options, stats, None).await
+    }
+
+    pub(crate) async fn open_with_cache(
+        options: RegionManifestOptions,
+        stats: &ManifestStats,
+        cache: Option<(&DecodedCheckpointCache, &Option<String>)>,
+    ) -> Result<Option<Self>> {
         let _t = MANIFEST_OP_ELAPSED
             .with_label_values(&["open"])
             .start_timer();
@@ -343,7 +503,15 @@ impl RegionManifestManager {
         // construct manifest builder
         // calculate the manifest size from the latest checkpoint
         let mut version = MIN_VERSION;
-        let checkpoint = Self::last_checkpoint(&mut store).await?;
+        // Conditional publication must continue to discover checkpoints by LIST.
+        let cache = cache.filter(|_| !store.is_conditional_publication());
+        let checkpoint = if let Some((cache, storage)) = cache {
+            cache
+                .load(&mut store, storage, &file_metadata_interner)
+                .await?
+        } else {
+            Self::last_checkpoint(&mut store).await?
+        };
         let has_checkpoint = checkpoint.is_some();
         let last_checkpoint_version = checkpoint
             .as_ref()
@@ -355,10 +523,17 @@ impl RegionManifestManager {
                 options.manifest_dir, checkpoint.last_version
             );
             version = version.max(checkpoint.last_version + 1);
-            RegionManifestBuilder::with_checkpoint(
-                checkpoint.checkpoint,
-                file_metadata_interner.clone(),
-            )
+            if cache.is_some() {
+                RegionManifestBuilder::from_shared_manifest(
+                    checkpoint.checkpoint,
+                    file_metadata_interner.clone(),
+                )
+            } else {
+                RegionManifestBuilder::with_checkpoint(
+                    checkpoint.checkpoint,
+                    file_metadata_interner.clone(),
+                )
+            }
         } else {
             info!(
                 "Checkpoint not found in {}, build manifest from scratch",
@@ -693,7 +868,12 @@ impl RegionManifestManager {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_with_verification(action_list, is_staging, !is_staging, || true)
+        let target = if is_staging {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        self.update_with_verification(action_list, target, !is_staging, || true)
             .await
     }
 
@@ -706,7 +886,7 @@ impl RegionManifestManager {
     pub(crate) async fn update_with_verification(
         &mut self,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
         allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -739,7 +919,7 @@ impl RegionManifestManager {
                 }
             }
         }
-        if is_staging {
+        if target == ManifestTarget::Staged {
             self.stage(action_list)?;
             return Ok(self.last_version());
         }
@@ -1043,8 +1223,6 @@ impl RegionManifestManager {
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
-
     use api::v1::SemanticType;
     use common_datasource::compression::CompressionType;
     use common_test_util::temp_dir::create_temp_dir;
@@ -1057,6 +1235,160 @@ mod test {
     use crate::manifest::tests::utils::{basic_region_metadata, manifest_recovery_usage};
     use crate::test_util::TestEnv;
 
+    #[tokio::test]
+    async fn compaction_checkpoint_reuses_snapshot_and_replays_deltas() {
+        use crate::sst::file::FileMeta;
+        use object_store::layers::mock::MockLayerBuilder;
+        use object_store::services::Memory;
+        use store_api::storage::FileId;
+
+        let pointer_reads = Arc::new(AtomicU64::new(0));
+        let observed = pointer_reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with("_last_checkpoint") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
+
+        let opts = RegionManifestOptions {
+            file_metadata_interner: Default::default(),
+            manifest_dir: "/".into(),
+            object_store: ObjectStore::new(Memory::default()).unwrap().layer(layer),
+            compress_type: CompressionType::Uncompressed,
+            checkpoint_distance: 0,
+            remove_file_options: Default::default(),
+            manifest_cache: None,
+            conditional_publication: false,
+        };
+        let meta = Arc::new(basic_region_metadata());
+        let mut writer = RegionManifestManager::new(
+            meta.clone(),
+            0,
+            opts.clone(),
+            FormatType::PrimaryKey,
+            false,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let cache = DecodedCheckpointCache::new();
+        let open = || async {
+            RegionManifestManager::open_with_cache(
+                opts.clone(),
+                &Default::default(),
+                Some((&cache, &None)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let add = || {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: meta.region_id,
+                        file_id: FileId::random(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }))
+        };
+        let save = |w: &RegionManifestManager| {
+            RegionCheckpoint {
+                last_version: w.last_version(),
+                compacted_actions: 1,
+                checkpoint: Some(w.manifest().as_ref().clone()),
+            }
+            .encode()
+            .unwrap()
+        };
+        writer.update(add(), false).await.unwrap();
+        writer
+            .store
+            .save_checkpoint(writer.last_version(), &save(&writer))
+            .await
+            .unwrap();
+        let (one, two) = tokio::join!(open(), open());
+        assert!(Arc::ptr_eq(
+            &one.manifest().metadata,
+            &two.manifest().metadata
+        ));
+        assert_eq!(
+            one.store.total_manifest_size(),
+            two.store.total_manifest_size()
+        );
+        assert!(one.store.total_manifest_size() > 0);
+        writer.update(add(), false).await.unwrap();
+        let replayed = open().await;
+        assert_eq!(replayed.manifest(), writer.manifest());
+        assert_eq!(one.manifest().files.len(), 1);
+        assert_eq!(replayed.manifest().files.len(), 2);
+        assert!(Arc::ptr_eq(
+            &one.manifest().metadata,
+            &replayed.manifest().metadata
+        ));
+        writer
+            .store
+            .save_checkpoint(writer.last_version(), &save(&writer))
+            .await
+            .unwrap();
+        let newer = open().await;
+        assert!(!Arc::ptr_eq(
+            &one.manifest().metadata,
+            &newer.manifest().metadata
+        ));
+        assert_eq!(newer.manifest(), writer.manifest());
+
+        // A legacy pointer must bypass the cached snapshot without a second pointer GET.
+        let storage = writer.store.checkpoint_storage();
+        let mut pointer = storage
+            .read_last_checkpoint_metadata()
+            .await
+            .unwrap()
+            .unwrap();
+        pointer.checksum = None;
+        opts.object_store
+            .write(
+                &storage.last_checkpoint_path(),
+                serde_json::to_vec(&pointer).unwrap(),
+            )
+            .await
+            .unwrap();
+        let before = pointer_reads.load(Ordering::Relaxed);
+        let legacy = open().await;
+        assert_eq!(pointer_reads.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(legacy.manifest(), newer.manifest());
+        assert!(!Arc::ptr_eq(
+            &legacy.manifest().metadata,
+            &newer.manifest().metadata
+        ));
+        assert_eq!(
+            legacy.store.total_manifest_size(),
+            newer.store.total_manifest_size()
+        );
+
+        // A replacement with a different checksum must not hit the old key.
+        writer
+            .store
+            .save_checkpoint(writer.last_version(), b"invalid")
+            .await
+            .unwrap();
+        assert!(
+            RegionManifestManager::open_with_cache(
+                opts,
+                &Default::default(),
+                Some((&cache, &None))
+            )
+            .await
+            .is_err()
+        );
+    }
     #[tokio::test]
     async fn create_manifest_manager() {
         let metadata = Arc::new(basic_region_metadata());

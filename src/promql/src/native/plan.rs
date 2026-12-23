@@ -491,9 +491,18 @@ impl NativeNode {
     /// e.g. a math function over histograms, a set over two kinds, or a vector binary whose fill
     /// pairs disagree.
     pub fn output_field_kind(&self, input: Option<FieldKind>) -> Option<FieldKind> {
-        let kind_of = |node: &NativeNode| node.output_field_kind(input);
+        self.output_field_kind_by_source(&|_| input)
+    }
+
+    /// The kind this node's output field carries, asking `input_kind` for each input node's
+    /// source index.
+    pub fn output_field_kind_by_source(
+        &self,
+        input_kind: &dyn Fn(usize) -> Option<FieldKind>,
+    ) -> Option<FieldKind> {
+        let kind_of = |node: &NativeNode| node.output_field_kind_by_source(input_kind);
         match &self.expr {
-            NativeExpr::Input(_) => input,
+            NativeExpr::Input(bound) => input_kind(bound.source_index),
             NativeExpr::Scalar(_)
             | NativeExpr::EvalTime { .. }
             | NativeExpr::VectorOf { .. }
@@ -1217,6 +1226,16 @@ impl NativeNode {
     }
 }
 
+/// The side of a scalar broadcast that carries samples: `0` for left, `1` for right, or `None`
+/// when the operands are not one scalar and one vector.
+pub(crate) fn samples_side(left: &NativeType, right: &NativeType) -> Option<usize> {
+    match (left, right) {
+        (NativeType::Samples(_), NativeType::Scalar(_)) => Some(0),
+        (NativeType::Scalar(_), NativeType::Samples(_)) => Some(1),
+        _ => None,
+    }
+}
+
 /// The operand whose partitioning passes through this operation. A scalar read from a
 /// different series is a dependency, not a broadcast available on every partition.
 pub fn pointwise_input(
@@ -1238,15 +1257,14 @@ pub fn pointwise_input(
             left,
             right,
             matching,
-        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
-            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
-                Some((1, right))
-            }
-            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
-                Some((0, left))
-            }
-            _ => None,
-        },
+        } if matching.cardinality == Cardinality::OneToOne => {
+            let samples = samples_side(&left.output, &right.output)?;
+            let (vector, scalar) = match samples {
+                0 => (left, right),
+                _ => (right, left),
+            };
+            data_free(1 - samples, scalar).then_some((samples, vector))
+        }
         _ => None,
     }
 }
@@ -1399,6 +1417,24 @@ fn map_writes_existing_label(
         }
     }
     Some(existing)
+}
+
+/// Whether a point-wise map at a regional placement boundary writes only fresh ordinary labels.
+///
+/// A fresh ordinary destination cannot make two series equal. A metadata destination
+/// (`__name__`, `__type__`, `__unit__`), a destination the input may already carry, a histogram
+/// operation that drops metadata labels, or an input whose labels are not derivable proves
+/// nothing.
+pub(crate) fn map_writes_only_fresh_ordinary_labels(
+    input: &NativeNode,
+    op: &crate::native::plan::BoundMap,
+    source_tags: &[Vec<String>],
+) -> bool {
+    op.ops.iter().all(|operation| match operation {
+        MapOp::Math(_) => true,
+        MapOp::Label(rewrite) => !PROMQL_METADATA_LABELS.contains(&rewrite.destination()),
+        MapOp::Histogram(_) => false,
+    }) && map_writes_existing_label(input, op, source_tags) == Some(false)
 }
 
 /// Whether dropping [`PROMQL_METADATA_LABELS`] from `node`'s series keeps them distinct.

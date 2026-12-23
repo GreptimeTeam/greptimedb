@@ -162,6 +162,31 @@ pub fn select_instants(
         lookback_ms,
         offset_ms,
     );
+    // A single positive-lookback point reads only its candidate row; chunked fields have no direct
+    // row access, so they keep the scan below. Zero lookback keeps its all-matches scan.
+    if span.count == 1 && lookback_ms > 0 && fields.iter().all(|field| field.dense().is_some()) {
+        let expected = span.start;
+        let source_expected = expected - offset_ms as i128;
+        let Some(candidate) = timestamps
+            .partition_point(|&timestamp| timestamp as i128 <= source_expected)
+            .checked_sub(1)
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let candidate_ts = timestamps[candidate] as i128 + offset_ms as i128;
+        let lower = expected - lookback_ms as i128;
+        if candidate_ts != expected && candidate_ts <= lower {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        row_read();
+        if fields
+            .iter()
+            .any(|field| is_stale_sample(&field.sample(candidate)))
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        return Ok((vec![candidate as u64], vec![expected as i64]));
+    }
     if lookback_ms == 0 {
         let mut sample_iters: Vec<_> = fields.iter().map(|field| field.iter()).collect();
         // Without a lookback a point selects only a sample exactly at it, so the samples are walked

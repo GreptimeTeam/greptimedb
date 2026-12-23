@@ -14,6 +14,7 @@
 
 mod cluster_info;
 pub mod columns;
+mod compaction_progress;
 mod compaction_tasks;
 pub mod flow_statistics;
 pub mod flows;
@@ -55,6 +56,7 @@ use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureInfo;
 use common_recordbatch::SendableRecordBatchStream;
+use common_telemetry::warn;
 use lazy_static::lazy_static;
 use paste::paste;
 use process_list::InformationSchemaProcessList;
@@ -76,6 +78,7 @@ use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::information_schema::cluster_info::InformationSchemaClusterInfo;
+use crate::system_schema::information_schema::compaction_progress::InformationSchemaCompactionProgress;
 use crate::system_schema::information_schema::compaction_tasks::InformationSchemaCompactionTasks;
 use crate::system_schema::information_schema::flow_statistics::InformationSchemaFlowStatistics;
 use crate::system_schema::information_schema::flows::InformationSchemaFlows;
@@ -231,13 +234,6 @@ impl InformationSchemaProvider {
             return Some(factory.make_information_table(req));
         }
 
-        if let Some(factory) = metadata_listing(name) {
-            return Some(factory(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-                None,
-            ));
-        }
         match name.to_ascii_lowercase().as_str() {
             ENGINES => setup_memory_table!(ENGINES, PublicGlobal),
             COLUMN_PRIVILEGES => setup_memory_table!(COLUMN_PRIVILEGES, Global),
@@ -263,23 +259,7 @@ impl InformationSchemaProvider {
             PLUGINS => setup_memory_table!(PLUGINS, Global),
             USER_PRIVILEGES => setup_memory_table!(USER_PRIVILEGES, Global),
             PROCESSLIST => setup_memory_table!(PROCESSLIST, Global),
-            KEY_COLUMN_USAGE => Some(Arc::new(InformationSchemaKeyColumnUsage::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            PARTITIONS => Some(Arc::new(InformationSchemaPartitions::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
             REGION_PEERS => Some(Arc::new(InformationSchemaRegionPeers::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            TABLE_CONSTRAINTS => Some(Arc::new(InformationSchemaTableConstraints::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            STATISTICS => Some(Arc::new(InformationSchemaStatistics::new(
                 self.catalog_name.clone(),
                 self.catalog_manager.clone(),
             )) as _),
@@ -314,6 +294,9 @@ impl InformationSchemaProvider {
             COMPACTION_TASKS => Some(Arc::new(InformationSchemaCompactionTasks::new(
                 self.catalog_manager.clone(),
             )) as _),
+            COMPACTION_PROGRESS => Some(Arc::new(InformationSchemaCompactionProgress::new(
+                self.catalog_manager.clone(),
+            )) as _),
             REGION_INFO => Some(Arc::new(InformationSchemaRegionInfo::new(
                 self.catalog_manager.clone(),
             )) as _),
@@ -328,10 +311,6 @@ impl InformationSchemaProvider {
                 self.catalog_manager.clone(),
             )) as _),
             SSTS_INDEX_META => Some(Arc::new(InformationSchemaSstsIndexMeta::new(
-                self.catalog_manager.clone(),
-            )) as _),
-            TABLE_SEMANTICS => Some(Arc::new(InformationSchemaTableSemantics::new(
-                self.catalog_name.clone(),
                 self.catalog_manager.clone(),
             )) as _),
             _ => None,
@@ -361,8 +340,18 @@ impl InformationSchemaProvider {
 
     pub(crate) fn with_extra_table_factories(
         mut self,
-        factories: HashMap<String, InformationSchemaTableFactoryRef>,
+        mut factories: HashMap<String, InformationSchemaTableFactoryRef>,
     ) -> Self {
+        // Listing visibility depends on the execution-time caller, which extra factories never receive.
+        factories.retain(|name, _| {
+            let allowed = metadata_listing(&name.to_ascii_lowercase()).is_none();
+            if !allowed {
+                warn!(
+                    "Ignoring extra information_schema table factory `{name}`: cannot override caller-filtered table"
+                );
+            }
+            allowed
+        });
         self.extra_table_factories = factories;
         self.build_tables();
         self
@@ -382,6 +371,7 @@ impl InformationSchemaProvider {
                 PROCEDURE_INFO,
                 REGION_STATISTICS,
                 COMPACTION_TASKS,
+                COMPACTION_PROGRESS,
                 REGION_INFO,
                 SSTS_MANIFEST,
                 SSTS_STORAGE,
@@ -420,7 +410,16 @@ impl InformationSchemaProvider {
     }
 
     fn build_table(&self, name: &str, query_ctx: Option<QueryContextRef>) -> Option<TableRef> {
-        let table = self.information_table(name)?;
+        let listing = metadata_listing(name);
+        let table = if let Some(factory) = listing {
+            factory(
+                self.catalog_name.clone(),
+                self.catalog_manager.clone(),
+                None,
+            )
+        } else {
+            self.information_table(name)?
+        };
         let options = TableOptions {
             extra_options: HashMap::from([(
                 SEMANTIC_TABLE_SCOPE.to_string(),
@@ -434,15 +433,7 @@ impl InformationSchemaProvider {
             table,
             options,
         );
-        if let Some(kind) = resource_kind(name) {
-            return Some(restrict_resource_table(
-                table,
-                kind,
-                self.catalog_manager.clone(),
-                query_ctx,
-            ));
-        }
-        if let Some(factory) = metadata_listing(name) {
+        if let Some(factory) = listing {
             let catalog = self.catalog_name.clone();
             let catalog_manager = self.catalog_manager.clone();
             return Some(bind_caller_scan(
@@ -455,6 +446,14 @@ impl InformationSchemaProvider {
                         .to_stream(request)?;
                     project_listing(rows, projection)
                 },
+            ));
+        }
+        if let Some(kind) = resource_kind(name) {
+            return Some(restrict_resource_table(
+                table,
+                kind,
+                self.catalog_manager.clone(),
+                query_ctx,
             ));
         }
         Some(table)
@@ -499,6 +498,31 @@ fn metadata_listing(name: &str) -> Option<MetadataListingFactory> {
         }),
         SCHEMATA => Some(|catalog, manager, ctx| {
             Arc::new(InformationSchemaSchemata::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        KEY_COLUMN_USAGE => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaKeyColumnUsage::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        TABLE_CONSTRAINTS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaTableConstraints::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        STATISTICS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaStatistics::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        PARTITIONS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaPartitions::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        TABLE_SEMANTICS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaTableSemantics::with_query_ctx(
                 catalog, manager, ctx,
             ))
         }),
@@ -629,6 +653,45 @@ mod tests {
     }
 
     #[test]
+    fn extra_factories_cannot_override_metadata_listings() {
+        let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new();
+        let backend = Arc::new(MemoryKvBackend::default());
+        let provider = InformationSchemaProvider::new(
+            DEFAULT_CATALOG_NAME.to_string(),
+            Arc::downgrade(&manager),
+            Arc::new(FlowMetadataManager::new(backend.clone())),
+            None,
+            backend,
+        );
+        let factory: InformationSchemaTableFactoryRef = Arc::new(ScopedFactory {
+            name: STATISTICS,
+            scope: InformationSchemaTableScope::Global,
+        });
+        let provider = provider.with_extra_table_factories(HashMap::from([
+            (STATISTICS.to_string(), factory.clone()),
+            (STATISTICS.to_ascii_uppercase(), factory),
+        ]));
+
+        assert!(provider.table(&STATISTICS.to_ascii_uppercase()).is_none());
+        let stats = provider.table(STATISTICS).unwrap();
+        assert!(stats.requires_frontend_scan());
+        assert_eq!(
+            stats.table_info().table_id(),
+            consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID
+        );
+        assert_eq!(
+            stats
+                .table_info()
+                .meta
+                .options
+                .extra_options
+                .get(SEMANTIC_TABLE_SCOPE)
+                .map(String::as_str),
+            Some(InformationSchemaTableScope::Catalog.as_str())
+        );
+    }
+
+    #[test]
     fn every_registered_information_schema_table_has_scope() {
         use InformationSchemaTableScope::{Catalog, Global, PublicGlobal};
 
@@ -660,7 +723,6 @@ mod tests {
             FLOW_STATISTICS,
             TABLE_SEMANTICS,
             PARTITIONS,
-            REGION_PEERS,
             #[cfg(feature = "enterprise")]
             RECYCLE_BIN,
             "future_catalog_table",
@@ -710,12 +772,13 @@ mod tests {
             }
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
+            // The base count is upstream's, plus `compaction_progress`.
             let expected_count =
-                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                47 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {
-                        9
+                        10
                     };
             assert_eq!(provider.tables().len(), expected_count);
             for (name, table) in provider.tables() {

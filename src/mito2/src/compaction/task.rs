@@ -260,6 +260,7 @@ mod tests {
             request_sender,
             listener: WorkerListener::new(Some(Arc::new(PanicOnUnitMergeBegin))),
             unit: CompactionUnit {
+                cache_window_start: None,
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 time_window_size: 0,
