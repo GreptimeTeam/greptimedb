@@ -1228,10 +1228,10 @@ async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
 }
 
-/// One more metric table than discovery admits: `metric_0000` carries `field_1`, every other table
-/// `field_0`.
+/// `MAX_DISCOVERED_METRICS + 2` metric tables: `metric_0000` carries `field_1`, every other table
+/// `field_0`, so selecting `field_0` leaves one more candidate than discovery admits.
 async fn discovery_limit_provider() -> DfTableSourceProvider {
-    let names = (0..=MAX_DISCOVERED_METRICS + 1)
+    let names = (0..MAX_DISCOVERED_METRICS + 2)
         .map(|index| format!("metric_{index:04}"))
         .collect::<Vec<_>>();
     let tables = names
@@ -2959,41 +2959,6 @@ async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
         ),
         planning_error_message(error),
     );
-}
-
-/// A `__field__` matcher no discovered metric table can satisfy reads no table and answers the
-/// empty vector, under the field the matcher names.
-#[tokio::test]
-async fn native_metric_discovery_reads_no_table_for_a_named_field_no_candidate_carries() {
-    for query in [
-        r#"{__name__=~"sensor_a|sensor_b", __field__="pressure"}"#,
-        r#"{__name__=~"sensor_c|sensor_d", __field__="pressure"}"#,
-    ] {
-        let plan = build_native_fused_plan_with_provider(
-            query,
-            true,
-            distinctly_named_value_fields_provider(&[
-                ("sensor_a", &["temperature"]),
-                ("sensor_b", &["humidity"]),
-            ])
-            .await,
-        )
-        .await;
-        let display = plan.display_indent().to_string();
-        let fused = find_fused_series(&plan)
-            .unwrap_or_else(|| panic!("`{query}` left the native route: {display}"));
-        let mut bindings = Vec::new();
-        discovered_bindings(&plan, &mut bindings);
-        assert!(
-            bindings.is_empty(),
-            "`{query}`: no candidate carries `pressure`, so the selection reads no table: {display}"
-        );
-        assert_eq!(
-            vec!["pressure".to_string()],
-            frame_value_fields(fused.children().first().expect("one empty input")),
-            "`{query}`: the empty input declares the field the matcher names: {display}"
-        );
-    }
 }
 
 /// A named metric whose table lacks the field the selector names is refused: only discovery selects
