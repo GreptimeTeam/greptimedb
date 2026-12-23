@@ -2417,16 +2417,23 @@ mod tests {
                 "an equal output grid point count folds on the regions too",
             ),
         ] {
-            let placed = regional_placement(&window_tree(output_grid), &routes, &[], true)
-                .unwrap()
-                .expect("a proven subquery window places");
+            let placed = regional_placement(
+                &window_tree(output_grid),
+                &routes,
+                FieldKind::Float,
+                &[],
+                true,
+            )
+            .unwrap()
+            .expect("a proven subquery window places");
             assert!(placed.at_root(), "{message}");
             assert!(placed.cuts.is_empty(), "{message}");
         }
 
-        let placement = regional_placement(&window_tree(&wider), &routes, &[], true)
-            .unwrap()
-            .expect("the inner evaluated prefix still places");
+        let placement =
+            regional_placement(&window_tree(&wider), &routes, FieldKind::Float, &[], true)
+                .unwrap()
+                .expect("the inner evaluated prefix still places");
         assert!(
             !placement.at_root(),
             "a wider output grid keeps the inner cut"
@@ -2460,9 +2467,15 @@ mod tests {
             .unwrap()
         };
 
-        let kept = regional_placement(&window_tree(RangeFunction::MaxOverTime), &routes, &[], true)
-            .unwrap()
-            .expect("the inner evaluated prefix places without the name");
+        let kept = regional_placement(
+            &window_tree(RangeFunction::MaxOverTime),
+            &routes,
+            FieldKind::Float,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the inner evaluated prefix places without the name");
         assert!(
             !kept.at_root(),
             "a name-dropping window whose keys collide stays above the cut"
@@ -2475,6 +2488,7 @@ mod tests {
         let kept_name = regional_placement(
             &window_tree(RangeFunction::LastOverTime),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2507,7 +2521,7 @@ mod tests {
             .unwrap()
         };
 
-        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+        let folded = regional_placement(&chain(&coarse), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a name-keeping window chain places");
         assert!(
@@ -2516,7 +2530,7 @@ mod tests {
         );
         assert!(folded.cuts.is_empty());
 
-        let tied = regional_placement(&chain(&middle_grid), &routes, &[], true)
+        let tied = regional_placement(&chain(&middle_grid), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("an equal-grid outer window joins the chain");
         assert!(
@@ -2525,9 +2539,10 @@ mod tests {
         );
         assert!(tied.cuts.is_empty());
 
-        let placement = regional_placement(&chain(&inner_grid), &routes, &[], true)
-            .unwrap()
-            .expect("the name-keeping inner window still places");
+        let placement =
+            regional_placement(&chain(&inner_grid), &routes, FieldKind::Float, &[], true)
+                .unwrap()
+                .expect("the name-keeping inner window still places");
         assert!(
             !placement.at_root(),
             "an outer grid wider than its input keeps the inner boundary"
@@ -2566,7 +2581,7 @@ mod tests {
             .unwrap()
         };
 
-        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+        let folded = regional_placement(&chain(&coarse), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a proven window chain places");
         assert!(
@@ -2575,7 +2590,7 @@ mod tests {
         );
         assert!(folded.cuts.is_empty());
 
-        let kept = regional_placement(&chain(&middle), &routes, &[], true)
+        let kept = regional_placement(&chain(&middle), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a chain with a 20-point outer grid still places");
         assert!(
@@ -2592,7 +2607,7 @@ mod tests {
             "the cut hands over the evaluated 10-point grid, not the wider window or its 20-point consumer"
         );
 
-        let growing = regional_placement(&chain(&too_wide), &routes, &[], true)
+        let growing = regional_placement(&chain(&too_wide), &routes, FieldKind::Float, &[], true)
             .unwrap()
             .expect("a chain whose grids only widen still places its cheapest cut");
         assert!(!growing.at_root());
@@ -2643,6 +2658,7 @@ mod tests {
         let placement = regional_placement(
             &NativeTree::try_new(comparison).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2686,10 +2702,15 @@ mod tests {
             },
             output: evaluated(&wide),
         };
-        let placement =
-            regional_placement(&NativeTree::try_new(product).unwrap(), &routes, &[], true)
-                .unwrap()
-                .expect("the evaluated grid below a scalar-left multiplication places");
+        let placement = regional_placement(
+            &NativeTree::try_new(product).unwrap(),
+            &routes,
+            FieldKind::Float,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the evaluated grid below a scalar-left multiplication places");
         assert!(
             !placement.at_root(),
             "the multiplication keeps the boundary the window chose below it"
@@ -2745,7 +2766,7 @@ mod tests {
             !region_local_segment(tree.root()),
             "the outer window folds an input that may hand over fragments"
         );
-        let placement = regional_placement(&tree, &[proven_route()], &[], true)
+        let placement = regional_placement(&tree, &[proven_route()], FieldKind::Float, &[], true)
             .unwrap()
             .expect("the inner raw window still places");
         assert!(!placement.at_root());
@@ -2772,6 +2793,7 @@ mod tests {
                 whole_series: false,
                 keys_survive_metadata_drop: true,
             }],
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2799,6 +2821,7 @@ mod tests {
         let placed = regional_placement(
             &NativeTree::try_new(map_over(window(&coarse))).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2821,6 +2844,7 @@ mod tests {
         let gathered = regional_placement(
             &NativeTree::try_new(aggregate(&coarse)).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
@@ -2842,6 +2866,7 @@ mod tests {
         let gathered_inner = regional_placement(
             &NativeTree::try_new(aggregate(&wider)).unwrap(),
             &routes,
+            FieldKind::Float,
             &[],
             true,
         )
