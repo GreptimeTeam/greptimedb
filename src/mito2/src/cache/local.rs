@@ -1671,14 +1671,16 @@ mod tests {
         let cache = open_cache(dir.path(), 1024 * 1024).await;
         let object = key(1, 19);
         write_file(&cache, object, b"stuck").await.unwrap();
+        let pin = cache.inner.ledger.pin(object).unwrap();
         let file = path(dir.path(), object);
-        // A non-empty directory at the cache path makes the removal fail.
+        // A non-empty directory at the cache path makes the removal itself fail on every platform.
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
         std::fs::write(file.join("keep"), b"x").unwrap();
 
-        // The failed read drops the entry; the failed removal keeps the name and the bytes.
-        assert!(cache.open(object).await.unwrap().is_none());
+        // The invalidation drops the entry; its failed removal keeps the name and the bytes.
+        cache.invalidate_generation(object, &pin).await;
+        drop(pin);
         assert_eq!(cache.usage().occupied_bytes, 5);
         assert!(matches!(
             cache.writer(object, None).await,
