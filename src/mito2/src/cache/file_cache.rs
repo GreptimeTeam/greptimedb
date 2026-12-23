@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_cache::metrics::CacheSizeRegistration;
@@ -40,7 +41,6 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{disk_cache_bytes_per_unit, disk_cache_weight};
-use crate::cache::local::LocalLedger;
 use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
@@ -90,7 +90,7 @@ struct FileCacheInner {
     /// Downloads currently running, shared by every download path.
     downloads: Arc<Mutex<HashSet<IndexKey>>>,
     /// Exact disk accounting, present only for a cache that owns its directory.
-    ledger: Option<Arc<LocalLedger>>,
+    ledger: Option<Arc<dyn FileCacheLedger>>,
     /// Whether the cache serves whole Parquet files only.
     data_only: bool,
 }
@@ -155,7 +155,7 @@ impl FileCacheIndex {
         key: IndexKey,
         mut value: IndexValue,
         store: &ObjectStore,
-        ledger: Option<&Arc<LocalLedger>>,
+        ledger: Option<&Arc<dyn FileCacheLedger>>,
     ) {
         // Moka skips insertion and notification when its capacity is zero.
         if self.cache.policy().max_capacity() == Some(0) {
@@ -435,6 +435,30 @@ impl FileCacheInner {
     }
 }
 
+/// Lifecycle and accounting operations the shared index needs from a cache that owns its
+/// directory.
+///
+/// The index stores, weighs and expires entries; a cache with a ledger decides how a file is
+/// charged, which generation owns a name and how the bytes reach the disk. Declaring that here
+/// keeps the index independent of the standalone implementation.
+#[async_trait]
+pub(crate) trait FileCacheLedger: std::fmt::Debug + Send + Sync {
+    /// Charges a file that is entering the index and returns the generation that owns its name.
+    fn occupied(&self, key: IndexKey, size: u64) -> Option<u64>;
+
+    /// Whether `generation` still owns the name of `key`.
+    fn owns(&self, key: IndexKey, generation: Option<u64>) -> bool;
+
+    /// Removes the file of one generation, keeping the directory until the removal ends.
+    async fn remove_file(
+        self: Arc<Self>,
+        store: ObjectStore,
+        path: String,
+        key: IndexKey,
+        generation: Option<u64>,
+    );
+}
+
 /// A file cache manages files on local store and evict files based
 /// on size.
 #[derive(Debug, Clone)]
@@ -568,7 +592,7 @@ impl FileCache {
         local_store: ObjectStore,
         capacity: ReadableSize,
         ttl: Option<Duration>,
-        ledger: Arc<LocalLedger>,
+        ledger: Arc<dyn FileCacheLedger>,
     ) -> FileCache {
         let parquet_index = Self::build_cache(
             local_store.clone(),
@@ -606,7 +630,7 @@ impl FileCache {
         local_store: ObjectStore,
         capacity: u64,
         ttl: Option<Duration>,
-        ledger: Option<Arc<LocalLedger>>,
+        ledger: Option<Arc<dyn FileCacheLedger>>,
         label: &str,
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
@@ -1344,13 +1368,13 @@ async fn delete_cached_file(
     store: &ObjectStore,
     key: IndexKey,
     value: IndexValue,
-    ledger: Option<&Arc<LocalLedger>>,
+    ledger: Option<&Arc<dyn FileCacheLedger>>,
 ) {
     let file_path = cache_file_path(FILE_DIR, key);
     match ledger {
         // A cache that owns its directory keeps it until the removal ends.
         Some(ledger) => {
-            ledger
+            Arc::clone(ledger)
                 .remove_file(store.clone(), file_path, key, value.generation)
                 .await;
         }

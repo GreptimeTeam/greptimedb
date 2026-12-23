@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
@@ -48,7 +49,7 @@ use uuid::Uuid;
 
 use crate::access_layer::build_fs_cache_store;
 use crate::cache::FileCacheKey;
-use crate::cache::file_cache::{FileCache, IndexValue};
+use crate::cache::file_cache::{FileCache, FileCacheLedger, IndexValue};
 use crate::error::Error as EngineError;
 
 /// File that guards exclusive use of a cache directory.
@@ -490,6 +491,7 @@ async fn retry_unlinks(inner: &LocalCacheInner) {
         let path = inner.cache.cache_file_path(key);
         inner
             .ledger
+            .clone()
             .remove_file(inner.cache.local_store(), path, key, None)
             .await;
     }
@@ -1071,15 +1073,15 @@ impl LocalLedger {
     /// The task owns the directory and the ledger until the removal ends, so neither a cancelled
     /// caller nor a cancelled eviction can release the directory while the file is still being
     /// deleted.
-    pub(crate) async fn remove_file(
-        self: &Arc<Self>,
+    async fn remove_file(
+        self: Arc<Self>,
         store: ObjectStore,
         path: String,
         key: FileCacheKey,
         generation: Option<u64>,
     ) {
         let directory = self.directory.clone();
-        let ledger = self.clone();
+        let ledger = self;
         let task = common_runtime::global_runtime().spawn(async move {
             let _directory = directory;
             match store.delete(&path).await {
@@ -1101,7 +1103,7 @@ impl LocalLedger {
     ///
     /// Returns the generation that owns the name. A second charge for the same name changes
     /// nothing and returns `None`.
-    pub(crate) fn occupied(&self, key: FileCacheKey, size: u64) -> Option<u64> {
+    fn occupied(&self, key: FileCacheKey, size: u64) -> Option<u64> {
         let generation = {
             let mut state = lock(&self.state);
             if state.leases.contains_key(&key) {
@@ -1129,7 +1131,7 @@ impl LocalLedger {
     }
 
     /// Whether `generation` still owns `key`. A cache without a ledger owns every name.
-    pub(crate) fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
+    fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
         let state = lock(&self.state);
         state.leases.get(&key).is_some_and(|lease| {
             generation.is_some_and(|generation| lease.generation == generation)
@@ -1246,6 +1248,27 @@ impl LocalLedger {
             LedgerEvent::Occupied(key, size) => observer.occupied(key, size),
             LedgerEvent::Released(key, size) => observer.released(key, size),
         }
+    }
+}
+
+#[async_trait]
+impl FileCacheLedger for LocalLedger {
+    fn occupied(&self, key: FileCacheKey, size: u64) -> Option<u64> {
+        LocalLedger::occupied(self, key, size)
+    }
+
+    fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
+        LocalLedger::owns(self, key, generation)
+    }
+
+    async fn remove_file(
+        self: Arc<Self>,
+        store: ObjectStore,
+        path: String,
+        key: FileCacheKey,
+        generation: Option<u64>,
+    ) {
+        LocalLedger::remove_file(self, store, path, key, generation).await
     }
 }
 
