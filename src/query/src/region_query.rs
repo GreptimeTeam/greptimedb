@@ -18,7 +18,7 @@ use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
 use async_trait::async_trait;
 use common_meta::node_manager::NodeManagerRef;
 use common_meta::peer::Peer;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use common_recordbatch::SendableRecordBatchStream;
 use partition::manager::PartitionRuleManagerRef;
 use session::ReadPreference;
@@ -108,6 +108,18 @@ pub trait RegionQueryHandler: Send + Sync {
         query_id: String,
         unregister: RemoteDynFilterUnregister,
     ) -> Result<()>;
+
+    /// Fetches memory-only conservative scan upper bounds for a batch of regions on `target`.
+    ///
+    /// Defaults to `None` so planning-only test doubles and unsupported handlers degrade cleanly.
+    async fn do_get_scan_bounds(
+        &self,
+        target: &RegionQueryTarget,
+        request: BatchScanBoundsRequest,
+    ) -> Option<BatchScanBoundsResponse> {
+        let _ = (target, request);
+        None
+    }
 }
 
 pub type RegionQueryHandlerRef = Arc<dyn RegionQueryHandler>;
