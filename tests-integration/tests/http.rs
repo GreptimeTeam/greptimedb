@@ -2764,7 +2764,8 @@ async fn test_promql_aggregate_parameter_authorization() {
                 return Ok(auth::PermissionResp::Allow);
             }
             let denied = match targets {
-                auth::PermissionTableTargets::Unresolved => true,
+                // Denying an unresolved target cannot show that `auth_limit_deny` was checked.
+                auth::PermissionTableTargets::Unresolved => false,
                 auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|target| {
                     target.catalog == "greptime"
                         && target.schema == "public"
@@ -2840,6 +2841,13 @@ async fn test_promql_aggregate_parameter_authorization() {
 
     let static_ok = "topk(scalar(auth_limit_ok), auth_value) * 1";
     let static_denied = "topk(scalar(auth_limit_deny), auth_value) * 1";
+    let static_denied_regex = r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value"}) * 1"#;
+    let static_denied_queries = [
+        static_denied,
+        static_denied_regex,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value.*"}) * 1"#,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_missing.*"}) * 1"#,
+    ];
     let discovery_ok = r#"topk(scalar({__name__=~"auth_limit_ok"}), auth_value) * 1"#;
     // The regex sits in topk's parameter, which HTTP input splitting does not reach; bounded
     // discovery drops the denied table, so the readable match still succeeds.
@@ -2877,9 +2885,11 @@ async fn test_promql_aggregate_parameter_authorization() {
                 "{endpoint}: {query} did not execute the native route"
             );
         }
-        let res = prom_request(&client, endpoint, static_denied).await;
-        let context = format!("{endpoint}: {static_denied}");
-        assert_denied(res, &context).await;
+        for query in static_denied_queries {
+            let res = prom_request(&client, endpoint, query).await;
+            let context = format!("{endpoint}: {query}");
+            assert_denied(res, &context).await;
+        }
     }
 
     async fn sql_request(client: &TestClient, sql: &str) -> TestResponse {
@@ -2931,10 +2941,7 @@ async fn test_promql_aggregate_parameter_authorization() {
         assert_eq!(tql_rows(&body), tql_expected, "{sql}: {body}");
     }
 
-    for query in [
-        static_denied,
-        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value"}) * 1"#,
-    ] {
+    for query in [static_denied, static_denied_regex] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
         let res = sql_request(&client, &sql).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{sql}");
