@@ -223,6 +223,27 @@ fn bench_prometheus_into_response(c: &mut Criterion) {
                 BatchSize::PerIteration,
             );
         });
+        // The fixture is a success response with empty metrics and no status
+        // override, so the derived body and JSON response tuple are equivalent.
+        group.bench_function(format!("serde_to_vec/{shape}"), |b| {
+            b.iter_batched(
+                || matrix_response(shape),
+                |response| {
+                    let body = serde_json::to_vec(&response).unwrap();
+                    black_box(
+                        (
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                axum::http::HeaderValue::from_static("application/json"),
+                            )],
+                            body,
+                        )
+                            .into_response(),
+                    )
+                },
+                BatchSize::PerIteration,
+            );
+        });
     }
     group.finish();
 }
