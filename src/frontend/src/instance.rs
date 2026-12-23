@@ -1087,12 +1087,15 @@ impl Instance {
 
                 let mut results = Vec::with_capacity(stmts.len());
                 for mut stmt in stmts {
-                    query_ctx.set_explain_verbose(is_explain_analyze_verbose(&stmt));
-                    if let Err(e) = self.bind_pg_catalog_reads(&mut stmt, &query_ctx).await {
+                    let stmt_ctx = Arc::new(query_ctx.with_isolated_explain_options());
+                    let explain_verbose = is_explain_analyze_verbose(&stmt);
+                    stmt_ctx.set_explain_verbose(explain_verbose);
+                    query_ctx.set_explain_verbose(explain_verbose);
+                    if let Err(e) = self.bind_pg_catalog_reads(&mut stmt, &stmt_ctx).await {
                         results.push(Err(e));
                         break;
                     }
-                    let stmt_ctx = match self.check_sql_permission(&stmt, &query_ctx).await {
+                    let stmt_ctx = match self.check_sql_permission(&stmt, &stmt_ctx).await {
                         Ok(stmt_ctx) => stmt_ctx,
                         Err(e) => {
                             results.push(Err(e));
@@ -1100,10 +1103,11 @@ impl Instance {
                         }
                     };
 
-                    match self.query_statement(stmt.clone(), stmt_ctx).await {
+                    let result = self.query_statement(stmt.clone(), stmt_ctx.clone()).await;
+                    query_ctx.set_explain_verbose(stmt_ctx.explain_verbose());
+                    match result {
                         Ok(output) => {
-                            let output_result =
-                                query_interceptor.post_execute(output, query_ctx.clone());
+                            let output_result = query_interceptor.post_execute(output, stmt_ctx);
                             results.push(output_result);
                         }
                         Err(e) => {
@@ -1141,7 +1145,11 @@ impl Instance {
         query_ctx: QueryContextRef,
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
-        query_ctx.set_explain_verbose(stmt.as_ref().is_some_and(is_explain_analyze_verbose));
+        let request_ctx = query_ctx;
+        let query_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        let explain_verbose = stmt.as_ref().is_some_and(is_explain_analyze_verbose);
+        query_ctx.set_explain_verbose(explain_verbose);
+        request_ctx.set_explain_verbose(explain_verbose);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
@@ -1206,6 +1214,7 @@ impl Instance {
             exec_with_timeout(timeout, exec, None).await
         };
 
+        request_ctx.set_explain_verbose(query_ctx.explain_verbose());
         result.and_then(|output| query_interceptor.post_execute(output, query_ctx))
     }
 
@@ -2709,6 +2718,111 @@ mod tests {
         }
     }
 
+    struct CapturingStatementContextInterceptor {
+        contexts: Arc<std::sync::Mutex<Vec<QueryContextRef>>>,
+    }
+
+    impl SqlQueryInterceptor for CapturingStatementContextInterceptor {
+        type Error = Error;
+
+        fn pre_execute(
+            &self,
+            _statement: Option<&Statement>,
+            _plan: Option<&LogicalPlan>,
+            query_ctx: QueryContextRef,
+        ) -> Result<()> {
+            self.contexts.lock().unwrap().push(query_ctx);
+            Ok(())
+        }
+    }
+
+    struct RecordingDeferredRegionHandler {
+        requests: std::sync::Mutex<Vec<common_query::request::QueryRequest>>,
+    }
+
+    impl RecordingDeferredRegionHandler {
+        fn new() -> Self {
+            Self {
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl query::region_query::RegionQueryHandler for RecordingDeferredRegionHandler {
+        async fn select_target(
+            &self,
+            _read_preference: session::ReadPreference,
+            _region_id: store_api::storage::RegionId,
+        ) -> query::error::Result<query::region_query::RegionQueryTarget> {
+            Ok(query::region_query::RegionQueryTarget::new(
+                common_meta::peer::Peer {
+                    id: 1,
+                    addr: "127.0.0.1:4001".to_string(),
+                },
+            ))
+        }
+
+        async fn do_get(
+            &self,
+            _target: &query::region_query::RegionQueryTarget,
+            request: common_query::request::QueryRequest,
+        ) -> query::error::Result<SendableRecordBatchStream> {
+            let arrow_schema = request.plan.schema().as_arrow().clone();
+            let schema = datatypes::schema::Schema::try_from(Arc::new(arrow_schema)).unwrap();
+            self.requests.lock().unwrap().push(request);
+            Ok(Box::pin(common_recordbatch::EmptyRecordBatchStream::new(
+                Arc::new(schema),
+            )))
+        }
+
+        async fn handle_remote_dyn_filter_update(
+            &self,
+            _target: &query::region_query::RegionQueryTarget,
+            _query_id: String,
+            _update: api::v1::region::RemoteDynFilterUpdate,
+        ) -> query::error::Result<()> {
+            Ok(())
+        }
+
+        async fn handle_remote_dyn_filter_unregister(
+            &self,
+            _target: &query::region_query::RegionQueryTarget,
+            _query_id: String,
+            _unregister: api::v1::region::RemoteDynFilterUnregister,
+        ) -> query::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn deferred_merge_scan_stream(
+        handler: Arc<RecordingDeferredRegionHandler>,
+        query_ctx: QueryContextRef,
+    ) -> SendableRecordBatchStream {
+        let schema = GtSchema::new(vec![
+            ColumnSchema::new("a", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("b", ConcreteDataType::int64_datatype(), false),
+        ]);
+        let arrow_schema = schema.arrow_schema().as_ref().clone();
+        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
+        let state = datafusion::execution::SessionStateBuilder::new().build();
+        query::dist_plan::MergeScanExec::new(
+            &state,
+            TableName::new("catalog", "schema", "table"),
+            vec![store_api::storage::RegionId::new(1024, 1)],
+            plan,
+            &arrow_schema,
+            handler,
+            query_ctx,
+            1,
+            None,
+            false,
+        )
+        .unwrap()
+        .to_stream(Arc::new(datafusion::execution::TaskContext::default()), 0)
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn test_explain_analyze_verbose_is_scoped_to_statement() -> TestResult<()> {
         let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2763,6 +2877,77 @@ mod tests {
         let err = results.remove(0).unwrap_err();
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
         assert!(!query_ctx.explain_verbose());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_multi_statement_explain_verbose_survives_deferred_execution() -> TestResult<()> {
+        for (sql, expected) in [
+            ("EXPLAIN ANALYZE VERBOSE SELECT 1; SELECT 2", [true, false]),
+            ("SELECT 1; EXPLAIN ANALYZE VERBOSE SELECT 2", [false, true]),
+        ] {
+            let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let plugins = Plugins::new();
+            plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(
+                CapturingStatementContextInterceptor {
+                    contexts: contexts.clone(),
+                },
+            ));
+            let instance = test_instance_with_plugins(
+                test_table(1024, "source")?,
+                test_table(1025, "target")?,
+                plugins,
+            )
+            .await?;
+
+            let request_ctx = test_query_ctx(1);
+            let results = instance.do_query_inner(sql, request_ctx.clone()).await;
+            assert_eq!(2, results.len(), "{sql}");
+            for result in results {
+                result.expect("multi-statement query should execute successfully");
+            }
+
+            let captured = contexts.lock().unwrap().clone();
+            assert_eq!(2, captured.len(), "{sql}");
+            assert_eq!(
+                expected.to_vec(),
+                captured
+                    .iter()
+                    .map(|query_ctx| query_ctx.explain_verbose())
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
+            assert_eq!(expected[1], request_ctx.explain_verbose(), "{sql}");
+
+            let handler = Arc::new(RecordingDeferredRegionHandler::new());
+            let streams = captured
+                .into_iter()
+                .map(|query_ctx| deferred_merge_scan_stream(handler.clone(), query_ctx))
+                .collect::<Vec<_>>();
+            // The deferred executions and first polls happen after the request context
+            // has moved on to another statement.
+            request_ctx.set_explain_verbose(!expected[1]);
+            for stream in streams {
+                common_recordbatch::util::collect(stream).await.unwrap();
+            }
+
+            let remote_verbose = handler
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    request
+                        .header
+                        .as_ref()
+                        .and_then(|header| header.query_context.as_ref())
+                        .and_then(|query_context| query_context.explain.as_ref())
+                        .is_some_and(|explain| explain.verbose)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(expected.to_vec(), remote_verbose, "{sql}");
+        }
 
         Ok(())
     }

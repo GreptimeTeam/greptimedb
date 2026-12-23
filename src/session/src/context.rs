@@ -151,6 +151,10 @@ pub struct QueryContext {
     mutable_session_data: Arc<RwLock<MutableInner>>,
     #[builder(default)]
     mutable_query_context_data: Arc<RwLock<QueryContextMutableFields>>,
+    /// Explain options of the current statement, isolated per statement in
+    /// multi-statement requests while session data and warnings stay shared.
+    #[builder(default)]
+    explain_options_state: Arc<RwLock<Option<ExplainOptions>>>,
     sql_dialect: Arc<dyn Dialect + Send + Sync>,
     #[builder(default)]
     extensions: HashMap<String, String>,
@@ -260,8 +264,6 @@ pub struct QueryContextMutableFields {
     warning: Option<String>,
     // TODO: remove this when format is supported in datafusion
     explain_format: Option<String>,
-    /// Explain options to control the verbose analyze output.
-    explain_options: Option<ExplainOptions>,
     /// Process-local authorization for frontend::Instance to resolve DEFAULT_SCHEMA_NAME
     /// via cached schema_exists before GrpcQueryInterceptor::pre_execute and
     /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
@@ -315,11 +317,11 @@ impl QueryContextBuilder {
     }
 
     pub fn explain_options(mut self, explain_options: Option<ExplainOptions>) -> Self {
-        self.mutable_query_context_data
+        self.explain_options_state
             .get_or_insert_default()
             .write()
             .unwrap()
-            .explain_options = explain_options;
+            .clone_from(&explain_options);
         self
     }
 
@@ -407,11 +409,11 @@ impl From<QueryContext> for api::v1::QueryContext {
             channel,
             snapshot_seqs,
             sst_min_sequences,
-            mutable_query_context_data,
+            explain_options_state,
             ..
         }: QueryContext,
     ) -> Self {
-        let explain = mutable_query_context_data.read().unwrap().explain_options;
+        let explain = explain_options_state.read().unwrap().clone();
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
@@ -855,21 +857,31 @@ impl QueryContext {
     }
 
     pub fn explain_verbose(&self) -> bool {
-        self.mutable_query_context_data
+        self.explain_options_state
             .read()
             .unwrap()
-            .explain_options
             .map(|opts| opts.verbose)
             .unwrap_or(false)
     }
 
     pub fn set_explain_verbose(&self, verbose: bool) {
-        self.mutable_query_context_data
+        self.explain_options_state
             .write()
             .unwrap()
-            .explain_options
             .get_or_insert_default()
             .verbose = verbose;
+    }
+
+    /// Returns a copy of this context with independent explain options.
+    ///
+    /// Session data, warnings, schema admission, and request extensions stay shared: only the
+    /// statement's explain options are detached, so a multi-statement request can give each
+    /// statement its own verbosity before planning or deferred execution.
+    pub fn with_isolated_explain_options(&self) -> Self {
+        let mut isolated = self.clone();
+        let options = self.explain_options_state.read().unwrap().clone();
+        isolated.explain_options_state = Arc::new(RwLock::new(options));
+        isolated
     }
 
     pub fn query_timeout(&self) -> Option<Duration> {
@@ -975,6 +987,7 @@ impl QueryContextBuilder {
             sst_min_sequences: self.sst_min_sequences.unwrap_or_default(),
             mutable_session_data: self.mutable_session_data.unwrap_or_default(),
             mutable_query_context_data: self.mutable_query_context_data.unwrap_or_default(),
+            explain_options_state: self.explain_options_state.unwrap_or_default(),
             sql_dialect: self
                 .sql_dialect
                 .unwrap_or_else(|| Arc::new(GreptimeDbDialect {})),
@@ -1496,6 +1509,25 @@ mod test {
             .set_extension("batching_enabled".to_string(), "true".to_string())
             .build();
         assert!(!ctx.batching_enabled());
+    }
+
+    #[test]
+    fn test_isolated_explain_options_share_session_and_warning() {
+        let request = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        let first = request.with_isolated_explain_options();
+        let second = request.with_isolated_explain_options();
+        first.set_explain_verbose(true);
+        second.set_explain_verbose(false);
+        assert!(first.explain_verbose());
+        assert!(!second.explain_verbose());
+        assert!(!request.explain_verbose());
+
+        first.set_current_schema("first");
+        first.set_warning("shared warning".to_string());
+        assert_eq!("first", second.current_schema());
+        assert_eq!(Some("shared warning".to_string()), request.warning());
+        let wire: api::v1::QueryContext = first.into();
+        assert!(wire.explain.is_some_and(|explain| explain.verbose));
     }
 
     #[test]

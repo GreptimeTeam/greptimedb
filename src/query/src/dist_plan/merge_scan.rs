@@ -1019,17 +1019,11 @@ impl MergeScanExec {
                         );
                     }
                 }
-                // The rest of this body runs on the first poll, which may happen after a
-                // later statement reset the shared query context; serialize the flag read
-                // when this stream was created instead.
-                let mut serialized_query_ctx: greptime_proto::v1::QueryContext =
-                    (&region_query_ctx).into();
-                serialized_query_ctx.explain.get_or_insert_default().verbose = explain_verbose;
                 let request = QueryRequest {
                     header: Some(RegionRequestHeader {
                         tracing_context: tracing_context.to_w3c(),
                         dbname: dbname.clone(),
-                        query_context: Some(serialized_query_ctx),
+                        query_context: Some((&region_query_ctx).into()),
                     }),
                     region_id,
                     plan: plan.clone(),
@@ -4024,9 +4018,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_scan_serializes_explain_verbose_captured_at_stream_creation() {
-        let query_ctx = QueryContext::arc();
-        query_ctx.set_explain_verbose(true);
+    async fn merge_scan_serializes_explain_verbose_from_statement_context() {
+        let request_ctx = QueryContext::arc();
+        let verbose_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        verbose_ctx.set_explain_verbose(true);
+        let ordinary_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        ordinary_ctx.set_explain_verbose(false);
         let region_one = RegionId::new(1024, 1);
         let region_two = RegionId::new(1024, 2);
         let batch = || {
@@ -4052,7 +4049,7 @@ mod tests {
             plan.clone(),
             &schema,
             handler.clone(),
-            query_ctx.clone(),
+            verbose_ctx,
             1,
             None,
             false,
@@ -4065,22 +4062,24 @@ mod tests {
             plan,
             &schema,
             handler.clone(),
-            query_ctx.clone(),
+            ordinary_ctx,
             1,
             None,
             false,
         )
         .unwrap();
 
-        // A multi-statement request polls every statement's stream only after the whole
-        // statement loop finished, so the next statement's reset lands before this poll.
-        let verbose_stream = verbose_exec
-            .execute(0, Arc::new(TaskContext::default()))
-            .unwrap();
-        query_ctx.set_explain_verbose(false);
+        // A multi-statement request resets only the request context between statements;
+        // each deferred stage keeps the context of its own statement across execution
+        // and first poll.
         let ordinary_stream = ordinary_exec
             .execute(0, Arc::new(TaskContext::default()))
             .unwrap();
+        request_ctx.set_explain_verbose(true);
+        let verbose_stream = verbose_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        request_ctx.set_explain_verbose(false);
         verbose_stream.try_collect::<Vec<_>>().await.unwrap();
         ordinary_stream.try_collect::<Vec<_>>().await.unwrap();
 
