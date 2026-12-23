@@ -27,7 +27,9 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
@@ -925,7 +927,12 @@ impl PreparedData {
             let allow_pages = sample_partition.is_none()
                 && (sample_schema.fields().iter().all(|field| {
                     metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                }) || (explicit_labels && page_tags_fit(sample_candidates)));
+                }) || (explicit_labels
+                    // Tagged pages can reserve more memory than the per-series path.
+                    // A wrapper may report an infinite limit but enforce a parent budget.
+                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && samples.iter().any(|source| source.reader.supports_page_batches())
+                    && page_tags_fit(sample_candidates)));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -1036,16 +1043,11 @@ impl PreparedData {
                         let started = std::time::Instant::now();
                         let flat = match samples {
                             SamplesBatch::Page(batch) => {
-                                if explicit_labels {
-                                    labeled_page_to_flat(
-                                        batch,
-                                        &sample_schema,
-                                        &candidates[range.clone()],
-                                        context.input.region_metadata(),
-                                    )?
-                                } else {
-                                    sample_page_to_flat(batch, &sample_schema)?
-                                }
+                                let labels = explicit_labels.then(|| (
+                                    &candidates[range.clone()],
+                                    context.input.region_metadata().as_ref(),
+                                ));
+                                page_to_flat(batch, &sample_schema, labels)?
                             }
                             SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
                             SamplesBatch::Metric { batch, id: key } => {
@@ -1350,7 +1352,7 @@ pub(crate) async fn compact_samples(
             let tags = HashMap::new();
             while let Some(batch) = batches.try_next().await? {
                 let flat = match batch {
-                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Page(batch) => page_to_flat(batch, &schema, None)?,
                     SamplesBatch::Metric { batch, id } => {
                         let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
                         match &partition {
@@ -1369,19 +1371,6 @@ pub(crate) async fn compact_samples(
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
     SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
-}
-
-fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    page_to_flat(batch, schema, None)
-}
-
-fn labeled_page_to_flat(
-    batch: RecordBatch,
-    schema: &SchemaRef,
-    candidates: &[Candidate],
-    metadata: &store_api::metadata::RegionMetadata,
-) -> Result<RecordBatch> {
-    page_to_flat(batch, schema, Some((candidates, metadata)))
 }
 
 fn page_to_flat(

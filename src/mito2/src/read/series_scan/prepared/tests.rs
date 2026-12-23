@@ -2118,47 +2118,7 @@ fn page_tags_fit_at_utf8_offset_boundary() {
 
 #[tokio::test]
 async fn explicit_ipc_pages_keep_label_rows() {
-    use futures::StreamExt;
-
-    struct Pages {
-        inner: Arc<dyn SamplesFormatReader>,
-        count: Arc<Mutex<usize>>,
-    }
-
-    impl SamplesFormatReader for Pages {
-        fn supports_page_batches(&self) -> bool {
-            self.inner.supports_page_batches()
-        }
-
-        fn schema(&self) -> datatypes::arrow::datatypes::SchemaRef {
-            self.inner.schema()
-        }
-
-        fn read(
-            &self,
-            request: SamplesReadRequest,
-        ) -> Result<futures::stream::BoxStream<'static, Result<SamplesBatch>>> {
-            self.inner.read(request)
-        }
-
-        fn read_for_merge(
-            &self,
-            request: SamplesReadRequest,
-            allow_float_put: bool,
-        ) -> Result<futures::stream::BoxStream<'static, Result<MergeSamples>>> {
-            let count = self.count.clone();
-            Ok(Box::pin(
-                self.inner
-                    .read_for_merge(request, allow_float_put)?
-                    .map(move |item| {
-                        if matches!(&item, Ok(MergeSamples::Batch(SamplesBatch::Page(_)))) {
-                            *count.lock().unwrap() += 1;
-                        }
-                        item
-                    }),
-            ))
-        }
-    }
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     write_with_tags(&engine, &region, 1, 1000, Some(1.0), &["a", ""]).await;
@@ -2168,133 +2128,112 @@ async fn explicit_ipc_pages_keep_label_rows() {
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
-    let scan = scanner(&region);
-    let ctx = QueryScanContext::default();
-    let prepare_set = ExecutionPlanMetricsSet::new();
-    let prepare_metrics = crate::read::series_scan::new_partition_metrics(
-        &scan.stream_ctx,
-        false,
-        &prepare_set,
-        0,
-        &scan.metrics_list,
-    );
-    let ranges = scan
-        .properties()
-        .partitions
-        .iter()
-        .flatten()
-        .copied()
-        .collect::<Vec<_>>();
-    let source = scan
-        .prepared
-        .prepare_batches(
-            scan.stream_ctx.clone(),
-            ranges,
-            prepare_metrics,
-            ctx.memory_pool.clone(),
-        )
-        .await
-        .unwrap();
-    let count = Arc::new(Mutex::new(0));
-    let prepared = source.data.clone();
-    let data = PreparedData {
-        samples: Arc::new(
-            prepared
-                .samples
-                .iter()
-                .map(|sample| PreparedSamplesSource {
-                    reader: Arc::new(Pages {
-                        inner: sample.reader.clone(),
-                        count: count.clone(),
-                    }),
-                    file_id: sample.file_id,
-                })
-                .collect(),
-        ),
-        ..prepared.as_ref().clone()
-    };
-    let output_set = ExecutionPlanMetricsSet::new();
-    let source = ColumnarPreparedSource {
-        data: Arc::new(data),
-        metrics: crate::read::series_scan::new_partition_metrics(
+    for (pool, expect_pages) in [
+        (QueryScanContext::default().memory_pool, true),
+        (Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)), false),
+    ] {
+        let scan = scanner(&region);
+        let prepare_set = ExecutionPlanMetricsSet::new();
+        let prepare_metrics = crate::read::series_scan::new_partition_metrics(
             &scan.stream_ctx,
-            false,
-            &output_set,
+            true,
+            &prepare_set,
             0,
             &scan.metrics_list,
-        ),
-    };
-    let batches = source
-        .read_batches(0..source.num_series())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert!(
-        *count.lock().unwrap() > 0,
-        "explicit batches must read an IPC page"
-    );
-    let schema = batches.first().expect("rows").schema();
-    assert_eq!(
-        schema.field_with_name("tag_1").unwrap().data_type(),
-        &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
-    );
-    let mut rows = Vec::new();
-    for batch in &batches {
-        let tsid = batch
-            .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<UInt64Array>()
+        );
+        let ranges = scan
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let source = scan
+            .prepared
+            .prepare_batches(
+                scan.stream_ctx.clone(),
+                ranges,
+                prepare_metrics,
+                pool.clone(),
+            )
+            .await
             .unwrap();
-        let time = batch
-            .column_by_name("ts")
+        let batches = source
+            .read_batches(0..source.num_series())
             .unwrap()
-            .as_any()
-            .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+            .try_collect::<Vec<_>>()
+            .await
             .unwrap();
-        let value = batch
-            .column_by_name("field_0")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<datatypes::arrow::array::Float64Array>()
-            .unwrap();
-        let tag_0 = batch.column_by_name("tag_0").unwrap();
-        let tag_1 = batch.column_by_name("tag_1").unwrap();
-        for row in 0..batch.num_rows() {
-            rows.push((
-                tsid.value(row),
-                time.value(row),
-                value.value(row),
-                string_array_value_at_index(tag_0, row).map(str::to_owned),
-                tag_1.is_null(row),
-                string_array_value_at_index(tag_1, row).map(str::to_owned),
-            ));
+        drop(source);
+        let reported = verbose_metrics(&scan);
+        let counts = &reported[0]["metrics"]["narthex_metrics"]["counts"];
+        assert!(counts["batches"].as_u64().unwrap() > 0);
+        let pages = counts["ipc_flat_batches"].as_u64().unwrap_or_default();
+        assert_eq!(expect_pages, pages > 0);
+        let schema = batches.first().expect("rows").schema();
+        assert_eq!(
+            schema.field_with_name("tag_1").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        let mut rows = Vec::new();
+        for batch in batches {
+            let tsid = batch
+                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let time = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            let value = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                .unwrap();
+            let tag_0 = batch.column_by_name("tag_0").unwrap();
+            let tag_1 = batch.column_by_name("tag_1").unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    tsid.value(row),
+                    time.value(row),
+                    value.value(row),
+                    string_array_value_at_index(tag_0, row).map(str::to_owned),
+                    tag_1.is_null(row),
+                    string_array_value_at_index(tag_1, row).map(str::to_owned),
+                ));
+            }
         }
+        assert_eq!(
+            vec![
+                (
+                    1,
+                    1000,
+                    1.0,
+                    Some("a".to_string()),
+                    false,
+                    Some("".to_string())
+                ),
+                (
+                    1,
+                    2000,
+                    2.0,
+                    Some("a".to_string()),
+                    false,
+                    Some("".to_string())
+                ),
+                (2, 1000, 3.0, Some("a".to_string()), true, None),
+                (2, 2000, 4.0, Some("a".to_string()), true, None),
+            ],
+            rows
+        );
+        drop(scan);
+        assert_eq!(0, pool.reserved());
     }
-    assert_eq!(
-        vec![
-            (
-                1,
-                1000,
-                1.0,
-                Some("a".to_string()),
-                false,
-                Some("".to_string())
-            ),
-            (
-                1,
-                2000,
-                2.0,
-                Some("a".to_string()),
-                false,
-                Some("".to_string())
-            ),
-            (2, 1000, 3.0, Some("a".to_string()), true, None),
-            (2, 2000, 4.0, Some("a".to_string()), true, None),
-        ],
-        rows
-    );
     engine.stop().await.unwrap();
 }
 
