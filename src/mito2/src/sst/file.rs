@@ -1639,16 +1639,6 @@ impl UncommittedSsts {
     }
 }
 
-pub async fn delete_index(
-    region_index_id: RegionIndexId,
-    access_layer: &AccessLayerRef,
-    cache_manager: &Option<CacheManagerRef>,
-) -> crate::error::Result<()> {
-    delete_index_and_purge(region_index_id, access_layer, cache_manager).await?;
-
-    Ok(())
-}
-
 pub async fn delete_indexes(
     index_ids: &[RegionIndexId],
     access_layer: &AccessLayerRef,
