@@ -171,7 +171,7 @@ pub fn build_regional_binary_pair(
 }
 
 /// The vector child a pointwise wrapper passes through, judging only the wrapper shape.
-fn wrapper_input<'a>(expr: &'a NativeExpr) -> Option<&'a NativeNode> {
+fn wrapper_input(expr: &NativeExpr) -> Option<&NativeNode> {
     pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input)
 }
 
@@ -248,9 +248,7 @@ fn regional_binary_pair_placement(
     if left_colocation != right_colocation {
         return None;
     }
-    let Some(pair) = build_regional_binary_pair(node, source_tags) else {
-        return None;
-    };
+    let pair = build_regional_binary_pair(node, source_tags)?;
     left_colocation
         .partition_keys
         .iter()
@@ -681,7 +679,7 @@ fn independent_scan_pair_over(root: &NativeNode) -> bool {
         }
         NativeExpr::Set { left, right, .. } => scan_operand(left) && scan_operand(right),
         NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
-        expr => wrapper_input(expr).is_some_and(|input| independent_scan_pair_over(input)),
+        expr => wrapper_input(expr).is_some_and(independent_scan_pair_over),
     }
 }
 

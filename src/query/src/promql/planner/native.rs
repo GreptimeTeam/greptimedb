@@ -2034,10 +2034,15 @@ impl PromPlanner {
         // series split across regions, so the routes must prove none is. Histogram inputs stay
         // above too: the infos a `Partial` records on skipped histogram samples go to the
         // collector of the process that runs it.
+        let split = if required_placement && selectors.len() == 1 {
+            FusedSeries::split_aggregate(&tree, &time)
+        } else {
+            Ok(None)
+        };
         let partial_candidate = single_bare_scan
             && statement_kind != Some(FieldKind::Histogram)
             && required_placement
-            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
+            && matches!(&split, Ok(Some(_)));
         let partial_on_regions = partial_candidate
             && self
                 .table_route_facts(&prepared[0].0, query_engine_state)
@@ -2050,12 +2055,12 @@ impl PromPlanner {
                 let mut routes = vec![SelectorRoute::default(); prepared.len()];
                 let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
                 for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(&prepared)
+                    compiled.inputs.iter().zip(prepared.iter())
                 {
                     let LogicalPlan::TableScan(table) = scan else {
                         continue;
                     };
-                    if *split || metric.is_none() {
+                    if metric.is_none() {
                         continue;
                     }
                     let (proved, colocation) =
@@ -2066,17 +2071,19 @@ impl PromPlanner {
                             tables.insert(table.table_name.clone(), facts.clone());
                             facts
                         };
-                    routes[input.source_index] = SelectorRoute {
-                        whole_series: proved,
-                        keys_survive_metadata_drop: keys_survive_metadata_drop(
-                            tags.iter().map(String::as_str),
-                        ),
-                        colocation: if format == FusedOutputFormat::PlainRows {
-                            colocation
-                        } else {
-                            None
-                        },
-                    };
+                    if !*split || proved {
+                        routes[input.source_index] = SelectorRoute {
+                            whole_series: proved,
+                            keys_survive_metadata_drop: keys_survive_metadata_drop(
+                                tags.iter().map(String::as_str),
+                            ),
+                            colocation: if format == FusedOutputFormat::PlainRows {
+                                colocation
+                            } else {
+                                None
+                            },
+                        };
+                    }
                 }
                 let candidates = single_bare_scan && subquery_root.is_none();
                 if routes.iter().any(|route| route.whole_series) {
@@ -2094,9 +2101,12 @@ impl PromPlanner {
         let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
             && (regional_pair_placed || !required_placement);
         let window_on_regions = single_bare_scan && placed_root;
+        // A regional pair is a root placement too: the regions evaluate the match, so its scans
+        // stay bare.
+        let regional_scan = partial_on_regions || window_on_regions || regional_pair_placed;
         let per_source_inputs = !placed_root
             && (cross_table
-                || (spans_regions && !partial_on_regions)
+                || (spans_regions && !regional_scan)
                 || (any_partitioned && canonical_merge)
                 || (multi_input
                     && (any_partitioned
@@ -2104,7 +2114,8 @@ impl PromPlanner {
                         || prepared
                             .iter()
                             .any(|(scan, ..)| is_empty_discovered_input(scan)))));
-        let any_split_series = prepared.iter().any(|input| input.6);
+        let any_split_series =
+            !regional_scan && prepared.iter().any(|(.., split_series)| *split_series);
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
@@ -2123,7 +2134,9 @@ impl PromPlanner {
                 }
                 // A split series always needs a raw source to reconcile its fragments, even when
                 // the plan is not split over regions.
-                if (!per_source_inputs && !split_series) || is_sourced_plan(&scan) {
+                if (!per_source_inputs && (regional_scan || !split_series))
+                    || is_sourced_plan(&scan)
+                {
                     return Ok(scan);
                 }
                 let Some(metric) = metric else {
@@ -2194,12 +2207,7 @@ impl PromPlanner {
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
             // below is the fallback.
-            let split = if selectors.len() == 1 {
-                FusedSeries::split_aggregate(&tree, &time).context(DataFusionPlanningSnafu)?
-            } else {
-                None
-            };
-            if let Some((partial, final_tree)) = split {
+            if let Some((partial, final_tree)) = split.context(DataFusionPlanningSnafu)? {
                 // Built from the complete tree, since the partial stage may add labels. The split
                 // is validated against the row layout in either format.
                 let Some(value_schema) =

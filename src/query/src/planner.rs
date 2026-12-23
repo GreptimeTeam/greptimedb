@@ -1502,10 +1502,11 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
-        // The same split table, with its time index renamed.
+        // The same split table, with its time index renamed and partitioned by it.
         let mut split_ts_info = split_info.clone();
         split_ts_info.ident.table_id = 1030;
         split_ts_info.name = "split_ts_metric".to_string();
+        split_ts_info.meta.partition_key_indices = vec![2];
         let mut split_ts_columns = split_info.meta.schema.column_schemas().to_vec();
         split_ts_columns
             .iter_mut()
@@ -1520,6 +1521,20 @@ mod tests {
                 table_name: split_ts_info.name.clone(),
                 table_id: split_ts_info.ident.table_id,
                 table: EmptyTable::from_table_info(&split_ts_info),
+            })
+            .unwrap();
+        // A plain table whose metadata partitions on a field, but whose single-region route keeps
+        // every series together.
+        let mut single_region_info = split_info.clone();
+        single_region_info.ident.table_id = 1035;
+        single_region_info.name = "single_region_metric".to_string();
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: single_region_info.name.clone(),
+                table_id: single_region_info.ident.table_id,
+                table: EmptyTable::from_table_info(&single_region_info),
             })
             .unwrap();
         // Unpartitioned Int64 field; a test changes its routes between logical and physical
@@ -1771,11 +1786,25 @@ mod tests {
             ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
             (
                 "split_metric",
-                TableRouteValue::physical(vec![route(1026, 1, None)]),
+                TableRouteValue::physical(vec![
+                    route(1026, 1, Some(col("field_0").lt(Value::Float64(0.0.into())))),
+                    route(
+                        1026,
+                        2,
+                        Some(col("field_0").gt_eq(Value::Float64(0.0.into()))),
+                    ),
+                ]),
             ),
             (
                 "split_ts_metric",
-                TableRouteValue::physical(vec![route(1030, 1, None)]),
+                TableRouteValue::physical(vec![
+                    route(1030, 1, Some(col("ts").lt(Value::Int64(0)))),
+                    route(1030, 2, Some(col("ts").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+            (
+                "single_region_metric",
+                TableRouteValue::physical(vec![route(1035, 1, None)]),
             ),
             (
                 "hist_metric",
@@ -2144,9 +2173,13 @@ mod tests {
                 (true, "split_metric", false, true),
                 // The metadata partitions by a tag, but the routes split each series by time.
                 (true, "ts_routed_metric", false, true),
+                // A plain MITO table whose metadata splits on a field, but whose single-region
+                // route proves every series stays together, keeps the bare scan.
+                (true, "single_region_metric", false, false),
                 // A splittable aggregate keeps the bare scan on whole-series routes and keeps the
                 // raw source where a series can span regions.
                 (true, "some_metric", true, false),
+                (true, "single_region_metric", true, false),
                 (true, "split_metric", true, true),
                 (true, "ts_routed_metric", true, true),
             ] {
@@ -2609,6 +2642,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A plain MITO table whose metadata splits on a field but whose single-region route proves
+    /// every series stays together folds its splittable aggregate as a `Partial` over the bare
+    /// scan on the region.
+    #[tokio::test]
+    async fn test_native_plain_mito_single_region_route_folds_partial_on_bare_scan() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        let query = "sum by (tag_0) (rate(single_region_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+        let partial = fused_series_nodes(&plan)
+            .into_iter()
+            .find(|node| fused_stage(node, AggregateStage::Partial))
+            .unwrap_or_else(|| panic!("{query}: the region folds a `Partial`: {display}"));
+        assert!(
+            matches!(partial.children(), [LogicalPlan::TableScan(_)]),
+            "{query}: the `Partial` reads the bare scan: {display}"
+        );
+        let physical = engine
+            .engine_state()
+            .session_state()
+            .create_physical_plan(&plan)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+        let mut wires = Vec::new();
+        physical
+            .apply(|node| {
+                if node
+                    .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                    .is_some()
+                {
+                    wires.push(frame_content(node, query));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(wires, [FrameContent::AggregateState], "{query}");
     }
 
     /// Plans `query` on `engine` over `[0, 10]` at a 5 s step with a 300 s lookback,
@@ -3191,8 +3270,14 @@ mod tests {
                         );
                     }
                     if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
-                        assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
-                        wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
+                        let regions = merge.regions();
+                        assert!(!regions.is_empty(), "{query}: a merge scan reads regions");
+                        let table = regions[0].table_id();
+                        assert!(
+                            regions.iter().all(|region| region.table_id() == table),
+                            "{query}: one merge scan reads one table"
+                        );
+                        wires.push((table, frame_content(node, query)));
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
