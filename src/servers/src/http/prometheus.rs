@@ -1876,8 +1876,13 @@ fn collect_static_promql_targets(
     unresolved_selectors: &mut usize,
 ) -> Result<()> {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. })
-        | PromqlExpr::Unary(UnaryExpr { expr })
+        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            if let Some(param) = param {
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+            }
+        }
+        PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
         | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
             collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
@@ -1892,8 +1897,20 @@ fn collect_static_promql_targets(
         PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
             collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
         }
-        PromqlExpr::Call(Call { args, .. }) => {
-            for expr in &args.args {
+        PromqlExpr::Call(Call { func, args }) => {
+            let default_info =
+                func.name == "info" && sql::util::reads_default_info_metric(&args.args);
+            if default_info {
+                targets.push(PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    query_ctx.current_schema(),
+                    sql::util::DEFAULT_INFO_METRIC,
+                ));
+            }
+            for (index, expr) in args.args.iter().enumerate() {
+                if default_info && index == 1 {
+                    continue;
+                }
                 collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
             }
         }
@@ -4177,6 +4194,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn instant_query_checks_aggregate_parameter_static_targets() {
+        let mut denied = recording_handler(&["cpu_user"], false);
+        Arc::get_mut(&mut denied).unwrap().denied_table = Some("denied");
+        let query = r#"topk(scalar(topk(scalar(denied), allowed)), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(denied, query, None).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
+
+        let handler = recording_handler(&["cpu_user"], false);
+        let query = r#"topk(scalar(allowed), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(handler, query, None).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(1, queries.len(), "{query}: {queries:?}");
+    }
+
+    #[tokio::test]
     async fn range_query_rejects_string_expressions_with_equal_endpoints() {
         use axum::response::IntoResponse;
 
@@ -5098,6 +5135,20 @@ mod tests {
                 name: "topk preserves metric name",
                 promql: "topk(1, cpu_usage)",
                 expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk parameter selector preserves input metric name",
+                promql: "topk(scalar(limit_metric), cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "quantile parameter selector drops metric name",
+                promql: "quantile(scalar(limit_metric), cpu_usage)",
+                expected_metric: None,
                 expected_type: ValueType::Vector,
                 should_error: false,
             },
@@ -6260,6 +6311,106 @@ mod tests {
         assert_eq!(
             static_promql_targets(&expr, &ctx).unwrap(),
             (PermissionTableTargets::resolved(Vec::new()), 2)
+        );
+    }
+
+    #[test]
+    fn test_static_promql_targets_include_aggregate_parameters() {
+        let ctx = Arc::new(QueryContext::with("greptime", "public"));
+        for (promql, mut expected, expected_unresolved) in [
+            (
+                "topk(scalar(limit_metric), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                "quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "inner_limit"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar(private_limit{__schema__="private"}), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "private", "private_limit"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar({__name__=~"limit.*"}), requests)"#,
+                vec![PermissionTableTarget::new("greptime", "public", "requests")],
+                1,
+            ),
+            (
+                r#"quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric)), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {__name__="build_info", version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "build_info"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                ],
+                1,
+            ),
+        ] {
+            let expr = promql_parser::parser::parse(promql).unwrap();
+            let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+                static_promql_targets(&expr, &ctx).unwrap()
+            else {
+                panic!("expected resolved targets for {promql}");
+            };
+            targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            expected.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            assert_eq!(expected_unresolved, unresolved_selectors, "{promql}");
+            assert_eq!(expected, targets, "{promql}");
+        }
+    }
+
+    #[test]
+    fn test_static_promql_targets_info_default_uses_current_schema() {
+        let expr = promql_parser::parser::parse(r#"info(limit_metric, {version="v1"})"#).unwrap();
+        let ctx = Arc::new(QueryContext::with("greptime", "private"));
+        let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+            static_promql_targets(&expr, &ctx).unwrap()
+        else {
+            panic!("expected resolved targets");
+        };
+        targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+        assert_eq!(0, unresolved_selectors);
+        assert_eq!(
+            vec![
+                PermissionTableTarget::new("greptime", "private", "limit_metric"),
+                PermissionTableTarget::new("greptime", "private", "target_info"),
+            ],
+            targets
         );
     }
 
