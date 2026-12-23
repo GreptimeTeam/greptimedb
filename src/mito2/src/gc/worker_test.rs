@@ -32,7 +32,7 @@ use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{RegionEngine as _, RegionRole};
 use store_api::region_request::RegionRequest;
-use store_api::storage::{FileId, FileRef, FileRefsManifest, IndexVersion, RegionId};
+use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::file_cache::{FileType, IndexKey, IndexValue};
@@ -976,7 +976,7 @@ async fn test_narthex_artifact_gc_inventory_and_references() {
     );
     assert_eq!(files, vec![orphan]);
     env.worker
-        .delete_files(region_id, &files, &narthex_parts)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!layer.object_store().exists(&orphan_dir).await.unwrap());
@@ -1032,7 +1032,7 @@ async fn test_fast_gc_reclaims_narthex_generations_by_id() {
     assert_eq!(files.iter().cloned().collect::<HashSet<_>>(), expired);
     assert!(narthex_parts.is_empty());
     env.worker
-        .delete_files(region_id, &files, &narthex_parts)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!layer.object_store().exists(&samples).await.unwrap());
@@ -1072,6 +1072,15 @@ async fn narthex_gc_candidates(
     manager.set_manifest(Arc::new(manifest));
     drop(manager);
     (files, paths, protected)
+}
+
+async fn narthex_gc_run_candidates(region: &MitoRegionRef) -> (Vec<RemovedFile>, Vec<String>) {
+    let (files, paths, protected) = narthex_gc_candidates(region).await;
+    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manifest = (*manager.manifest()).clone();
+    manifest.removed_files.clear_deleted_files(vec![protected]);
+    manager.set_manifest(Arc::new(manifest));
+    (files, paths)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1241,6 +1250,176 @@ async fn test_narthex_gc_batch_progress_on_late_failure() {
     );
 }
 
+struct FastNarthexGcRun {
+    region: MitoRegionRef,
+    region_id: RegionId,
+    layer: AccessLayerRef,
+    files: Vec<RemovedFile>,
+    paths: Vec<String>,
+}
+
+async fn setup_fast_narthex_gc_run(
+    env: &mut IndexGcTestEnv,
+    hook: RegionHookRef,
+) -> FastNarthexGcRun {
+    let region = env.region.clone();
+    let region_id = region.region_id();
+    let layer = region.access_layer.clone();
+    let (files, paths) = narthex_gc_run_candidates(&region).await;
+    let version = region.manifest_ctx.manifest_version().await;
+    env.worker
+        .file_ref_manifest
+        .manifest_version
+        .insert(region_id, version);
+    env.worker.narthex_gc_batch_size = 2;
+    env.worker.hook = Some(hook);
+    FastNarthexGcRun {
+        region,
+        region_id,
+        layer,
+        files,
+        paths,
+    }
+}
+
+async fn assert_fast_narthex_gc_run_prefix(
+    run: &FastNarthexGcRun,
+    report: GcReport,
+    survivors: usize,
+) -> (HashSet<FileId>, HashSet<RemovedFile>, HashSet<FileId>) {
+    let mut merged = GcReport::default();
+    merged.merge(report);
+
+    assert!(merged.need_retry_regions.contains(&run.region_id));
+    assert!(!merged.processed_regions.contains(&run.region_id));
+    assert!(
+        merged
+            .deleted_indexes
+            .get(&run.region_id)
+            .is_none_or(|indexes| indexes.is_empty())
+    );
+    let deleted: HashSet<_> = merged
+        .deleted_files
+        .get(&run.region_id)
+        .expect("the acknowledged batch prefix must be reported")
+        .iter()
+        .copied()
+        .collect();
+    let all_ids: HashSet<_> = run.files.iter().map(RemovedFile::file_id).collect();
+    assert_eq!(deleted.len(), 2);
+    assert!(deleted.is_subset(&all_ids));
+
+    let current = run
+        .region
+        .manifest_ctx
+        .manifest_manager
+        .read()
+        .await
+        .manifest();
+    let remaining: HashSet<RemovedFile> = current
+        .removed_files
+        .removed_files
+        .iter()
+        .flat_map(|entry| entry.files.iter().cloned())
+        .collect();
+    let expected_remaining: HashSet<_> = run
+        .files
+        .iter()
+        .filter(|f| !deleted.contains(&f.file_id()))
+        .cloned()
+        .collect();
+    assert_eq!(remaining, expected_remaining);
+
+    let mut existing = HashSet::new();
+    for (file, path) in run.files.iter().zip(&run.paths) {
+        if run.layer.object_store().exists(path).await.unwrap() {
+            existing.insert(file.file_id());
+        }
+    }
+    assert_eq!(existing.len(), survivors);
+    assert!(existing.is_disjoint(&deleted));
+    (deleted, expected_remaining, existing)
+}
+
+/// A late fast-batch failure reports the acknowledged prefix without marking the
+/// region processed, and the retry reclaims the rest once.
+#[tokio::test]
+async fn test_fast_narthex_gc_run_reports_acknowledged_prefix_and_retries() {
+    let mut env = IndexGcTestEnv::new(false).await;
+    let hook = Arc::new(GcCountingHook {
+        fail_on_call: 2,
+        ..Default::default()
+    });
+    let run = setup_fast_narthex_gc_run(&mut env, hook.clone()).await;
+
+    let report = env.worker.run().await.unwrap();
+    let (_, expected_remaining, _) = assert_fast_narthex_gc_run_prefix(&run, report, 1).await;
+
+    let version = run.region.manifest_ctx.manifest_version().await;
+    let refs = FileRefsManifest {
+        manifest_version: [(run.region_id, version)].into(),
+        ..Default::default()
+    };
+    let mut worker = create_gc_worker(
+        &env.engine,
+        BTreeMap::from([(run.region_id, Some(run.region.clone()))]),
+        &refs,
+        false,
+    )
+    .await;
+    worker.narthex_gc_batch_size = 2;
+    worker.hook = Some(hook);
+    let report = worker.run().await.unwrap();
+    assert!(report.need_retry_regions.is_empty());
+    assert!(report.processed_regions.contains(&run.region_id));
+    let deleted: HashSet<_> = report
+        .deleted_files
+        .get(&run.region_id)
+        .expect("the retry must report the remaining records")
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        deleted,
+        expected_remaining
+            .iter()
+            .map(RemovedFile::file_id)
+            .collect::<HashSet<_>>()
+    );
+    for path in &run.paths {
+        assert!(!run.layer.object_store().exists(path).await.unwrap());
+    }
+    let current = run
+        .region
+        .manifest_ctx
+        .manifest_manager
+        .read()
+        .await
+        .manifest();
+    assert!(current.removed_files.removed_files.is_empty());
+}
+
+#[tokio::test]
+async fn test_fast_narthex_gc_run_reports_prefix_after_snapshot_change() {
+    let mut env = IndexGcTestEnv::new(false).await;
+    let hook = Arc::new(ChangeOnFirstBatch {
+        region: env.region.clone(),
+        later: FileId::random(),
+        change: BetweenBatches::Republish,
+    });
+    let run = setup_fast_narthex_gc_run(&mut env, hook).await;
+
+    let report = env.worker.run().await.unwrap();
+    let (deleted, _, existing) = assert_fast_narthex_gc_run_prefix(&run, report, 3).await;
+    let gone: HashSet<_> = run
+        .files
+        .iter()
+        .map(RemovedFile::file_id)
+        .filter(|id| !existing.contains(id))
+        .collect();
+    assert_eq!(deleted, gone);
+}
+
 /// A full-listing pass reclaims a narthex artifact through the parts its own
 /// listing judged: a part appended after that listing survives, keeps the artifact
 /// directory, and the next pass, which lists it too, finishes the removal.
@@ -1292,7 +1471,7 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         "every part this pass judged is reclaimed"
     );
     env.worker
-        .delete_files(region_id, &files, &narthex_parts)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     for entry in &listed {
@@ -1330,7 +1509,7 @@ async fn test_narthex_artifact_gc_deletes_listed_parts_only() {
         .unwrap();
     assert_eq!(files, vec![removed]);
     env.worker
-        .delete_files(region_id, &files, &narthex_parts)
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
     assert!(!store.exists(late.path()).await.unwrap());
@@ -1413,8 +1592,8 @@ async fn test_narthex_pending_keeps_unjudged_parts_in_write_cache() {
             .await;
     }
 
-    let pending = worker
-        .delete_files(region_id, &files, &narthex_parts)
+    let (pending, _) = worker
+        .delete_files(region_id, &files, &narthex_parts, false)
         .await
         .unwrap();
 
