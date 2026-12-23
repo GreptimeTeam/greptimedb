@@ -268,11 +268,13 @@ pub(crate) fn spawn_series_index_tasks(
         periodic_maintenance_runs: AtomicUsize::new(0),
     });
     common_runtime::spawn_compact(async move {
-        let max_remote_merges = remote_merges_per_region(
-            std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION")
-                .ok()
-                .as_deref(),
-        );
+        // Unit tests exercise the default independently of the host environment.
+        let configured = if cfg!(test) {
+            None
+        } else {
+            std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION").ok()
+        };
+        let max_remote_merges = remote_merges_per_region(configured.as_deref());
         info!("Series index remote merges per region: {max_remote_merges}");
         SeriesIndexTask {
             max_remote_merges,
@@ -376,14 +378,19 @@ fn pick_expired_indexes<'a>(
         .collect()
 }
 
-type IndexGroup = (MergeRank, [FileHandle; MERGE_FAN_IN]);
+/// A plan must not hold a reader reference. Region sync can replace a file's
+/// lifetime even when the old and new handles share interned metadata.
+#[derive(Clone)]
+struct PlannedGroup {
+    rank: MergeRank,
+    // Inherited files can belong to a different Region.
+    owners: [RegionId; MERGE_FAN_IN],
+}
 
-/// Candidates are hints, never reservations. Only retain the chosen inputs,
-/// not the full version or the sorted list of all files in the region.
 #[derive(Default)]
 struct PlannedMerges {
     metadata: Weak<store_api::metadata::RegionMetadata>,
-    groups: VecDeque<IndexGroup>,
+    groups: VecDeque<PlannedGroup>,
 }
 
 impl PlannedMerges {
@@ -391,19 +398,21 @@ impl PlannedMerges {
         &mut self,
         files: &FileMap<FileHandle>,
         reserved: &HashSet<FileId>,
-    ) -> Option<IndexGroup> {
+    ) -> Option<(MergeRank, Vec<FileHandle>)> {
         let group = self.groups.pop_front()?;
-        if group.1.iter().all(|input| {
-            let id = &input.meta_ref().file_id;
-            !reserved.contains(id)
-                && files
-                    .get(id)
-                    .is_some_and(|live| std::ptr::eq(live.meta_ref(), input.meta_ref()))
-        }) {
-            return Some(group);
+        let mut inputs = Vec::with_capacity(MERGE_FAN_IN);
+        for (id, owner) in group.rank.file_ids.into_iter().zip(group.owners) {
+            let Some(live) = files.get(&id).filter(|file| {
+                !reserved.contains(&id)
+                    && file.file_id() == RegionFileId::new(owner, id)
+                    && !file.is_deleted()
+            }) else {
+                self.groups.clear();
+                return None;
+            };
+            inputs.push(live.clone());
         }
-        self.groups.clear();
-        None
+        Some((group.rank, inputs))
     }
 }
 
@@ -411,8 +420,10 @@ impl PlannedMerges {
 fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     after: Option<MergeRank>,
-) -> Option<IndexGroup> {
-    pick_index_merges(files, after, 1).pop_front()
+) -> Option<MergeRank> {
+    pick_index_merges(files, after, 1)
+        .pop_front()
+        .map(|group| group.rank)
 }
 
 /// Pick disjoint groups in the same order as repeated single picks. Series
@@ -421,8 +432,9 @@ fn pick_index_merges<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     after: Option<MergeRank>,
     limit: usize,
-) -> VecDeque<IndexGroup> {
+) -> VecDeque<PlannedGroup> {
     let mut files = files
+        .filter(|file| !file.is_deleted())
         .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
@@ -432,9 +444,11 @@ fn pick_index_merges<'a>(
         let Some((rank, inputs)) = pick_group(&files[start..], after) else {
             break;
         };
-        let inputs = inputs.map(Clone::clone);
-        if after.is_some() || groups.len() + 1 == limit {
-            groups.push_back((rank, inputs));
+        groups.push_back(PlannedGroup {
+            rank,
+            owners: inputs.map(FileHandle::region_id),
+        });
+        if after.is_some() || groups.len() == limit {
             break;
         }
         if files[start..]
@@ -448,7 +462,6 @@ fn pick_index_merges<'a>(
             let used: HashSet<_> = inputs.iter().map(|f| f.meta_ref().file_id).collect();
             files.retain(|(_, f)| !used.contains(&f.meta_ref().file_id));
         }
-        groups.push_back((rank, inputs));
     }
     groups
 }
@@ -597,7 +610,7 @@ fn select_merge(
             after,
             if single { 1 } else { limit },
         );
-        planned.groups.pop_front()
+        planned.pop_current(files, reserved)
     } else {
         None
     };
@@ -610,8 +623,11 @@ fn select_merge(
         crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
     let current = |file: &FileMeta| series_index_file_current(&scope, file);
     let (inputs, rank) = if let Some((rank, group)) = picked {
-        (Vec::from(group), Some(rank))
-    } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
+        (group, Some(rank))
+    } else if let Some(stale) = files
+        .values()
+        .find(|file| !file.is_deleted() && !current(file.meta_ref()))
+    {
         (vec![stale.clone()], None)
     } else {
         return Ok(None);
@@ -719,7 +735,10 @@ impl SeriesIndexTask {
             // A refill can outlive the last attempt while waiting for a node permit.
             return (trigger != MaintenanceTrigger::Refill).then(HashSet::new);
         };
-        let same = self.attempts[&active[0]]
+        // A missing record leaves its reservations unknown. Treat the Region as busy.
+        let same = self
+            .attempts
+            .get(active.first()?)?
             .origin
             .ptr_eq(&Arc::downgrade(region));
         let mut blocked = trigger == MaintenanceTrigger::Manual
@@ -728,7 +747,7 @@ impl SeriesIndexTask {
         let mut reserved = HashSet::new();
         let mut replaceable = true;
         for attempt_id in active {
-            let record = self.attempts.get_mut(attempt_id).expect("active attempt");
+            let record = self.attempts.get_mut(attempt_id)?;
             if trigger != MaintenanceTrigger::Refill {
                 record.woken_during = record.woken_during.max(Some(trigger));
             }
@@ -746,6 +765,7 @@ impl SeriesIndexTask {
             }
         }
         if !same && replaceable {
+            self.planned.remove(&id);
             self.active_by_region.remove(&id);
             return Some(HashSet::new());
         }
@@ -797,6 +817,7 @@ impl SeriesIndexTask {
                     && !region.manifest_ctx.awaits_leader_lease()
             };
             if !eligible {
+                self.planned.remove(&region_id);
                 // A queued manual request cannot wait for a region that may never become
                 // eligible again, so report why it cannot start.
                 let blocked = match self.validate_manual_region(&region) {
@@ -825,7 +846,7 @@ impl SeriesIndexTask {
                     }
                 },
             };
-            let after = self.take_failed_merge(&region);
+            let after = self.failed_merge_rank(&region);
             let active = self.active_by_region.get(&region_id).map_or(0, Vec::len);
             let selected = match select_merge(
                 &region,
@@ -838,6 +859,7 @@ impl SeriesIndexTask {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
                     drop(dispatch_permit);
+                    self.planned.remove(&region_id);
                     // A pass with nothing to merge succeeds, as it did inline.
                     self.complete_pending_manual(region_id);
                     continue;
@@ -868,7 +890,7 @@ impl SeriesIndexTask {
             let manual = self.next_pending_manual(region_id);
             self.spawn_attempt(region, selected, dispatch_permit, manual, parallel);
             if parallel {
-                let count = self.active_by_region[&region_id].len();
+                let count = active + 1;
                 crate::metrics::SERIES_INDEX_REMOTE_DISPATCHES
                     .with_label_values(&[&count.to_string()])
                     .inc();
@@ -936,6 +958,9 @@ impl SeriesIndexTask {
             .entry(region_id)
             .or_default()
             .push(attempt_id);
+        // Selection may have been blocked by an exclusive candidate. Only
+        // consume the rotation cursor once its replacement actually starts.
+        self.failed_merge.remove(&region_id);
         self.suppressed.remove(&region_id);
         let resources = self.resources.clone();
         let handle = common_runtime::spawn_compact(async move {
@@ -1044,6 +1069,9 @@ impl SeriesIndexTask {
                 .zip(origin)
                 .is_some_and(|(current, origin)| Arc::ptr_eq(&current, &origin))
         };
+        if is_active && !current_same {
+            self.planned.remove(&region_id);
+        }
         let mut result = outcome.into_result();
         if result.is_ok() && record.manual.is_some() && current_same {
             let origin = record.origin.upgrade();
@@ -1112,15 +1140,30 @@ impl SeriesIndexTask {
         }
         match kind {
             OutcomeKind::Published => {
-                self.failed_merge.remove(&region_id);
+                // A sibling's publication permits progress but does not repair
+                // the failed group or cancel a periodic repair request.
+                if self.failed_merge.get(&region_id).is_some_and(|failed| {
+                    failed.origin.ptr_eq(&record.origin) && Some(failed.rank) == record.rank
+                }) {
+                    self.failed_merge.remove(&region_id);
+                }
                 self.suppressed.remove(&region_id);
-                self.resources.state.wake(region_id);
+                self.enqueue_ready(
+                    region_id,
+                    record.woken_during.unwrap_or(MaintenanceTrigger::Flush),
+                );
             }
             OutcomeKind::Failed => {
                 self.planned.remove(&region_id);
                 if current_same {
                     let origin = record.origin.clone();
                     if let Some(rank) = record.rank {
+                        // Parallel failures may arrive in reverse picker order.
+                        let rank = self
+                            .failed_merge
+                            .get(&region_id)
+                            .filter(|failed| failed.origin.ptr_eq(&origin))
+                            .map_or(rank, |failed| failed.rank.max(rank));
                         self.failed_merge.insert(
                             region_id,
                             FailedMerge {
@@ -1166,16 +1209,11 @@ impl SeriesIndexTask {
         suppressed
     }
 
-    fn take_failed_merge(&mut self, region: &MitoRegionRef) -> Option<MergeRank> {
+    fn failed_merge_rank(&self, region: &MitoRegionRef) -> Option<MergeRank> {
         self.failed_merge
-            .remove(&region.region_id)
-            .and_then(|failed| {
-                failed
-                    .origin
-                    .upgrade()
-                    .filter(|origin| Arc::ptr_eq(origin, region))
-                    .map(|_| failed.rank)
-            })
+            .get(&region.region_id)
+            .filter(|failed| failed.origin.as_ptr() == Arc::as_ptr(region))
+            .map(|failed| failed.rank)
     }
 
     /// A manual request must still refer to the same writable region instance.
@@ -1984,11 +2022,8 @@ mod tests {
             "a group below the fan-in must not merge"
         );
         let with_peer = file(4, true, &[2]);
-        let (_, inputs) = pick_index_merge(mixed.iter().chain([&with_peer]), None).unwrap();
-        assert_eq!(
-            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
-            [1, 2, 3, 4]
-        );
+        let rank = pick_index_merge(mixed.iter().chain([&with_peer]), None).unwrap();
+        assert_eq!(rank.file_ids.map(|id| id.as_bytes()[0]), [1, 2, 3, 4]);
     }
 
     fn timed_file(id: u8, first: i64, last: i64) -> FileHandle {
@@ -2022,19 +2057,17 @@ mod tests {
                 5,
             );
             assert_eq!(groups.len(), 5);
-            for (rank, inputs) in groups {
-                let (expected, single) = pick_index_merge(
+            for group in groups {
+                let expected = pick_index_merge(
                     files
                         .iter()
                         .filter(|f| !reserved.contains(&f.meta_ref().file_id)),
                     None,
                 )
                 .unwrap();
-                assert!(rank == expected);
-                assert_eq!(inputs.len(), single.len());
-                for (f, other) in inputs.iter().zip(single) {
-                    assert_eq!(f.meta_ref().file_id, other.meta_ref().file_id);
-                    assert!(reserved.insert(f.meta_ref().file_id));
+                assert!(group.rank == expected);
+                for id in group.rank.file_ids {
+                    assert!(reserved.insert(id));
                 }
             }
         }
@@ -2048,7 +2081,7 @@ mod tests {
             .collect();
         let groups = pick_index_merges(files.values(), None, 4);
         assert_eq!(groups.len(), 4);
-        let id = groups[0].1[0].meta_ref().file_id;
+        let id = groups[0].rank.file_ids[0];
         let mut planned = PlannedMerges {
             groups: groups.clone(),
             ..Default::default()
@@ -2060,9 +2093,71 @@ mod tests {
         files.remove(&id);
         planned.groups = groups.clone();
         assert!(planned.pop_current(&files, &HashSet::new()).is_none());
-        files.insert(id, timed_file(1, 1, 2));
+        let mut other = timed_file(1, 1, 2).meta_ref().clone();
+        other.region_id = RegionId::new(9, 7);
+        files.insert(
+            id,
+            FileHandle::new(other, crate::test_util::new_noop_file_purger()),
+        );
+        planned.groups = groups.clone();
+        assert!(planned.pop_current(&files, &HashSet::new()).is_none());
+        let deleted = timed_file(1, 1, 2);
+        deleted.mark_deleted();
+        files.insert(id, deleted);
         planned.groups = groups;
         assert!(planned.pop_current(&files, &HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn planned_merge_uses_live_lifetime_after_region_sync() {
+        use crate::sst::file_purger::FilePurger;
+        use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
+
+        #[derive(Debug)]
+        struct Purger {
+            manager: FileReferenceManagerRef,
+            purges: AtomicUsize,
+        }
+
+        impl FilePurger for Purger {
+            fn file_ref_manager(&self) -> Option<FileReferenceManagerRef> {
+                Some(self.manager.clone())
+            }
+
+            fn purge_file(&self, _: FileMeta) {
+                self.purges.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let purger = Arc::new(Purger {
+            manager: Arc::new(FileReferenceManager::new(None)),
+            purges: AtomicUsize::new(0),
+        });
+        let mut files: FileMap<_> = (1..=4)
+            .map(|id| timed_file(id, 1, 2).meta_ref().clone())
+            .map(|meta| (meta.file_id, FileHandle::new(meta, purger.clone())))
+            .collect();
+        let mut plan = PlannedMerges {
+            groups: pick_index_merges(files.values(), None, 1),
+            ..Default::default()
+        };
+        let id = plan.groups[0].rank.file_ids[0];
+        let old = files.remove(&id).unwrap();
+        let live = FileHandle::new(old.meta_ref().clone(), purger.clone());
+        assert!(std::ptr::eq(old.meta_ref(), live.meta_ref()));
+        files.insert(id, live);
+        // Planning must not pin the old lifetime, even with interned metadata.
+        old.mark_deleted();
+        drop(old);
+        assert_eq!(purger.purges.load(AtomicOrdering::Relaxed), 1);
+
+        let (_, inputs) = plan.pop_current(&files, &HashSet::new()).unwrap();
+        assert!(!inputs[0].is_deleted());
+        files.remove(&id).unwrap().mark_deleted();
+        assert!(inputs[0].is_deleted());
+        assert_eq!(purger.purges.load(AtomicOrdering::Relaxed), 1);
+        drop(inputs);
+        assert_eq!(purger.purges.load(AtomicOrdering::Relaxed), 2);
     }
 
     #[test]
@@ -2108,17 +2203,11 @@ mod tests {
         let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
         files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
         files.push(file(0, -1, bucket));
-        let (first, inputs) = pick_index_merge(files.iter(), None).unwrap();
-        assert_eq!(
-            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
-            [1, 2, 3, 4]
-        );
-        let (second, inputs) = pick_index_merge(files.iter(), Some(first)).unwrap();
-        assert_eq!(
-            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
-            [5, 6, 7, 8]
-        );
-        assert!(pick_index_merge(files.iter(), Some(second)).unwrap().0 == first);
+        let first = pick_index_merge(files.iter(), None).unwrap();
+        assert_eq!(first.file_ids.map(|id| id.as_bytes()[0]), [1, 2, 3, 4]);
+        let second = pick_index_merge(files.iter(), Some(first)).unwrap();
+        assert_eq!(second.file_ids.map(|id| id.as_bytes()[0]), [5, 6, 7, 8]);
+        assert!(pick_index_merge(files.iter(), Some(second)).unwrap() == first);
     }
 
     #[tokio::test]
@@ -2191,9 +2280,11 @@ mod tests {
             .manifest_ctx
             .start_leader_lease_wait_for_test(region_id, None);
         assert!(region.manifest_ctx.awaits_leader_lease());
+        task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         assert!(task.failed_merge.is_empty());
+        assert!(task.planned.is_empty());
         assert!(task.drivers.is_empty());
 
         region
@@ -2292,6 +2383,126 @@ mod tests {
         });
         let task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
         (engine, task, options)
+    }
+
+    // Drive completion order explicitly, independent of the remote executor.
+    fn track_parallel_attempt(
+        task: &mut SeriesIndexTask,
+        region: &MitoRegionRef,
+        id: u64,
+    ) -> MergeRank {
+        let rank = MergeRank {
+            total_bytes: id as u128,
+            file_ids: std::array::from_fn(|_| FileId::random()),
+        };
+        task.active_by_region
+            .entry(region.region_id)
+            .or_default()
+            .push(id);
+        task.attempts.insert(
+            id,
+            AttemptRecord {
+                parallel_inputs: Some(rank.file_ids.to_vec()),
+                rank: Some(rank),
+                state: CancellableTaskState::new(),
+                manual: None,
+                origin: Arc::downgrade(region),
+                woken_during: None,
+            },
+        );
+        rank
+    }
+
+    #[tokio::test]
+    async fn missing_attempt_blocks_reservation() {
+        let mut env = TestEnv::new().await;
+        let (engine, mut task, _) = remote_task_with_one_group(&mut env, Plugins::new()).await;
+        let id = RegionId::new(1024, 0);
+        let region = engine.get_region(id).unwrap();
+        track_parallel_attempt(&mut task, &region, 1);
+        for active in [vec![], vec![2], vec![1, 2]] {
+            task.active_by_region.insert(id, active);
+            assert!(
+                task.reserved_inputs(&region, MaintenanceTrigger::Flush)
+                    .is_none()
+            );
+        }
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_survives_siblings_and_blocked_dispatch() {
+        let mut env = TestEnv::new().await;
+        let (engine, mut task, _) = remote_task_with_one_group(&mut env, Plugins::new()).await;
+        let region_id = RegionId::new(1024, 0);
+        let region = engine.get_region(region_id).unwrap();
+        track_parallel_attempt(&mut task, &region, 1);
+        let later = track_parallel_attempt(&mut task, &region, 2);
+        track_parallel_attempt(&mut task, &region, 3);
+        track_parallel_attempt(&mut task, &region, 4);
+        for attempt_id in [2, 1] {
+            task.handle_completion(DriverCompletion {
+                attempt_id,
+                region_id,
+                outcome: AttemptOutcome::Failed(RegionBusySnafu { region_id }.build()),
+            });
+        }
+        assert!(task.failed_merge_rank(&region) == Some(later));
+        task.handle_completion(DriverCompletion {
+            attempt_id: 3,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        assert!(!task.is_suppressed(&region));
+        // No scheduler plugin: selection is exclusive while #4 is in flight.
+        task.collect_pending();
+        task.try_schedule_ready(None);
+        assert!(task.drivers.is_empty());
+        assert!(task.failed_merge_rank(&region) == Some(later));
+
+        task.handle_completion(DriverCompletion {
+            attempt_id: 4,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        task.collect_pending();
+        task.try_schedule_ready(None);
+        assert_eq!(task.drivers.len(), 1);
+        assert!(task.failed_merge_rank(&region).is_none());
+        task.drivers.next().await.unwrap().unwrap();
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publication_preserves_periodic_repair_wake() {
+        let mut env = TestEnv::new().await;
+        let (engine, mut task, _) = remote_task_with_one_group(&mut env, Plugins::new()).await;
+        let region_id = RegionId::new(1024, 0);
+        let region = engine.get_region(region_id).unwrap();
+        let rank = track_parallel_attempt(&mut task, &region, 1);
+        task.failed_merge.insert(
+            region_id,
+            FailedMerge {
+                origin: Arc::downgrade(&region),
+                rank,
+            },
+        );
+        task.max_remote_merges = 1;
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        assert!(task.ready.is_empty());
+        task.handle_completion(DriverCompletion {
+            attempt_id: 1,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        task.collect_pending();
+        assert!(task.failed_merge_rank(&region).is_none());
+        assert!(matches!(
+            task.ready_triggers.get(&region_id),
+            Some(MaintenanceTrigger::Periodic)
+        ));
+        engine.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2773,13 +2984,7 @@ mod tests {
         let region = engine.get_region(id).unwrap();
         let mut held = Vec::new();
         let mut reserved = HashSet::new();
-        let limit = remote_merges_per_region(
-            std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION")
-                .ok()
-                .as_deref(),
-        );
-        // The node-wide dispatch semaphore has 32 slots in this test.
-        let limit = limit.min(32);
+        let limit = 8;
         let total = (limit + 1) * MERGE_FAN_IN;
         for group in 0..=(limit as i64) {
             for row in 0..4 {
@@ -2818,10 +3023,7 @@ mod tests {
         drop(version);
         // A failed attempt must not release its siblings' files. Another
         // publication wakes the worker even without new flushes.
-        if held.len() < 2 {
-            engine.stop().await.unwrap();
-            return;
-        }
+        assert_eq!(held.len(), limit - 1);
         let (failed, reject) = held.pop().unwrap();
         reject.send(false).unwrap();
         let (_, publish) = held.pop().unwrap();
