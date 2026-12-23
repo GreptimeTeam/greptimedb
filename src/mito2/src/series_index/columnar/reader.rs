@@ -374,8 +374,6 @@ impl FormatReader for ColumnarReader {
                     {
                         continue;
                     }
-                    metrics.series_blocks_read += 1;
-                    metrics.series_rows_examined += u64::from(block.rows);
                     selected.push(i);
                 }
                 let mut blocks = futures::stream::iter(selected)
@@ -386,8 +384,11 @@ impl FormatReader for ColumnarReader {
                         // It runs in a task so that a paused stream cannot stall them.
                         let task = common_runtime::spawn_query(async move {
                             let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+                            let metrics = &mut reporter.data;
                             let block = &page.blocks()?[i];
-                            read_block(&area, block, &request, time_range, projected, &mut reporter.data).await
+                            metrics.series_blocks_read += 1;
+                            metrics.series_rows_examined += u64::from(block.rows);
+                            read_block(&area, block, &request, time_range, projected, metrics).await
                         });
                         let abort = AbortOnDrop(task.abort_handle());
                         async move {

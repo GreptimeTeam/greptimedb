@@ -1807,7 +1807,9 @@ async fn paused_stream_does_not_stall_other_readers() {
     .unwrap();
     let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
     assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
-    waiting.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the next block must be read ahead");
     gate.add_permits(1);
 
     let batches = tokio::time::timeout(
