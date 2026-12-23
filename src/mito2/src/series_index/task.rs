@@ -4401,8 +4401,9 @@ mod tests {
         );
 
         let handle = tokio::spawn(task.run());
-        // Releasing the slot is the only event handed to the loop: the driver that held it
-        // is still publishing, so its completion arrives later or not at all.
+        // Let the loop reach its select while the slot is still held, so the release below
+        // is the only event that can start the parked request.
+        tokio::task::yield_now().await;
         drop(busy);
         let result = tokio::time::timeout(Duration::from_secs(10), reply)
             .await
@@ -5796,18 +5797,24 @@ mod tests {
             .await
             .unwrap();
         task.enqueue_ready(local_id, MaintenanceTrigger::Periodic);
+        task.enqueue_ready(remote_ids[0], MaintenanceTrigger::Periodic);
+        task.enqueue_ready(remote_ids[1], MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         assert!(task.awaits_local_slot(), "the local region is parked");
         assert!(task.reserved_dispatch.is_some());
         let handle = tokio::spawn(task.run());
-        for region_id in remote_ids.iter().copied() {
-            state.wake(region_id);
-        }
 
         let _first = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
             .await
             .expect("the first remote region is dispatched")
             .expect("the remote merge job");
+        assert!(
+            matches!(
+                job_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the second remote region can only start once a permit is returned"
+        );
 
         // Returning the permit is the only event; the event loop itself must observe it and
         // drive the region that is still queued.
