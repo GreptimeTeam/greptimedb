@@ -219,7 +219,7 @@ pub fn modify_batch_sparse_with_tsids(
                 string_array_value_at_index(arr, row).map(|value| (tc.column_id, value.as_bytes()))
             });
         complete &= codec
-            .encode_raw(table_id, tsid_array.value(row), tags, &mut buffer)
+            .encode_raw_with_coverage(table_id, tsid_array.value(row), tags, &mut buffer)
             .context(EncodePrimaryKeySnafu)?;
 
         pk_builder.append_value(&buffer);

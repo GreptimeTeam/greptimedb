@@ -486,8 +486,22 @@ impl SparsePrimaryKeyCodec {
     /// Appends the reserved `(table_id, tsid)` prefix followed by ordered non-null raw tag values.
     ///
     /// Callers must pass non-null tags in the destination primary-key layout order.
-    /// Returns `false` if the key size limit omitted any tags.
     pub fn encode_raw<'a, I>(
+        &self,
+        table_id: u32,
+        tsid: u64,
+        ordered_tags: I,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (ColumnId, &'a [u8])>,
+    {
+        self.encode_raw_with_coverage(table_id, tsid, ordered_tags, buffer)?;
+        Ok(())
+    }
+
+    /// Like [`Self::encode_raw`], but reports whether all tags fit for rerouting.
+    pub(crate) fn encode_raw_with_coverage<'a, I>(
         &self,
         table_id: u32,
         tsid: u64,
