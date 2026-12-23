@@ -37,7 +37,7 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
-use crate::access_layer::AccessLayerRef;
+use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
@@ -1572,6 +1572,18 @@ impl UncommittedSsts {
                 );
                 failure = Some(error);
             }
+        }
+        if !file_ids.is_empty() {
+            // An aborted write leaves its temporary file behind.
+            let store = self
+                .cache_manager
+                .as_ref()
+                .and_then(|c| c.write_cache())
+                .map(|c| c.file_cache().local_store())
+                .unwrap_or_else(|| self.access_layer.object_store().clone());
+            TempFileCleaner::new(self.region_id, store)
+                .clean_uncommitted(file_ids.iter().map(|(id, _)| *id))
+                .await;
         }
         delete_files(
             self.region_id,

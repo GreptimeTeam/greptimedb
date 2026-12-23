@@ -955,7 +955,7 @@ impl LocalGcWorker {
                     == Some(region_dir.trim_start_matches('/'))
                     && matches!(
                         location::parse_sst_object_path(entry.name()),
-                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == format!("{file_id}.parquet")
+                        Ok((file_id, SstObjectType::Parquet)) if entry.name() == location::sst_file_name(file_id)
                     )
             };
             if listed {
