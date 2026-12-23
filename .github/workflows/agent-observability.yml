@@ -22,6 +22,10 @@ on:
         type: boolean
         default: false
         required: false
+      compare_five_fixtures:
+        description: Add Elasticsearch and Loki diagnostics (requires S, all three targets, file storage, no baseline)
+        type: boolean
+        default: false
       dataset:
         description: 'Dataset size: S=5K, P=10M, M=100M'
         type: choice
@@ -140,6 +144,17 @@ jobs:
         with:
           path: greptimedb
           persist-credentials: false
+      - name: Validate five-target fixture inputs
+        if: inputs.compare_five_fixtures
+        env:
+          CLICKHOUSE: ${{ inputs.run_clickhouse }}
+          VICTORIALOGS: ${{ inputs.run_victorialogs }}
+        run: |
+          if [[ "$PROFILE" != S || "$GREPTIMEDB_STORAGE" != file || "$COMPARE_GREPTIMEDB" == true ||
+                "$RUN_GREPTIMEDB" != true || "$CLICKHOUSE" != true || "$VICTORIALOGS" != true ]]; then
+            echo 'Five-target fixtures require profile S, file storage, all three targets and no baseline.' >&2
+            exit 1
+          fi
       - name: Validate GreptimeDB storage
         run: |
           python3 greptimedb/tests/perf/test_o11ybench_storage.py
@@ -455,6 +470,19 @@ jobs:
             --clickhouse-summary /results/clickhouse-1/clickhouse-1/measured-summary.json \
             --victorialogs-summary /results/victorialogs-1/victorialogs-1/measured-summary.json \
             --output /results/comparison.json
+      # Keep the extra adapters independent of the runtime image used for the three measured targets.
+      - name: Check out profile S fixture tools
+        if: inputs.compare_five_fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: GreptimeTeam/o11ybench
+          ref: db89ab6bb50fbf126741d3b9c15884195ec2ac85
+          path: fixture-tools
+          persist-credentials: false
+      - name: Compare five targets on common profile S fixtures
+        if: inputs.compare_five_fixtures
+        working-directory: fixture-tools
+        run: bash ../greptimedb/.github/scripts/agent-observability-fixtures.sh
       - name: Clean up owned containers
         env:
           AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
@@ -511,9 +539,12 @@ jobs:
           name: agent-observability-${{ github.run_id }}-${{ github.run_attempt }}
           path: |-
             ${{ env.ARTIFACT_ROOT }}-query-report.*
+            ${{ env.ARTIFACT_ROOT }}-fixtures
+            ${{ env.ARTIFACT_ROOT }}-five.*
             ${{ env.MANIFEST_PATH }}
             ${{ env.ARTIFACT_ROOT }}
             !${{ env.ARTIFACT_ROOT }}/corpus/agent_observations.jsonl
+            !${{ env.ARTIFACT_ROOT }}-fixtures/es/observations.jsonl
           if-no-files-found: warn
           retention-days: 14
   teardown:
