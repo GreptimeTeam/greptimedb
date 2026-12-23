@@ -155,7 +155,7 @@ struct LocalCacheInner {
 /// Every task that still opens, reads or removes a file of the directory holds this guard, so
 /// the lock is released only after the last of them is gone.
 #[derive(Debug)]
-pub(crate) struct Directory {
+struct Directory {
     root: PathBuf,
     _lock: File,
 }
@@ -904,7 +904,7 @@ fn remove_staged(path: &Path) -> io::Result<()> {
 /// file fits or whether a name may be reused. The ledger also tracks readers: an evicted file
 /// keeps its bytes charged until the last reader, and every read that still holds its handle, is
 /// gone.
-pub(crate) struct LocalLedger {
+struct LocalLedger {
     state: Mutex<LedgerState>,
     observer: Option<Arc<dyn LocalFileCacheObserver>>,
     /// Kept until the last task that opens, reads or removes a file of this directory is gone.
@@ -938,7 +938,7 @@ enum LedgerEvent {
 }
 
 /// One generation of a cached file.
-pub(crate) struct Lease {
+struct Lease {
     key: FileCacheKey,
     size: u64,
     generation: u64,
@@ -954,7 +954,7 @@ struct LeasePins {
 /// Keeps one generation readable, and its bytes charged, after the file is unlinked.
 ///
 /// A clone keeps the charge alive on behalf of one blocking read.
-pub(crate) struct LeasePin {
+struct LeasePin {
     ledger: Arc<LocalLedger>,
     lease: Arc<Lease>,
 }
@@ -970,28 +970,25 @@ impl Clone for LeasePin {
 }
 
 /// Reserves one name for a writer and frees it however the writer ends.
-pub(crate) struct WriteGuard {
+struct WriteGuard {
     ledger: Arc<LocalLedger>,
     key: FileCacheKey,
 }
 
 /// Reserves one name for an invalidation, so no writer takes it before the file is gone.
-pub(crate) struct UnlinkGuard {
+struct UnlinkGuard {
     ledger: Arc<LocalLedger>,
     key: FileCacheKey,
 }
 
 /// Reserves one name while its descriptor is opened and bound to a generation.
-pub(crate) struct OpenGuard {
+struct OpenGuard {
     ledger: Arc<LocalLedger>,
     key: FileCacheKey,
 }
 
 impl LocalLedger {
-    pub(crate) fn new(
-        observer: Option<Arc<dyn LocalFileCacheObserver>>,
-        directory: Arc<Directory>,
-    ) -> Self {
+    fn new(observer: Option<Arc<dyn LocalFileCacheObserver>>, directory: Arc<Directory>) -> Self {
         Self {
             state: Mutex::new(LedgerState {
                 // Without an observer nothing is buffered: a recovered file costs no memory.
@@ -1005,7 +1002,7 @@ impl LocalLedger {
 
     /// Claims `key` for one writer, or returns `None` if a file, an invalidation or another
     /// writer holds it.
-    pub(crate) fn begin_write(self: &Arc<Self>, key: FileCacheKey) -> Option<WriteGuard> {
+    fn begin_write(self: &Arc<Self>, key: FileCacheKey) -> Option<WriteGuard> {
         let mut state = lock(&self.state);
         if state.leases.contains_key(&key) || state.reserved.contains_key(&key) {
             return None;
@@ -1028,11 +1025,7 @@ impl LocalLedger {
     ///
     /// While a claim is held no writer may take the name, so the entry removal and the file
     /// deletion cannot hit a replacement. The claim is the only owner of that reservation.
-    pub(crate) fn begin_unlink(
-        self: &Arc<Self>,
-        key: FileCacheKey,
-        generation: u64,
-    ) -> Option<UnlinkGuard> {
+    fn begin_unlink(self: &Arc<Self>, key: FileCacheKey, generation: u64) -> Option<UnlinkGuard> {
         let mut state = lock(&self.state);
         if !state
             .leases
@@ -1141,7 +1134,7 @@ impl LocalLedger {
     /// The file left the disk. The name is free; the bytes leave the budget with the last reader.
     ///
     /// `generation` limits the release to one generation; `None` releases the current owner.
-    pub(crate) fn unlinked(&self, key: FileCacheKey, generation: Option<u64>) {
+    fn unlinked(&self, key: FileCacheKey, generation: Option<u64>) {
         let lease = {
             let mut state = lock(&self.state);
             // A reservation belongs to its guard; the removal must not release it.
@@ -1164,17 +1157,17 @@ impl LocalLedger {
     }
 
     /// Keeps the name until a later maintenance run removes its file successfully.
-    pub(crate) fn defer_unlink(&self, key: FileCacheKey) {
+    fn defer_unlink(&self, key: FileCacheKey) {
         lock(&self.state).pending_unlinks.insert(key);
     }
 
     /// Names whose file still waits for a removal.
-    pub(crate) fn pending_unlinks(&self) -> Vec<FileCacheKey> {
+    fn pending_unlinks(&self) -> Vec<FileCacheKey> {
         lock(&self.state).pending_unlinks.iter().copied().collect()
     }
 
     /// Pins the generation that currently owns `key`.
-    pub(crate) fn pin(self: &Arc<Self>, key: FileCacheKey) -> Option<LeasePin> {
+    fn pin(self: &Arc<Self>, key: FileCacheKey) -> Option<LeasePin> {
         // Hold the ledger lock while counting the reader so an unlink cannot miss it.
         let state = lock(&self.state);
         let lease = state.leases.get(&key)?.clone();
@@ -1187,14 +1180,14 @@ impl LocalLedger {
     }
 
     /// Whether `lease` still owns the name. A failed read may only drop that generation.
-    pub(crate) fn is_current(&self, key: &FileCacheKey, lease: &Arc<Lease>) -> bool {
+    fn is_current(&self, key: &FileCacheKey, lease: &Arc<Lease>) -> bool {
         lock(&self.state)
             .leases
             .get(key)
             .is_some_and(|current| Arc::ptr_eq(current, lease))
     }
 
-    pub(crate) fn usage(&self, capacity_bytes: u64) -> LocalFileUsage {
+    fn usage(&self, capacity_bytes: u64) -> LocalFileUsage {
         let state = lock(&self.state);
         LocalFileUsage {
             capacity_bytes,
@@ -1216,7 +1209,7 @@ impl LocalLedger {
     /// Publishes the charges recorded while the index was rebuilt.
     ///
     /// A cache whose initialization fails emits nothing: the buffer is dropped with the ledger.
-    pub(crate) fn finish_recovery(&self) {
+    fn finish_recovery(&self) {
         let events = {
             let mut state = lock(&self.state);
             state.buffered.take()
@@ -1303,15 +1296,15 @@ impl Lease {
 }
 
 impl LeasePin {
-    pub(crate) fn lease(&self) -> &Arc<Lease> {
+    fn lease(&self) -> &Arc<Lease> {
         &self.lease
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    fn generation(&self) -> u64 {
         self.lease.generation
     }
 
-    pub(crate) fn size(&self) -> u64 {
+    fn size(&self) -> u64 {
         self.lease.size
     }
 }
