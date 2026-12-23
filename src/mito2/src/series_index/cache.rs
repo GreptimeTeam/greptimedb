@@ -582,17 +582,28 @@ impl SeriesIndexCache {
     }
 
     fn reserve_delta(&self, bytes: usize) -> bool {
-        let reserved = self
-            .pending_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes)
-                    .filter(|used| *used <= self.pending_limit)
-            })
-            .is_ok();
-        if reserved {
-            crate::metrics::NARTHEX_SERIES_CACHE_PENDING_BYTES.add(bytes as i64);
+        // A plain compare-exchange loop: `fetch_update` is deprecated on newer toolchains and
+        // the pinned one still compiles this.
+        let mut used = self.pending_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = used
+                .checked_add(bytes)
+                .filter(|next| *next <= self.pending_limit)
+            else {
+                return false;
+            };
+            match self.pending_bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
         }
-        reserved
+        crate::metrics::NARTHEX_SERIES_CACHE_PENDING_BYTES.add(bytes as i64);
+        true
     }
 
     fn release(&self, bytes: usize) {
