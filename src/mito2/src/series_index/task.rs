@@ -425,7 +425,9 @@ impl ReadyWake {
         Self {
             manual,
             background: (!manual).then_some(trigger),
-            replayed: false,
+            // A refill is internal scheduling state, never a fresh external wake, so it
+            // must not renew the retry a skipped attempt already spent.
+            replayed: trigger == MaintenanceTrigger::Refill,
         }
     }
 
@@ -5059,6 +5061,26 @@ mod tests {
         assert!(record.manual.is_some());
         assert_eq!(record.woken_during, None, "a refill is not an owed wake");
         engine.stop().await.unwrap();
+    }
+
+    /// Only a fresh external wake renews the retry an earlier skip already spent. An
+    /// internal refill keeps the wake a retry, or one flush would replay itself forever.
+    #[test]
+    fn test_refill_does_not_renew_a_replayed_wake() {
+        let mut wake = ReadyWake::replay(MaintenanceTrigger::Flush);
+        wake.merge(ReadyWake::from_trigger(MaintenanceTrigger::Refill));
+        assert!(!wake.manual);
+        assert_eq!(
+            wake.follow_up(),
+            None,
+            "a refill must not renew the retry entitlement"
+        );
+        wake.merge(ReadyWake::from_trigger(MaintenanceTrigger::Flush));
+        assert_eq!(
+            wake.follow_up(),
+            Some(MaintenanceTrigger::Flush),
+            "a new flush is owed again"
+        );
     }
 
     /// A skipped attempt retries its wake once. The retry is not a new wake for the
