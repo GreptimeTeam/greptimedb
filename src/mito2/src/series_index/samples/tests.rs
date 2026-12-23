@@ -860,7 +860,7 @@ fn frozen_shuffled_float_byte_planes() {
         .collect::<Vec<_>>();
     let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
     let mut encoded = vec![42];
-    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    codec::append_shuffled_float(&bits.map(f64::from_bits), &mut encoded);
     assert_eq!(encoded[0], 42);
     assert_eq!(encoded[1..], bytes);
     let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
@@ -885,7 +885,7 @@ fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
         .collect();
     let mut encoded = Vec::new();
     codec::append_shuffled_float(
-        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &bits.iter().copied().map(f64::from_bits).collect::<Vec<_>>(),
         &mut encoded,
     );
     for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
