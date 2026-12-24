@@ -3440,9 +3440,8 @@ async fn test_prometheus_default_discovery_empty_operands() {
     instance.guard.remove_all().await;
 }
 
-/// Explicit Native discovery filters both bare selectors and aggregates to readable metrics.
-/// Operation and named-target denials still fail the query. Legacy and default-off discovery
-/// require access to every match.
+/// Automatic and explicit Native discovery evaluate only readable metrics. Explicitly
+/// named targets and operation permissions are checked independently of discovery.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_prometheus_native_multi_discovery_permissions() {
     struct Checker {
@@ -3486,55 +3485,25 @@ async fn test_prometheus_native_multi_discovery_permissions() {
         }
     }
 
-    async fn query_range(client: &TestClient, query: &str, native: bool) -> TestResponse {
-        client
-            .get(&format!(
-                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
-                encode(query)
-            ))
-            .header(
-                "x-greptime-hints",
-                if native {
-                    "query.experimental_native_promql=true"
-                } else {
-                    "query.experimental_native_promql=false"
-                },
-            )
-            .send()
-            .await
+    async fn query_range(client: &TestClient, query: &str, hint: Option<&str>) -> TestResponse {
+        let mut request = client.get(&format!(
+            "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+            encode(query)
+        ));
+        if let Some(hint) = hint {
+            request = request.header("x-greptime-hints", hint);
+        }
+        request.send().await
     }
 
-    async fn query_range_unset(client: &TestClient, query: &str) -> TestResponse {
-        client
-            .get(&format!(
-                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
-                encode(query)
-            ))
-            .send()
-            .await
-    }
-
-    async fn assert_denied(client: &TestClient, query: &str, native: bool, context: &str) {
-        let res = query_range(client, query, native).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
-        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
-        assert_eq!(body.status, "error", "{context}");
+    async fn assert_denied(client: &TestClient, query: &str, hint: Option<&str>) {
+        let res = query_range(client, query, hint).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{query} {hint:?}");
+        let body: Value = res.json().await;
+        assert_eq!(body["status"], "error", "{query} {hint:?}: {body}");
         assert_eq!(
-            body.error_type.as_deref(),
-            Some("PermissionDenied"),
-            "{context}"
-        );
-    }
-
-    async fn assert_denied_unset(client: &TestClient, query: &str, context: &str) {
-        let res = query_range_unset(client, query).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
-        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
-        assert_eq!(body.status, "error", "{context}");
-        assert_eq!(
-            body.error_type.as_deref(),
-            Some("PermissionDenied"),
-            "{context}"
+            body["errorType"], "PermissionDenied",
+            "{query} {hint:?}: {body}"
         );
     }
 
@@ -3581,80 +3550,60 @@ async fn test_prometheus_native_multi_discovery_permissions() {
     let dual_regex = r#"sum({__name__=~"allow_left_.*"}) + sum({__name__=~"allow_right_.*"})"#;
     let restricted =
         r#"sum({__name__=~"allow_left_.*|deny_secret"}) + sum({__name__=~"allow_right_.*"})"#;
-    let expected = json!({
-        "resultType": "matrix",
-        "result": [{"metric": {}, "values": [[0.0, "33.0"]]}]
-    });
-    for (query, unset) in [(dual_regex, false), (restricted, false), (dual_regex, true)] {
-        let res = if unset {
-            query_range_unset(&client, query).await
-        } else {
-            query_range(&client, query, true).await
-        };
-        assert_eq!(res.status(), StatusCode::OK, "{query}, unset={unset}");
-        let text = res.text().await;
-        assert!(
-            !text.contains("deny_secret") && !text.contains("1000"),
-            "{query}: {text}"
-        );
-        let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
-        assert_eq!(body.status, "success", "{query}: {:?}", body.error);
-        assert_eq!(
-            serde_json::to_value(&body.data).unwrap(),
-            expected,
-            "{query}"
-        );
-        assert!(
-            executes_fused_series(&observer.take_plan()),
-            "{query} did not execute the native fused-series route"
-        );
-    }
-
+    let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
     let static_denied =
         r#"deny_secret + {__name__=~"allow_left_.*"} + {__name__=~"allow_right_.*"}"#;
-    assert_denied(&client, static_denied, true, static_denied).await;
-
-    checker.deny_operation.store(true, Ordering::Relaxed);
-    assert_denied(&client, dual_regex, true, "denied operation").await;
-    checker.deny_operation.store(false, Ordering::Relaxed);
-
     let unresolvable = r#"sum({__name__=~"allow_left_.*"}) + info(allow_left_1, {__schema__="public", version="v1"})"#;
-    assert_denied(&client, unresolvable, true, unresolvable).await;
+    let sum = json!([{"metric": {}, "values": [[0.0, "33.0"]]}]);
+    let readable = json!([
+        {"metric": {"__name__": "allow_left_1", "host": "h"}, "values": [[0.0, "1.0"]]},
+        {"metric": {"__name__": "allow_left_2", "host": "h"}, "values": [[0.0, "2.0"]]}
+    ]);
+    let empty = json!([]);
+    for hint in [None, Some("query.experimental_native_promql=true")] {
+        for (query, expected) in [
+            (dual_regex, &sum),
+            (restricted, &sum),
+            (bare, &readable),
+            (r#"{__name__=~"deny_.*"}"#, &empty),
+            (r#"{__name__=~"missing_.*"}"#, &empty),
+        ] {
+            let res = query_range(&client, query, hint).await;
+            let status = res.status();
+            let text = res.text().await;
+            assert_eq!(status, StatusCode::OK, "{query} {hint:?}: {text}");
+            assert!(
+                !text.contains("deny_secret") && !text.contains("1000"),
+                "{query} {hint:?}: {text}"
+            );
+            let mut body: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(body["status"], "success", "{query} {hint:?}: {body}");
+            body["data"]["result"]
+                .as_array_mut()
+                .unwrap()
+                .sort_by_key(|series| series["metric"]["__name__"].to_string());
+            assert_eq!(
+                body["data"],
+                json!({"resultType": "matrix", "result": expected}),
+                "{query} {hint:?}"
+            );
+            if expected != &empty {
+                assert!(
+                    executes_fused_series(&observer.take_plan()),
+                    "{query} {hint:?} did not execute the native fused-series route"
+                );
+            }
+        }
+        assert_denied(&client, static_denied, hint).await;
+        assert_denied(&client, unresolvable, hint).await;
+        checker.deny_operation.store(true, Ordering::Relaxed);
+        assert_denied(&client, dual_regex, hint).await;
+        checker.deny_operation.store(false, Ordering::Relaxed);
+    }
 
-    assert_denied(&client, dual_regex, false, "legacy dual regex").await;
-    assert_denied_unset(&client, restricted, "default-off mixed regex aggregate").await;
-
-    let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
-    assert_denied_unset(&client, bare, "default-off mixed regex bare selector").await;
-    let res = query_range(&client, bare, true).await;
-    assert_eq!(res.status(), StatusCode::OK, "native bare selector");
-    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
-    assert_eq!(body.status, "success", "native bare selector");
-    let mut results = serde_json::to_value(&body.data).unwrap()["result"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|result| {
-            (
-                result["metric"]["__name__"].as_str().unwrap().to_string(),
-                result["values"][0][1].as_str().unwrap().to_string(),
-            )
-        })
-        .collect::<Vec<_>>();
-    results.sort_unstable();
-    assert_eq!(
-        vec![
-            ("allow_left_1".to_string(), "1.0".to_string()),
-            ("allow_left_2".to_string(), "2.0".to_string()),
-        ],
-        results,
-        "native bare selector returns only readable matching identities and values"
-    );
-    assert!(
-        executes_fused_series(&observer.take_plan()),
-        "native bare selector did not execute the native route"
-    );
-    assert_denied(&client, bare, false, "legacy bare selector").await;
+    let legacy = Some("query.experimental_native_promql=false");
+    assert_denied(&client, dual_regex, legacy).await;
+    assert_denied(&client, bare, legacy).await;
 
     instance.guard.remove_all().await;
 }
@@ -12418,30 +12367,25 @@ async fn test_prometheus_name_regex_permission_filtering() {
     ];
     let combined_regex = r#"{__name__=~"^(nx_requests|nx_flat)$"}"#;
     let denied_regex = r#"{__name__=~"^nx_requests$"}"#;
-    // Default discovery must never report a partial sum. Explicit Native non-bare
-    // queries retain their existing scope of readable metrics only.
+    // The denied Narthex metric is outside the visible set on both discovery routes.
     let sum = encode(&format!("sum({combined_regex})")).into_owned();
-    for path in [
-        format!("/v1/prometheus/api/v1/query?query={sum}&time=1"),
-        format!("/v1/prometheus/api/v1/query_range?query={sum}&start=1&end=1&step=1"),
+    for (path, expected) in [
+        (
+            format!("/v1/prometheus/api/v1/query?query={sum}&time=1"),
+            json!({"resultType": "vector", "result": [{"metric": {}, "value": [1.0, "2.0"]}]}),
+        ),
+        (
+            format!("/v1/prometheus/api/v1/query_range?query={sum}&start=1&end=1&step=1"),
+            json!({"resultType": "matrix", "result": [{"metric": {}, "values": [[1.0, "2.0"]]}]}),
+        ),
     ] {
-        let (status, body) = get(&client, &path).await;
-        assert_eq!(StatusCode::FORBIDDEN, status, "{path}: {body}");
-        let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!("PermissionDenied", body["errorType"], "{body}");
-        assert!(body.get("data").is_none(), "{body}");
-
-        let (status, body) = get(&client, &format!("{path}&experimental_narthex=true")).await;
-        assert_eq!(StatusCode::OK, status, "{path}: {body}");
-        let body: Value = serde_json::from_str(&body).unwrap();
-        let result = &body["data"]["result"];
-        assert_eq!(1, result.as_array().unwrap().len(), "{body}");
-        let sample = if path.contains("query_range") {
-            &result[0]["values"][0]
-        } else {
-            &result[0]["value"]
-        };
-        assert_eq!("2.0", sample[1], "{body}");
+        for flag in ["", "&experimental_narthex=true"] {
+            let (status, body) = get(&client, &format!("{path}{flag}")).await;
+            assert_eq!(StatusCode::OK, status, "{path}{flag}: {body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["status"], "success", "{body}");
+            assert_eq!(body["data"], expected, "{path}{flag}: {body}");
+        }
     }
     // No matching names still require authorization of the other operand.
     let denied = encode(r#"nx_requests or {__name__=~"no_such_.+"}"#);
