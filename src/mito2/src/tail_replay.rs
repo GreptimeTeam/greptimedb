@@ -227,7 +227,7 @@ impl<S: LogStore> TailReplayTask<S> {
             .collect::<Vec<_>>();
         if !files.samples.is_empty() || remaining != tails {
             let last_entry_id = last_entry_ids.into_iter().flatten().max().unwrap_or(0);
-            let flushed_sequence = max_sequence(&files.samples);
+            let flushed_sequence = max_sequence(files.samples.iter().map(AsRef::as_ref));
             let edit = RegionEdit {
                 flushed_sequence,
                 files_to_add: files.samples,
@@ -470,10 +470,13 @@ impl<S: LogStore> TailReplayTask<S> {
     async fn publish(
         &self,
         tails: &[PendingTail],
-        edit: RegionEdit,
+        mut edit: RegionEdit,
         uncommitted: &UncommittedSsts,
     ) -> Result<bool> {
         let region_id = self.region.region_id;
+        self.region
+            .manifest_ctx
+            .intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let mut backoff = MIN_BACKOFF;
         // Whether an attempt may have persisted the edit, which only the same content confirms.
@@ -580,9 +583,8 @@ pub(crate) struct ReplayedSource {
 }
 
 /// Returns the largest sequence of `files`, which replayed rows take.
-pub(crate) fn max_sequence(files: &[FileMeta]) -> Option<u64> {
+pub(crate) fn max_sequence<'a>(files: impl Iterator<Item = &'a FileMeta>) -> Option<u64> {
     files
-        .iter()
         .filter_map(|file| file.sequence)
         .map(NonZeroU64::get)
         .max()
@@ -717,7 +719,7 @@ impl TailReplayMemory {
     /// Reserves `bytes` of the pool. Returns false if the pool has not enough left.
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reserved
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |reserved| {
                 (reserved + bytes <= self.pool).then_some(reserved + bytes)
             })
             .is_ok()

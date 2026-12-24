@@ -478,7 +478,7 @@ overwrite_entry_start_id = false
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
-## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog.
+## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog. `CREATE`, `ALTER` and `DROP` of a metric engine logical table wait until the metadata they write to the WAL is durable.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 
@@ -850,7 +850,18 @@ manifest_checkpoint_distance = 10
 compress_manifest = false
 
 ## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
+## Set `GREPTIMEDB_SERIES_INDEX_MERGE_FAN_IN` before startup to choose how many files
+## each regular Narthex series-index merge combines (3–64, default 4). Invalid values
+## use the default. Upgrade remote executors before changing the fan-in from 4.
 #+ experimental_series_index_maintenance_interval = "30m"
+
+## Memory budget of the exact cache that omits a series index row a published index
+## already covers. Zero disables the cache, which is the default.
+#+ experimental_series_index_cache_size = "0B"
+
+## Time window one cached series index row stands for. Must be a multiple of 60 seconds
+## that divides the 5-day series-index merge window.
+#+ experimental_series_index_coverage_bucket = "6h"
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
@@ -930,10 +941,12 @@ enable_write_cache = false
 ## File system path for write cache, defaults to `{data_home}`.
 write_cache_path = ""
 
-## Capacity for write cache. If your disk space is sufficient, it is recommended to set it larger.
+## Capacity for the local write cache. Parquet files and index files share it according to
+## index_cache_percent; least-recently-used entries are evicted when it is full, including files
+## preloaded for ingested edits. Setting it to 0 disables caching.
 write_cache_size = "5GiB"
 
-## TTL for write cache.
+## Idle time to live for write cache entries. None disables expiry.
 ## @toml2docs:none-default
 write_cache_ttl = "8h"
 
@@ -951,6 +964,20 @@ index_cache_percent = 20
 ## Enable refilling cache on read operations (default: true).
 ## When disabled, cache refilling on read won't happen.
 enable_refill_cache_on_read = true
+
+## Max number of ingested files a region edit preloads into the write cache at the same time
+## (default: 16). Each added logical SST file (a Parquet file with its index, or one Narthex file
+## with all its parts) is queued after the manifest edit succeeds; this bounds how many download
+## at once. The queue holds up to eight times this many files; when it is full, the least recent
+## data is evicted from the region with the most queued files, or the new file is dropped.
+## Setting it to 0 disables the preload of ingested files.
+ingested_file_preload_concurrency = 16
+
+## Max network bandwidth the preload of ingested files may use per second (default: unlimited).
+## Setting it to 0 disables the limit. Accepts a size, e.g. "100MiB".
+## The limit accounts for the bytes each preload read requests from the object store; bytes an
+## object store client retries after a failed request are not counted separately.
+ingested_file_preload_max_bandwidth = "0B"
 
 ## Capacity for manifest cache (default: 256MB).
 manifest_cache_size = "256MB"

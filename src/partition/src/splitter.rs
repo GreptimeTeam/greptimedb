@@ -21,13 +21,14 @@ use datatypes::arrow::array::ArrayRef;
 use datatypes::arrow::datatypes::{Field, Schema};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::data_type::{ConcreteDataType, DataType};
-use datatypes::value::Value;
+use datatypes::value::{Value, ValueRef};
 use snafu::{OptionExt, ResultExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::storage::RegionNumber;
 
 use crate::PartitionRuleRef;
 use crate::error::{self, Result};
+use crate::multi_dim::MultiDimPartitionRule;
 use crate::partition::PartitionEvalContext;
 
 pub struct RowSplitter {
@@ -53,6 +54,16 @@ impl RowSplitter {
 
         let splitter = SplitReadRowHelper::new(rows, &self.partition_rule);
         splitter.split_rows()
+    }
+
+    /// Projects just the payload columns used by a logical rule. The writer can
+    /// supply derived identities alongside this projection without changing rows.
+    pub fn routing_batch(&self, rows: &Rows) -> Result<RecordBatch> {
+        build_routing_batch(
+            &rows.schema,
+            &rows.rows,
+            self.partition_rule.partition_columns().iter(),
+        )
     }
 }
 
@@ -129,6 +140,7 @@ impl<'a> SplitReadRowHelper<'a> {
     fn split_rows_from_payload(&self) -> Result<HashMap<RegionNumber, Vec<usize>>> {
         let mut regions_row_indexes: HashMap<RegionNumber, Vec<usize>> = HashMap::new();
         for (row_idx, values) in self.iter_partition_values().enumerate() {
+            let values = values?;
             let region_number = self.partition_rule.find_region(&values)?;
             regions_row_indexes
                 .entry(region_number)
@@ -141,7 +153,19 @@ impl<'a> SplitReadRowHelper<'a> {
 
     /// Routes complete expressions through the batch evaluator with contextual inputs.
     fn split_rows_with_context(&self) -> Result<HashMap<RegionNumber, Vec<usize>>> {
-        let batch = self.build_routing_batch()?;
+        let columns = self.partition_rule.partition_columns();
+        let tags = self
+            .partition_rule
+            .as_any()
+            .downcast_ref::<MultiDimPartitionRule>()
+            .map_or(&[][..], MultiDimPartitionRule::tsid_tags);
+        let batch = build_routing_batch(
+            &self.schema,
+            &self.rows,
+            columns
+                .iter()
+                .chain(tags.iter().filter(|name| !columns.contains(name))),
+        )?;
         Ok(self
             .partition_rule
             .split_record_batch(&batch)?
@@ -151,84 +175,80 @@ impl<'a> SplitReadRowHelper<'a> {
             .collect())
     }
 
-    /// Converts present payload partition columns; the evaluator supplies missing inputs.
-    fn build_routing_batch(&self) -> Result<RecordBatch> {
-        let mut fields = Vec::new();
-        let mut arrays = Vec::new();
-        for (name, index) in self
-            .partition_rule
-            .partition_columns()
-            .iter()
-            .zip(&self.partition_cols_indexes)
-        {
-            if name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
-                continue;
-            }
-            let Some(index) = *index else {
-                continue;
-            };
-            let array = self.build_partition_column_array(index)?;
-            fields.push(Field::new(name, array.data_type().clone(), true));
-            arrays.push(array);
-        }
-        RecordBatch::try_new_with_options(
-            Arc::new(Schema::new(fields)),
-            arrays,
-            &RecordBatchOptions::new().with_row_count(Some(self.rows.len())),
-        )
-        .context(error::ComputeArrowKernelSnafu)
+    fn iter_partition_values(&'a self) -> impl Iterator<Item = Result<Vec<Value>>> + 'a {
+        self.rows.iter().map(|row| {
+            self.partition_cols_indexes
+                .iter()
+                .map(|idx| match idx {
+                    Some(idx) => decode_partition_value(&row.values[*idx], &self.schema[*idx])
+                        .map(Value::from),
+                    None => Ok(Value::Null),
+                })
+                .collect()
+        })
     }
+}
 
-    /// Converts one payload partition column, validating its type and row values.
-    fn build_partition_column_array(&self, index: usize) -> Result<ArrayRef> {
-        let column = &self.schema[index];
+fn build_routing_batch<'a>(
+    schema: &[ColumnSchema],
+    rows: &[Row],
+    names: impl Iterator<Item = &'a String>,
+) -> Result<RecordBatch> {
+    let mut fields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    for name in names {
+        if is_metric_engine_internal_column(name) {
+            continue;
+        }
+        let Some(index) = schema.iter().position(|col| &col.column_name == name) else {
+            continue;
+        };
+        let column = &schema[index];
         let data_type = helper::ColumnDataTypeWrapper::try_new(
             column.datatype,
             column.datatype_extension.clone(),
         )
+        .and_then(ConcreteDataType::try_from)
         .map_err(|err| {
             error::InvalidPartitionInputSnafu {
                 reason: err.to_string(),
             }
             .build()
         })?;
-        let mut builder = ConcreteDataType::from(data_type).create_mutable_vector(self.rows.len());
-        for row in &self.rows {
+        let mut builder = data_type.create_mutable_vector(rows.len());
+        for row in rows {
             let value =
                 row.values
                     .get(index)
                     .with_context(|| error::InvalidPartitionInputSnafu {
-                        reason: format!(
-                            "Missing value for partition column {}",
-                            column.column_name
-                        ),
+                        reason: format!("Missing value for partition column {name}"),
                     })?;
             builder
-                .try_push_value_ref(&helper::pb_value_to_value_ref(
-                    value,
-                    column.datatype_extension.as_ref(),
-                ))
+                .try_push_value_ref(&decode_partition_value(value, column)?)
                 .context(error::ConvertToVectorSnafu)?;
         }
-        Ok(builder.to_vector().to_arrow_array())
+        let array = builder.to_vector().to_arrow_array();
+        fields.push(Field::new(name, array.data_type().clone(), true));
+        arrays.push(array);
     }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(fields)),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+    )
+    .context(error::ComputeArrowKernelSnafu)
+}
 
-    fn iter_partition_values(&'a self) -> impl Iterator<Item = Vec<Value>> + 'a {
-        self.rows.iter().map(|row| {
-            self.partition_cols_indexes
-                .iter()
-                .map(|idx| {
-                    idx.as_ref().map_or(Value::Null, |idx| {
-                        helper::pb_value_to_value_ref(
-                            &row.values[*idx],
-                            self.schema[*idx].datatype_extension.as_ref(),
-                        )
-                        .into()
-                    })
-                })
-                .collect()
-        })
-    }
+fn decode_partition_value<'a>(
+    value: &'a api::v1::Value,
+    column: &'a ColumnSchema,
+) -> Result<ValueRef<'a>> {
+    helper::pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+        error::InvalidPartitionInputSnafu {
+            reason: err.to_string(),
+        }
+        .build()
+    })
 }
 
 #[cfg(test)]

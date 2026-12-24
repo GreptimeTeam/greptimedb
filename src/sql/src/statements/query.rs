@@ -51,15 +51,17 @@ impl TryFrom<Query> for SpQuery {
 impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(hybrid_cte) = &self.hybrid_cte {
-            // Delegate the WITH clause rendering to `HybridCteWith`
-            write!(f, "{} ", hybrid_cte)?;
-
-            // Display the main query without its WITH clause since we handled it above
+            // The parser stores TQL and SQL CTEs separately. Emit a single WITH clause.
+            write!(f, "{hybrid_cte}")?;
             let mut main_query = self.inner.clone();
-            main_query.with = None;
-            write!(f, "{}", main_query)
+            if let Some(with) = main_query.with.take() {
+                for cte in with.cte_tables {
+                    write!(f, ", {cte}")?;
+                }
+            }
+            write!(f, " {main_query}")
         } else {
-            write!(f, "{}", self.inner)
+            self.inner.fmt(f)
         }
     }
 }
@@ -83,6 +85,22 @@ mod test {
         {
             Statement::Query(query) => Some(query),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn test_statement_display_with_tql_ctes() {
+        for sql in [
+            "WITH m AS (TQL EVAL (0, 100, '5s') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL ('2024-01-01T00:00:00Z', '2024-01-01T00:01:00Z', '5s') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL (0.5, '2024-01-01T00:01:00Z', '5s') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL (0, 100, '5s', '5m') up) SELECT * FROM m",
+            "WITH m AS (TQL EVAL (0, 100, '5s') up), q AS (SELECT * FROM m) SELECT * FROM q",
+        ] {
+            let stmt = Statement::Query(create_query(sql).unwrap());
+            let formatted = stmt.to_string();
+            assert_eq!(formatted, sql);
+            assert_eq!(Statement::Query(create_query(&formatted).unwrap()), stmt);
         }
     }
 

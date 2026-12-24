@@ -54,7 +54,7 @@ fn files(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> MergeOutput {
 
 fn edit_action(add: Vec<FileMeta>, remove: Vec<FileMeta>) -> RegionMetaAction {
     RegionMetaAction::Edit(RegionEdit {
-        files_to_add: add,
+        files_to_add: add.into_iter().map(Into::into).collect(),
         files_to_remove: remove,
         ..Default::default()
     })
@@ -66,7 +66,7 @@ async fn region_with_files(env: &SchedulerEnv, files: &[FileMeta]) -> Compaction
         .manifest_ctx
         .update_manifest_for_compaction(RegionMetaActionList::with_action(RegionMetaAction::Edit(
             RegionEdit {
-                files_to_add: files.to_vec(),
+                files_to_add: files.iter().cloned().map(Into::into).collect(),
                 ..Default::default()
             },
         )))
@@ -89,10 +89,12 @@ fn submission(
             output_level: 1,
             inputs: inputs.clone(),
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
         })
         .collect();
     let unit = CompactionUnit {
+        cache_window_start: None,
         inputs,
         outputs,
         time_window_size: WINDOW,

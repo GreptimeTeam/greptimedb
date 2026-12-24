@@ -58,6 +58,10 @@ WITH "TQL"(ts, the_value) AS (
 )
 SELECT * FROM "TQL";
 
+SHOW CREATE FLOW calc_cte;
+
+SELECT flow_definition FROM information_schema.flows WHERE flow_name = 'calc_cte';
+
 SHOW CREATE TABLE metric_cte_sink;
 
 SELECT source_table_names FROM information_schema.flows WHERE flow_name = 'calc_cte';

@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use common_telemetry::{debug, error, info};
+use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::region_engine::MitoCopyRegionFromResponse;
 use store_api::storage::{FileId, RegionId};
@@ -23,12 +25,13 @@ use store_api::storage::{FileId, RegionId};
 use crate::error::{InvalidRequestSnafu, MissingManifestSnafu, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::region::{
-    FileDescriptor, MitoRegionRef, RegionFileCopier, RegionLeaderState, RegionMetadataLoader,
+    FileDescriptor, LeaderState, MitoRegionRef, RegionFileCopier, RegionMetadataLoader,
 };
 use crate::request::{
     BackgroundNotify, CopyRegionFromFinished, CopyRegionFromRequest, WorkerRequest,
 };
-use crate::sst::file::FileMeta;
+use crate::series_index::samples::reader::SamplesReader;
+use crate::sst::file::{FileHandle, FileMeta, FileMetaRef};
 use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::{RegionWorkerLoop, WorkerRequestWithTime};
 
@@ -252,20 +255,31 @@ impl<S> RegionWorkerLoop<S> {
             source_region_manifest.files, source_region_id
         );
         let mut file_descriptors = Vec::new();
+        let mut narthex_files = Vec::new();
         for (file_id, file_meta) in &source_region_manifest.files {
             if target_region_manifest.files.contains_key(file_id) {
                 continue;
             }
             if narthex_format {
                 let (copied, objects) = prepare_narthex_copy(region, file_meta)?;
-                new_file_metas.push(copied);
+                narthex_files.push((file_meta.clone(), copied));
                 file_descriptors.extend(objects);
             } else {
                 let copied = remap_copied_file_meta(file_meta, target_region_id);
                 file_descriptors.extend(file_descriptors_for_meta(&copied));
-                new_file_metas.push(copied);
+                new_file_metas.push(copied.into());
             }
         }
+        let narthex_files: Vec<FileMeta> = futures::stream::iter(narthex_files)
+            .map(|(source, mut copied)| async move {
+                copied.copied_row_sequence =
+                    source_row_sequence(region, source_region_id, source).await?;
+                Ok::<_, crate::error::Error>(copied)
+            })
+            .buffered(parallelism)
+            .try_collect()
+            .await?;
+        new_file_metas.extend(narthex_files.into_iter().map(Into::into));
         let mut copied_indexes = Vec::new();
         if narthex_format {
             for index in source_region_manifest.series_indexes.values() {
@@ -282,13 +296,24 @@ impl<S> RegionWorkerLoop<S> {
                     continue;
                 }
                 let (copied, objects) = prepare_narthex_copy(region, index)?;
-                copied_indexes.push(copied);
+                copied_indexes.push(copied.into());
                 file_descriptors.extend(objects);
             }
         }
 
         if new_file_metas.is_empty() && copied_indexes.is_empty() {
             return Ok((None, source_file_ids));
+        }
+
+        // Copied Narthex rows keep the source's sequences, so later writes must start above them,
+        // including writes that arrive while the objects are copied.
+        let committed_sequence = narthex_format.then(|| {
+            source_region_manifest
+                .flushed_sequence
+                .max(source_region_manifest.committed_sequence.unwrap_or(0))
+        });
+        if let Some(sequence) = committed_sequence {
+            region.version_control.update_last_sequence(sequence);
         }
 
         debug!("File descriptors to copy: {:?}", file_descriptors);
@@ -302,7 +327,7 @@ impl<S> RegionWorkerLoop<S> {
                 parallelism,
             )
             .await?;
-        let edit = RegionEdit {
+        let mut edit = RegionEdit {
             files_to_add: new_file_metas,
             series_indexes_to_add: copied_indexes,
             files_to_remove: vec![],
@@ -310,17 +335,18 @@ impl<S> RegionWorkerLoop<S> {
             compaction_time_window: None,
             flushed_entry_id: None,
             flushed_sequence: None,
-            committed_sequence: None,
+            committed_sequence,
             ..Default::default()
         };
         info!(
             "Applying {:?} to region {target_region_id}, reason: CopyRegionFrom",
             edit
         );
+        region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = region
             .manifest_ctx
-            .update_manifest(RegionLeaderState::Writable, action_list, false)
+            .update_committed(LeaderState::NORMAL, action_list)
             .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"
@@ -370,6 +396,26 @@ fn file_descriptors_for_meta(file_meta: &FileMeta) -> Vec<FileDescriptor> {
     }
 }
 
+/// Returns the sequence that readers of the source region see for every row of `file`, if it
+/// replaces the encoded ones. The copy must keep it to order row versions like the source.
+async fn source_row_sequence(
+    region: &MitoRegionRef,
+    source_region_id: RegionId,
+    file: FileMetaRef,
+) -> Result<Option<NonZeroU64>> {
+    if file.sequence.is_none() {
+        return Ok(file.copied_row_sequence);
+    }
+    let layer = region.access_layer();
+    let region_dir = layer.build_region_dir(file.region_id);
+    let handle = FileHandle::new(file, region.file_purger.clone());
+    let reader =
+        SamplesReader::open_cached(layer.object_store().clone(), handle, &region_dir, None).await?;
+    Ok(reader
+        .sequence_override(source_region_id)
+        .and_then(NonZeroU64::new))
+}
+
 /// Resolves byte-identical Narthex parts from the physical owner's inventory.
 fn prepare_narthex_copy(
     region: &MitoRegionRef,
@@ -388,7 +434,7 @@ fn prepare_narthex_copy(
     let targets = copied
         .narthex_objects(&layer.build_region_dir(region.region_id))
         .ok_or_else(|| invalid("missing Narthex copy target inventory"))?;
-    let descriptors = source_objects
+    let mut descriptors: Vec<_> = source_objects
         .into_iter()
         .zip(targets)
         .map(
@@ -399,6 +445,20 @@ fn prepare_narthex_copy(
             },
         )
         .collect();
+    if source.exists_index() {
+        let path = |meta: &FileMeta| {
+            crate::sst::location::index_file_path(
+                layer.table_dir(),
+                meta.index_id(),
+                layer.path_type(),
+            )
+        };
+        descriptors.push(FileDescriptor::NarthexObject {
+            source: path(source),
+            target: path(&copied),
+            size: source.index_file_size(),
+        });
+    }
     Ok((copied, descriptors))
 }
 

@@ -28,7 +28,7 @@ use crate::manifest::action::{
     PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, WalRecoveryEdit,
 };
 use crate::region::{
-    MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState, TailPublication, TailsEditor,
+    LeaderState, MitoRegion, MitoRegionRef, RegionState, TailPublication, TailsEditor,
 };
 use crate::request::{BackgroundNotify, BuildIndexRequest, OptionOutputTx, WorkerRequestWithTime};
 use crate::schedule::CancellableTaskState;
@@ -64,11 +64,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         state: CancellableTaskState,
     ) -> TailReplayTask<S> {
         TailReplayTask {
-            sst_writer: self.tail_replay_limits.new_sst_writer(
-                &region,
-                self.config.clone(),
-                self.cache_manager.clone(),
-            ),
+            sst_writer: self
+                .tail_replay_limits
+                .new_sst_writer(&region, self.config.clone(), self.cache_manager.clone())
+                .with_index_provider(self.plugins.get()),
             region,
             node_id: self.file_ref_manager.node_id(),
             wal: self.wal.clone(),
@@ -181,7 +180,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
                 Ok(TailPublication::Stale) => {
                     let state = region.state();
-                    if state == RegionRoleState::Leader(RegionLeaderState::Writable) {
+                    if state == RegionState::Leader(LeaderState::NORMAL) {
                         info!(
                             "Region {region_id} changed its pending tails, not discarding the tails from node {node_id}"
                         );
@@ -191,7 +190,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );

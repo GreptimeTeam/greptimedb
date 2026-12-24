@@ -20,23 +20,25 @@ The caller must wait for deletion to finish before copying a retired UUID back
 into the destination region.
 
 Flush publishes samples and their series files together. Sample compaction and
-series-file merging rewrite their own files independently. Prepared scans
-assume live series files contain all live sample keys and read the union of
-series files whose time bounds overlap the assigned sample SSTs.
-They discover keys from samples when no applicable series file is available or
-an applicable file fails to read. Sample reads determine row visibility.
+series-file merging rewrite their own files independently. TTL can retire an
+expired index only if it ends before every visible sample SST starts.
+
+Prepared scans discover persisted series only from indexes whose time bounds
+overlap the assigned sample SSTs. With no such index, a scan finds no persisted
+series. This can happen after an empty partition rebuild even while sample
+SSTs remain. An unreadable index fails the scan. Memtables supply their own
+labels. Sample reads determine row visibility.
 
 The reader supplies null for newly added nullable labels absent from the
 build-time dictionary.
 
 ## Wire specification
 
-The header and `NXSERIES` trailer both carry version 1. Region manifests
-containing series indexes must record `catalog_tail_size`. Rebuild indexes
-after [reingesting the samples](mito-samples.md#json-descriptor).
+The header and `NXSERIES` trailer both carry the file version, 2 for current
+writers. Region manifests containing series indexes must record
+`catalog_tail_size`. Keep each series index with the samples it covers.
 
-Each row represents one canonical sparse primary key. Two series that share
-`(table_id, tsid)` retain separate rows and labels. The Arrow schema consists of
+Each row represents one `(table_id, tsid)` pair. The Arrow schema consists of
 `__table_id`, `__tsid`, `__series_row_count`, and the nullable UTF-8 labels in
 build-time dictionary order. For samples, see the [samples format](mito-samples.md).
 
@@ -49,6 +51,7 @@ their ordinals. The descriptor has the following fields.
 
 ```json
 {
+  "time_bounds": {"unit": "Millisecond", "granularity": 60000},
   "parts": [{
     "num_series": 1,
     "first": {"table_id": 1, "tsid": 1},
@@ -57,8 +60,10 @@ their ordinals. The descriptor has the following fields.
 }
 ```
 
-Part summaries hold inclusive coarse series bounds for pruning. Adjacent parts
-may share a bound when distinct exact keys have the same TSID. The empty summary
+`time_bounds` describes the per-series time bounds. `unit` is one of `Second`,
+`Millisecond`, `Microsecond`, or `Nanosecond`, and `granularity` is a positive
+number of units. Part summaries hold
+inclusive series bounds for pruning. Adjacent legacy parts may share a bound. The empty summary
 uses zero bounds. The part count must match the region inventory, and readers
 check the bounds against each accessed part's trailer. The per-part series count
 identifies an empty part and is checked against the block counts on a full scan.
@@ -86,7 +91,7 @@ section can be empty when the schema has no labels.
 │ Header                              16 bytes │
 ├──────────────────────────────────────────────┤
 │ Independently encoded/compressed columns     │
-│   Block 0: TSIDs, counts, tags               │
+│   Block 0: TSIDs, counts, time bounds, tags  │
 │   Block 1: ...                               │
 ├──────────────────────────────────────────────┤ ← payload_end
 │ Leaf pages (one is the root at depth 1)       │
@@ -109,7 +114,7 @@ order are not wire contracts. Reject trailing bytes in decoded structures.
 | Field | Bytes | Value |
 | --- | ---: | --- |
 | Magic | 8 | ASCII `GTSERIES` |
-| File version | 4 | 1 |
+| File version | 4 | 2 |
 | Reserved | 4 | Zero |
 
 ### Column payloads
@@ -121,6 +126,8 @@ An artifact indexes series in one certified Narthex window. Each record contains
 | `__table_id` | UInt32 | One constant in each block descriptor |
 | `__tsid` | UInt64 | Independently encoded column chunk |
 | `__series_row_count` | UInt64 | Independently encoded column chunk |
+| Minimum timestamp | Int64 | Independently encoded column chunk |
+| Maximum timestamp | Int64 | Independently encoded column chunk |
 | Tag columns | Nullable UTF-8 | Independent dictionary/code chunks |
 
 Group records from one table into a block, using a writer row limit that defaults
@@ -131,23 +138,38 @@ Readers must not assume that blocks contain 8,192 rows. Write each stored column
 as an independent encoded and compressed chunk, then continue with the next
 block. Chunks have no inline header: their locations, lengths, and codecs are recorded in the later [metadata pages](#metadata-pages).
 
-`(__table_id, __tsid)` is the coarse, hash-based prefix of the identity, not the
-identity. Equal TSIDs in different tables are distinct, and different label sets
-inside one table may hash to the same TSID. Records are ordered by the canonical
-sparse key, which groups equal prefixes together, and a record repeats only for
-the same exact key. The block's `first`/`last` identifier bounds stay coarse, so
-they overlap for colliding series and only ever over-select.
-
-There is no stored `__primary_key` column: identity is reconstructed by encoding
-the record's own tags in the artifact order, which reproduces the SST key.
+Records are ordered numerically by `(__table_id, __tsid)`. The first ID
+distinguishes logical tables. Within a table, Narthex assumes that TSIDs
+uniquely identify label sets. An ID collision can combine samples with different
+labels. Index merges retain the first matching label set and combine counts
+and time bounds. Prepared scans read the requested tag columns directly.
 
 The row count records input rows aggregated for each identifier. Tags are constant
 for that identifier under the uniqueness assumption. The count is not necessarily
-the query-visible row count after deduplication or snapshot filtering.
+the query-visible row count after deduplication or snapshot filtering, nor the
+number of input rows the table received: rows whose index record was skipped
+because existing bounds already covered them are not counted here.
 
-No per-series or per-block timestamps or timestamp unit are stored. Time coverage
-is recorded in the region manifest. Tags named `job` and `instance` are
-ordinary tag columns, not dedicated identifier components.
+The minimum and maximum timestamps are inclusive bounds of the input rows
+aggregated for the identifier. A stored value `q` stands for `q * granularity`
+in `unit`, and is written as the u64 bit pattern of the i64 `q`. Writers use
+the time index unit and a granularity of 60 seconds, rounding minimums down and
+maximums up, so the bounds contain every input row. Bounds may be wider than the
+rows they were aggregated from: a writer that skipped a later write because these
+bounds already covered it widens this record to the covered window instead. A
+reader therefore treats the bounds as a superset of the series' samples, never as
+an exact range, and an index row may stand for samples stored in files that carry
+no index row of their own. File-level `time_range` covers every row it stores, so
+a skipped write's samples are discovered through the index a previous write
+published. A series may have no
+sample at some instants between its bounds. Readers round a scan range outward
+into `unit` and compare it with `q * granularity`, saturating on overflow. The region manifest records file time
+coverage. These two columns are not part of the logical schema readers expose.
+Readers also accept version 1 artifacts, which have neither these columns nor
+`time_bounds`. A scan never prunes their series by time, and an index merge
+uses the source file's time range as the bounds of each of their series.
+Tags named `job` and `instance` are ordinary tag columns, not dedicated
+identifier components.
 
 #### Integer encoding 1
 
@@ -192,7 +214,7 @@ The metadata is a tree that maps identifier ranges to column locations:
 - The **root page** is the tree's entrypoint, referenced by the trailer. It is
   either a leaf or an internal page; there is no separate root page encoding.
 
-Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. Internal pages cannot occur below the root.
 
 Each page is encoded and compressed independently. The diagrams below show its
@@ -360,13 +382,14 @@ Each column descriptor contains `payload <24-byte reference>`,
 fields; kind 1 adds minimum and maximum non-null strings, in that order. Only
 tag columns use kind 1. String bounds use UTF-8 byte lexicographic order.
 
-TSID and row count are mandatory positional columns. Each label descriptor
+TSID, row count, minimum timestamp, and maximum timestamp are mandatory
+positional columns, in that order. Each label descriptor
 starts with a u8 reference tag before its payload reference. Tag 0 is followed
 by a u32 dictionary ordinal. Tag 1 is reserved for a future inline UTF-8 name
 encoded as a u64 length and bytes. Current readers reject unsupported reference
 tags. Label ordinals increase within each block.
 
-TSID and row count are non-null columns. An all-null tag column can
+The four positional columns are non-null. An all-null tag column can
 be omitted; its logical values are all null
 and its inferred null count equals the number of series. A present tag chunk
 may omit its string bounds to fit the metadata page. Readers skip
@@ -382,7 +405,7 @@ Dictionary names and physical IDs must be unique.
 | Part ordinal | 4 | Zero-based ordinal |
 | Index depth | 4 | 0 for empty, 1 for leaf, 2 for internal root |
 | Flags | 4 | Zero |
-| File version | 4 | 1 |
+| File version | 4 | 2 |
 | File length | 8 | Entire part |
 | `payload_end` | 8 | End of the column area |
 | Mapping size | 8 | Zero on nonfinal parts |
@@ -399,7 +422,7 @@ frame content checksum.
 ## Codec selection and evolution
 
 Encoding IDs have separate column and metadata namespaces. IDs are explicitly
-assigned and never reused. Version 1 supports:
+assigned and never reused. Versions 1 and 2 support:
 
 | Namespace | ID | Meaning |
 | --- | ---: | --- |
@@ -422,7 +445,7 @@ A new encoding gets a new ID and its own documented payload interpretation;
 it can coexist with older encodings in the same file. A codec can define its
 own payload prefix for parameters. A new compression method likewise receives
 a new ID. Neither change requires rewriting the outer layout. Changing the outer structures or the meaning of an existing field
-requires a new file version. Reserved fields must remain zero in version 1.
+requires a new file version. Reserved fields must remain zero in versions 1 and 2.
 
 Unknown versions, reserved bits, or metadata codecs fail open/read explicitly.
 An unknown column codec may be skipped when its column is neither projected nor
@@ -431,7 +454,7 @@ It must never be interpreted as null or silently decoded with a default codec.
 
 ## Format limits
 
-Version 1 uses depth 0 for an empty final part, depth 1 for a leaf root, and
+Versions 1 and 2 use depth 0 for an empty final part, depth 1 for a leaf root, and
 depth 2 for an internal root. At most 1,365 leaf references fit in the root. An
 artifact may use additional parts when that limit is reached.
 Part size and block packing choices do not alter the wire layout.

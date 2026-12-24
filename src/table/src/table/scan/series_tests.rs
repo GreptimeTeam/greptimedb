@@ -618,7 +618,10 @@ async fn native_raw_frame_executes_and_decodes_bound_data() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")
@@ -1112,7 +1115,10 @@ async fn error_after_emitted_frame_is_not_replayed() {
     )
     .unwrap();
     assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].primary_key.as_slice(), b"complete-key");
+    assert_eq!(
+        decoded[0].identity.primary_key().unwrap().as_slice(),
+        b"complete-key"
+    );
     assert_eq!(
         decoded[0].metric.as_ref().unwrap().name(),
         Some("cpu_usage")
@@ -1310,7 +1316,7 @@ async fn tracked_native_frame_holds_and_releases_quota_on_cancel() {
 async fn memory_quota_failure_does_not_replay_raw_scan() {
     let schema = series_schema();
     let mut oversized = chunk(&schema);
-    oversized.primary_key = Buffer::from(vec![0; 2048]);
+    oversized.identity = Buffer::from(vec![0; 2048]).into();
     let (scan, state) = fixture(Some(schema.clone()), vec![oversized]);
     let tracker = QueryMemoryTracker::builder(1).build();
     let tracker_for_assertion = tracker.clone();

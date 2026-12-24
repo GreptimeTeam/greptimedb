@@ -704,13 +704,12 @@ pub fn validate_create_expr(create: &CreateTableExpr) -> Result<()> {
 
     // verify time_index is a timestamp column
     let time_index_column = &create.column_defs[*time_index_idx];
-    let data_type = ConcreteDataType::from(
-        ColumnDataTypeWrapper::try_new(
-            time_index_column.data_type,
-            time_index_column.datatype_extension.clone(),
-        )
-        .context(ColumnDataTypeSnafu)?,
-    );
+    let data_type = ColumnDataTypeWrapper::try_new(
+        time_index_column.data_type,
+        time_index_column.datatype_extension.clone(),
+    )
+    .and_then(ConcreteDataType::try_from)
+    .context(ColumnDataTypeSnafu)?;
     ensure!(
         data_type.is_timestamp(),
         InvalidSqlSnafu {
@@ -1166,7 +1165,7 @@ pub(crate) fn to_alter_table_expr(
         }),
         AlterTableOperation::RenameTable { new_table_name } => {
             AlterTableKind::RenameTable(RenameTable {
-                new_table_name: new_table_name.clone(),
+                new_table_name: new_table_name.value.clone(),
             })
         }
         AlterTableOperation::SetTableOptions { options } => {

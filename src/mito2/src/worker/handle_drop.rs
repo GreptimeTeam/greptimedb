@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef};
+use crate::region::{MitoRegionRef, RegionMapRef};
 use crate::request::{DdlRequest, OptionOutputTx};
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
@@ -83,14 +83,7 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let is_staging = region.is_staging();
-        let expect_state = if is_staging {
-            RegionLeaderState::Staging
-        } else {
-            RegionLeaderState::Writable
-        };
-        // Marks the region as dropping.
-        region.set_dropping(expect_state)?;
+        let dropping = region.begin_drop()?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -109,20 +102,22 @@ where
                 // Returns to the state the drop started from, so a retry can drop it again and a
                 // failed drop inside a staging session keeps the session. The marker file may
                 // have been written.
-                if is_staging {
-                    region.switch_state_to_staging(RegionLeaderState::Dropping);
-                } else {
-                    region.switch_state_to_writable(RegionLeaderState::Dropping);
-                }
+                region.finish_operation(dropping);
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        // A dropped region takes its index files with it, so no window of it may admit a skip,
+        // and the owner must not stay in the registry until the capacity runs out.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
+        self.series_index_task_state.cancel_instance(&region);
         self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
-        region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_metrics();
         self.cancel_tail_replay(region_id);
         self.dropping_regions.insert_region(region.clone());
         // The region is no longer served once it leaves the map, so unregister its
@@ -227,7 +222,6 @@ where
 
     /// Cleans runtime state for a region that is no longer available to serve requests.
     pub(crate) async fn cleanup_dropped_region_runtime_state(&mut self, region_id: RegionId) {
-        self.fail_region_stalled_requests_as_not_found(&region_id);
         // A successful flush may hand off DROP before queued ALTERs and edits resume.
         // Reject their waiters here because the removed region has no next turn.
         self.reject_region_requests_as_not_found(region_id);

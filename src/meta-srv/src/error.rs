@@ -23,6 +23,7 @@ use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
 use table::metadata::TableId;
 use tokio::sync::mpsc::error::SendError;
+use tonic::codegen::http;
 use uuid::Uuid;
 
 use crate::metasrv::SelectTarget;
@@ -361,6 +362,15 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Failed to parse bool: {}", err_msg))]
+    ParseBool {
+        err_msg: String,
+        #[snafu(source)]
+        error: std::str::ParseBoolError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Leader {} of region {} may hold rows its candidate cannot recover from the WAL",
         peer_id,
@@ -512,6 +522,14 @@ pub enum Error {
     #[snafu(display("The requested meta node is not leader, node addr: {}", node_addr))]
     IsNotLeader {
         node_addr: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Invalid http body"))]
+    InvalidHttpBody {
+        #[snafu(source)]
+        error: http::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1059,6 +1077,7 @@ impl ErrorExt for Error {
             | Error::CreateChannel { .. }
             | Error::BatchGet { .. }
             | Error::Range { .. }
+            | Error::InvalidHttpBody { .. }
             | Error::ResponseHeaderNotFound { .. }
             | Error::ExceededRetryLimit { .. }
             | Error::SendShutdownSignal { .. }
@@ -1100,6 +1119,7 @@ impl ErrorExt for Error {
             | Error::InvalidLeaseKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
+            | Error::ParseBool { .. }
             | Error::ParseNum { .. }
             | Error::ParseAddr { .. }
             | Error::UnsupportedSelectorType { .. }
@@ -1305,7 +1325,7 @@ pub(crate) fn match_for_io_error(err_status: &tonic::Status) -> Option<&std::io:
 mod tests {
     use std::time::Duration;
 
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{ErrorExt, RetryHint};
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
     use rskafka::BackoffError;
@@ -1313,8 +1333,25 @@ mod tests {
     use snafu::ResultExt;
 
     use super::{
-        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu, GetOffsetSnafu,
+        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu,
+        DrainDatanodeRunningSnafu, GetOffsetSnafu, RetryLaterSnafu,
     };
+
+    #[test]
+    fn test_drain_errors_retry_hint() {
+        // The transient RetryLater and the business DrainDatanodeRunning both use
+        // IllegalState (1006) and are distinguished by their retry hint.
+        let retry_later = RetryLaterSnafu {
+            reason: "procedure manager has not completed recovery",
+        }
+        .build();
+        assert_eq!(RetryHint::Retryable, retry_later.retry_hint());
+        assert!(retry_later.is_retryable());
+
+        let drain_running = DrainDatanodeRunningSnafu { node_id: 7_u64 }.build();
+        assert_eq!(RetryHint::NonRetryable, drain_running.retry_hint());
+        assert!(!drain_running.is_retryable());
+    }
 
     fn retry_failed_kafka_error() -> KafkaClientError {
         KafkaClientError::RetryFailed(BackoffError::DeadlineExceded {

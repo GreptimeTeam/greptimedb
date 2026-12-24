@@ -44,6 +44,15 @@ DEFAULT_CASES = [
     "tests/perf/query_cases/promql_range_boundary/case.toml",
     "tests/perf/query_cases/promql_instant_last_row_9034/case.toml",
     "tests/perf/query_cases/mito_prefilter_all_match/case.toml",
+    "tests/perf/query_cases/sql_in_list_filter/case.toml",
+]
+
+# The automated Query Regression Nightly compares two builds that both carry the
+# native PromQL route. Release validation still runs `all` against the previous
+# release, which may predate it, so this case stays out of `all`.
+NIGHTLY_CASES = [
+    *DEFAULT_CASES,
+    "tests/perf/query_cases/promql_discovery_shared_narthex/case.toml",
 ]
 
 HEAVY_CASES = [
@@ -65,6 +74,7 @@ HEAVY_CASES = [
 
 CASE_GROUPS = {
     "all": DEFAULT_CASES,
+    "nightly": NIGHTLY_CASES,
     "heavy": HEAVY_CASES,
 }
 
@@ -787,7 +797,11 @@ def prepare_targets(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cases", action="append", help="'all', 'heavy', or comma/space separated case paths")
+    parser.add_argument(
+        "--cases",
+        action="append",
+        help="'all', 'nightly', 'heavy', or comma/space separated case paths",
+    )
     parser.add_argument("--base-src", type=Path, default=Path("base-src"))
     parser.add_argument("--candidate-src", type=Path, default=Path("candidate-src"))
     parser.add_argument("--base-bin", type=Path, default=configured_path(os.environ.get("BASE_BIN")))

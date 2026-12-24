@@ -27,12 +27,18 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use crate::cache::file_cache::DEFAULT_INDEX_CACHE_PERCENT;
+use crate::cache::preload::{DEFAULT_EDIT_PRELOAD_CONCURRENCY, MAX_EDIT_PRELOAD_CONCURRENCY};
 use crate::error::Result;
 use crate::gc::GcConfig;
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
 const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Default budget of the series index cache. Off until an operator turns it on: it changes which
+/// index rows a flush writes, so the switch belongs to whoever owns the workload.
+const DEFAULT_SERIES_INDEX_CACHE_SIZE: ReadableSize = ReadableSize(0);
+/// Default window a cached series index row stands for.
+const DEFAULT_SERIES_INDEX_COVERAGE_BUCKET: Duration = Duration::from_secs(6 * 60 * 60);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 
@@ -92,6 +98,13 @@ pub struct MitoConfig {
     /// Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
+    /// Memory budget of the exact cache that omits series index rows already covered by a
+    /// published index. Zero disables the cache (default: 0B, disabled).
+    pub experimental_series_index_cache_size: ReadableSize,
+    /// Time window a cached series stands for (default: 6 hours). Must be a multiple of 60
+    /// seconds that divides the 5-day series-index merge window.
+    #[serde(with = "humantime_serde")]
+    pub experimental_series_index_coverage_bucket: Duration,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
@@ -147,9 +160,11 @@ pub struct MitoConfig {
     pub enable_write_cache: bool,
     /// File system path for write cache dir's root, defaults to `{data_home}`.
     pub write_cache_path: String,
-    /// Capacity for write cache.
+    /// Capacity for the local write cache. Parquet files and index files share it according to
+    /// `index_cache_percent`; least-recently-used entries are evicted when it is full, including
+    /// files preloaded for ingested edits. Setting it to 0 disables caching.
     pub write_cache_size: ReadableSize,
-    /// TTL for write cache.
+    /// Idle time to live for write cache entries. `None` disables expiry.
     #[serde(with = "humantime_serde")]
     pub write_cache_ttl: Option<Duration>,
     /// Preload index (puffin) files into cache on region open (default: true).
@@ -161,6 +176,19 @@ pub struct MitoConfig {
     /// Enable background downloading of files to the local cache when accessed during queries (default: true).
     /// When enabled, files will be asynchronously downloaded to improve performance for subsequent reads.
     pub enable_refill_cache_on_read: bool,
+    /// Max number of ingested files a region edit preloads into the write cache at the same
+    /// time (default: 16). Each added logical SST file (a Parquet file with its index, or one
+    /// Narthex file with all its parts) is queued after the manifest edit succeeds; this bounds
+    /// how many download at once. The queue holds up to eight times this many files; when it is
+    /// full, the least recent data is evicted from the region with the most queued files, or the
+    /// new file is dropped. Setting it to 0 disables the preload of ingested files.
+    pub ingested_file_preload_concurrency: usize,
+    /// Max network bandwidth the preload of ingested files may use per second
+    /// (default: unlimited). Setting it to 0 disables the limit.
+    /// Accepts a size, e.g. "100MiB".
+    /// The limit accounts for the bytes each preload read requests from the object store;
+    /// bytes an object store client retries after a failed request are not counted separately.
+    pub ingested_file_preload_max_bandwidth: ReadableSize,
     /// Capacity for manifest cache (default: 256MB).
     pub manifest_cache_size: ReadableSize,
 
@@ -237,6 +265,8 @@ impl Default for MitoConfig {
 
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
+            experimental_series_index_cache_size: DEFAULT_SERIES_INDEX_CACHE_SIZE,
+            experimental_series_index_coverage_bucket: DEFAULT_SERIES_INDEX_COVERAGE_BUCKET,
 
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
@@ -261,6 +291,8 @@ impl Default for MitoConfig {
             preload_index_cache: true,
             index_cache_percent: DEFAULT_INDEX_CACHE_PERCENT,
             enable_refill_cache_on_read: true,
+            ingested_file_preload_concurrency: DEFAULT_EDIT_PRELOAD_CONCURRENCY,
+            ingested_file_preload_max_bandwidth: ReadableSize::mb(0),
             manifest_cache_size: ReadableSize::mb(256),
             sst_write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
             max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
@@ -345,6 +377,34 @@ impl MitoConfig {
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
         }
 
+        // An invalid bucket would either split a V2 time bound or cross a merge window. A
+        // sub-second bucket is rejected rather than truncated: the configured value and the one
+        // the writer uses would otherwise disagree.
+        let bucket = self.experimental_series_index_coverage_bucket;
+        let valid_bucket = bucket.subsec_nanos() == 0
+            && i64::try_from(bucket.as_secs()).is_ok_and(|seconds| {
+                crate::series_index::coverage::CoverageBucketConfig::new(seconds).is_ok()
+            });
+        if !valid_bucket {
+            warn!(
+                "Sanitize series index coverage bucket {:?} to {:?}",
+                bucket, DEFAULT_SERIES_INDEX_COVERAGE_BUCKET
+            );
+            self.experimental_series_index_coverage_bucket = DEFAULT_SERIES_INDEX_COVERAGE_BUCKET;
+        }
+
+        // A budget below the shard floor cannot hold its own cache table, so the cache would
+        // exceed the limit it was given. Disable it instead of overshooting.
+        let cache_size = self.experimental_series_index_cache_size.as_bytes() as usize;
+        if cache_size != 0 && cache_size < crate::series_index::cache::MIN_CACHE_BYTES {
+            warn!(
+                "Disable the series index cache: budget {}B is below the {}B minimum",
+                cache_size,
+                crate::series_index::cache::MIN_CACHE_BYTES
+            );
+            self.experimental_series_index_cache_size = ReadableSize(0);
+        }
+
         if self.global_write_buffer_reject_size <= self.global_write_buffer_size {
             self.global_write_buffer_reject_size = self.global_write_buffer_size * 2;
             warn!(
@@ -373,6 +433,14 @@ impl MitoConfig {
                 self.index_cache_percent, DEFAULT_INDEX_CACHE_PERCENT
             );
             self.index_cache_percent = DEFAULT_INDEX_CACHE_PERCENT;
+        }
+
+        if self.ingested_file_preload_concurrency > MAX_EDIT_PRELOAD_CONCURRENCY {
+            warn!(
+                "Sanitize ingested_file_preload_concurrency {} to {}",
+                self.ingested_file_preload_concurrency, MAX_EDIT_PRELOAD_CONCURRENCY
+            );
+            self.ingested_file_preload_concurrency = MAX_EDIT_PRELOAD_CONCURRENCY;
         }
 
         self.index.sanitize(data_home, &self.inverted_index)?;
@@ -469,6 +537,22 @@ mod tests {
     }
 
     #[test]
+    fn test_sanitize_ingested_file_preload_concurrency() {
+        let mut config: MitoConfig = toml::from_str(&format!(
+            "ingested_file_preload_concurrency = {}",
+            MAX_EDIT_PRELOAD_CONCURRENCY + 1
+        ))
+        .unwrap();
+
+        config.sanitize("/data").unwrap();
+
+        assert_eq!(
+            MAX_EDIT_PRELOAD_CONCURRENCY,
+            config.ingested_file_preload_concurrency
+        );
+    }
+
+    #[test]
     fn test_default_auto_flush_interval() {
         assert_eq!(
             Duration::from_secs(10 * 60),
@@ -511,6 +595,81 @@ mod tests {
         assert_eq!(
             config.experimental_series_index_maintenance_interval,
             MitoConfig::default().experimental_series_index_maintenance_interval
+        );
+    }
+
+    #[test]
+    fn test_series_index_cache_config() {
+        let defaults = MitoConfig::default();
+        // The cache changes what a flush writes, so it stays off until an operator asks for it.
+        assert_eq!(
+            defaults.experimental_series_index_cache_size,
+            ReadableSize(0)
+        );
+        assert_eq!(
+            defaults.experimental_series_index_coverage_bucket,
+            Duration::from_secs(6 * 3600)
+        );
+
+        // A valid bucket and budget survive sanitizing unchanged.
+        let mut config: MitoConfig = toml::from_str(
+            "experimental_series_index_cache_size = '512MiB'\n\
+             experimental_series_index_coverage_bucket = '1h'",
+        )
+        .unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_cache_size,
+            ReadableSize::mb(512)
+        );
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            Duration::from_secs(3600)
+        );
+
+        // Zero disables the cache and stays zero.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_cache_size = '0B'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(config.experimental_series_index_cache_size, ReadableSize(0));
+
+        // A sub-second bucket is rejected instead of being truncated to whole seconds.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_coverage_bucket = '60500ms'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            MitoConfig::default().experimental_series_index_coverage_bucket
+        );
+
+        // A bucket that does not divide the merge window is rejected.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_coverage_bucket = '7h'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            MitoConfig::default().experimental_series_index_coverage_bucket
+        );
+
+        // A budget that cannot hold the shard floor disables the cache rather than overshooting
+        // it. The floor is twice the table the sets need, because the table is half the budget.
+        for size in ["4KiB", "8KiB", "16KiB"] {
+            let mut config: MitoConfig =
+                toml::from_str(&format!("experimental_series_index_cache_size = '{size}'"))
+                    .unwrap();
+            config.sanitize("/data").unwrap();
+            assert_eq!(
+                config.experimental_series_index_cache_size,
+                ReadableSize(0),
+                "{size}"
+            );
+        }
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_cache_size = '17KiB'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_cache_size,
+            ReadableSize::kb(17)
         );
     }
 }

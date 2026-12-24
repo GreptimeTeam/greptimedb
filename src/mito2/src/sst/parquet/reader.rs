@@ -35,8 +35,11 @@ use datatypes::arrow::array::ArrayRef;
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::extension::json::{Json2ExtensionType, is_json2_extension_type};
+use datatypes::extension::json::{
+    Json2ExtensionType, is_json2_extension_type, json2_string_schema,
+};
 use datatypes::prelude::DataType;
+use datatypes::types::json_type::JsonStringEncoding;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
@@ -54,6 +57,8 @@ use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
     prepare_sst_meta,
@@ -83,7 +88,7 @@ use crate::sst::parquet::file_range::{
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
-use crate::sst::parquet::metadata::MetadataLoader;
+use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
     has_cached_prefilter_result, identity_row_selection, prefilter_read_projection,
@@ -232,6 +237,9 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    /// Remote-cache settings of the scan that opened this reader.
+    #[cfg(feature = "enterprise")]
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 impl ParquetReaderBuilder {
@@ -270,7 +278,20 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
         }
+    }
+
+    /// Reads data ranges from the shared cache before the object store.
+    ///
+    /// Absent or `None` keeps every read on the object store and the local
+    /// caches.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn remote_read(mut self, context: Option<Arc<RemoteReadContext>>) -> Self {
+        self.remote_read = context;
+        self
     }
 
     /// Leaves the time index and internal columns out of the batches of a flat SST
@@ -448,19 +469,21 @@ impl ParquetReaderBuilder {
         let file_size = self.file_handle.meta_ref().file_size;
 
         // Loads parquet metadata of the file.
-        let initial_page_index_policy = if self.defer_optional_page_index
-            && self.page_index_policy == PageIndexPolicy::Optional
-        {
+        let deferred =
+            self.defer_optional_page_index && self.page_index_policy == PageIndexPolicy::Optional;
+        let mut footer = deferred.then(FooterReads::default);
+        let initial_page_index_policy = if deferred {
             PageIndexPolicy::Skip
         } else {
             self.page_index_policy
         };
         let (sst_meta, mut cache_miss) = self
-            .read_parquet_metadata(
+            .read_parquet_metadata_with_footer(
                 &file_path,
                 file_size,
                 &mut metrics.metadata_cache_metrics,
                 initial_page_index_policy,
+                footer.as_mut(),
             )
             .await?;
         let mut parquet_meta = sst_meta.parquet_metadata();
@@ -489,6 +512,10 @@ impl ParquetReaderBuilder {
             parquet_to_arrow_schema(parquet_schema_desc, file_metadata.key_value_metadata())
                 .context(ParquetToArrowSchemaSnafu { file: &file_path })?,
         );
+        // Flush can preserve either Utf8 or Utf8View in the Arrow schema.
+        // Decode both directly as views, including reads for compaction.
+        let view_schema = json2_string_schema(&file_schema, JsonStringEncoding::Utf8View);
+        let file_schema = view_schema.as_ref().unwrap_or(&file_schema);
         let mut read_format = FlatReadFormat::new(
             region_meta.clone(),
             read_cols,
@@ -539,7 +566,7 @@ impl ParquetReaderBuilder {
         // Computes the projection mask.
         let parquet_read_cols = read_format.parquet_read_columns();
         let projection_plan =
-            build_projection_plan(parquet_read_cols, parquet_schema_desc, &file_schema)?;
+            build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
             .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
@@ -575,23 +602,25 @@ impl ParquetReaderBuilder {
             &parquet_meta,
         );
 
-        if self.defer_optional_page_index
-            && self.page_index_policy == PageIndexPolicy::Optional
+        if deferred
             && (filter_plan.prefilter_builder.is_some()
                 || has_row_level_selection(&selection, &parquet_meta))
         {
             let (sst_meta, page_index_cache_miss) = self
-                .read_parquet_metadata(
+                .read_parquet_metadata_with_footer(
                     &file_path,
                     file_size,
                     &mut metrics.metadata_cache_metrics,
                     PageIndexPolicy::Optional,
+                    footer.as_mut(),
                 )
                 .await?;
             parquet_meta = sst_meta.parquet_metadata();
             parquet_metadata_size = sst_meta.parquet_metadata_size();
             cache_miss |= page_index_cache_miss;
         }
+
+        drop(footer);
 
         // Trigger background download if metadata had a cache miss and selection is not empty
         if cache_miss && !selection.is_empty() {
@@ -613,7 +642,9 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if !read_format
+        if let Some(schema) = view_schema {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if !read_format
             .arrow_schema()
             .fields()
             .iter()
@@ -656,6 +687,14 @@ impl ParquetReaderBuilder {
             .collect::<Result<HashMap<_, _>>>()?;
 
         let reader_builder = RowGroupReaderBuilder {
+            // A compaction reads its L0 inputs once; sharing them would evict the
+            // outputs later merges and queries reuse.
+            #[cfg(feature = "enterprise")]
+            remote_read: if self.compaction && self.file_handle.meta_ref().level == 0 {
+                None
+            } else {
+                self.remote_read.clone()
+            },
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -798,6 +837,24 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
     ) -> Result<(Arc<CachedSstMeta>, bool)> {
+        self.read_parquet_metadata_with_footer(
+            file_path,
+            file_size,
+            cache_metrics,
+            page_index_policy,
+            None,
+        )
+        .await
+    }
+
+    async fn read_parquet_metadata_with_footer(
+        &self,
+        file_path: &str,
+        file_size: u64,
+        cache_metrics: &mut MetadataCacheMetrics,
+        page_index_policy: PageIndexPolicy,
+        footer: Option<&mut FooterReads>,
+    ) -> Result<(Arc<CachedSstMeta>, bool)> {
         let start = Instant::now();
         let _t = READ_STAGE_ELAPSED
             .with_label_values(&["read_parquet_metadata"])
@@ -826,6 +883,7 @@ impl ParquetReaderBuilder {
                         &mut loader_metrics,
                         page_index_policy,
                         observation,
+                        footer,
                     )
                     .await;
                 (
@@ -855,6 +913,7 @@ impl ParquetReaderBuilder {
         cache_metrics: &mut MetadataCacheMetrics,
         page_index_policy: PageIndexPolicy,
         observation: SstMetaObservation,
+        footer: Option<&mut FooterReads>,
     ) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_id = self.file_handle.file_id();
         // Tries to get from cache with metrics tracking.
@@ -870,7 +929,9 @@ impl ParquetReaderBuilder {
         let mut metadata_loader =
             MetadataLoader::new(self.object_store.clone(), file_path, file_size);
         metadata_loader.with_page_index_policy(page_index_policy);
-        let metadata = metadata_loader.load(cache_metrics).await?;
+        let metadata = metadata_loader
+            .load_with_footer(cache_metrics, footer)
+            .await?;
 
         let decoded = if self.cache_strategy.sst_meta_cache_enabled() {
             let metadata = prepare_sst_meta(
@@ -957,20 +1018,6 @@ impl ParquetReaderBuilder {
             return output;
         }
 
-        let fulltext_filtered = self
-            .prune_row_groups_by_fulltext_index(
-                read_format.metadata(),
-                row_group_size,
-                num_row_groups,
-                &mut output,
-                metrics,
-                skip_fields,
-            )
-            .await;
-        if output.is_empty() {
-            return output;
-        }
-
         self.prune_row_groups_by_inverted_index(
             read_format.metadata(),
             row_group_size,
@@ -997,92 +1044,16 @@ impl ParquetReaderBuilder {
             return output;
         }
 
-        if !fulltext_filtered {
-            self.prune_row_groups_by_fulltext_bloom(
-                read_format.metadata(),
-                row_group_size,
-                parquet_meta,
-                &mut output,
-                metrics,
-                skip_fields,
-            )
-            .await;
-        }
+        self.prune_row_groups_by_fulltext_bloom(
+            read_format.metadata(),
+            row_group_size,
+            parquet_meta,
+            &mut output,
+            metrics,
+            skip_fields,
+        )
+        .await;
         output
-    }
-
-    /// Prunes row groups by fulltext index. Returns `true` if the row groups are pruned.
-    async fn prune_row_groups_by_fulltext_index(
-        &self,
-        sst_metadata: &RegionMetadataRef,
-        row_group_size: usize,
-        num_row_groups: usize,
-        output: &mut RowGroupSelection,
-        metrics: &mut ReaderFilterMetrics,
-        skip_fields: bool,
-    ) -> bool {
-        if !self.file_handle.meta_ref().fulltext_index_available() {
-            return false;
-        }
-
-        let mut pruned = false;
-        // If skip_fields is true, only apply the first applier (for tags).
-        let appliers = if skip_fields {
-            &self.fulltext_index_appliers[..1]
-        } else {
-            &self.fulltext_index_appliers[..]
-        };
-        for index_applier in appliers.iter().flatten() {
-            // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
-                continue;
-            };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
-            // Fast path: return early if the result is in the cache.
-            let cached = self.get_cached_index_result(&predicate_key).await;
-            if let Some(result) = cached.as_ref()
-                && all_required_row_groups_searched(output, result)
-            {
-                apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
-                metrics.fulltext_index_cache_hit += 1;
-                pruned = true;
-                continue;
-            }
-
-            // Slow path: apply the index from the file.
-            metrics.fulltext_index_cache_miss += 1;
-            let file_size_hint = self.file_handle.meta_ref().index_file_size();
-            let apply_res = index_applier
-                .apply_fine(
-                    self.file_handle.index_id(),
-                    Some(file_size_hint),
-                    &requests,
-                    metrics.fulltext_index_apply_metrics.as_mut(),
-                )
-                .await;
-            let selection = match apply_res {
-                Ok(Some(res)) => {
-                    RowGroupSelection::from_row_ids(res, row_group_size, num_row_groups)
-                }
-                Ok(None) => continue,
-                Err(err) => {
-                    handle_index_error!(err, self.file_handle, INDEX_TYPE_FULLTEXT);
-                    continue;
-                }
-            };
-
-            self.apply_index_result_and_update_cache(
-                &predicate_key,
-                self.file_handle.file_id().file_id(),
-                selection,
-                output,
-                metrics,
-                INDEX_TYPE_FULLTEXT,
-            )
-            .await;
-            pruned = true;
-        }
-        pruned
     }
 
     /// Applies index to prune row groups.
@@ -1133,7 +1104,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.inverted_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.inverted_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let apply_res = index_applier
                 .apply(
@@ -1222,7 +1195,9 @@ impl ParquetReaderBuilder {
             }
 
             // Slow path: apply the index from the file.
-            metrics.bloom_filter_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.bloom_filter_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
@@ -1281,12 +1256,11 @@ impl ParquetReaderBuilder {
         output: &mut RowGroupSelection,
         metrics: &mut ReaderFilterMetrics,
         skip_fields: bool,
-    ) -> bool {
+    ) {
         if !self.file_handle.meta_ref().fulltext_index_available() {
-            return false;
+            return;
         }
 
-        let mut pruned = false;
         // If skip_fields is true, only apply the first applier (for tags).
         let appliers = if skip_fields {
             &self.fulltext_index_appliers[..1]
@@ -1306,12 +1280,13 @@ impl ParquetReaderBuilder {
             {
                 apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
                 metrics.fulltext_index_cache_hit += 1;
-                pruned = true;
                 continue;
             }
 
             // Slow path: apply the index from the file.
-            metrics.fulltext_index_cache_miss += 1;
+            if self.cache_strategy.index_result_cache().is_some() {
+                metrics.fulltext_index_cache_miss += 1;
+            }
             let file_size_hint = self.file_handle.meta_ref().index_file_size();
             let rgs = parquet_meta.row_groups().iter().enumerate().map(|(i, rg)| {
                 (
@@ -1358,9 +1333,7 @@ impl ParquetReaderBuilder {
                 INDEX_TYPE_FULLTEXT,
             )
             .await;
-            pruned = true;
         }
-        pruned
     }
 
     /// Computes row groups selection after min-max pruning.
@@ -1810,6 +1783,9 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Remote-cache settings of the scan that opened this file.
+    #[cfg(feature = "enterprise")]
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1846,6 +1822,29 @@ impl RowGroupReaderBuilder {
 
     pub(crate) fn cache_strategy(&self) -> &CacheStrategy {
         &self.cache_strategy
+    }
+
+    /// Returns the object a shared cache would hold for this file.
+    ///
+    /// The manifest entry supplies the physical owner, the path and the time
+    /// bounds; the scan supplies the storage alias and window width.
+    #[cfg(feature = "enterprise")]
+    fn remote_read_target(&self) -> Option<RemoteReadTarget> {
+        let cache = self.cache_strategy.remote_cache()?.clone();
+        let context = self.remote_read.as_deref()?;
+        let meta = self.file_handle.meta_ref();
+        Some(RemoteReadTarget {
+            cache,
+            object: RemoteObjectInfo::parquet(
+                context.storage_name.as_deref(),
+                self.file_path.clone(),
+                meta.file_size,
+                meta.region_id,
+                meta.time_range.1,
+                context.time_window_size,
+                context.logical_region_id,
+            ),
+        })
     }
 
     pub(crate) fn has_predicate_prefilter(&self) -> bool {
@@ -1988,7 +1987,7 @@ impl RowGroupReaderBuilder {
         let charge = PrefetchedRanges::charge_of(
             &ranges,
             self.cache_strategy
-                .parquet_page_cache()
+                .sst_page_cache()
                 .map(|cache| cache.page_size()),
         );
         if charge > max_len {
@@ -2007,6 +2006,8 @@ impl RowGroupReaderBuilder {
             None,
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let fetcher = fetcher.with_remote_read(self.remote_read_target());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2026,9 +2027,12 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             fetch_metrics.cloned(),
         )
-        .with_file_size(self.file_handle.meta_ref().file_size)
-        .with_memory_tracker(self.memory_tracker.clone())
-        .with_prefetched(prefetched);
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let range_fetcher = range_fetcher.with_remote_read(self.remote_read_target());
+        let range_fetcher = range_fetcher
+            .with_memory_tracker(self.memory_tracker.clone())
+            .with_prefetched(prefetched);
 
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
@@ -2693,6 +2697,7 @@ mod tests {
     use std::fmt::{Debug, Formatter};
     use std::sync::{Arc, LazyLock};
 
+    use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
@@ -2713,18 +2718,21 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
+        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
         TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
+    use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::extension::json::Json2ExtensionType;
+    use datatypes::json::JsonSettings;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
+    use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
@@ -2743,8 +2751,110 @@ mod tests {
     use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
-        new_record_batch_with_custom_sequence, sst_file_handle, sst_region_metadata,
+        new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
+        sst_file_handle, sst_region_metadata,
     };
+
+    #[rstest::rstest]
+    #[case(true, true, 0, 1)]
+    #[case(false, true, 0, 1)]
+    #[case(true, false, 0, 1)]
+    #[case(true, true, 65536, 2)]
+    #[case(true, false, 131072, 2)]
+    #[tokio::test]
+    async fn test_deferred_offset_index_reuses_footer(
+        #[case] cache_enabled: bool,
+        #[case] has_index: bool,
+        #[case] padding: usize,
+        #[case] expected_reads: usize,
+    ) {
+        use parquet::file::properties::EnabledStatistics;
+        use tokio::sync::Semaphore;
+
+        let source = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        );
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_offset_index_disabled(!has_index)
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new(PARQUET_METADATA_KEY.to_string(), source.to_json().unwrap()),
+                KeyValue::new("padding".to_string(), "x".repeat(padding)),
+            ]))
+            .build();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let predicate = Predicate::new(vec![
+            col("tag_1").eq(lit("x")),
+            col("field_0").gt(lit(1_u64)),
+        ]);
+        let (fixture, metadata) = prefilter_test_builder_with(
+            store.clone(),
+            3,
+            2,
+            PageIndexPolicy::Skip,
+            Some(props),
+            predicate.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        let path = fixture
+            .file_handle
+            .file_path("prefilter_test", PathType::Bare);
+        let file_size = store.stat(&path).await.unwrap().content_length();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let reads = reads.clone();
+                move |_, _, inner| {
+                    Box::new(GatedStorageReader {
+                        inner,
+                        reads: reads.clone(),
+                        gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
+                    })
+                }
+            }))
+            .build()
+            .unwrap();
+        let cache = if cache_enabled {
+            CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ))
+        } else {
+            CacheStrategy::Disabled
+        };
+        let builder = ParquetReaderBuilder::new(
+            "prefilter_test".into(),
+            PathType::Bare,
+            fixture.file_handle.clone(),
+            store.layer(layer),
+        )
+        .expected_metadata(Some(metadata))
+        .cache(cache)
+        .predicate(Some(predicate))
+        .enable_predicate_prefilter(true)
+        .deferred_optional_page_index();
+
+        let mut metrics = ReaderMetrics::default();
+        let (context, _) = builder
+            .build_reader_input(&mut metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        let reader = context.reader_builder();
+        assert!(reader.has_predicate_prefilter());
+        assert_eq!(
+            has_index,
+            reader.parquet_metadata().offset_index().is_some()
+        );
+        // The padded fixtures have a small data section. The second request
+        // reaches byte zero and must not fetch the initial tail again.
+        assert_eq!(file_size, metrics.metadata_cache_metrics.bytes_read);
+        let actual_reads = reads.load(Ordering::Relaxed);
+        assert_eq!(expected_reads, actual_reads);
+        assert_eq!(actual_reads, metrics.metadata_cache_metrics.num_reads);
+    }
 
     #[tokio::test]
     async fn test_shared_file_metadata_resolution_counts_without_duplicate_io() {
@@ -2947,6 +3057,7 @@ mod tests {
                                         &mut metrics,
                                         PageIndexPolicy::Skip,
                                         observation,
+                                        None,
                                     )
                                     .await
                             };
@@ -3022,7 +3133,7 @@ mod tests {
         );
         let props = WriterProperties::builder()
             .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                PARQUET_METADATA_KEY.to_string(),
                 source.to_json().unwrap(),
             )]))
             .build();
@@ -3266,6 +3377,8 @@ mod tests {
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
+                #[cfg(feature = "enterprise")]
+                remote_read: None,
             },
             metadata,
         )
@@ -3977,6 +4090,58 @@ mod tests {
             PhysicalFilterContext::new_opt(&file_metadata, Some(&expected), &format, &between)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_json2_utf8_sst_decodes_as_views() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "a string longer than twelve bytes";
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new("message", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![text, "short"])) as ArrayRef,
+        )]);
+        let (metadata, batch) =
+            new_json2_record_batch_with_settings(JsonSettings::default(), root)?;
+        let schema = json2_string_schema(batch.schema_ref(), JsonStringEncoding::Utf8)
+            .ok_or("expected a JSON2 string field")?;
+        let mut columns = batch.columns().to_vec();
+        columns[0] = cast(batch.column(0), schema.field(0).data_type())?;
+        let batch = RecordBatch::try_new(schema, columns)?;
+        assert_eq!(
+            batch.column(0).as_struct()["message"]
+                .as_string::<i32>()
+                .value(0),
+            text
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let path = handle.file_path("json2", PathType::Bare);
+        store.write(&path, writer.into_inner()?).await?;
+
+        for compaction in [false, true] {
+            let mut reader = ParquetReaderBuilder::new(
+                "json2".into(),
+                PathType::Bare,
+                handle.clone(),
+                store.clone(),
+            )
+            .compaction(compaction)
+            .build()
+            .await?
+            .ok_or("missing SST reader")?;
+            let decoded = reader.next_record_batch().await?.ok_or("missing batch")?;
+            let messages = decoded.column(0).as_struct()["message"].as_string_view();
+            assert_eq!(messages.value(0), text);
+            assert_eq!(messages.value(1), "short");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -4833,5 +4998,68 @@ mod tests {
         let meta = load_parquet_meta(bytes);
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn test_remote_read_target_is_shared_across_observing_regions() {
+        use bytes::Bytes;
+        use object_store::services::Memory;
+        use store_api::storage::RegionId;
+
+        use crate::cache::CacheManager;
+        use crate::cache::remote_cache::RemoteReadContext;
+        use crate::cache::remote_cache::read_data_ranges;
+        use crate::cache::test_util::InMemoryRemoteCache;
+        use table::predicate::Predicate;
+
+        // Two logical regions read the same physical SST after a split or merge.
+        // The target comes from the real reader, so routing inputs are whatever
+        // the manifest entry and scan provide, not a test fixture.
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .remote_cache(Some(memory.clone()))
+                .build(),
+        ));
+        let (mut builder, _metadata) = prefilter_test_builder(
+            ObjectStore::new(Memory::default()).unwrap(),
+            Predicate::new(vec![col("field_0").gt_eq(lit(0_u64))]),
+            strategy,
+        )
+        .await;
+
+        let context = |region: RegionId| {
+            Arc::new(RemoteReadContext {
+                storage_name: Some("S3".to_string()),
+                time_window_size: Some(60),
+                logical_region_id: Some(region),
+            })
+        };
+        builder.remote_read = Some(context(RegionId::new(1, 2)));
+        let first = builder.remote_read_target().unwrap();
+        builder.remote_read = Some(context(RegionId::new(1, 3)));
+        let second = builder.remote_read_target().unwrap();
+
+        assert_eq!(first.object.storage_name, second.object.storage_name);
+        assert_eq!(first.object.path, second.object.path);
+        assert_eq!(
+            first.object.physical_region_id,
+            second.object.physical_region_id
+        );
+        assert_eq!(
+            first.object.time_window_start,
+            second.object.time_window_start
+        );
+        assert_ne!(
+            first.object.logical_region_id,
+            second.object.logical_region_id
+        );
+
+        // A read from the second observer reuses what the first one published.
+        memory.insert(&first.object, Bytes::from_static(b"shared"));
+        let hits =
+            read_data_ranges(&second.cache, &second.object, std::slice::from_ref(&(0..6))).await;
+        assert_eq!(hits[0].as_deref(), Some(&b"shared"[..]));
     }
 }

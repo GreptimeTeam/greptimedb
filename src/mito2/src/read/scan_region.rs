@@ -15,6 +15,7 @@
 //! Scans a region according to the scan request.
 
 mod aggr;
+pub(crate) mod bounds;
 pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
@@ -60,8 +61,8 @@ use store_api::region_engine::{
     TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
-    ColumnId, RegionId, ScanRequest, SequenceNumber, SequenceRange, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    ColumnId, MetadataTagScan, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber,
+    SequenceRange, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
     Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
@@ -71,6 +72,8 @@ use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -82,6 +85,7 @@ use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
+use crate::read::key_order::KeyOrderedRanges;
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -460,7 +464,12 @@ impl ScanRegion {
     /// Scan sequentially.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn seq_scan(self) -> Result<SeqScan> {
+        let by_key = self.request.read_policy == ScanReadPolicy::BulkOnce
+            && self.request.distribution.is_none();
         let input = self.scan_input().await?;
+        if by_key && let Some(order) = KeyOrderedRanges::try_new(&input).await? {
+            return Ok(SeqScan::with_key_ordered_ranges(input, order));
+        }
         Ok(SeqScan::new(input))
     }
 
@@ -515,6 +524,63 @@ impl ScanRegion {
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(mut self) -> Result<ScanInput> {
+        let metadata_tag_scan = self.request.metadata_tag_scan.clone();
+        if metadata_tag_scan.is_some() {
+            if self.version.options.sst_format != Some(crate::sst::FormatType::Narthex) {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans require a Narthex format region".to_string(),
+                }
+                .fail();
+            }
+            if self.request.limit.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a limit".to_string(),
+                }
+                .fail();
+            }
+            if self.request.metadata_aggr_hint.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a metadata aggregate hint".to_string(),
+                }
+                .fail();
+            }
+            if self.request.memtable_min_sequence.is_some()
+                || self.request.memtable_max_sequence.is_some()
+            {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry an explicit memtable_min_sequence or memtable_max_sequence"
+                        .to_string(),
+                }
+                .fail();
+            }
+            if self.request.sst_min_sequence.is_some()
+                || self.request.skip_sst_files
+                || self.request.snapshot_on_scan
+                || self.request.exact_sequence_range
+            {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry snapshot or sequence semantics"
+                        .to_string(),
+                }
+                .fail();
+            }
+            if self.request.series_row_selector.is_some()
+                || self.request.distribution.is_some()
+                || self.request.output_ordering.is_some()
+            {
+                return InvalidRequestSnafu {
+                    region_id: self.region_id(),
+                    reason: "metadata tag scans cannot carry a row selector, distribution, or ordering hint"
+                        .to_string(),
+                }
+                .fail();
+            }
+        }
         // SeqScan and UnorderedScan can both preserve the residual ranges.
         let allow_partial = !self.use_series_scan();
         let metadata = &self.version.metadata;
@@ -587,29 +653,40 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let ranges_in_memtable = m.ranges(
-                Some(&read_col_ids),
-                RangesOptions::default()
-                    .with_predicate(predicate.clone())
-                    .with_sequence(SequenceRange::new(
-                        self.request.memtable_min_sequence,
-                        self.request.memtable_max_sequence,
-                    ))
-                    .with_pre_filter_mode(filter_mode),
-            )?;
+            let ranges_in_memtable = if metadata_tag_scan.is_some() {
+                m.ranges(None, RangesOptions::default().with_keys_only(true))?
+            } else {
+                m.ranges(
+                    Some(&read_col_ids),
+                    RangesOptions::default()
+                        .with_predicate(predicate.clone())
+                        .with_sequence(SequenceRange::new(
+                            self.request.memtable_min_sequence,
+                            self.request.memtable_max_sequence,
+                        ))
+                        .with_pre_filter_mode(filter_mode),
+                )?
+            };
             // A range bounds its rows by its captured content when it has one,
             // otherwise by its partition: memtables may keep accepting writes
             // after the range is built, but only inside their partition.
             let partition_range = partition_range.to_inclusive();
-            mem_range_builders.extend(ranges_in_memtable.ranges.into_values().map(|v| {
-                let stats = v.stats().clone();
-                let container = v.captured_time_range().or(partition_range);
-                let builder = MemRangeBuilder::new(v, stats);
-                match container {
-                    Some(time_range) => builder.with_container_time_range(time_range),
-                    None => builder,
+            for range in ranges_in_memtable.ranges.into_values() {
+                let stats = range.stats().clone();
+                let container = range.captured_time_range().or(partition_range);
+                if metadata_tag_scan.is_some()
+                    && let Some((start, end)) = container
+                    && !TimestampRange::new_inclusive(Some(start), Some(end))
+                        .intersects(&time_range)
+                {
+                    continue;
                 }
-            }));
+                let builder = MemRangeBuilder::new(range, stats);
+                mem_range_builders.push(match container {
+                    Some(container) => builder.with_container_time_range(container),
+                    None => builder,
+                });
+            }
         }
 
         let region_id = self.region_id();
@@ -623,6 +700,10 @@ impl ScanRegion {
             self.version.options.append_mode,
         );
 
+        // The index appliers read the cache strategy before the input builder applies the policy.
+        self.cache_strategy = self
+            .cache_strategy
+            .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
         let inverted_index_appliers = [
             self.build_invereted_index_applier(&non_field_filters),
@@ -637,8 +718,26 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        // Queries share the version's storage alias and window width; each file
+        // adds its own path, size, owner and time bounds.
+        #[cfg(feature = "enterprise")]
+        let remote_read = self.cache_strategy.remote_cache().map(|_| {
+            Arc::new(RemoteReadContext {
+                storage_name: self.version.options.storage.clone(),
+                time_window_size: self
+                    .version
+                    .compaction_time_window
+                    .map(|window| window.as_secs() as i64),
+                logical_region_id: Some(self.version.metadata.region_id),
+            })
+        });
+        #[cfg(feature = "enterprise")]
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
+            .with_remote_read(remote_read);
+        #[cfg(not(feature = "enterprise"))]
+        let input = ScanInput::builder(self.access_layer, mapper).with_time_range(Some(time_range));
+        let input = input
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
@@ -667,6 +766,7 @@ impl ScanRegion {
             .with_merge_mode(self.version.options.merge_mode())
             .with_series_row_selector(self.request.series_row_selector)
             .with_distribution(self.request.distribution)
+            .with_read_policy(self.request.read_policy)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
             )
@@ -677,7 +777,8 @@ impl ScanRegion {
                     .flatten(),
             )
             .with_sequence_range(sequence_range)
-            .with_query_stat_counters(self.query_stat_counters);
+            .with_query_stat_counters(self.query_stat_counters)
+            .with_metadata_tag_scan(metadata_tag_scan.clone());
         #[cfg(feature = "enterprise")]
         let input = if !self.request.skip_sst_files
             && let Some(provider) = self.extension_range_provider
@@ -762,6 +863,13 @@ impl ScanRegion {
                 })?
                 .column_id;
             let inserted = seen.insert(col_id);
+            if !inserted && self.request.metadata_tag_scan.is_some() {
+                return InvalidRequestSnafu {
+                    region_id: metadata.region_id,
+                    reason: "metadata tag scan projection contains duplicate columns".to_string(),
+                }
+                .fail();
+            }
             // DataFusion's logical `OptimizeProjections` rule deduplicates pushed-down
             // projection indices via `RequiredIndices::compact()`.
             debug_assert!(
@@ -928,7 +1036,7 @@ impl ScanRegion {
             ),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_inverted_index_cache(inverted_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -955,7 +1063,7 @@ impl ScanRegion {
             self.version.metadata.as_ref(),
             self.access_layer.puffin_manager_factory().clone(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_bloom_filter_index_cache(bloom_filter_index_cache)
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .build(filters)
@@ -981,7 +1089,7 @@ impl ScanRegion {
             self.access_layer.puffin_manager_factory().clone(),
             self.version.metadata.as_ref(),
         )
-        .with_file_cache(file_cache)
+        .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
         .with_puffin_metadata_cache(puffin_metadata_cache)
         .with_bloom_filter_cache(bloom_filter_index_cache)
         .build(filters)
@@ -1038,6 +1146,8 @@ pub struct ScanInput {
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
     pub(crate) mapper: Arc<FlatProjectionMapper>,
+    /// Hint that the scan streams metadata tag values instead of samples.
+    pub(crate) metadata_tag_scan: Option<MetadataTagScan>,
     /// The columns to read from memtables and SSTs.
     /// Notice this is different from the columns in `mapper` which are projected columns.
     /// But this read columns might also include non-projected columns needed for filtering.
@@ -1106,6 +1216,9 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Remote-cache settings of the region, absent when no shared cache exists.
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1127,6 +1240,7 @@ struct ScanAnalysis {
 /// Builder for a finalized [ScanInput].
 pub(crate) struct ScanInputBuilder {
     input: ScanInput,
+    read_policy: ScanReadPolicy,
 }
 
 impl ScanInput {
@@ -1145,6 +1259,7 @@ impl ScanInput {
             metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
             statistics_split: None,
+            metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
             read_cols: self.read_cols.clone(),
@@ -1180,6 +1295,8 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
+            remote_read: self.remote_read.clone(),
+            #[cfg(feature = "enterprise")]
             extension_ranges: Vec::new(),
         })
     }
@@ -1195,6 +1312,7 @@ impl ScanInput {
                 metadata_aggr_stats: None,
                 row_preserving_request: true,
                 statistics_split: None,
+                metadata_tag_scan: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
                 mapper: Arc::new(mapper),
@@ -1230,8 +1348,11 @@ impl ScanInput {
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
                 #[cfg(feature = "enterprise")]
+                remote_read: None,
+                #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
+            read_policy: ScanReadPolicy::Default,
         }
     }
 
@@ -1292,6 +1413,7 @@ impl ScanInputBuilder {
         if self.input.compaction {
             self.input.scan_memory_tracker = None;
         }
+        self.input.cache_strategy = self.input.cache_strategy.with_read_policy(self.read_policy);
         let input = &self.input;
         let eligible = !input.compaction
             && !input.files.is_empty()
@@ -1348,7 +1470,7 @@ impl ScanInputBuilder {
                     .is_some()
             {
                 time_only_exprs.push(expr);
-            } else {
+            } else if eligible {
                 filters.push(expr.to_string());
             }
         }
@@ -1442,6 +1564,14 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets the shared cache a read may consult before the object store.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn with_remote_read(mut self, remote_read: Option<Arc<RemoteReadContext>>) -> Self {
+        self.input.remote_read = remote_read;
+        self
+    }
+
     /// Ignores file not found error.
     #[must_use]
     pub(crate) fn with_ignore_file_not_found(mut self, ignore: bool) -> Self {
@@ -1529,6 +1659,13 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets how the scan uses caches that only pay off when it is repeated.
+    #[must_use]
+    pub(crate) fn with_read_policy(mut self, read_policy: ScanReadPolicy) -> Self {
+        self.read_policy = read_policy;
+        self
+    }
+
     /// Sets the distribution hint.
     #[must_use]
     pub(crate) fn with_distribution(
@@ -1536,6 +1673,16 @@ impl ScanInputBuilder {
         distribution: Option<TimeSeriesDistribution>,
     ) -> Self {
         self.input.distribution = distribution;
+        self
+    }
+
+    /// Sets the metadata tag scan hint.
+    #[must_use]
+    pub(crate) fn with_metadata_tag_scan(
+        mut self,
+        metadata_tag_scan: Option<MetadataTagScan>,
+    ) -> Self {
+        self.input.metadata_tag_scan = metadata_tag_scan;
         self
     }
 
@@ -1606,6 +1753,16 @@ impl ScanInputBuilder {
 impl ScanInput {
     pub(crate) fn requires_narthex_preparation(&self) -> bool {
         self.narthex_format
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn has_extension_ranges(&self) -> bool {
+        !self.extension_ranges.is_empty()
+    }
+
+    #[cfg(not(feature = "enterprise"))]
+    pub(crate) fn has_extension_ranges(&self) -> bool {
+        false
     }
 
     pub(crate) fn uses_scan_memory_limit(&self) -> bool {
@@ -1790,7 +1947,10 @@ impl ScanInput {
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
-            .cache(self.cache_strategy.clone())
+            .cache(self.cache_strategy.clone());
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
@@ -1963,6 +2123,18 @@ impl ScanInput {
             && !self.requires_narthex_preparation()
     }
 
+    /// Rejects scanners that cannot serve a metadata tag scan.
+    pub(crate) fn reject_metadata_tag_scan(&self) -> Result<()> {
+        if self.metadata_tag_scan.is_some() {
+            return InvalidRequestSnafu {
+                region_id: self.region_metadata().region_id,
+                reason: "metadata tag scans require the Narthex series metadata stream".to_string(),
+            }
+            .fail();
+        }
+        Ok(())
+    }
+
     /// Whether all timestamps in the file can be represented in the current
     /// time-index unit. An older SST can overflow after a precision widening.
     pub(crate) fn file_time_bounds_fit(&self, file: &FileHandle) -> bool {
@@ -2003,7 +2175,12 @@ impl ScanInput {
     }
 
     pub(crate) fn scanner_properties(&self) -> ScannerProperties {
-        let rows = self.checked_total_rows();
+        let metadata_tag_scan = self.metadata_tag_scan.is_some();
+        let rows = if metadata_tag_scan {
+            None
+        } else {
+            self.checked_total_rows()
+        };
         let exact = self.append_mode
             && rows.is_some_and(|rows| i64::try_from(rows).is_ok())
             && self.source_row_counts_are_exact();
@@ -2011,7 +2188,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone())
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2778,11 +2956,16 @@ impl StreamContext {
 
         impl fmt::Debug for InputWrapper<'_> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                if !self.input.files.is_empty() {
-                    write!(f, ", \"files\": ")?;
-                    f.debug_list()
-                        .entries(self.input.files.iter().map(|file| FileWrapper { file }))
-                        .finish()?;
+                for (name, files) in [
+                    ("files", &self.input.files),
+                    ("series_files", &self.input.narthex_series_indexes),
+                ] {
+                    if !files.is_empty() {
+                        write!(f, ", \"{name}\": ")?;
+                        f.debug_list()
+                            .entries(files.iter().map(|file| FileWrapper { file }))
+                            .finish()?;
+                    }
                 }
                 write!(f, ", \"flat_format\": {}", self.input.explain_flat_format)?;
                 #[cfg(feature = "enterprise")]
@@ -3507,6 +3690,12 @@ mod tests {
         .with_predicate(PredicateGroup::new(metadata.as_ref(), &filters).unwrap())
         .build();
         assert!(disabled.scan_fingerprint().is_none());
+
+        let bulk_once = new_scan_input(metadata.clone(), filters.clone())
+            .await
+            .with_read_policy(ScanReadPolicy::BulkOnce)
+            .build();
+        assert!(bulk_once.scan_fingerprint().is_none());
 
         let compaction = new_scan_input(metadata.clone(), filters.clone())
             .await
@@ -4325,6 +4514,107 @@ mod tests {
             )
             .build();
         assert!(exact_sequence_range(&request, &version).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_marked_scan_admission_rejects_unsupported_request_fields() {
+        use crate::memtable::time_partition::TimePartitions;
+        use crate::region::version::VersionBuilder;
+        use crate::test_util::memtable_util::EmptyMemtableBuilder;
+
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let mutable = TimePartitions::new(
+            metadata.clone(),
+            Arc::new(EmptyMemtableBuilder::default()),
+            0,
+            None,
+        );
+        let version = Arc::new(
+            VersionBuilder::new(metadata, mutable)
+                .options(crate::region::options::RegionOptions {
+                    sst_format: Some(crate::sst::FormatType::Narthex),
+                    ..Default::default()
+                })
+                .build(),
+        );
+        let scan_input = |request: ScanRequest| {
+            let version = version.clone();
+            let access_layer = env.access_layer.clone();
+            async move {
+                ScanRegion::new(version, access_layer, request, CacheStrategy::Disabled)
+                    .scan_input()
+                    .await
+            }
+        };
+
+        let cases = [
+            (
+                "limit",
+                ScanRequest {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "memtable min sequence",
+                ScanRequest {
+                    memtable_min_sequence: Some(1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "distribution",
+                ScanRequest {
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (case, request) in cases {
+            let input = scan_input(request.clone())
+                .await
+                .unwrap_or_else(|err| panic!("normal scan with {case} must stay supported: {err}"));
+            assert!(input.metadata_tag_scan.is_none());
+
+            let result = scan_input(ScanRequest {
+                metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
+                ..request
+            })
+            .await;
+            let Err(err) = result else {
+                panic!("marked scan must reject unsupported field: {case}");
+            };
+            assert!(
+                err.to_string().contains("metadata tag scans cannot carry"),
+                "{case}: {err}"
+            );
+        }
+
+        let input = scan_input(ScanRequest {
+            metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(input.metadata_tag_scan.is_some());
+
+        assert!(
+            matches!(
+                scan_input(ScanRequest {
+                    projection: Some(vec![0, 0]),
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(1)),
+                    ..Default::default()
+                })
+                .await,
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains("metadata tag scan projection contains duplicate columns")
+            ),
+            "marked scan must reject duplicate projection columns"
+        );
     }
 
     #[tokio::test]
