@@ -5798,6 +5798,24 @@ mod tests {
                 assert!(actual.is_empty(), "{case}: {actual:?}");
             }
         }
+
+        // A Narthex merge has one output, so this also holds for a single dominant file.
+        for (newer_sequence, expected) in [(101, 0), (102, 2)] {
+            let files = [
+                l1_file(0, 10_000, 100, 20 * file_size, pk_range(b"a", b"z"), 1),
+                l1_file(1_000, 1_999, 100, file_size / 512, pk_range(b"a", b"z"), 1),
+                l1_file(
+                    7_200_000,
+                    7_200_999,
+                    newer_sequence,
+                    file_size,
+                    pk_range(b"a", b"z"),
+                    1,
+                ),
+            ];
+            let picked = pick_with_default_options(FormatType::Narthex, false, 7200, &files).await;
+            assert_eq!(expected, picked, "sequence {newer_sequence}");
+        }
     }
 
     #[test]

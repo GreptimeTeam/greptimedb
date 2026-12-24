@@ -93,7 +93,8 @@ const CONFLICT_GRAPH_BUDGET: usize = 1 << 20;
 /// Output size limits and input limits shared by both picks.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PickLimits {
-    /// Split threshold of compaction outputs; `None` writes a single output.
+    /// Split threshold of compaction outputs; `None` writes a single output. Overlap
+    /// merges also tolerate a dominant run up to this size when outputs never split.
     pub(crate) max_output_file_size: Option<u64>,
     /// Whether the writer splits outputs at `max_output_file_size`.
     pub(crate) splits_output: bool,
