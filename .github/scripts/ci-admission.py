@@ -30,10 +30,11 @@ STATE_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $broken: [String!]) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      state isDraft reviewDecision
+      state isDraft baseRefName
       author { login __typename }
       labels(first: 100) { nodes { name } }
       closingIssuesReferences(first: 50) { nodes { number } }
+      latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
     }
     issues(first: 20, states: OPEN, labels: $broken) { nodes { number url } }
   }
@@ -80,6 +81,13 @@ def ready_prs(author):
         cursor = page["pageInfo"]["endCursor"]
 
 
+def approved(pr):
+    # reviewDecision is null while a review thread is unresolved, even on an
+    # approved PR, so read the reviews themselves.
+    states = {review["state"] for review in pr["latestOpinionatedReviews"]["nodes"]}
+    return "APPROVED" in states and "CHANGES_REQUESTED" not in states
+
+
 def rejection(number, limit):
     """Return why the pull request may not run, or None to admit it."""
     state = graphql(STATE_QUERY, number=number, broken=[BROKEN_LABEL])
@@ -88,22 +96,23 @@ def rejection(number, limit):
     if pr["state"] != "OPEN" or pr["isDraft"] or BYPASS_LABEL in labels:
         return None
 
-    broken = state["issues"]["nodes"]
+    # A release branch does not contain the breakage.
+    broken = state["issues"]["nodes"] if pr["baseRefName"] == "main" else []
     fixes = {issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]}
     if any(issue["number"] in fixes for issue in broken):
         return None
     if broken:
         urls = ", ".join(issue["url"] for issue in broken)
         return (
-            f"main is broken: {urls}. Re-run the failed jobs after the issue is closed. "
+            f"main is broken: {urls}. After the issue is closed, convert the PR to draft and "
+            "mark it ready again; a re-run would test the old, broken main. "
             "A PR that fixes or reverts the breakage must link the issue with `Closes #N`."
         )
 
     author = pr["author"] or {}
-    if limit <= 0 or pr["reviewDecision"] == "APPROVED" or author.get("__typename") != "User":
+    if limit <= 0 or approved(pr) or author.get("__typename") != "User":
         return None
-    oldest = ready_prs(author["login"])[:limit]
-    if len(oldest) < limit or number in oldest:
+    if number in ready_prs(author["login"])[:limit]:
         return None
     return (
         f"the author has more than {limit} ready PRs, and CI runs for the {limit} oldest. "

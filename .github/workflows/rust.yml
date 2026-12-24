@@ -331,9 +331,9 @@ jobs:
           fail_ci_if_error: false
           verbose: true
 
-  report-batch:
-    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event.schedule == '0 3,9,21 * * *' }}
-    name: Report batch result
+  report-scheduled:
+    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' }}
+    name: Report scheduled result
     needs: [github-script-tests, conflict-check, clippy, fmt, check-udeps, test]
     runs-on: ubuntu-latest
     timeout-minutes: 10

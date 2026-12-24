@@ -29,13 +29,14 @@ spec.loader.exec_module(admission)
 
 class CiAdmissionTest(unittest.TestCase):
     def run_check(self, number=30, limit="2", ready=(10, 20, 30), broken=(), fixes=(), labels=(),
-                  error=None, **pr):
+                  reviews=(), error=None, **pr):
         state = {
             "pullRequest": {
-                "state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED",
+                "state": "OPEN", "isDraft": False, "baseRefName": "main",
                 "author": {"login": "dev", "__typename": "User"},
                 "labels": {"nodes": [{"name": name} for name in labels]},
                 "closingIssuesReferences": {"nodes": [{"number": n} for n in fixes]},
+                "latestOpinionatedReviews": {"nodes": [{"state": state} for state in reviews]},
                 **pr,
             },
             "issues": {"nodes": [{"number": n, "url": f"https://example/{n}"} for n in broken]},
@@ -71,12 +72,13 @@ class CiAdmissionTest(unittest.TestCase):
 
     def test_limit_exemptions(self):
         self.assertEqual(self.run_check(limit="0")[0], 0)
-        self.assertEqual(self.run_check(reviewDecision="APPROVED")[0], 0)
+        self.assertEqual(self.run_check(reviews=["APPROVED"])[0], 0)
+        self.assertEqual(self.run_check(reviews=["APPROVED", "CHANGES_REQUESTED"])[0], 1)
         self.assertEqual(self.run_check(labels=["ci:admit"])[0], 0)
         self.assertEqual(self.run_check(author={"login": "app", "__typename": "Bot"})[0], 0)
 
     def test_broken_main_blocks_every_ready_pr_except_its_fix(self):
-        code, output = self.run_check(number=10, limit="0", broken=[7], reviewDecision="APPROVED")
+        code, output = self.run_check(number=10, limit="0", broken=[7], reviews=["APPROVED"])
         self.assertEqual(code, 1)
         self.assertIn("https://example/7", output)
         self.assertEqual(self.run_check(number=10, broken=[7], fixes=[8])[0], 1)
@@ -84,6 +86,7 @@ class CiAdmissionTest(unittest.TestCase):
         self.assertEqual(self.run_check(number=30, broken=[7], fixes=[7])[0], 0)
         self.assertEqual(self.run_check(broken=[7], labels=["ci:admit"])[0], 0)
         self.assertEqual(self.run_check(broken=[7], isDraft=True)[0], 0)
+        self.assertEqual(self.run_check(number=10, broken=[7], baseRefName="release/v1.3")[0], 0)
 
     def test_lookup_failure_admits_with_a_warning(self):
         code, output = self.run_check(broken=[7], error=OSError("unavailable"))
@@ -93,8 +96,8 @@ class CiAdmissionTest(unittest.TestCase):
     def test_required_script_jobs_run_admission_themselves(self):
         # In a separate job, a rejection would skip the required job, and GitHub
         # counts a skipped job as passed.
-        for name in ("rust", "integration"):
-            text = (GITHUB / f"workflows/{name}.yml").read_text()
+        for name in ("rust", "integration", "checks"):
+            text = (GITHUB / f"workflows/{name}.yml").read_text(encoding="utf-8")
             job = re.search(r"^  github-script-tests:\n(.*?)(?=^  \S)", text, re.M | re.S)[1]
             self.assertRegex(job, r"if: \$\{\{ github.event_name == 'pull_request' \}\}\n.*\n?"
                                   r"(?s:.*)run: python3 .github/scripts/ci-admission.py")

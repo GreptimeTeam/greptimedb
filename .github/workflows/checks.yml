@@ -70,10 +70,21 @@ jobs:
     name: GitHub Script Tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check CI admission
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MAX_READY_PRS: ${{ vars.MAX_READY_PRS_WITH_CI || 10 }}
+        run: python3 .github/scripts/ci-admission.py
       - uses: ./.github/actions/github-script-tests
 
   scope-rules:

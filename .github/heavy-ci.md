@@ -22,9 +22,11 @@ not run in the queue, and coverage runs on the nightly schedule.
 
 A conflict that only a test can detect is not caught before merge. To find it,
 Rust CI and Integration CI also run the PR suites on main at 05:00, 11:00, and
-17:00 Asia/Shanghai, every day. These batch runs skip fuzz, coverage, platform
-checks, and the extended compatibility window. A failed batch opens an
-`O-ci-failure` issue; the next successful batch closes it.
+17:00 Asia/Shanghai, every day. These batch runs skip fuzz, coverage, and
+platform checks. With the nightly run at 23:00, main is tested every six hours.
+A failure of the shared suites in any of these runs, including the extended
+compatibility window, opens an `O-ci-failure` issue; the next run in which they
+all pass closes it. Fuzz, coverage, and platform failures are not reported.
 
 Docs CI reports the required Integration CI checks for merge groups. Keep that
 list in sync when a required check is added to or removed from Integration CI.
@@ -40,22 +42,25 @@ for same-repository draft PRs with their existing authorization rules.
 
 ## Admission of ready PRs
 
-`.github/scripts/ci-admission.py` runs first in the required script-test jobs of
-Rust CI and Integration CI. When it rejects a PR, those jobs fail, no expensive
-job in the two workflows starts, and the PR cannot merge. Drafts, merge groups,
-scheduled runs, and manual runs are not checked. Either rule rejects a PR:
+`.github/scripts/ci-admission.py` runs first in the script-test jobs of Rust CI,
+Integration CI, and Checks. When it rejects a PR, those jobs fail, no expensive
+job in the three workflows starts, and the PR cannot merge. Drafts, docs-only
+PRs, merge groups, scheduled runs, and manual runs are not checked. Either rule
+rejects a PR:
 
-- **Broken main:** an issue labeled `main-broken` is open and the PR does not
-  link it with `Closes #N`. Add the label after confirming that `main` fails a
-  required check, not for flaky, fuzz, or platform failures.
+- **Broken main:** the PR targets `main`, an issue labeled `main-broken` is open,
+  and the PR does not link it with `Closes #N`. Add the label after confirming
+  that `main` fails a required check, not for flaky, fuzz, or platform failures.
+  After the issue is closed, convert the PR to draft and mark it ready again. A
+  re-run reuses the old merge commit, which still contains the breakage.
 - **Ready PR limit:** the author has more than 10 ready PRs and this one is not
-  among the 10 oldest. Approved PRs and bot authors are exempt. The repository
-  variable `MAX_READY_PRS_WITH_CI` overrides the number; `0` disables the rule.
+  among the 10 oldest. Approved PRs and bot authors are exempt. After a slot is
+  free, re-run the failed jobs of the three workflows. The repository variable
+  `MAX_READY_PRS_WITH_CI` overrides the number; `0` disables the rule.
 
 A PR that links the `main-broken` issue, or has the `ci:admit` label, bypasses
-both rules. After the reason is gone, re-run the failed jobs of both workflows;
-nothing restarts them automatically. If the lookup itself fails, the PR is
-admitted with a warning.
+both rules. Nothing restarts a rejected PR automatically. If the lookup itself
+fails, the PR is admitted with a warning.
 
 ## Broken main
 

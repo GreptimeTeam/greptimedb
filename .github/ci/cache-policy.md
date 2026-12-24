@@ -9,6 +9,8 @@ Integration CI's nightly schedule runs the fuzz builds and suites,
 including the profile-CI binary and Kafka helper, to populate main caches.
 To warm these caches manually after deployment, run Integration CI on main with
 `fuzz_profile: all`; no internal `ci_command` marker is required.
+The six-hourly batch runs on main also save the caches of the jobs they run when
+`Cargo.lock` or a manifest changed since the last save.
 
 Rust CI's nightly schedule warms the Windows and RISC-V compilation
 caches. Nightly CI's existing schedule warms its Windows runtime test caches.

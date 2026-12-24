@@ -427,7 +427,7 @@ jobs:
         run: tar -xvf ./bins.tar.gz
       - name: Compute nightly compat window
         id: nightly
-        if: ${{ github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *' }}
+        if: ${{ github.event_name == 'schedule' }}
         shell: bash
         run: echo "extra=$(python3 .github/scripts/update-compat-versions.py --nightly-window)" >> "$GITHUB_OUTPUT"
       - name: Run compatibility test
@@ -1175,9 +1175,9 @@ jobs:
           docker rm $(docker ps -a -q)
           docker system prune -f
 
-  report-batch:
-    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event.schedule == '0 3,9,21 * * *' }}
-    name: Report batch result
+  report-scheduled:
+    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' }}
+    name: Report scheduled result
     needs: [github-script-tests, build, sqlness, sqlness-kvbackend, export-import-v2-e2e, run-multi-lang-tests, compat]
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -3,7 +3,9 @@ const { resolve } = require('node:path');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const workflows = resolve(__dirname, '../workflows');
-const integration = readFileSync(resolve(workflows, 'integration.yml'), 'utf8');
+// Git for Windows may check the workflows out with CRLF.
+const read = file => readFileSync(resolve(workflows, file), 'utf8').replaceAll('\r\n', '\n');
+const integration = read('integration.yml');
 const suites = ['fuzztest', 'unstable-fuzztest', 'distributed-fuzztest', 'distributed-fuzztest-with-chaos'];
 const batchCron = '0 3,9,21 * * *';
 const prerequisites = ['prepare-fuzz-targets', 'build-greptime-ci'];
@@ -48,7 +50,7 @@ test('core integration tests run on every ready PR update and on schedule', () =
   }
 });
 test('batch schedule runs the PR suites on main and leaves the rest to the nightly run', () => {
-  const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
+  const rust = read('rust.yml');
   for (const workflow of [rust, integration]) {
     assert.ok(workflow.includes(`- cron: "${batchCron}"`));
   }
@@ -57,6 +59,10 @@ test('batch schedule runs the PR suites on main and leaves the rest to the night
     assert.equal(enabled(job, batch), true, job);
   }
   for (const job of ['clippy', 'test']) assert.equal(enabled(job, { ...batch, workflow: rust }), true, job);
+  // The 23:00 run is one of the six-hourly runs, so it must report as well.
+  for (const workflow of [rust, integration]) {
+    assert.match(workflow, /^  report-scheduled:\n    if: \$\{\{ always\(\) && [^\n]*github\.event_name == 'schedule' \}\}/m);
+  }
   for (const [workflow, jobs] of [
     [integration, [...suites, ...prerequisites]], [rust, ['coverage', 'check-windows', 'check-riscv64']],
   ]) {
@@ -67,8 +73,8 @@ test('batch schedule runs the PR suites on main and leaves the rest to the night
   }
 });
 test('merge groups run Clippy, and placeholders report only Integration CI checks', () => {
-  const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
-  const docs = readFileSync(resolve(workflows, 'docs.yml'), 'utf8');
+  const rust = read('rust.yml');
+  const docs = read('docs.yml');
   const event = 'merge_group';
   assert.equal(enabled('clippy', { workflow: rust, event }), true);
   for (const job of ['test', 'coverage']) assert.equal(enabled(job, { workflow: rust, event }), false, job);
@@ -87,8 +93,8 @@ test('merge groups run Clippy, and placeholders report only Integration CI check
   ]);
 });
 test('Windows compilation stays in Rust CI; test coverage remains in Nightly CI', () => {
-  const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
-  const nightly = readFileSync(resolve(workflows, 'nightly-ci.yml'), 'utf8');
+  const rust = read('rust.yml');
+  const nightly = read('nightly-ci.yml');
   assert.match(rust, /^  check-windows:/m);
   assert.doesNotMatch(rust, /^  test-windows:/m);
   assert.match(nightly, /^  test-on-windows:/m);
@@ -134,7 +140,7 @@ test('script tests gate expensive Rust and Checks jobs', () => {
     ['rust.yml', ['clippy', 'check-riscv64', 'check-windows', 'test', 'coverage']],
     ['checks.yml', ['check']]
   ]) {
-    const workflow = readFileSync(resolve(workflows, file), 'utf8');
+    const workflow = read(file);
     for (const job of jobs) {
       const event = job === 'coverage' ? 'schedule' : 'workflow_dispatch';
       assert.equal(enabled(job, { workflow, event }), true, job);
@@ -146,7 +152,7 @@ test('script tests gate expensive Rust and Checks jobs', () => {
 });
 
 test('platform compilation runs only on schedule or manual dispatch', () => {
-  const workflow = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
+  const workflow = read('rust.yml');
   for (const job of ['check-windows', 'check-riscv64']) {
     for (const event of ['pull_request', 'merge_group']) {
       assert.equal(enabled(job, { workflow, event, action: 'opened' }), false, job);
