@@ -15676,9 +15676,11 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
 
     // `count_values` writes the value it counted into the label the first argument names, so each
     // row carries that label beside the group's own labels. `val` is no label of either series, so
-    // the second query groups both inputs together and counts each of them once.
-    let by_name = r#"count_values by (__name__) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"})"#;
-    let by_field = r#"sum(count_values by (val) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"}))"#;
+    // the `by (val)` queries group both inputs together and count each of them once.
+    let pair = r#"native_cv_demo{host="a"} or native_cv_other{host="b"}"#;
+    let by_name = format!(r#"count_values by (__name__) ("sample", {pair})"#);
+    let by_field_inner = format!(r#"count_values by (val) ("sample", {pair})"#);
+    let by_field = format!("sum({by_field_inner})");
     let counted = |name: &str| {
         std::collections::BTreeMap::from([
             ("__name__".to_string(), name.to_string()),
@@ -15718,6 +15720,21 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
         vec![(0, std::collections::BTreeMap::new(), 2.0)],
         native_rows,
         "{by_field}: absent val remains absent"
+    );
+
+    let sql = format!("TQL EVAL (0, 0, '1s') {by_field_inner}");
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert!(observer.fused().is_some(), "{by_field_inner} runs natively");
+    assert_eq!(
+        vec![(
+            0,
+            std::collections::BTreeMap::from([("sample".to_string(), "1".to_string())]),
+            2.0
+        )],
+        native_rows,
+        "{by_field_inner}: the written sample label alone, with no val label"
     );
 }
 

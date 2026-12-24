@@ -3613,7 +3613,7 @@ fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
         expr: NativeExpr::Vector {
             input: Box::new(one_field()),
             op: BoundVectorOp::CountValues {
-                label: Arc::from("f0"),
+                label: Arc::from(""),
                 group: Grouping::By(Arc::new(["f0".into()])),
             },
         },
@@ -3701,7 +3701,7 @@ fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
         ),
     ];
     for (shape, node) in cases {
-        assert_admission(node, true, shape);
+        assert_admission(node, false, shape);
     }
 }
 
