@@ -172,7 +172,8 @@ pub fn unknown_partition_range_weight(
     max_known.max(min_rows_per_partition).max(1)
 }
 
-/// Rows per series at the high end of a Narthex IPC point range.
+/// Cross-Parquet and Narthex scheduling heuristic: rows per series at the high end
+/// of a Narthex IPC point range.
 const SERIES_SCAN_ROWS_PER_SERIES: usize = 8;
 
 fn ceil_sqrt(value: usize) -> usize {

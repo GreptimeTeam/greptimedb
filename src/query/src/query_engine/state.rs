@@ -2761,21 +2761,10 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_parallelism_keeps_small_filtered_scan_on_one_partition() {
-        let engine_state = new_query_engine_state();
-        let mut session = engine_state.session_state();
-        assert!(adaptive_enabled(&session));
-        *session.config_mut() = session.config().clone().with_target_partitions(184);
-
-        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, time_ranges(&[100]));
-        assert_eq!(leaf_partitions, vec![1]);
-        assert!(repartitions.is_empty(), "{repartitions:?}");
-    }
-
-    #[test]
     fn adaptive_parallelism_keeps_known_big_and_unknown_scans_expanded() {
         let engine_state = new_query_engine_state();
         let mut session = engine_state.session_state();
+        assert!(adaptive_enabled(&session));
         *session.config_mut() = session.config().clone().with_target_partitions(184);
 
         let unknown = vec![PartitionRange {

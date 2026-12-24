@@ -18,6 +18,10 @@ use std::sync::Arc;
 use common_telemetry::debug;
 use datafusion::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -100,22 +104,7 @@ pub struct ScanParallelismPlan {
     pub scanner_target_partitions: usize,
 }
 
-/// Computes `(ranges, ScanParallelismPlan)` for `region_scan_exec`, or `None` when
-/// the scan already has assigned partitions or uses a single-partition scanner.
-pub fn plan_region_scan_parallelism(
-    region_scan_exec: &RegionScanExec,
-    target_partitions: usize,
-    min_rows_per_partition: usize,
-) -> Option<(Vec<PartitionRange>, ScanParallelismPlan)> {
-    plan_region_scan_parallelism_with(
-        region_scan_exec,
-        target_partitions,
-        min_rows_per_partition,
-        false,
-    )
-}
-
-fn plan_region_scan_parallelism_with(
+fn plan_region_scan_parallelism(
     region_scan_exec: &RegionScanExec,
     target_partitions: usize,
     min_rows_per_partition: usize,
@@ -193,6 +182,15 @@ pub(crate) fn single_input_region_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<
         if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
             return Some(scan);
         }
+        if !node.is::<FilterExec>()
+            && !node.is::<ProjectionExec>()
+            && !node.is::<SortExec>()
+            && !node.is::<LocalLimitExec>()
+            && !node.is::<GlobalLimitExec>()
+            && !node.is::<OutputRequirementExec>()
+        {
+            return None;
+        }
         let children = node.children();
         if children.len() != 1 {
             return None;
@@ -251,11 +249,11 @@ impl ParallelizeScan {
             if let Some(sort) = node.downcast_ref::<SortExec>() {
                 let effective_partitions = single_input_region_scan(sort.input())
                     .and_then(|scan| {
-                        plan_region_scan_parallelism_with(
+                        plan_region_scan_parallelism(
                             scan,
                             target_partitions,
                             min_rows_per_partition,
-                            adaptive_scan_parallelism,
+                            single_input_chain,
                         )
                     })
                     .map(|(_, parallelism)| parallelism.output_partitions)
@@ -280,11 +278,11 @@ impl ParallelizeScan {
                     // save the first order expr
                     first_order_expr = Some(sort_exec.expr().first()).cloned();
                 } else if let Some(region_scan_exec) = plan.downcast_ref::<RegionScanExec>() {
-                    let Some((ranges, mut parallelism)) = plan_region_scan_parallelism_with(
+                    let Some((ranges, mut parallelism)) = plan_region_scan_parallelism(
                         region_scan_exec,
                         target_partitions,
                         min_rows_per_partition,
-                        adaptive_scan_parallelism,
+                        single_input_chain,
                     ) else {
                         return Ok(Transformed::no(plan));
                     };
@@ -563,6 +561,36 @@ mod test {
             .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
             .collect();
         assert_eq!(big_per_partition, vec![1, 1]);
+    }
+
+    #[test]
+    fn single_input_region_scan_rejects_row_expanding_operators() {
+        use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
+        use datafusion_common::DFSchema;
+        use promql::extension_plan::InstantManipulate;
+
+        let scan = unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default);
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(scan.schema()).unwrap()),
+        });
+        // A single sample can cover every step within the lookback window.
+        let instant = InstantManipulate::new(
+            0,
+            60_000,
+            300_000,
+            1_000,
+            0,
+            "ts".into(),
+            vec![],
+            None,
+            input,
+        )
+        .to_execution_plan(Arc::clone(&scan));
+        assert!(single_input_region_scan(&instant).is_none());
+
+        let local_limit = Arc::new(LocalLimitExec::new(scan, 10)) as Arc<dyn ExecutionPlan>;
+        assert!(single_input_region_scan(&local_limit).is_some());
     }
 
     #[test]
@@ -1089,6 +1117,23 @@ mod test {
         );
         assert_eq!(scan_series.scanner_target_partitions(), 8);
         assert_eq!(scan_series.get_partition_ranges(), series_ranges);
+
+        let multi_input = UnionExec::try_new(vec![
+            make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
+            make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
+        ])
+        .unwrap();
+        assert!(single_input_region_scan(&multi_input).is_none());
+        let plan = ParallelizeScan.optimize(multi_input, &auto_config).unwrap();
+        let mut series_partitions = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                series_partitions.push(scan.properties().output_partitioning().partition_count());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(series_partitions, vec![8, 8]);
     }
 
     #[test]
