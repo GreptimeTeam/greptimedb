@@ -4814,7 +4814,7 @@ mod tests {
             assert_eq!(response.failures[0].0, failed_index);
             assert_eq!(
                 response.failures[0].1.status_code(),
-                StatusCode::InvalidArguments
+                StatusCode::RequestOutdated
             );
             let engine = server
                 .inner
