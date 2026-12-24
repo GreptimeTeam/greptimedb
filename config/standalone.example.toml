@@ -895,7 +895,7 @@ auto_flush_interval = "10m"
 #+ default_region_write_buffer_size = "0"
 
 ## Cache size for SST metadata. Setting it to 0 to disable the cache.
-## If not set, it's default to 1/8 of OS memory with a max limitation of 512MB.
+## If not set, it's default to 1/8 of OS memory with a max limitation of 512MB or 1/64 of OS memory, whichever is larger.
 ## @toml2docs:none-default="Auto"
 #+ sst_meta_cache_size = "512MB"
 
