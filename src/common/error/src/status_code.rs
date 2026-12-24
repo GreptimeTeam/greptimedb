@@ -236,6 +236,25 @@ macro_rules! define_from_tonic_status {
                         .get(key)
                         .and_then(|v| String::from_utf8(v.as_bytes().to_vec()).ok())
                 }
+                // Without a GreptimeDB status, `Unavailable` means the peer was unreachable
+                // or refused the connection, and an `Unknown` transport error means it
+                // dropped the connection mid-request, as a restarting datanode or metasrv does.
+                fn peer_unavailable(e: &tonic::Status) -> bool {
+                    match e.code() {
+                        tonic::Code::Unavailable => true,
+                        tonic::Code::Unknown => {
+                            let mut source = std::error::Error::source(e);
+                            while let Some(err) = source {
+                                if err.is::<tonic::transport::Error>() {
+                                    return true;
+                                }
+                                source = err.source();
+                            }
+                            false
+                        }
+                        _ => false,
+                    }
+                }
                 let code = metadata_value(&e, $crate::GREPTIME_DB_HEADER_ERROR_CODE)
                     .and_then(|s| {
                         if let Ok(code) = s.parse::<u32>() {
@@ -245,11 +264,9 @@ macro_rules! define_from_tonic_status {
                         }
                     })
                     .unwrap_or_else(|| match e.code() {
+                        _ if peer_unavailable(&e) => StatusCode::StorageUnavailable,
                         tonic::Code::Cancelled => StatusCode::Cancelled,
                         tonic::Code::DeadlineExceeded => StatusCode::DeadlineExceeded,
-                        // No GreptimeDB status: the peer was unreachable or refused the
-                        // connection, as a restarting datanode or metasrv does.
-                        tonic::Code::Unavailable => StatusCode::StorageUnavailable,
                         _ => StatusCode::Internal,
                     });
 
@@ -257,7 +274,7 @@ macro_rules! define_from_tonic_status {
                     .unwrap_or_else(|| e.message().to_string());
                 let retry_hint = metadata_value(&e, $crate::GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(if e.code() == tonic::Code::Unavailable {
+                    .unwrap_or(if peer_unavailable(&e) {
                         $crate::ext::RetryHint::Retryable
                     } else {
                         $crate::ext::RetryHint::NonRetryable
