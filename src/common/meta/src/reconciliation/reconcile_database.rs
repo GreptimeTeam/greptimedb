@@ -445,7 +445,8 @@ mod tests {
             "greptime".to_string(),
             "public".to_string(),
             false,
-            1,
+            // t1 is still pending when the lookup of t2 fails.
+            2,
             ResolveStrategy::UseLatest,
             false,
         );
@@ -483,7 +484,6 @@ mod tests {
         }
         assert_eq!(errors, 1);
         scheduled.sort_unstable();
-        scheduled.dedup();
         assert_eq!(scheduled, vec![1024, 1025, 1026]);
     }
 
