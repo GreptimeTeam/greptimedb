@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use arrow::compute::{can_cast_types, cast};
+use arrow::compute::{CastOptions, can_cast_types, cast};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
@@ -22,6 +22,8 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, GenericListArray, StructArray, new_null_array};
 use arrow_schema::{DataType, Field};
+use parquet_variant::{VariantPath, VariantPathElement};
+use parquet_variant_compute::{GetOptions, variant_get};
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
@@ -115,6 +117,49 @@ impl JsonArray<'_> {
         } else {
             self.project_to(target)
         }
+    }
+
+    /// Projects a scalar field stored only in the JSON2 v2 remainder at `path`.
+    ///
+    /// `path` holds already-parsed non-empty object key segments. Rows with a
+    /// null root or a missing path project as null.
+    pub fn project_remainder_path(&self, path: &[String], target: &DataType) -> Result<ArrayRef> {
+        let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
+            reason: "JSON2 layout v2 root array must be a struct",
+        })?;
+        let remainder =
+            structs
+                .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+                .context(AlignJsonArraySnafu {
+                    reason: "JSON2 layout v2 root array must contain a remainder field",
+                })?;
+        let variant_path = VariantPath::new(
+            path.iter()
+                .map(|segment| VariantPathElement::field(segment.as_str()))
+                .collect(),
+        );
+        let extracted = variant_get(
+            remainder,
+            GetOptions::new_with_path(variant_path).with_cast_options(CastOptions {
+                safe: false,
+                ..Default::default()
+            }),
+        )
+        .context(ArrowComputeSnafu)?;
+        let mut values = if extracted.data_type().is_null() {
+            vec![Value::Null; structs.len()]
+        } else {
+            variant_to_json_values(&extracted)?
+                .into_iter()
+                .map(|value| value.unwrap_or(Value::Null))
+                .collect()
+        };
+        for (i, value) in values.iter_mut().enumerate() {
+            if structs.is_null(i) {
+                *value = Value::Null;
+            }
+        }
+        project_json_values(values, target)
     }
 
     /// Rewrites a JSON2 array from the current physical layout into the specified
@@ -405,6 +450,7 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::value::ValueRef;
     use crate::vectors::json::variant::{json_values_to_variant, variant_field};
 
     #[test]
@@ -782,6 +828,318 @@ mod test {
         )
         .unwrap_err();
         assert!(error.to_string().contains("cannot merge 'nested.count'"));
+        Ok(())
+    }
+
+    fn build_json2_v2(settings: &JsonSettings, values: &[Option<Value>]) -> Result<ArrayRef> {
+        let mut builder =
+            JsonVectorBuilder::with_settings(settings, values.len(), JsonStringEncoding::Utf8View);
+        for value in values {
+            match value {
+                Some(value) => {
+                    let encoded = settings.encode(value.clone())?;
+                    builder.try_push_value_ref(&encoded.as_value_ref())?;
+                }
+                None => builder.try_push_value_ref(&ValueRef::Null)?,
+            }
+        }
+        Ok(builder.to_vector().to_arrow_array())
+    }
+
+    fn json2_v2_field(settings: &JsonSettings, data_type: DataType) -> Field {
+        Field::new("data", data_type, true).with_extension_type(Json2ExtensionType::new(Arc::new(
+            JsonMetadata::new(settings.clone()),
+        )))
+    }
+
+    fn narrow_struct_type(path: &[String], leaf: &DataType) -> DataType {
+        path.iter().rev().fold(leaf.clone(), |data_type, name| {
+            DataType::Struct(vec![Arc::new(Field::new(name, data_type, true))].into())
+        })
+    }
+
+    fn extract_leaf(array: &ArrayRef, path: &[String]) -> ArrayRef {
+        let mut current = array.clone();
+        for segment in path {
+            current = current
+                .as_struct()
+                .column_by_name(segment)
+                .expect("projected narrow struct field")
+                .clone();
+        }
+        current
+    }
+
+    fn assert_remainder_path_matches_project_to_v2(
+        array: &ArrayRef,
+        field: &Field,
+        segments: &[&str],
+        target: &DataType,
+    ) -> Result<ArrayRef> {
+        let path = segments
+            .iter()
+            .map(|segment| segment.to_string())
+            .collect::<Vec<_>>();
+        let extracted = JsonArray::from(array).project_remainder_path(&path, target)?;
+        assert_eq!(target, extracted.data_type());
+        assert_eq!(array.len(), extracted.len());
+
+        let narrow = narrow_struct_type(&path, target);
+        let projected = JsonArray::from(array).project_to_v2(field, &narrow)?;
+        let leaf = extract_leaf(&projected, &path);
+        assert_eq!(
+            &leaf, &extracted,
+            "path {segments:?}, target {target:?} mismatch"
+        );
+        Ok(extracted)
+    }
+
+    #[test]
+    fn test_project_remainder_path_only_remainder() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let values = vec![
+            None,
+            Some(json!({})),
+            Some(json!({"n": null})),
+            Some(json!({
+                "n": 42,
+                "nested": {"leaf": "x", "num": 7},
+                "a.b": true,
+                "": 3.5,
+                "strnum": "42",
+                "u64": u64::MAX,
+                "overflow": 2147483648i64,
+                "scalar": 5,
+                "flag": true,
+                "float": 1.25,
+            })),
+            Some(json!({
+                "nested": {"leaf": null},
+                "scalar": {"leaf": "from_nested"},
+                "strnum": "not-a-number",
+                "u64": "18446744073709551615",
+                "overflow": -1,
+                "flag": false,
+                "float": 2.0,
+            })),
+        ];
+        let array = build_json2_v2(&settings, &values)?;
+        let structs = array.as_struct();
+        assert_eq!(1, structs.num_columns());
+        assert_eq!(JSON2_REMAINDER_FIELD_NAME, structs.fields()[0].name());
+        assert_eq!(
+            vec![None, Some(json!({})), Some(json!({"n": null}))],
+            variant_to_json_values(structs.column(0))?[..3]
+        );
+
+        let field = json2_v2_field(&settings, array.data_type().clone());
+        let cases: &[(&[&str], DataType)] = &[
+            (&["n"], DataType::Utf8View),
+            (&["n"], DataType::Int64),
+            (&["strnum"], DataType::Int64),
+            (&["strnum"], DataType::UInt64),
+            (&["u64"], DataType::UInt64),
+            (&["u64"], DataType::Int64),
+            (&["u64"], DataType::Utf8View),
+            (&["overflow"], DataType::Int32),
+            (&["overflow"], DataType::Int64),
+            (&["flag"], DataType::Boolean),
+            (&["flag"], DataType::Utf8View),
+            (&["float"], DataType::Float64),
+            (&["float"], DataType::Int64),
+            (&["a.b"], DataType::Boolean),
+            (&["a.b"], DataType::Utf8View),
+            (&[""], DataType::Float64),
+            (&["nested", "leaf"], DataType::Utf8View),
+            (&["nested", "num"], DataType::Int64),
+            (&["scalar", "leaf"], DataType::Utf8View),
+            (&["flag", "x"], DataType::Boolean),
+            (&["missing"], DataType::Utf8View),
+        ];
+        for (segments, target) in cases {
+            assert_remainder_path_matches_project_to_v2(&array, &field, segments, target)?;
+        }
+
+        let n = assert_remainder_path_matches_project_to_v2(
+            &array,
+            &field,
+            &["n"],
+            &DataType::Utf8View,
+        )?;
+        let n = JsonArray::from(&n);
+        assert_eq!(Value::Null, n.try_get_value(0)?);
+        assert_eq!(Value::Null, n.try_get_value(1)?);
+        assert_eq!(Value::Null, n.try_get_value(2)?);
+        assert_eq!(json!("42"), n.try_get_value(3)?);
+        assert_eq!(Value::Null, n.try_get_value(4)?);
+
+        let empty_key =
+            assert_remainder_path_matches_project_to_v2(&array, &field, &[""], &DataType::Float64)?;
+        assert_eq!(json!(3.5), JsonArray::from(&empty_key).try_get_value(3)?);
+
+        let scalar_ancestor = assert_remainder_path_matches_project_to_v2(
+            &array,
+            &field,
+            &["scalar", "leaf"],
+            &DataType::Utf8View,
+        )?;
+        assert_eq!(
+            Value::Null,
+            JsonArray::from(&scalar_ancestor).try_get_value(3)?
+        );
+        assert_eq!(
+            json!("from_nested"),
+            JsonArray::from(&scalar_ancestor).try_get_value(4)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_remainder_path_all_null_remainder() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let array = build_json2_v2(&settings, &[None, None])?;
+        let field = json2_v2_field(&settings, array.data_type().clone());
+        for target in [DataType::Utf8View, DataType::UInt64, DataType::Boolean] {
+            let extracted =
+                assert_remainder_path_matches_project_to_v2(&array, &field, &["n"], &target)?;
+            assert_eq!(2, extracted.len());
+            assert_eq!(2, extracted.null_count());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_remainder_path_with_explicit_siblings() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![
+                JsonTypeHint {
+                    path: vec!["hot".to_string()],
+                    data_type: ConcreteDataType::int64_datatype(),
+                    inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
+                },
+                JsonTypeHint {
+                    path: vec!["nested".to_string(), "hot".to_string()],
+                    data_type: ConcreteDataType::string_datatype(),
+                    inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
+                },
+            ],
+            Some(0),
+        )?;
+        let values = vec![
+            None,
+            Some(json!({})),
+            Some(json!({"hot": 1, "cold": "a"})),
+            Some(json!({"hot": null, "cold": null})),
+            Some(json!({"nested": {"hot": "h", "cold": "b"}})),
+            Some(json!({"nested": {"cold": "c"}})),
+        ];
+        let array = build_json2_v2(&settings, &values)?;
+        let structs = array.as_struct();
+        assert!(structs.column_by_name("hot").is_some());
+        assert!(structs.column_by_name("nested").is_some());
+        assert!(structs.column_by_name(JSON2_REMAINDER_FIELD_NAME).is_some());
+
+        let field = json2_v2_field(&settings, array.data_type().clone());
+        let cold = assert_remainder_path_matches_project_to_v2(
+            &array,
+            &field,
+            &["cold"],
+            &DataType::Utf8View,
+        )?;
+        let cold = JsonArray::from(&cold);
+        assert_eq!(Value::Null, cold.try_get_value(0)?);
+        assert_eq!(Value::Null, cold.try_get_value(1)?);
+        assert_eq!(json!("a"), cold.try_get_value(2)?);
+        assert_eq!(Value::Null, cold.try_get_value(3)?);
+        assert_eq!(Value::Null, cold.try_get_value(4)?);
+        assert_eq!(Value::Null, cold.try_get_value(5)?);
+        assert_remainder_path_matches_project_to_v2(&array, &field, &["cold"], &DataType::Int64)?;
+
+        let nested_cold = assert_remainder_path_matches_project_to_v2(
+            &array,
+            &field,
+            &["nested", "cold"],
+            &DataType::Utf8View,
+        )?;
+        let nested_cold = JsonArray::from(&nested_cold);
+        assert_eq!(Value::Null, nested_cold.try_get_value(0)?);
+        assert_eq!(Value::Null, nested_cold.try_get_value(1)?);
+        assert_eq!(Value::Null, nested_cold.try_get_value(2)?);
+        assert_eq!(Value::Null, nested_cold.try_get_value(3)?);
+        assert_eq!(json!("b"), nested_cold.try_get_value(4)?);
+        assert_eq!(json!("c"), nested_cold.try_get_value(5)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_remainder_path_root_null_overrides_remainder() -> Result<()> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let array = build_json2_v2(
+            &settings,
+            &[Some(json!({"n": "hidden"})), Some(json!({"n": "visible"}))],
+        )?;
+        let structs = array.as_struct();
+        let masked: ArrayRef = Arc::new(StructArray::new(
+            structs.fields().clone(),
+            structs.columns().to_vec(),
+            Some(arrow::buffer::NullBuffer::from(vec![false, true])),
+        ));
+        assert_eq!(
+            Some(json!({"n": "hidden"})),
+            variant_to_json_values(masked.as_struct().column(0))?[0]
+        );
+        let field = json2_v2_field(&settings, masked.data_type().clone());
+        let extracted = assert_remainder_path_matches_project_to_v2(
+            &masked,
+            &field,
+            &["n"],
+            &DataType::Utf8View,
+        )?;
+        assert!(extracted.is_null(0));
+        assert_eq!(
+            json!("visible"),
+            JsonArray::from(&extracted).try_get_value(1)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_project_remainder_path_rejects_invalid_layout() -> Result<()> {
+        let not_struct: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let error = JsonArray::from(&not_struct)
+            .project_remainder_path(&["n".to_string()], &DataType::Int64)
+            .unwrap_err();
+        assert!(error.to_string().contains("must be a struct"));
+
+        let fields = Fields::from(vec![Arc::new(Field::new("hot", DataType::Int64, true))]);
+        let missing_remainder: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+            None,
+        ));
+        let error = JsonArray::from(&missing_remainder)
+            .project_remainder_path(&["n".to_string()], &DataType::Int64)
+            .unwrap_err();
+        assert!(error.to_string().contains("must contain a remainder field"));
+
+        let fields = Fields::from(vec![Arc::new(Field::new(
+            JSON2_REMAINDER_FIELD_NAME,
+            DataType::Int64,
+            true,
+        ))]);
+        let invalid_remainder: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+            None,
+        ));
+        let error = JsonArray::from(&invalid_remainder)
+            .project_remainder_path(&["n".to_string()], &DataType::Int64)
+            .unwrap_err();
+        assert!(error.to_string().contains("Arrow failed to compute"));
         Ok(())
     }
 }
