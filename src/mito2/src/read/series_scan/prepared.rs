@@ -443,6 +443,8 @@ impl PreparedData {
                 }
             }
         }
+        let needs_tag_values =
+            batch_output || sample_schema.is_none() || sample_partition.is_some();
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
@@ -526,6 +528,9 @@ impl PreparedData {
                         .map_err(|error| invalid(error.to_string()))?,
                 );
             }
+            // Discovery residuals expect the logical Utf8 schema. Sample predicates run
+            // separately on the merged sample columns, not on these label arrays.
+            request.dictionary_labels = !needs_tag_values && filters.is_empty();
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
@@ -637,6 +642,7 @@ impl PreparedData {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
+                    .filter(|_| needs_tag_values)
                     .map(|(id, index)| {
                         let strings = batch
                             .columns()
@@ -659,6 +665,11 @@ impl PreparedData {
                     } else {
                         fresh.push((id, row));
                     }
+                }
+                if fresh.is_empty() {
+                    preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                    preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                    continue;
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -690,9 +701,12 @@ impl PreparedData {
                     let owner = Arc::new(
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
-                    let label_batch =
-                        SeriesLabelBatch::try_new(retained.clone(), columns, owner.clone())
-                            .map_err(|e| invalid(e.to_string()))?;
+                    let label_batch = SeriesLabelBatch::try_new(
+                        compact_label_dictionaries(retained)?,
+                        columns,
+                        owner.clone(),
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
                     owner
                         .try_grow(label_batch.estimated_size())
                         .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -1225,6 +1239,58 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             ),
         ))
     }
+}
+
+/// Shares the decoded block unless filtering or deduplication left a sparse dictionary.
+fn compact_label_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
+    // Check occupancy only for unusually heavy values; this is not a reservation estimate.
+    const BYTES_PER_ROW: usize = 256;
+    let rows = batch.num_rows();
+    let mut compact = None;
+    for (index, array) in batch.columns().iter().enumerate() {
+        let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
+            continue;
+        };
+        // Narthex represents slot zero with null keys. Unconditional Arrow GC would
+        // drop that slot and copy even a fully referenced dictionary on every scan.
+        let values = dict.values();
+        let slots = values.len() - values.null_count();
+        let prune = slots > rows.saturating_mul(2)
+            || values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    let payload = strings.value_data().len();
+                    if payload <= rows.saturating_mul(BYTES_PER_ROW) {
+                        return false;
+                    }
+                    // Count each referenced slot once, excluding offsets and allocation padding.
+                    let used = dict.occupancy().set_indices().fold(0usize, |bytes, i| {
+                        bytes.saturating_add(strings.value(i).len())
+                    });
+                    payload > used.saturating_mul(2)
+                });
+        let retained = if prune {
+            arrow_select::dictionary::garbage_collect_dictionary::<UInt32Type>(dict)
+                .context(ComputeArrowSnafu)?
+        } else if dict.keys().values().inner().capacity()
+            > rows.saturating_mul(4 * size_of::<u32>())
+        {
+            // A small contiguous slice can still pin all block keys. Keep the shared values.
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_iter(dict.keys().iter()),
+                values.clone(),
+            )
+            .context(ComputeArrowSnafu)?
+        } else {
+            continue;
+        };
+        compact.get_or_insert_with(|| batch.columns().to_vec())[index] = Arc::new(retained);
+    }
+    let Some(arrays) = compact else {
+        return Ok(batch);
+    };
+    RecordBatch::try_new(batch.schema(), arrays).context(ComputeArrowSnafu)
 }
 
 /// Omits tags only when every predicate is enforced either on the series index
