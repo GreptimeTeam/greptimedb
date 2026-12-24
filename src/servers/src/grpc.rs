@@ -31,13 +31,12 @@ use common_telemetry::{error, info, warn};
 use futures::FutureExt;
 use http::{HeaderName, Method};
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_server::ArrowMetricsServiceServer;
-use servers_api::error::{
-    AlreadyStartedSnafu, InternalSnafu, Result, StartGrpcSnafu, TcpBindSnafu,
-};
-use snafu::{OptionExt, ResultExt};
+use servers_api::error::{AlreadyStartedSnafu, Result, StartGrpcSnafu, TcpBindSnafu};
+use snafu::ResultExt;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tokio::sync::oneshot::{self, Receiver, Sender};
+use tokio::sync::oneshot::{self, Sender};
+use tokio::task::JoinHandle;
 use tonic::service::Routes;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::ServerTlsConfig;
@@ -52,7 +51,7 @@ use crate::install_default_crypto_provider;
 use crate::metrics::MetricsMiddlewareLayer;
 use crate::otel_arrow::{HeaderInterceptor, OtelArrowServiceHandler};
 use crate::query_handler::OpenTelemetryProtocolHandlerRef;
-use crate::server::Server;
+use crate::server::{Server, drain_serve_task};
 
 /// The wrapped OTLP Arrow service type used by [`GrpcServer`].
 type OtelArrowService = MemoryLimiterExtensionService<
@@ -65,9 +64,8 @@ type OtelArrowService = MemoryLimiterExtensionService<
 pub struct GrpcServer {
     // states
     shutdown_tx: Mutex<Option<Sender<()>>>,
-    /// gRPC serving state receiver. Only present if the gRPC server is started.
-    /// Used to wait for the server to stop, performing the old blocking fashion.
-    serve_state: Mutex<Option<Receiver<Result<()>>>>,
+    /// The task serving connections; [Server::shutdown] waits for it to drain.
+    serve_task: Mutex<Option<JoinHandle<()>>>,
     // handlers
     routes: Mutex<Option<Routes>>,
     // tls config
@@ -116,22 +114,6 @@ impl GrpcServer {
             })
             .unwrap()
     }
-
-    pub async fn wait_for_serve(&self) -> Result<()> {
-        let mut serve_state = self.serve_state.lock().await;
-        let rx = serve_state.take().context(InternalSnafu {
-            err_msg: "gRPC serving state is unknown, maybe the server is not started, \
-                      or we have already waited for the serve result before.",
-        })?;
-        let Ok(result) = rx.await else {
-            warn!("Background gRPC serving task is quited before we can receive the serve result.");
-            return Ok(());
-        };
-        if let Err(e) = result {
-            error!(e; "GRPC serve error");
-        }
-        Ok(())
-    }
 }
 
 pub struct HealthCheckHandler;
@@ -151,11 +133,14 @@ pub const GRPC_SERVER: &str = "GRPC_SERVER";
 #[async_trait]
 impl Server for GrpcServer {
     async fn shutdown(&self) -> Result<()> {
-        let mut shutdown_tx = self.shutdown_tx.lock().await;
-        if let Some(tx) = shutdown_tx.take()
+        if let Some(tx) = self.shutdown_tx.lock().await.take()
             && tx.send(()).is_err()
         {
             info!("Receiver dropped, the grpc server has already exited");
+        }
+        let serve_task = self.serve_task.lock().await.take();
+        if let Some(serve_task) = serve_task {
+            drain_serve_task(self.name(), serve_task).await;
         }
         info!("Shutdown grpc server");
 
@@ -225,17 +210,16 @@ impl Server for GrpcServer {
             builder = builder.add_service(otel_arrow_service);
         }
 
-        let (serve_state_tx, serve_state_rx) = oneshot::channel();
-        let mut serve_state = self.serve_state.lock().await;
-        *serve_state = Some(serve_state_rx);
-
-        let _handle = common_runtime::spawn_global(async move {
-            let result = builder
+        let serve_task = common_runtime::spawn_global(async move {
+            if let Err(e) = builder
                 .serve_with_incoming_shutdown(incoming, rx.map(drop))
                 .await
-                .context(StartGrpcSnafu);
-            serve_state_tx.send(result)
+                .context(StartGrpcSnafu)
+            {
+                error!(e; "GRPC serve error");
+            }
         });
+        *self.serve_task.lock().await = Some(serve_task);
 
         self.bind_addr = Some(addr);
         Ok(())
