@@ -174,42 +174,40 @@ fn plan_fused_series(
         let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
             return Ok(None);
         };
-        let prepared_scan = prepared_region_scan(scan, target_partitions)?;
-        let projected_tags = if physical_inputs.len() == 1
-            && prepared_scan.supports_partial_label_projection()
-        {
-            let schema = prepared_scan.schema();
-            let scan_names = schema
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .collect::<HashSet<_>>();
-            let projected: Vec<&str> = binding
-                .tags
-                .iter()
-                .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
-                .map(String::as_str)
-                .collect();
-            if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected, true) {
-                return Err(DataFusionError::Plan("required labels missing".into()));
-            }
-            let full = projected.len()
-                == binding
+        let projected_tags =
+            if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
+                let schema = scan.schema();
+                let scan_names = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<HashSet<_>>();
+                let projected: Vec<&str> = binding
                     .tags
                     .iter()
-                    .filter(|tag| tag.as_str() != METRIC_NAME)
-                    .count();
-            (!full).then(|| {
-                projected
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            None
-        };
-        let tags: &[String] = projected_tags.as_deref().unwrap_or(binding.tags.as_slice());
-        let series_scan = series_scan_ready(&prepared_scan, metric_name, tags, &field_names)?;
+                    .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                    .map(String::as_str)
+                    .collect();
+                if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
+                    return Err(DataFusionError::Plan("required labels missing".into()));
+                }
+                let full = projected.len()
+                    == binding
+                        .tags
+                        .iter()
+                        .filter(|tag| tag.as_str() != METRIC_NAME)
+                        .count();
+                (!full).then(|| {
+                    projected
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+        let tags = projected_tags.as_deref().unwrap_or(binding.tags.as_slice());
+        let series_scan = series_scan(scan, metric_name, tags, &field_names, target_partitions)?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
             series_scan.label_source().clone(),
@@ -257,11 +255,14 @@ fn plan_raw_series_source(
 /// The leaf needs a prepared scan: range assignment runs after physical planning and cannot see a
 /// `SeriesScanExec`. Preparation keeps the scan's parallel layout, and the series-producer contract
 /// guarantees that one series stays in one scan partition.
-fn prepared_region_scan(
+fn series_scan(
     scan: &RegionScanExec,
+    metric_name: &str,
+    tags: &[String],
+    fields: &[String],
     target_partitions: usize,
-) -> DfResult<Arc<RegionScanExec>> {
-    Ok(if scan.is_partition_set() {
+) -> DfResult<Arc<SeriesScanExec>> {
+    let scan = if scan.is_partition_set() {
         Arc::new(scan.clone())
     } else {
         let partitions = table::table::scan::assign_partition_ranges(
@@ -272,38 +273,15 @@ fn prepared_region_scan(
             scan.with_new_partitions(partitions, target_partitions.max(1))
                 .map_err(|error| DataFusionError::External(error.into_inner()))?,
         )
-    })
-}
-
-fn logical_scan_tags(tags: &[String]) -> Vec<String> {
+    };
     // `__name__` is the metric name rather than a column of the region, so it is not one of the
     // logical tags the scan is asked to decode; the frame names each series' own metric.
-    tags.iter()
+    let logical_tags = tags
+        .iter()
         .filter(|tag| tag.as_str() != METRIC_NAME)
         .cloned()
-        .collect()
-}
-
-fn series_scan(
-    scan: &RegionScanExec,
-    metric_name: &str,
-    tags: &[String],
-    fields: &[String],
-    target_partitions: usize,
-) -> DfResult<Arc<SeriesScanExec>> {
-    let scan = prepared_region_scan(scan, target_partitions)?;
-    series_scan_ready(&scan, metric_name, tags, fields)
-}
-
-fn series_scan_ready(
-    scan: &Arc<RegionScanExec>,
-    metric_name: &str,
-    tags: &[String],
-    fields: &[String],
-) -> DfResult<Arc<SeriesScanExec>> {
-    let logical_tags = logical_scan_tags(tags);
-    Arc::clone(scan)
-        .try_to_named_series_scan(metric_name, &logical_tags, fields)?
+        .collect::<Vec<_>>();
+    scan.try_to_named_series_scan(metric_name, &logical_tags, fields)?
         .ok_or_else(|| {
             DataFusionError::Plan(format!(
                 "the region scan could not serve a raw series frame for metric {metric_name:?}: \

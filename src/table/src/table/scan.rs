@@ -442,12 +442,9 @@ impl RegionScanExec {
         self.is_partition_set
     }
 
-    /// Returns true when this prepared scan may be planned with only the logical tags its
+    /// Returns true when this logical-region scan may be planned with only the logical tags its
     /// own output schema projects.
     pub fn supports_partial_label_projection(&self) -> bool {
-        if !self.is_partition_set {
-            return false;
-        }
         let scanner = self.scanner.lock().unwrap();
         scanner.properties().is_logical_region()
             && scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId

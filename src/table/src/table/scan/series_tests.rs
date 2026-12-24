@@ -468,12 +468,8 @@ fn context() -> Arc<TaskContext> {
 }
 
 #[test]
-fn partial_label_projection_support_requires_prepared_logical_metric_scan() {
-    let (scan, state, _) = named_fixture();
-    assert!(!scan.supports_partial_label_projection());
-    let mut scan = scan
-        .with_new_partitions(vec![vec![]], 1)
-        .expect("the fixture scanner prepares");
+fn partial_label_projection_support_requires_logical_metric_scan() {
+    let (mut scan, state, _) = named_fixture();
     assert!(!scan.supports_partial_label_projection());
 
     scan.scanner.lock().unwrap().set_logical_region(true);

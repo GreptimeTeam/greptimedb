@@ -465,18 +465,19 @@ impl ExtensionPlanner for DistExtensionPlanner {
         } else {
             None
         };
-        // A source that merges label sets does so above this merge scan, where every region's
-        // answer arrives; a region running that merge too would buffer its whole answer and
-        // resolve a shared timestamp from its own share of the keys.
-        let label_set_source = match input_plan {
+        // A source that merges label sets or restores query-side metric names does so above this
+        // merge scan, where every region's answer arrives; a region running that merge too would
+        // buffer its whole answer and resolve a shared timestamp from its own share of the keys.
+        let raw_source = match input_plan {
             LogicalPlan::Extension(extension) => extension
                 .node
                 .as_any()
-                .downcast_ref::<promql::extension_plan::RawSeriesSource>()
-                .filter(|source| source.merges_label_sets()),
+                .downcast_ref::<promql::extension_plan::RawSeriesSource>(
+            ),
             _ => None,
         };
-        let region_plan = match label_set_source {
+        let label_set_source = raw_source.filter(|source| source.merges_label_sets());
+        let region_plan = match raw_source {
             Some(source) => LogicalPlan::Extension(Extension {
                 node: Arc::new(source.for_regions()),
             }),
@@ -497,7 +498,12 @@ impl ExtensionPlanner for DistExtensionPlanner {
         .with_raw_series_disjoint(series_disjoint)?
         .with_route_layout(route_plan.route_layout)
         .with_resolved_scan_bounds(resolved_scan_bounds);
-        let merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
+        let mut merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
+        if let Some(source) = raw_source
+            && source.restores_bound_names()
+        {
+            merge_scan_plan = source.to_restored_execution_plan(merge_scan_plan)?;
+        }
         match label_set_source {
             Some(source) => source.merged_by_label_set(merge_scan_plan).map(Some),
             None => Ok(Some(merge_scan_plan)),
@@ -1544,7 +1550,7 @@ mod tests {
             raw_partition_info_cache
                 .insert(
                     (0, PHYSICAL_TABLE_ID),
-                    CachedPartitionInfo::Physical(Arc::new(stale)),
+                    CachedPartitionInfo::Physical(Arc::new(stale), Default::default()),
                 )
                 .await;
         }

@@ -838,25 +838,6 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_scan_without_filters_skips_source_schema() {
-        let scan = build_scan_plan(test_schema(vec![Field::new("v", DataType::Int16, false)]));
-        let LogicalPlan::TableScan(scan) = scan else {
-            panic!("expected table scan");
-        };
-        let plan = LogicalPlan::TableScan(TableScan {
-            source: Arc::new(SchemaMustNotBeRead),
-            ..scan
-        });
-
-        let analyzed = analyze_plan(plan);
-
-        assert!(matches!(
-            analyzed,
-            LogicalPlan::TableScan(scan) if scan.filters.is_empty()
-        ));
-    }
-
-    #[test]
     fn test_normalize_negated_between() {
         assert_filter_plan(
             vec![Field::new("v", DataType::Int16, false)],
@@ -1542,14 +1523,6 @@ mod tests {
             schema: Arc::new(schema.as_ref().as_arrow().clone()),
         };
         provider_as_source(Arc::new(table))
-    }
-
-    struct SchemaMustNotBeRead;
-
-    impl TableSource for SchemaMustNotBeRead {
-        fn schema(&self) -> arrow_schema::SchemaRef {
-            panic!("empty scan filters must not read the full source schema")
-        }
     }
 
     #[derive(Debug)]

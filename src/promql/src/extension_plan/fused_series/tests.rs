@@ -66,7 +66,6 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -107,9 +106,7 @@ use super::{
     POLL_BUDGET, canonical_histogram, series_to_record_batch,
 };
 use crate::evaluated::EvaluatedChunk;
-use crate::extension_plan::raw_series_source::tests::{
-    local_projected_scan, per_series_scan, raw_source,
-};
+use crate::extension_plan::raw_series_source::tests::{per_series_scan, raw_source};
 use crate::extension_plan::series_execution::{SeriesChunk, series_execution_plan};
 use crate::extension_plan::{RawSeriesSourceExec, SeriesRepartitionExec, SeriesRouting};
 use crate::histogram_eval::HistogramFunction;
@@ -2508,174 +2505,6 @@ fn fused_series_encoding_preserves_state_and_canonical_producer() {
     assert!(decoded.is_canonical_producer());
     assert_eq!(decoded.tree(), canonical.tree());
     assert_eq!(decoded.schema(), canonical.schema());
-}
-
-#[test]
-fn deserialized_partial_projection_requires_an_admitted_prefix() {
-    let grid = grid();
-    let evaluated = evaluated_of(&raw_schema(), &grid);
-    let joined = NativeNode {
-        expr: NativeExpr::Map {
-            input: Box::new(instant_of(0, &grid)),
-            op: BoundMap {
-                ops: Arc::from([MapOp::Label(Arc::new(
-                    LabelRewrite::join("dst", "-", &[HOST, JOB]).unwrap(),
-                ))]),
-            },
-        },
-        output: evaluated.clone(),
-    };
-    let dependency = partial_tree(
-        NativeTree::try_new(NativeNode {
-            expr: NativeExpr::Timestamp {
-                input: Box::new(joined),
-            },
-            output: evaluated.clone(),
-        })
-        .unwrap(),
-        AggregateKind::Sum,
-        &["dst"],
-    );
-    let collision = partial_tree(
-        NativeTree::try_new(NativeNode {
-            expr: NativeExpr::Merge {
-                input: Box::new(instant_of(0, &grid)),
-            },
-            output: evaluated,
-        })
-        .unwrap(),
-        AggregateKind::Sum,
-        &["dst"],
-    );
-    for tree in [dependency, collision] {
-        let node = FusedSeries::try_new_state_export(
-            Arc::from(PROMQL),
-            tree.clone(),
-            binding_of(
-                &tree,
-                vec![HOST.to_string(), JOB.to_string(), "dst".to_string()],
-            ),
-            vec![input_plan(frame_schema())],
-        )
-        .unwrap();
-        let decoded = FusedSeries::deserialize(&node.serialize().unwrap()).unwrap();
-        let mut needed = std::collections::HashSet::new();
-        assert!(
-            super::local_partial_reads(decoded.tree(), &decoded.binding().tags, &mut needed)
-                .is_none(),
-            "{tree} must not admit a local partial projection"
-        );
-    }
-}
-
-#[test]
-fn local_projected_scan_checks_binding_and_order() {
-    let plan = |labels: &[&str], tags: Vec<String>, logical: &[&str], projection: &[&str]| {
-        let tree = partial_tree(rate_tree(), AggregateKind::Sum, labels);
-        let node = FusedSeries::try_new_state_export(
-            Arc::from(PROMQL),
-            tree.clone(),
-            binding_of(&tree, tags),
-            vec![input_plan(frame_schema())],
-        )
-        .unwrap();
-        let input = local_projected_scan(logical, projection);
-        let source = input.label_source().clone();
-        let ordering = input.raw_series_ordering();
-        node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])
-    };
-    let both = || vec![HOST.to_string(), JOB.to_string()];
-
-    plan(&[HOST], both(), &[HOST, JOB], &["host", "value", "ts"])
-        .expect("the required grouping label is projected");
-    let missing = plan(&[HOST], both(), &[HOST, JOB], &["job", "value", "ts"])
-        .expect_err("a projection missing a required grouping label is refused");
-    assert!(missing.to_string().contains("required labels"), "{missing}");
-    let order = plan(
-        &[HOST, JOB],
-        both(),
-        &[JOB, HOST],
-        &["host", "job", "value", "ts"],
-    )
-    .expect_err("a projection in another order is refused");
-    assert!(order.to_string().contains("required labels"), "{order}");
-    let cross = plan(
-        &[JOB],
-        vec![HOST.to_string()],
-        &[HOST, JOB],
-        &["job", "value", "ts"],
-    )
-    .expect_err("a projection outside the Fused binding is refused");
-    assert!(cross.to_string().contains("required labels"), "{cross}");
-    plan(&[], both(), &[HOST, JOB], &["value", "ts"])
-        .expect("an empty projection is admitted when the aggregate reads no labels");
-}
-
-#[test]
-fn rebuilt_scan_child_must_keep_its_binding_tags() {
-    let tree = partial_tree(rate_tree(), AggregateKind::Sum, &[HOST]);
-    let node = FusedSeries::try_new_state_export(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding_of(&tree, vec![HOST.to_string(), JOB.to_string()]),
-        vec![input_plan(frame_schema())],
-    )
-    .unwrap();
-    let scan = |projection: &[&str]| {
-        let input = local_projected_scan(&[HOST, JOB], projection);
-        let source = input.label_source().clone();
-        let ordering = input.raw_series_ordering();
-        (input as Arc<dyn ExecutionPlan>, source, ordering)
-    };
-    let exec = node
-        .to_execution_plan(vec![scan(&["host", "value", "ts"])])
-        .unwrap();
-    let options = || ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
-    let job = scan(&["job", "value", "ts"]).0;
-    let route = |input: Arc<dyn ExecutionPlan>| {
-        Arc::new(SeriesRepartitionExec::try_new(input, 1).unwrap()) as Arc<dyn ExecutionPlan>
-    };
-    let wrapped = route(route(job));
-    let error = Arc::clone(&exec)
-        .replace_children(vec![wrapped], options())
-        .expect_err("a wrapper-around replacement scan with other labels is refused");
-    assert!(
-        error.to_string().contains("replacement scan binding"),
-        "{error}"
-    );
-    Arc::clone(&exec)
-        .replace_children(vec![scan(&["host", "value", "ts"]).0], options())
-        .expect("a replacement scan with the same binding rebuilds");
-
-    let same = scan(&["host", "value", "ts"]).0;
-    let other = scan(&["job", "value", "ts"]).0;
-    let same_frame = same.schema();
-    let other_frame = other.schema();
-    assert_eq!(
-        other_frame.as_ref(),
-        same_frame.as_ref(),
-        "the narrowed projection keeps the same explicit-label frame"
-    );
-    let coalesce = |input: Arc<dyn ExecutionPlan>| {
-        Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
-    };
-    let rebuilt = Arc::clone(&exec)
-        .replace_children(vec![coalesce(same)], options())
-        .expect("a coalesced replacement scan with the same binding rebuilds");
-    assert!(
-        !rebuilt
-            .downcast_ref::<FusedSeriesExec>()
-            .expect("the rebuilt node is the fused series node")
-            .has_partition_disjoint_identities(),
-        "coalescing the scan's partitions is not a partition-disjoint proof"
-    );
-    let error = Arc::clone(&exec)
-        .replace_children(vec![coalesce(other)], options())
-        .expect_err("a coalesced replacement scan with other labels is refused");
-    assert!(
-        error.to_string().contains("replacement scan binding"),
-        "{error}"
-    );
 }
 
 #[test]
