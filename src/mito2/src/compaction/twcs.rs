@@ -5180,8 +5180,11 @@ mod tests {
         assert_eq!(2, output[0].inputs.len());
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_inactive_window_over_budget_merges_l0_only() {
+    async fn test_inactive_window_over_budget_merges_l0_only(
+        #[values(true, false)] splits_output: bool,
+    ) {
         // L0 files are unbalanced among themselves, and merging in the huge L1 file
         // would exceed the rewrite budget: only the L0 files are compacted.
         let files = [
@@ -5197,7 +5200,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
-            splits_output: true,
+            splits_output,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
