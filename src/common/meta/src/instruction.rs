@@ -1318,7 +1318,6 @@ impl Display for InstructionReply {
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
 impl Instruction {
     /// Converts the instruction into a vector of [OpenRegion].
     pub fn into_open_regions(self) -> Option<Vec<OpenRegion>> {
@@ -1329,6 +1328,7 @@ impl Instruction {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl InstructionReply {
     pub fn expect_close_regions_reply(self) -> SimpleReply {
         match self {
