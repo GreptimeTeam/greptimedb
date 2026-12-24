@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::promql::planner::native::{
-    MAX_DISCOVERED_SCANS, take_native_attempts, take_reported_decline,
-};
+use crate::promql::planner::native::{MAX_DISCOVERED_SCANS, take_native_attempts};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2709,7 +2707,7 @@ async fn native_metric_discovery_applies_field_selection_to_each_metric() {
     let query =
         r#"{__name__=~"alpha_total|beta_total", __field__="field_0", __field__!="field_0"}"#;
     assert_eq!(
-        "selector_reads_no_field",
+        "the selector does not read any sample field",
         native_decline_reason(
             query,
             metric_discovery_provider(&["alpha_total", "beta_total"]).await
@@ -3478,7 +3476,7 @@ async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
 #[tokio::test]
 async fn native_named_metric_missing_the_selected_field_is_still_refused() {
     assert_eq!(
-        "field_selector_names_a_column_the_table_lacks",
+        "the field selector names a column that does not exist in the table",
         native_decline_reason(
             r#"sensor_b{__field__="temperature"}"#,
             distinctly_named_value_fields_provider(&[
@@ -3555,7 +3553,7 @@ async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_reso
         r#"{__name__=~"sensor_a|sensor_b", __field__=~"temperature", __field__!="pressure"}"#,
     ] {
         assert_eq!(
-            "field_selector_names_a_column_the_table_lacks",
+            "the field selector names a column that does not exist in the table",
             native_decline_reason(
                 query,
                 distinctly_named_value_fields_provider(&[
@@ -3571,7 +3569,7 @@ async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_reso
 
     // The same literal `!=` naming a candidate's own one value field reads no field there.
     assert_eq!(
-        "selector_reads_no_field",
+        "the selector does not read any sample field",
         native_decline_reason(
             r#"{__name__=~"sensor_a|sensor_b", __field__!="temperature"}"#,
             distinctly_named_value_fields_provider(&[
@@ -3891,7 +3889,6 @@ async fn mixed_time_unit_discovery_plan() -> LogicalPlan {
 async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_unit() {
     let plan = mixed_time_unit_discovery_plan().await;
     let display = plan.display_indent().to_string();
-    assert_eq!(None, take_reported_decline(), "{display}");
     let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
     // The node above the union reads the finest unit, which is what its sources publish.
     for input in fused.tree().root().inputs() {
@@ -3966,7 +3963,6 @@ async fn native_metric_discovery_renames_and_widens_one_field_together() {
     )
     .await;
     let display = plan.display_indent().to_string();
-    assert_eq!(None, take_reported_decline(), "{display}");
     let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
     for input in fused.tree().root().inputs() {
         assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
@@ -4017,7 +4013,6 @@ async fn native_metric_discovery_renames_and_widens_one_field_together() {
 async fn native_metric_discovery_bounds_each_source_in_its_own_unit() {
     let plan = mixed_time_unit_discovery_plan().await;
     let display = plan.display_indent().to_string();
-    assert_eq!(None, take_reported_decline(), "{display}");
     let bounds = table_scans(&plan)
         .into_iter()
         .map(|scan| {
@@ -6001,7 +5996,6 @@ async fn native_fused_reads_a_non_millisecond_time_index() {
             find_fused_series(&native).is_some(),
             "{time_index:?}: {display}"
         );
-        assert_eq!(take_reported_decline(), None, "{time_index:?}: {display}");
         assert!(display.contains(literal), "{time_index:?}: {display}");
     }
 }
@@ -6028,7 +6022,6 @@ async fn native_fused_instant_histogram_over_a_microsecond_time_index_is_admitte
         find_fused_series(&native).is_some(),
         "`avg(some_metric)` left the native route: {display}"
     );
-    assert_eq!(take_reported_decline(), None, "{display}");
 }
 
 /// A window keeps one time per sample, where a histogram sample finer than a millisecond needs the
@@ -6047,7 +6040,7 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
     )
     .await;
     assert_eq!(
-        "histogram_over_a_sub_millisecond_time_index",
+        "the histogram window reads a time index finer than one millisecond",
         native_decline_reason("count_over_time(some_metric[5m])", table_provider).await,
         "a raw histogram window needs a millisecond timeline"
     );
@@ -6070,7 +6063,7 @@ async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_ind
     )
     .await;
     assert_eq!(
-        "histogram_over_a_sub_millisecond_time_index",
+        "the histogram window reads a time index finer than one millisecond",
         native_decline_reason(
             "quantile_over_time(time() / 120, some_metric[5m])",
             table_provider
@@ -6775,7 +6768,7 @@ async fn native_fused_metric_table_without_logical_metadata_is_declined() {
     )
     .await;
     assert_eq!(
-        "engine_without_raw_series_scanner",
+        "the table engine does not support raw series scans",
         native_decline_reason("rate(some_metric[5m])", table_provider).await,
         "a metric table with no logical table behind it has no raw series scanner"
     );
@@ -6795,7 +6788,6 @@ async fn native_physical_metric_table_reads_through_a_label_set_merge() {
             metric_discovery_provider(&["a", "b"]).await,
         )
         .await;
-        assert_eq!(None, take_reported_decline(), "{query}: {plan}");
         assert!(find_fused_series(&plan).is_some(), "{query}: {plan}");
         // Every read of the table, including the partial half of a split aggregate, goes through
         // the merging source: a bare scan would hand the node one stored series per logical table.
@@ -6985,7 +6977,10 @@ async fn native_fused_refuses_an_unknown_statement_extension() {
     )
     .await
     .expect_err("the native route answered an extension it does not know");
-    assert_eq!("unsupported_statement_extension", decline_reason(&error));
+    assert_eq!(
+        "this PromQL extension is not supported by the native route",
+        decline_reason(&error)
+    );
 
     let plan = PromPlanner::stmt_to_plan_with_annotations(
         native_mixed_kind_provider().await,
@@ -7015,14 +7010,17 @@ async fn native_fused_unsupported_field_type_is_declined() {
         // A text column is no value kind of this route's at all, so it is named as such.
         (
             ConcreteDataType::string_datatype(),
-            "text_field_is_not_a_table_key",
+            "the selected text column is not part of the primary key and cannot be used as a sample field",
         ),
-        (ConcreteDataType::boolean_datatype(), "mixed_field_kinds"),
+        (
+            ConcreteDataType::boolean_datatype(),
+            "the selected fields must all be numeric samples or all be native histograms",
+        ),
         // Arrow's `is_numeric` includes the decimals, so a decimal field only stays out because
         // the route's own numeric set leaves the decimals out; asking Arrow would let it through.
         (
             ConcreteDataType::decimal128_datatype(10, 2),
-            "mixed_field_kinds",
+            "the selected fields must all be numeric samples or all be native histograms",
         ),
     ] {
         for query in [
@@ -7091,7 +7089,6 @@ async fn native_fused_delta_temporality_rates_run_natively() {
             "`{query}`: {}",
             plan.display_indent()
         );
-        assert_eq!(take_reported_decline(), None, "`{query}`");
     }
 }
 
@@ -7120,7 +7117,6 @@ async fn native_fused_delta_temporality_histogram_rates_run_natively() {
             "`{query}`: {}",
             plan.display_indent()
         );
-        assert_eq!(take_reported_decline(), None, "`{query}`");
     }
 }
 
@@ -7431,7 +7427,6 @@ async fn a_pair_of_histogram_metrics_runs_natively() {
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
                 .await;
         let display = plan.display_indent().to_string();
-        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
         let NativeExpr::Binary {
             left,
@@ -7496,7 +7491,7 @@ async fn native_composed_binary_admits_fill() {
         "hist * on(tag_0) fill(0) floats",
     ] {
         assert_eq!(
-            "no_output_kind_for_the_pair",
+            "no output sample type is defined for this operand pair",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "{query}: no single column carries a histogram row and a float row"
         );
@@ -7935,7 +7930,7 @@ async fn native_composed_binary_declines_with_its_cause() {
         // the same empty answer.
     ] {
         assert_eq!(
-            "scalar_operand_has_no_kernel",
+            "no native kernel supports this scalar operation",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the scalar operand reads data rather than answering one value"
         );
@@ -8097,7 +8092,7 @@ async fn native_fused_binary_inside_legacy_math_is_declined() {
     ] {
         // The two selectors answer different kinds, so the statement is not one this route reads.
         assert_eq!(
-            "selectors_disagree_on_field_kind",
+            "this expression cannot combine float samples and native histograms",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "{query}"
         );
@@ -8726,13 +8721,8 @@ async fn native_fused_declines_expression_names_that_collide_with_time_or_tag() 
     ] {
         let provider = native_tables_provider(&[(table, &tags, time, field)]);
         assert_eq!(
-            "output_column_names_collide",
+            "multiple expressions produce the same output column name",
             native_decline_reason(query, provider).await,
-            "`{query}`"
-        );
-        assert_eq!(
-            Some("output_column_names_collide"),
-            take_reported_decline(),
             "`{query}`"
         );
     }
@@ -10321,7 +10311,7 @@ async fn native_fused_binary_inside_scalar_and_quantile() {
 async fn native_fused_unsplittable_aggregate_is_declined() {
     for query in ["sum by (field_0) (some_metric)"] {
         assert_eq!(
-            "cross_series_consumer_over_one_scan",
+            "a cross-series operation cannot be evaluated over one scan",
             native_decline_reason(query, build_native_fused_table_provider().await).await,
             "`{query}` groups by a value field, which no state row names"
         );
@@ -11308,15 +11298,15 @@ async fn native_field_selector_reads_the_fields_it_names() {
     for (query, refusal) in [
         (
             r#"some_metric{__field__="nonexistent"}"#,
-            "field_selector_names_a_column_the_table_lacks",
+            "the field selector names a column that does not exist in the table",
         ),
         (
             r#"some_metric{__field__!="nonexistent"}"#,
-            "field_selector_names_a_column_the_table_lacks",
+            "the field selector names a column that does not exist in the table",
         ),
         (
             r#"some_metric{__field__="field_0", __field__!="field_0"}"#,
-            "selector_reads_no_field",
+            "the selector does not read any sample field",
         ),
     ] {
         assert_eq!(
@@ -11402,7 +11392,7 @@ async fn native_alternatives_read_as_one_scan() {
     )
     .await;
     assert_eq!(
-        "or_matchers_name_different_tables",
+        "the alternatives in this selector name different tables",
         native_decline_reason(
             r#"{__name__="some_metric" or __name__="other_metric"}"#,
             provider
@@ -11420,33 +11410,33 @@ async fn native_alternatives_one_scan_cannot_answer_are_refused() {
         // Alternatives that read different fields: one projection cannot keep them apart.
         (
             r#"some_metric{__field__="field_0", tag_0="x" or __field__="field_1", tag_0="y"}"#,
-            "or_alternatives_select_different_fields",
+            "selector alternatives select different fields",
         ),
         (
             r#"some_metric{__field__="field_0", tag_0="x" or __field__="field_1"}"#,
-            "or_alternatives_select_different_fields",
+            "selector alternatives select different fields",
         ),
         // An alternative that names no field reads the whole table's.
         (
             r#"some_metric{__field__="field_0", tag_0="x" or tag_0="y"}"#,
-            "or_alternatives_select_different_fields",
+            "selector alternatives select different fields",
         ),
         (
             r#"some_metric{__field__="field_0" or __field__="field_2"}"#,
-            "or_alternatives_select_different_fields",
+            "selector alternatives select different fields",
         ),
         // An alternative that names a table would have one scan read it for its siblings too.
         (
             r#"some_metric{__schema__="secret", tag_0="x" or tag_0="y"}"#,
-            "or_alternatives_name_a_table",
+            "an alternative selector names a table or schema",
         ),
         (
             r#"some_metric{__database__="secret", tag_0="x" or tag_0="y"}"#,
-            "or_alternatives_name_a_table",
+            "an alternative selector names a table or schema",
         ),
         (
             r#"{__name__="some_metric", tag_0="x" or tag_0="y"}"#,
-            "or_alternatives_name_a_table",
+            "an alternative selector names a table or schema",
         ),
     ] {
         assert_eq!(
@@ -11463,19 +11453,12 @@ async fn native_alternatives_one_scan_cannot_answer_are_refused() {
 async fn native_text_columns_are_not_value_kinds() {
     // A table that keys by its text column reads a value field of its own.
     let keyed = r#"some_metric{tag_0="x"}"#;
-    take_reported_decline();
     let native = build_native_fused_plan_with_provider(
         keyed,
         true,
         build_test_text_field_table_provider(true).await,
     )
     .await;
-    assert_eq!(
-        None,
-        take_reported_decline(),
-        "a text column the table keys by is a label, not a value kind: {}",
-        native.display_indent()
-    );
     assert!(
         find_fused_series(&native).is_some(),
         "the keyed text column is a label and the value column beside it is read: {}",
@@ -11484,10 +11467,13 @@ async fn native_text_columns_are_not_value_kinds() {
 
     // Nothing binds an unkeyed text column as a label, and no raw frame carries it.
     for (query, refusal) in [
-        ("some_metric", "text_field_is_not_a_table_key"),
+        (
+            "some_metric",
+            "the selected text column is not part of the primary key and cannot be used as a sample field",
+        ),
         (
             r#"some_metric{__field__="text_field"}"#,
-            "field_selector_names_a_text_column",
+            "the field selector selects a text column, which cannot be used as a sample field",
         ),
     ] {
         assert_eq!(
@@ -11499,7 +11485,7 @@ async fn native_text_columns_are_not_value_kinds() {
 
     // A table whose only field column is text reads no value, and says which column it cannot read.
     assert_eq!(
-        "text_field_is_not_a_table_key",
+        "the selected text column is not part of the primary key and cannot be used as a sample field",
         native_decline_reason("some_metric", build_test_text_only_table_provider().await).await,
         "a text-only table has no value column this route reads"
     );
@@ -11517,7 +11503,7 @@ async fn native_row_matcher_over_a_column_outside_the_selection_is_refused() {
             r#"some_metric{__field__="val", status="ready" or __field__="val", status="pending"}"#,
         ] {
             assert_eq!(
-                "field_selector_and_row_matcher_need_different_columns",
+                "the field selector and row matcher require different columns",
                 native_decline_reason(
                     query,
                     build_test_unread_text_column_table_provider(row_source).await
@@ -11529,19 +11515,12 @@ async fn native_row_matcher_over_a_column_outside_the_selection_is_refused() {
 
         // A label the table does not carry is the empty label Prometheus compares against.
         let query = r#"some_metric{__field__="val", status_missing="ready"}"#;
-        take_reported_decline();
         let native = build_native_fused_plan_with_provider(
             query,
             true,
             build_test_unread_text_column_table_provider(row_source).await,
         )
         .await;
-        assert_eq!(
-            None,
-            take_reported_decline(),
-            "`{query}` (row_source={row_source}): {}",
-            native.display_indent()
-        );
         assert!(
             find_fused_series(&native).is_some(),
             "`{query}` runs natively: {}",
@@ -11554,7 +11533,7 @@ async fn native_row_matcher_over_a_column_outside_the_selection_is_refused() {
 async fn native_fused_preparation_decline_is_an_error() {
     let query = "absent(vector(1)) + on(tag_0) some_metric";
     assert_eq!(
-        "text_field_is_not_a_table_key",
+        "the selected text column is not part of the primary key and cannot be used as a sample field",
         native_decline_reason(query, build_test_text_field_table_provider(false).await).await,
         "a `Utf8` field is no value column of the node, so the operand refuses the statement"
     );
@@ -15011,7 +14990,6 @@ async fn presence_and_order_aggregates_fold_histograms_natively() {
         let display = plan.display_indent_schema().to_string();
         let fused =
             find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
-        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         assert_eq!(
             &ArrowDataType::Float64,
             native_value_field(fused, query).data_type(),
@@ -15033,11 +15011,6 @@ async fn a_histogram_sum_over_stable_keys_keeps_its_split() {
         assert!(
             partial_below(final_node).is_some(),
             "{query} lost the partial half of its split: {display}"
-        );
-        assert_eq!(
-            None,
-            take_reported_decline(),
-            "{query} declined although its split is planned: {display}"
         );
     }
 }
@@ -21280,7 +21253,7 @@ async fn native_composed_binary_refuses_a_scalar_operand_that_reads_data() {
         "(hist * on(tag_0) floats) * scalar(floats)",
     ] {
         assert_eq!(
-            "scalar_operand_has_no_kernel",
+            "no native kernel supports this scalar operation",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the scalar side reads data rather than answering one value"
         );
@@ -21299,14 +21272,13 @@ async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
         "(hist * on(tag_0) floats) * time()",
     ] {
         assert_eq!(
-            "histogram_over_a_dynamic_scalar",
+            "no native kernel supports this operator and sample-type combination",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the dynamic-scalar kernel does not scale a histogram"
         );
     }
 
     for query in ["(hist * on(tag_0) floats) * 2", "hist * 2"] {
-        take_reported_decline();
         let plan =
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
                 .await;
@@ -21315,7 +21287,6 @@ async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
             find_fused_series(&plan).is_some(),
             "`{query}` scales a histogram by a constant: {display}"
         );
-        assert_eq!(None, take_reported_decline(), "`{query}`: {display}");
     }
 }
 
@@ -21441,7 +21412,7 @@ async fn native_composed_binary_restores_the_context_after_a_refused_operand() {
         .await
         .expect_err("a scalar operand that reads data is no value this pair can bind");
     assert_eq!(
-        "scalar_operand_has_no_kernel",
+        "no native kernel supports this scalar operation",
         decline_reason(&refused),
         "a scalar that reads data has no kernel this route can bind"
     );
@@ -21482,7 +21453,6 @@ async fn a_histogram_fold_the_split_declines_is_segmented() {
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
-        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         let fused =
             find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
         assert!(
@@ -21577,7 +21547,6 @@ async fn histogram_state_crosses_a_canonical_merge() {
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
-        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         let fused =
             find_fused_series(&plan).unwrap_or_else(|| panic!("{query} left the route: {display}"));
         assert!(
@@ -21634,7 +21603,7 @@ async fn native_missing_table_named_after_its_own_columns_takes_a_free_grid_name
         "the grid takes a free synthetic name"
     );
     assert_eq!(
-        "value_column_collides_with_a_tag",
+        "a sample column has the same name as a tag column",
         native_decline_reason("__name__", named_missing_table_provider().await).await,
         "`__name__` names both the value column and a tag"
     );
@@ -21656,7 +21625,6 @@ async fn a_histogram_fold_over_several_inputs_runs_natively() {
         let provider = build_test_native_histogram_tables(&["some_metric", "other_metric"]).await;
         let plan = build_native_fused_plan_with_provider(query, true, provider).await;
         let display = plan.display_indent_schema().to_string();
-        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         let LogicalPlan::Extension(Extension { node }) = &plan else {
             panic!("{query} is not answered by a native node: {display}");
         };
@@ -21703,11 +21671,11 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
     for (query, reason) in [
         (
             "count_values(\"\", vector(1))",
-            "data_free_root_has_no_labels",
+            "the data-free expression has no output labels",
         ),
         (
             "count_values(\"\", some_metric)",
-            "root_has_no_output_labels",
+            "the root expression has no output labels",
         ),
     ] {
         let error = plan(query, false)

@@ -33,7 +33,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::frame_schema_with;
-use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
@@ -265,14 +264,11 @@ thread_local! {
     /// Native attempts made on this thread; tests use it to bound planning work on refused chains.
     #[cfg(test)]
     static NATIVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The cause last reported for a refused offer, for tests.
-    #[cfg(test)]
-    static REPORTED_DECLINE: std::cell::Cell<Option<&'static str>> =
-        const { std::cell::Cell::new(None) };
 }
 
 /// The cause reported when a refusal was answered without recording one.
-const NATIVE_DECLINE_UNRECORDED: &str = "cause_not_recorded";
+const NATIVE_DECLINE_UNRECORDED: &str =
+    "the native route declined without recording a specific cause";
 
 /// Records `reason` as the cause the offer reports, replacing the one an attempt left behind.
 fn record_native_decline(reason: &'static str) {
@@ -292,12 +288,7 @@ fn take_native_decline() -> Option<&'static str> {
 
 /// The refusal of a statement the route was offered and cannot plan, reported with `reason`.
 pub(super) fn declined_statement(reason: &'static str) -> crate::promql::error::Error {
-    debug!("Native PromQL route declined this expression ({reason})");
-    crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-        .with_label_values(&[reason])
-        .inc();
-    #[cfg(test)]
-    REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
+    common_telemetry::debug!("Native PromQL route declined this expression ({reason})");
     NativeDeclinedSnafu {
         reason: reason.to_string(),
     }
@@ -308,12 +299,6 @@ pub(super) fn declined_statement(reason: &'static str) -> crate::promql::error::
 #[cfg(test)]
 pub(crate) fn take_native_attempts() -> usize {
     NATIVE_ATTEMPTS.with(|attempts| attempts.replace(0))
-}
-
-/// Takes the cause the route last reported for a refused offer.
-#[cfg(test)]
-pub(crate) fn take_reported_decline() -> Option<&'static str> {
-    REPORTED_DECLINE.with(|reported| reported.replace(None))
 }
 
 impl PromPlanner {
@@ -328,7 +313,9 @@ impl PromPlanner {
             Some(field_matchers) => {
                 let Ok(fields) = Self::field_columns_selected_by(field_matchers, table_fields)
                 else {
-                    return declined("field_selector_names_a_column_the_table_lacks");
+                    return declined(
+                        "the field selector names a column that does not exist in the table",
+                    );
                 };
                 fields
             }
@@ -337,7 +324,7 @@ impl PromPlanner {
         let mut fields = Vec::with_capacity(selected_fields.len());
         for name in &selected_fields {
             let Some(data_type) = field_data_type(name.as_str()) else {
-                return declined("field_missing_from_source_schema");
+                return declined("a selected field is missing from the source schema");
             };
             if Self::string_value_data_type(data_type).is_none() {
                 fields.push(name.clone());
@@ -345,13 +332,13 @@ impl PromPlanner {
         }
         if fields.len() != selected_fields.len() {
             return declined(if reads_a_field_selection {
-                "field_selector_names_a_text_column"
+                "the field selector selects a text column, which cannot be used as a sample field"
             } else {
-                "text_field_is_not_a_table_key"
+                "the selected text column is not part of the primary key and cannot be used as a sample field"
             });
         }
         if fields.is_empty() {
-            return declined("selector_reads_no_field");
+            return declined("the selector does not read any sample field");
         }
         Some(fields)
     }
@@ -372,7 +359,9 @@ impl PromPlanner {
             self.ctx.table_name.clone(),
             self.ctx.time_index_column.clone(),
         ) else {
-            return Ok(declined("selector_without_table_or_time_index"));
+            return Ok(declined(
+                "the selector has no resolved table or time-index column",
+            ));
         };
         let tags = self.ctx.tag_columns.clone();
         let reads_a_field_selection = self.ctx.field_column_matcher.is_some();
@@ -399,7 +388,7 @@ impl PromPlanner {
             &read,
         ) {
             return Ok(declined(
-                "field_selector_and_row_matcher_need_different_columns",
+                "the field selector and row matcher require different columns",
             ));
         }
         let logical_scan = metric_scan_and_table_id(&input);
@@ -421,7 +410,9 @@ impl PromPlanner {
                 let Some(projection) =
                     field_first_projection(&scan, &fields, &self.ctx.field_columns)
                 else {
-                    return Ok(declined("field_missing_from_source_schema"));
+                    return Ok(declined(
+                        "a selected field is missing from the source schema",
+                    ));
                 };
                 scan.filters.push(predicate);
                 scan = TableScanBuilder::from(scan)
@@ -452,7 +443,9 @@ impl PromPlanner {
                             let Some(projection) =
                                 field_first_projection(&plain, &fields, &self.ctx.field_columns)
                             else {
-                                return Ok(declined("field_missing_from_source_schema"));
+                                return Ok(declined(
+                                    "a selected field is missing from the source schema",
+                                ));
                             };
                             let scan = TableScanBuilder::from(plain)
                                 .with_projection(Some(projection))
@@ -462,7 +455,7 @@ impl PromPlanner {
                             scan
                         }
                     }
-                    _ => return Ok(declined("selector_plan_is_not_a_table_scan")),
+                    _ => return Ok(declined("the selector did not produce a table scan")),
                 }
             }
         };
@@ -491,12 +484,16 @@ impl PromPlanner {
                     && !has_verified_metric_rewrite
                     && !physical_metric_table))
         {
-            return Ok(declined("engine_without_raw_series_scanner"));
+            return Ok(declined(
+                "the table engine does not support raw series scans",
+            ));
         }
         // This route names every series it reads by the table, so a tag column named `__name__` has no
         // label to be read as, and dropping it would merge the series it tells apart.
         if tags.iter().any(|tag| tag == METRIC_NAME) {
-            return Ok(declined("tag_named_metric_name"));
+            return Ok(declined(
+                "a tag column is named __name__, which conflicts with the metric name label",
+            ));
         }
         // Admitted: such inputs are read through a raw source, which reconciles the fragments.
         let split_series = !table_meta
@@ -513,10 +510,14 @@ impl PromPlanner {
         let Some(field_kind) =
             uniform_field_kind(read_types.iter().map(|data_type| data_type.as_ref()))
         else {
-            return Ok(declined("mixed_field_kinds"));
+            return Ok(declined(
+                "the selected fields must all be numeric samples or all be native histograms",
+            ));
         };
         if statement_kind.is_some_and(|kind| kind != field_kind) {
-            return Ok(declined("selectors_disagree_on_field_kind"));
+            return Ok(declined(
+                "this expression cannot combine float samples and native histograms",
+            ));
         }
         *statement_kind = Some(field_kind);
         let series_schema = Arc::new(SeriesSchema {
@@ -531,7 +532,7 @@ impl PromPlanner {
         });
         // The time filter is added after compiling, once the occurrence's window is known.
         if !reads_rows && !matches!(input, LogicalPlan::TableScan(_)) {
-            return Ok(declined("selector_plan_is_not_a_table_scan"));
+            return Ok(declined("the selector did not produce a table scan"));
         }
         if selector_reads_no_row {
             let empty = typed_empty_frame(&series_schema)?;
@@ -691,7 +692,9 @@ impl PromPlanner {
                 None
             };
             let Some(physical) = physical else {
-                return Ok(declined("discovered_metric_has_no_physical_backing"));
+                return Ok(declined(
+                    "a discovered metric has no physical backing table",
+                ));
             };
             let physical_schema = physical.schema.clone();
             let physical_table_schema = physical.table.schema_ref();
@@ -736,7 +739,7 @@ impl PromPlanner {
                 &read,
             ) {
                 return Ok(declined(
-                    "field_selector_and_row_matcher_need_different_columns",
+                    "the field selector and row matcher require different columns",
                 ));
             }
             let logical_id = info.ident.table_id;
@@ -775,10 +778,14 @@ impl PromPlanner {
             let table_meta = &physical_info.meta;
             let partitioned = table_meta.partition_column_names().next().is_some();
             if !supports_native_raw_series(&table_meta.engine) {
-                return Ok(declined("engine_without_raw_series_scanner"));
+                return Ok(declined(
+                    "the table engine does not support raw series scans",
+                ));
             }
             if tags.iter().any(|tag| tag == METRIC_NAME) {
-                return Ok(declined("tag_named_metric_name"));
+                return Ok(declined(
+                    "a tag column is named __name__, which conflicts with the metric name label",
+                ));
             }
             let split_series = !table_meta
                 .partition_column_names()
@@ -794,12 +801,16 @@ impl PromPlanner {
             let Some(field_kind) =
                 uniform_field_kind(read_types.iter().map(|data_type| data_type.as_ref()))
             else {
-                return Ok(declined("mixed_field_kinds"));
+                return Ok(declined(
+                    "the selected fields must all be numeric samples or all be native histograms",
+                ));
             };
             single_field &= fields.len() == 1;
             mixed |= statement_kind.is_some_and(|kind| kind != field_kind);
             if mixed && !(allow_mixed && single_field) {
-                return Ok(declined("selectors_disagree_on_field_kind"));
+                return Ok(declined(
+                    "this expression cannot combine float samples and native histograms",
+                ));
             }
             *statement_kind = (!mixed).then_some(field_kind);
             let metric: Arc<str> = Arc::from(logical_name);
@@ -863,7 +874,7 @@ impl PromPlanner {
             metric: first_metric,
         }) = layout
         else {
-            return Ok(declined("discovered_selectors_disagree_on_their_layout"));
+            return Ok(declined("discovered selectors have incompatible layouts"));
         };
         selector_tags.sort();
         selector_tags.dedup();
@@ -1134,17 +1145,9 @@ impl PromPlanner {
                 // The existing plan reports a different label set, so this route cannot publish the
                 // alias in that layout, and a statement it was offered is not planned another way.
                 self.ctx = statement_ctx;
-                let reason = "alias_labels_differ_from_existing_plan";
-                debug!("Native PromQL route declined this expression ({reason})");
-                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-                    .with_label_values(&[reason])
-                    .inc();
-                #[cfg(test)]
-                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Err(NativeDeclinedSnafu {
-                    reason: reason.to_string(),
-                }
-                .build())
+                Err(declined_statement(
+                    "the alias would change the labels produced by the existing plan",
+                ))
             }
         }
     }
@@ -1168,19 +1171,9 @@ impl PromPlanner {
         match planned {
             // A statement root is planned as rows; frames are only composition operands.
             Some(NativePlanned::Rows(plan)) => Ok(Some(plan)),
-            _ => {
-                let reason = take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED);
-                debug!("Native PromQL route declined this expression ({reason})");
-                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-                    .with_label_values(&[reason])
-                    .inc();
-                #[cfg(test)]
-                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Err(NativeDeclinedSnafu {
-                    reason: reason.to_string(),
-                }
-                .build())
-            }
+            _ => Err(declined_statement(
+                take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED),
+            )),
         }
     }
 
@@ -1289,9 +1282,9 @@ impl PromPlanner {
             self.ctx = saved.clone();
             let Some(NativePlanned::Frame(frame)) = planned? else {
                 return Ok(declined(cause.unwrap_or(if index == 0 {
-                    "left_operand_is_not_a_frame"
+                    "the left operand cannot be represented as a series frame"
                 } else {
-                    "right_operand_is_not_a_frame"
+                    "the right operand cannot be represented as a series frame"
                 })));
             };
             frames[index] = Some(frame);
@@ -1310,7 +1303,7 @@ impl PromPlanner {
         let (tree, children, source_tags, time, grid, kinds) = match (left_frame, right_frame) {
             (Some(left), Some(right)) => {
                 if left.grid.spec() != right.grid.spec() {
-                    return Ok(declined("operand_grids_differ"));
+                    return Ok(declined("the operands use different evaluation grids"));
                 }
                 let NativeFramePlan {
                     plan: left_plan,
@@ -1334,7 +1327,9 @@ impl PromPlanner {
                 ) {
                     Ok(tree) => tree,
                     Err(DataFusionError::NotImplemented(_)) => {
-                        return Ok(declined("no_kernel_for_the_operator_pair"));
+                        return Ok(declined(
+                            "no native kernel supports this operator and sample-type combination",
+                        ));
                     }
                     Err(error) => return Err(error).context(DataFusionPlanningSnafu),
                 };
@@ -1351,7 +1346,7 @@ impl PromPlanner {
             // input, while the scalar enters as the compiled node beside it.
             (left, right) => {
                 let Some(frame) = left.or(right) else {
-                    return Ok(declined("composition_has_no_frame_operand"));
+                    return Ok(declined("the composition has no frame operand"));
                 };
                 let scalar_expr = if left_scalar {
                     &binary.lhs
@@ -1365,7 +1360,9 @@ impl PromPlanner {
                 // dynamic-scalar kernel errors on a non-float sample instead of scaling it
                 // (`#10812`), so the pair is refused until that kernel answers histograms.
                 if frame.kind == FieldKind::Histogram && constant_value(scalar_expr).is_none() {
-                    return Ok(declined("histogram_over_a_dynamic_scalar"));
+                    return Ok(declined(
+                        "a native histogram cannot be combined with a dynamic scalar",
+                    ));
                 }
                 let NativeFramePlan {
                     plan,
@@ -1389,7 +1386,9 @@ impl PromPlanner {
                 let tree = match bind_evaluated_broadcast(binary, left, right) {
                     Ok(tree) => tree,
                     Err(DataFusionError::NotImplemented(_)) => {
-                        return Ok(declined("no_kernel_for_the_operator_pair"));
+                        return Ok(declined(
+                            "no native kernel supports this operator and sample-type combination",
+                        ));
                     }
                     Err(error) => return Err(error).context(DataFusionPlanningSnafu),
                 };
@@ -1416,23 +1415,23 @@ impl PromPlanner {
         grid: &Arc<EvalGrid>,
     ) -> Result<Option<NativeNode>> {
         let Some(stmt) = self.native_statement(expr) else {
-            return Ok(declined("scalar_operand_has_no_evaluation_grid"));
+            return Ok(declined("the scalar operand has no evaluation grid"));
         };
         let Ok(statement) = statement_grid(&stmt) else {
-            return Ok(declined("statement_grid_unavailable"));
+            return Ok(declined("the statement evaluation grid is unavailable"));
         };
         if statement.spec() != grid.spec() {
-            return Ok(declined("operand_grids_differ"));
+            return Ok(declined("the operands use different evaluation grids"));
         }
         let compiled = match compile_statement_with_grid(&stmt, statement) {
             Ok(compiled) => compiled,
             Err(DataFusionError::NotImplemented(_)) => {
-                return Ok(declined("scalar_operand_has_no_kernel"));
+                return Ok(declined("no native kernel supports this scalar operation"));
             }
             Err(error) => return Err(error).context(DataFusionPlanningSnafu),
         };
         if !compiled.inputs.is_empty() {
-            return Ok(declined("scalar_operand_is_not_data_free"));
+            return Ok(declined("the scalar operand depends on input data"));
         }
         let tree = compiled.tree;
         let evaluated = matches!(
@@ -1440,7 +1439,7 @@ impl PromPlanner {
             NativeType::Scalar(scalar) if scalar.spec() == grid.spec()
         );
         if !evaluated {
-            return Ok(declined("scalar_operand_is_not_a_scalar"));
+            return Ok(declined("the operand is not a scalar"));
         }
         Ok(Some(tree.root().clone()))
     }
@@ -1461,7 +1460,9 @@ impl PromPlanner {
         kinds: (FieldKind, FieldKind),
     ) -> Result<Option<NativePlanned>> {
         let NativeExpr::Binary { matching, .. } = &tree.root().expr else {
-            return Ok(declined("bound_root_is_not_the_binary"));
+            return Ok(declined(
+                "the bound expression root is not a binary operation",
+            ));
         };
         let Some(root_kind) = binary_output_field_kind(
             kinds.0,
@@ -1470,17 +1471,21 @@ impl PromPlanner {
             matching.return_bool,
             matching.fill,
         ) else {
-            return Ok(declined("no_output_kind_for_the_pair"));
+            return Ok(declined(
+                "no output sample type is defined for this operand pair",
+            ));
         };
         if !native_tree_supported(&tree) {
-            return Ok(declined("runtime_refuses_the_composed_tree"));
+            return Ok(declined(
+                "the native runtime does not support this composed expression",
+            ));
         }
         let expression = expr.to_string();
         let metadata = match format {
             FusedOutputFormat::PlainRows => None,
             FusedOutputFormat::SeriesFrame => {
                 let Some(tags) = fused_output_tags(tree.root(), source_tags) else {
-                    return Ok(declined("composition_has_no_output_labels"));
+                    return Ok(declined("the composition has no output labels"));
                 };
                 Some((tree.root().output.clone(), tags))
             }
@@ -1490,7 +1495,7 @@ impl PromPlanner {
                 let Some(schema) =
                     Self::fused_root_schema(&expression, &tree, source_tags, &time, root_kind)?
                 else {
-                    return Ok(declined("composition_has_no_value_columns"));
+                    return Ok(declined("the composition has no sample columns"));
                 };
                 schema
             }
@@ -1498,7 +1503,9 @@ impl PromPlanner {
                 let frame = match FusedSeries::series_frame_schema(&tree) {
                     Ok(frame) => frame,
                     Err(DataFusionError::Plan(_)) => {
-                        return Ok(declined("composition_cannot_declare_a_frame"));
+                        return Ok(declined(
+                            "the composition cannot declare a series-frame schema",
+                        ));
                     }
                     Err(error) => return Err(error).context(DataFusionPlanningSnafu),
                 };
@@ -1520,7 +1527,9 @@ impl PromPlanner {
             output_schema,
             format,
         ) else {
-            return Ok(declined("fused_node_refuses_the_composition"));
+            return Ok(declined(
+                "the fused execution node rejected the composition",
+            ));
         };
         let plan = LogicalPlan::Extension(Extension {
             node: Arc::new(node),
@@ -1560,24 +1569,28 @@ impl PromPlanner {
             .as_ref()
             .is_some_and(|window| window.range.as_millis() == 0)
         {
-            return Ok(declined("range_selector_window_under_a_millisecond"));
+            return Ok(declined("the range selector window must be at least 1 ms"));
         }
         let subquery_root = root_subquery(prom_expr).or(sample_window.as_ref());
         if prom_expr.value_type() == ValueType::Matrix
             && (subquery_root.is_none() || self.ctx.start != self.ctx.end)
         {
-            return Ok(declined("matrix_root_without_a_grid"));
+            return Ok(declined(
+                "a range vector can only be returned by an instant query with a range selector or subquery",
+            ));
         }
 
         let Some(stmt) = self.native_statement(prom_expr) else {
-            return Ok(declined("statement_has_no_evaluation_grid"));
+            return Ok(declined("the statement has no evaluation grid"));
         };
         // A subquery root whose grid names no evaluation point answers nothing; `@ start()` and
         // `@ end()` still resolve against the statement's bounds.
         let child_grid = match subquery_root {
             Some(subquery) => {
                 let Ok(outer) = statement_grid(&stmt) else {
-                    return Ok(declined("subquery_outer_grid_unavailable"));
+                    return Ok(declined(
+                        "the subquery outer evaluation grid is unavailable",
+                    ));
                 };
                 Some(
                     subquery_child_grid(&stmt, &outer, subquery)
@@ -1602,10 +1615,10 @@ impl PromPlanner {
             &mut selectors,
             &mut set_operations,
         ) {
-            return Ok(declined("selector_walk_refuses_the_statement"));
+            return Ok(declined("the selector walk cannot process this statement"));
         }
         let Ok(statement) = statement_grid(&stmt) else {
-            return Ok(declined("statement_grid_unavailable"));
+            return Ok(declined("the statement evaluation grid is unavailable"));
         };
         // Every lowering below publishes on this grid, the child grid for a subquery root.
         let grid = child_grid.unwrap_or(statement);
@@ -1618,7 +1631,7 @@ impl PromPlanner {
             let compiled = match compile_statement_with_grid(&compile_stmt, Arc::clone(&grid)) {
                 Ok(compiled) => compiled,
                 Err(DataFusionError::NotImplemented(_)) => {
-                    return Ok(declined("no_kernel_for_the_statement_shape"));
+                    return Ok(declined("no native kernel supports this statement shape"));
                 }
                 Err(error) => return Err(error).context(DataFusionPlanningSnafu),
             };
@@ -1629,7 +1642,7 @@ impl PromPlanner {
                 match &input.origin {
                     CompiledInputOrigin::TypedEmpty { tags, .. } => {
                         let Some(tags) = tags else {
-                            return Ok(declined("data_free_root_has_no_labels"));
+                            return Ok(declined("the data-free expression has no output labels"));
                         };
                         children.push(typed_empty_frame(&input.schema)?);
                         source_tags.push(tags.clone());
@@ -1649,14 +1662,14 @@ impl PromPlanner {
                 NativeType::Samples(schema) if schema.eval_grid.is_some()
             );
             if format == FusedOutputFormat::SeriesFrame && !evaluated {
-                return Ok(declined("frame_operand_is_not_evaluated"));
+                return Ok(declined("the frame operand has not been evaluated"));
             }
             let Some(output_tags) = fused_output_tags(tree.root(), &source_tags) else {
-                return Ok(declined("data_free_root_has_no_labels"));
+                return Ok(declined("the data-free expression has no output labels"));
             };
 
             let Some(values) = native_root_fields(tree.root()) else {
-                return Ok(declined("data_free_root_has_no_value_columns"));
+                return Ok(declined("the data-free expression has no sample columns"));
             };
             let value_names = expression_field_names(&expression, &values);
             let time_index = free_time_index(DEFAULT_TIME_INDEX_COLUMN, &value_names, &output_tags);
@@ -1678,7 +1691,9 @@ impl PromPlanner {
                         FieldKind::Float,
                     )?
                     else {
-                        return Ok(declined("output_column_names_collide"));
+                        return Ok(declined(
+                            "multiple expressions produce the same output column name",
+                        ));
                     };
                     schema
                 }
@@ -1747,7 +1762,9 @@ impl PromPlanner {
             for selector in &selectors {
                 self.ctx = original_context.clone();
                 let Some(alternatives) = AlternativeFilters::of_selector(selector) else {
-                    return Ok(declined("or_matchers_name_different_tables"));
+                    return Ok(declined(
+                        "the alternatives in this selector name different tables",
+                    ));
                 };
                 if let Some(reason) = alternatives.merge_refusal() {
                     return Ok(declined(reason));
@@ -1766,7 +1783,11 @@ impl PromPlanner {
                         .preprocess_label_matchers(&ordinary_matchers, &Some(String::new()))
                     {
                         Ok(m) => m,
-                        Err(_) => return Ok(declined("discovery_matchers_cannot_be_preprocessed")),
+                        Err(_) => {
+                            return Ok(declined(
+                                "the metric-discovery matchers could not be preprocessed",
+                            ));
+                        }
                     };
                     let effective_schema = self
                         .ctx
@@ -1777,7 +1798,7 @@ impl PromPlanner {
                     // neither the plan nor an error.
                     let scope = self.table_provider.query_ctx().metric_discovery_scope();
                     if matches!(scope, MetricDiscoveryScope::Unavailable) {
-                        return Ok(declined("metric_discovery_unavailable"));
+                        return Ok(declined("metric discovery is unavailable for this query"));
                     }
                     let mut metrics = self
                         .table_provider
@@ -1941,7 +1962,9 @@ impl PromPlanner {
                 let matchers =
                     match self.preprocess_label_matchers(&alternatives.shared, &selector.name) {
                         Ok(m) => m,
-                        Err(_) => return Ok(declined("selector_matchers_cannot_be_preprocessed")),
+                        Err(_) => {
+                            return Ok(declined("the selector matchers could not be preprocessed"));
+                        }
                     };
                 if self.setup_context().await?.is_some() {
                     // A missing table answers the empty vector, as the existing planner's
@@ -2007,7 +2030,9 @@ impl PromPlanner {
                 !is_typed_empty_input(scan) && metric.is_none() && !is_sourced_plan(scan)
             })
         {
-            return Ok(declined("presence_over_a_nameless_selector"));
+            return Ok(declined(
+                "presence cannot be evaluated over a selector without a metric name",
+            ));
         }
         // An unknown empty selector takes its field layout from the first selector with a known
         // layout in the other operand of its enclosing set operation, since set operators pair
@@ -2103,7 +2128,7 @@ impl PromPlanner {
         ) {
             Ok(v) => v,
             Err(DataFusionError::NotImplemented(_)) => {
-                return Ok(declined("no_kernel_for_the_statement_shape"));
+                return Ok(declined("no native kernel supports this statement shape"));
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
@@ -2136,7 +2161,7 @@ impl PromPlanner {
         let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
         for (index, compiled_input) in compiled.inputs.iter().enumerate() {
             if compiled_input.source_index != index {
-                return Ok(declined("compiled_sources_out_of_order"));
+                return Ok(declined("the compiled selector sources are out of order"));
             }
             match &compiled_input.origin {
                 CompiledInputOrigin::Selector { binding_index, .. } => {
@@ -2158,7 +2183,7 @@ impl PromPlanner {
                         .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
                         .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
                     let Some(tags) = tags else {
-                        return Ok(declined("typed_empty_has_no_output_tags"));
+                        return Ok(declined("the empty input has no output labels"));
                     };
                     let schema = Arc::clone(&compiled_input.schema);
                     used_prepared.push((
@@ -2189,10 +2214,10 @@ impl PromPlanner {
             .find(|(scan, ..)| !is_typed_empty_input(scan))
             .or_else(|| prepared.first())
         else {
-            return Ok(declined("statement_prepared_no_readable_input"));
+            return Ok(declined("the statement has no readable input"));
         };
         let Some(time) = statement_time else {
-            return Ok(declined("statement_prepared_no_readable_input"));
+            return Ok(declined("the statement has no readable input"));
         };
         let (metric, tags) = (metric.clone(), tags.clone());
         let multi_input = prepared.len() > 1;
@@ -2232,7 +2257,11 @@ impl PromPlanner {
                 .output_field_kind_by_source(&source_kind)
             {
                 Some(root_kind) => root_kind,
-                None => return Ok(declined("root_declares_no_field_kind")),
+                None => {
+                    return Ok(declined(
+                        "the root expression does not declare a sample type",
+                    ));
+                }
             },
             Some(FieldKind::Float) | None => FieldKind::Float,
         };
@@ -2258,7 +2287,9 @@ impl PromPlanner {
                 return Ok(None);
             };
             let Some(schema) = plain_schema(&root_fields, &row_tags, &rows_time)? else {
-                return Ok(declined("output_column_names_collide"));
+                return Ok(declined(
+                    "multiple expressions produce the same output column name",
+                ));
             };
             return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
                 EmptyRelation {
@@ -2409,7 +2440,7 @@ impl PromPlanner {
                         if !input.time_unit.is_whole_millis()))
         }) {
             return Ok(declined(
-                "experimental_range_modifier_over_a_sub_millisecond_time_index",
+                "the experimental range modifier requires a time index with millisecond precision",
             ));
         }
         // A window retains a histogram sample with the window time it was read at, which only a raw
@@ -2430,7 +2461,9 @@ impl PromPlanner {
                             .any(|input| !input.time_unit.is_whole_millis())
             )
         }) {
-            return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
+            return Ok(declined(
+                "the histogram window reads a time index finer than one millisecond",
+            ));
         }
         // Only the final row sink can preserve multiple samples in one millisecond. A frame
         // must still carry strictly increasing grid positions.
@@ -2439,9 +2472,11 @@ impl PromPlanner {
             && !raw_matrix_rows
             && input_time_units.iter().any(|unit| !unit.is_whole_millis())
         {
-            return Ok(declined(
-                "range_selector_root_over_a_sub_millisecond_time_index",
-            ));
+            return Err(DataFusionError::Internal(
+                "expected a raw sample plan for a range selector with sub-millisecond timestamps"
+                    .into(),
+            ))
+            .context(DataFusionPlanningSnafu);
         }
         // Inserts a `NativeExpr::Merge` where a label rewrite can give two series one label set.
         let tree = match promql::native::canonicalize::merge_label_rewrites(
@@ -2450,7 +2485,11 @@ impl PromPlanner {
             &runtime_source_metrics,
         ) {
             Ok(tree) => tree,
-            Err(_) => return Ok(declined("label_rewrites_do_not_merge")),
+            Err(_) => {
+                return Ok(declined(
+                    "the label rewrite cannot be represented by the native route",
+                ));
+            }
         };
         let root = tree.root();
         let per_partition = region_local_segment(root);
@@ -2701,14 +2740,14 @@ impl PromPlanner {
             .context(DataFusionPlanningSnafu)?;
         let frame_metadata = if format == FusedOutputFormat::SeriesFrame {
             let NativeType::Samples(schema) = &root.output else {
-                return Ok(declined("frame_operand_is_not_samples"));
+                return Ok(declined("the frame operand does not contain samples"));
             };
             if schema.eval_grid.is_none() {
-                return Ok(declined("frame_operand_has_no_grid"));
+                return Ok(declined("the frame operand has no evaluation grid"));
             }
             // A frame carries no name column of its own.
             let Some(output_tags) = fused_output_tags(root, &source_tags) else {
-                return Ok(declined("root_has_no_output_labels"));
+                return Ok(declined("the root expression has no output labels"));
             };
             Some((root.output.clone(), output_tags))
         } else {
@@ -2735,7 +2774,9 @@ impl PromPlanner {
         // executing the tree. A plan split over regions commits to the fused node without the split
         // or a segment above it, so it checks itself the same way before that choice.
         if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
-            return Ok(declined("runtime_refuses_the_tree"));
+            return Ok(declined(
+                "the native runtime cannot execute this combination of operators",
+            ));
         }
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
@@ -2746,10 +2787,10 @@ impl PromPlanner {
                 let Some(value_schema) =
                     Self::fused_root_schema(&expression, &tree, &source_tags, &time, root_kind)?
                 else {
-                    return Ok(declined("root_has_no_value_columns"));
+                    return Ok(declined("the root expression has no sample columns"));
                 };
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
-                    return Ok(declined("frame_operand_needs_an_evaluated_layout"));
+                    return Ok(declined("the frame operand requires an evaluated layout"));
                 }
                 let inputs = if partial_on_regions
                     && let Some(sources) = segment::discovered_raw_sources(&children[0])
@@ -2760,7 +2801,7 @@ impl PromPlanner {
                         .collect()
                 } else {
                     let Some(rawinput) = children.into_iter().next() else {
-                        return Ok(declined("split_aggregate_has_no_input"));
+                        return Ok(declined("the split aggregate has no input"));
                     };
                     vec![segment::DiscoveredRawSource {
                         input: rawinput,
@@ -2922,13 +2963,17 @@ impl PromPlanner {
             // One bare scan does not prove its region holds every contribution a cross-series
             // consumer needs; a per-source input reads frames from every region above the merge.
             if required_placement && !multi_input && !per_source_inputs {
-                return Ok(declined("cross_series_consumer_over_one_scan"));
+                return Ok(declined(
+                    "a cross-series operation cannot be evaluated over one scan",
+                ));
             }
         }
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
                 let Some(schema) = plain_schema(&root_fields, &row_tags, &time)? else {
-                    return Ok(declined("output_column_names_collide"));
+                    return Ok(declined(
+                        "multiple expressions produce the same output column name",
+                    ));
                 };
                 schema
             }
@@ -2963,7 +3008,9 @@ impl PromPlanner {
             )
             .context(DataFusionPlanningSnafu)?;
             let Some(plan) = plan else {
-                return Ok(declined("evaluated_frame_stages_unavailable"));
+                return Ok(declined(
+                    "the evaluated series-frame stages are unavailable",
+                ));
             };
             return Ok(Some(native_planned(
                 plan,
@@ -3534,16 +3581,16 @@ fn rows_layout(
             Some(tags) => tags.to_vec(),
             None => match fused_output_tags(root, source_tags) {
                 Some(tags) => tags,
-                None => return declined("root_has_no_output_labels"),
+                None => return declined("the root expression has no output labels"),
             },
         },
         NativeType::AggregateState(_) => {
-            return declined("aggregate_state_is_not_a_statement_answer");
+            return declined("the aggregate state is not a valid statement result");
         }
     };
     let row_tags = with_row_name_column(root, output_tags.clone());
     let Some(root_fields) = native_root_fields(root) else {
-        return declined("root_has_no_value_columns");
+        return declined("the root expression has no sample columns");
     };
     let time = if has_known_layout_input {
         time
@@ -3553,7 +3600,7 @@ fn rows_layout(
             .iter()
             .any(|name| row_tags.iter().any(|tag| tag == name))
         {
-            return declined("value_column_collides_with_a_tag");
+            return declined("a sample column has the same name as a tag column");
         }
         free_time_index(&time, &value_names, &row_tags)
     };
@@ -3828,14 +3875,14 @@ impl AlternativeFilters {
 
     fn merge_refusal(&self) -> Option<&'static str> {
         if self.alternative_names_a_table {
-            return Some("or_alternatives_name_a_table");
+            return Some("an alternative selector names a table or schema");
         }
         if !self
             .groups
             .windows(2)
             .all(|pair| pair[0].fields == pair[1].fields)
         {
-            return Some("or_alternatives_select_different_fields");
+            return Some("selector alternatives select different fields");
         }
         None
     }

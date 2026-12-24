@@ -2621,7 +2621,7 @@ impl PromPlanner {
         let children = expr.children();
         if self.native_fused && !is_statement_wrapper(expr.name()) {
             return Err(native::declined_statement(
-                "unsupported_statement_extension",
+                "this PromQL extension is not supported by the native route",
             ));
         }
         let native_plan = match expr.name() {

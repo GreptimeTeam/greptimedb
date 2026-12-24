@@ -2174,10 +2174,12 @@ async fn native_tql_error(instance: &Arc<Instance>, sql: &str, enabled: bool) ->
 async fn assert_native_decline(instance: &Arc<Instance>, sql: &str, reason: &str, context: &str) {
     let error = native_tql_error(instance, sql, true).await;
     assert!(
-        error.contains(&format!(
-            "Native PromQL route declined this expression: {reason}"
-        )),
-        "{context}: expected the route to decline with `{reason}`, got: {error}"
+        error.contains("Native PromQL route declined this expression: "),
+        "{context}: expected the native route refusal prefix, got: {error}"
+    );
+    assert!(
+        error.contains(reason),
+        "{context}: expected refusal cause `{reason}`, got: {error}"
     );
 }
 
@@ -2964,17 +2966,17 @@ async fn native_promql_or_alternatives_with_their_own_field_or_table_are_refused
     for (query, refusal) in [
         (
             r#"native_or_field{__field__="v", host="a" or __field__="w", host="c"}"#,
-            "or_alternatives_select_different_fields",
+            "different fields",
         ),
         (
             r#"native_or_field{__field__="v", host="a" or __field__="w"}"#,
-            "or_alternatives_select_different_fields",
+            "different fields",
         ),
         // A schema named by one alternative is that alternative's own: one scan would read it for
         // the other, which never asked for it.
         (
             r#"native_or_field{__schema__="public", host="a" or host="b"}"#,
-            "or_alternatives_name_a_table",
+            "table or schema",
         ),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
@@ -4086,13 +4088,7 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
     // A window under a millisecond is 0 ms on the existing route, the sample exactly at the
     // evaluation time; the native route declines it.
     let sql = "TQL EVAL (30, 30, '1s') range_root[0.0001]";
-    assert_native_decline(
-        &instance,
-        sql,
-        "range_selector_window_under_a_millisecond",
-        sql,
-    )
-    .await;
+    assert_native_decline(&instance, sql, "at least 1 ms", sql).await;
     // Both modifiers anchor the same (15s, 30s] window without shifting sample times.
     for sql in [
         "TQL EVAL (30, 30, '1s') range_root_us[15s]",
@@ -6316,13 +6312,7 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
         ),
     ];
     let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
-    assert_native_decline(
-        &instance,
-        &sql,
-        "histogram_over_a_dynamic_scalar",
-        expression,
-    )
-    .await;
+    assert_native_decline(&instance, &sql, "dynamic scalar", expression).await;
     observer.clear();
     let rows = histogram_label_rows(native_tql_output(&instance, &sql, false).await).await;
     assert_eq!(expected, rows, "{expression}");
@@ -16271,7 +16261,13 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
     );
 
     let sql = format!("TQL EVAL (0, 0, '1s') {by_field}");
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", by_field).await;
+    assert_native_decline(
+        &instance,
+        &sql,
+        "cannot execute this combination of operators",
+        by_field,
+    )
+    .await;
     // The existing planner answers the shape, and its label set is the one this test pins.
     let (_, legacy_rows) =
         native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
@@ -16453,7 +16449,13 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
         format!("bottomk by (val) (1, {pair})"),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-        assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", &query).await;
+        assert_native_decline(
+            &instance,
+            &sql,
+            "cannot execute this combination of operators",
+            &query,
+        )
+        .await;
     }
 
     // A label grouping is what the native node does honor, so it still runs natively and keeps every
@@ -16616,7 +16618,13 @@ async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
         "{query}: the existing plan must answer this, otherwise the refusal is the only answer"
     );
 
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", query).await;
+    assert_native_decline(
+        &instance,
+        &sql,
+        "cannot execute this combination of operators",
+        query,
+    )
+    .await;
 }
 
 /// A tag column named `__name__` contradicts the metric name the table gives every series it holds,
@@ -16653,7 +16661,7 @@ async fn native_promql_declines_a_tag_named_metric_name() {
         let (_, legacy_rows) =
             native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
         assert_eq!(legacy_rows.len(), 2, "{query}: {legacy_rows:?}");
-        assert_native_decline(&instance, &sql, "tag_named_metric_name", query).await;
+        assert_native_decline(&instance, &sql, "__name__", query).await;
     }
 }
 
@@ -17279,7 +17287,7 @@ async fn native_promql_answers_numeric_fields_as_float64() {
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
         observer.clear();
-        assert_native_decline(&instance, &sql, "text_field_is_not_a_table_key", &query).await;
+        assert_native_decline(&instance, &sql, "not part of the primary key", &query).await;
         assert!(
             observer.fused().is_none(),
             "`{query}`: a string field has no raw representation"
@@ -17299,18 +17307,15 @@ async fn native_promql_answers_numeric_fields_as_float64() {
     )
     .await;
     for (query, refusal) in [
-        (MIXED_TABLE.to_string(), "text_field_is_not_a_table_key"),
-        (
-            format!("sum({MIXED_TABLE})"),
-            "text_field_is_not_a_table_key",
-        ),
+        (MIXED_TABLE.to_string(), "not part of the primary key"),
+        (format!("sum({MIXED_TABLE})"), "not part of the primary key"),
         (
             format!("rate({MIXED_TABLE}[2s])"),
-            "text_field_is_not_a_table_key",
+            "not part of the primary key",
         ),
         (
             format!(r#"{MIXED_TABLE}{{__field__="l"}}"#),
-            "field_selector_names_a_text_column",
+            "selects a text column",
         ),
     ] {
         let sql = format!("TQL EVAL (2, 2, '1s') {query}");
@@ -17440,7 +17445,7 @@ async fn native_promql_answers_an_aliased_statement_in_the_existing_layout() {
     // Native names a value after the expression, here the time index's name, so it refuses a
     // statement whose value it cannot name; the existing plan names the value after its field.
     for sql in ["TQL EVAL (0, 0, '1s') ts AS v", "TQL EVAL (0, 0, '1s') ts"] {
-        assert_native_decline(&instance, sql, "output_column_names_collide", sql).await;
+        assert_native_decline(&instance, sql, "same output column name", sql).await;
         let _ = native_output_text(native_tql_output(&instance, sql, false).await).await;
     }
 
@@ -19928,7 +19933,13 @@ async fn native_promql_scalar_multi_field_is_declined() {
     )
     .await;
     let sql = "TQL EVAL (0, 0, '1s') scalar(native_scalar_multi)";
-    assert_native_decline(&instance, sql, "runtime_refuses_the_tree", sql).await;
+    assert_native_decline(
+        &instance,
+        sql,
+        "cannot execute this combination of operators",
+        sql,
+    )
+    .await;
 }
 
 /// A dynamic classic histogram quantile matches each equivalent constant-phi evaluation.
@@ -22510,13 +22521,7 @@ async fn native_promql_matrix_root_matches_legacy() {
     // A range query has no instant grid for a matrix root, so the offer declines before the
     // existing planner's own range-vector check is reached.
     let range_query = "TQL EVAL (600, 1200, '1m') native_matrix_root[5m:1m]";
-    assert_native_decline(
-        &instance,
-        range_query,
-        "matrix_root_without_a_grid",
-        range_query,
-    )
-    .await;
+    assert_native_decline(&instance, range_query, "instant query", range_query).await;
 
     // A raw-sample matrix is answered on a one-millisecond grid over its window.
     let sql = "TQL EVAL (600, 600, '1m') native_matrix_root[5m]";

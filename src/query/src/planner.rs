@@ -1344,7 +1344,7 @@ mod tests {
     use crate::datafusion::QUERY_FALLBACK_HINT;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
-    use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
+    use crate::promql::planner::native::take_native_attempts;
     use crate::{QueryEngineFactory, QueryEngineRef};
 
     async fn create_test_engine() -> QueryEngineRef {
@@ -3910,7 +3910,6 @@ mod tests {
         for _ in 0..5 {
             query = format!("{query} + sum by (tag_0) (rate(other_metric[5m]))");
             let _ = take_native_attempts();
-            let _ = take_reported_decline();
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
                     query: query.clone(),
@@ -3928,10 +3927,10 @@ mod tests {
                 .plan(&stmt, query_ctx.clone())
                 .await
                 .expect_err("the native route refuses a fold with no field kind");
-            assert_eq!(
-                Some("root_declares_no_field_kind"),
-                take_reported_decline(),
-                "`{query}` reports the cause its composition gives: {error}"
+            let message = common_error::ext::ErrorExt::output_msg(&error).to_lowercase();
+            assert!(
+                message.contains("root expression does not declare a sample type"),
+                "a fold with no field kind should be declined because its root has no sample columns: {message}"
             );
             attempts.push(take_native_attempts());
         }

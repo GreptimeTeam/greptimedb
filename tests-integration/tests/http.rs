@@ -7800,9 +7800,8 @@ pub async fn test_remote_write_v2_histogram_native_composition(store_type: Stora
         assert_eq!(body["status"], "error", "{phase}: {query}: {body}");
         let error = body["error"].as_str().expect("a named refusal");
         assert!(
-            error.contains(
-                "Native PromQL route declined this expression: selectors_disagree_on_field_kind"
-            ),
+            error.contains("Native PromQL route declined this expression: ")
+                && error.contains("cannot combine float samples and native histograms"),
             "{phase}: {query}: {body}"
         );
 
