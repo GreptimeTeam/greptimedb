@@ -13,12 +13,14 @@
 // limitations under the License.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::v1::helper::row;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_expr::{col, ident, lit};
 use datatypes::arrow_array::string_array_value_at_index;
@@ -432,6 +434,361 @@ async fn all_raw_samples(
     }
     collected.sort_unstable_by_key(|(time, _)| *time);
     collected
+}
+
+#[derive(Debug)]
+struct CandidateReservationPool {
+    current: AtomicUsize,
+    peak: AtomicUsize,
+    positive_growth: AtomicUsize,
+    released: tokio::sync::Notify,
+    label_bytes: AtomicUsize,
+    labels_released: tokio::sync::Notify,
+}
+
+impl std::fmt::Display for CandidateReservationPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("candidate-reservation-test")
+    }
+}
+
+impl CandidateReservationPool {
+    fn new() -> Self {
+        Self {
+            current: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            positive_growth: AtomicUsize::new(0),
+            released: tokio::sync::Notify::new(),
+            label_bytes: AtomicUsize::new(0),
+            labels_released: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn account_grow(&self, reservation: &MemoryReservation, amount: usize) {
+        match reservation.consumer().name() {
+            "ColumnarPreparedSource" => {
+                let current = self.current.fetch_add(amount, Ordering::Relaxed) + amount;
+                self.peak.fetch_max(current, Ordering::Relaxed);
+                self.positive_growth.fetch_add(amount, Ordering::Relaxed);
+            }
+            "ColumnarSeriesLabelBatch" => {
+                self.label_bytes.fetch_add(amount, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl MemoryPool for CandidateReservationPool {
+    fn name(&self) -> &str {
+        "candidate-reservation-test"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.account_grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        match reservation.consumer().name() {
+            "ColumnarPreparedSource" => {
+                self.current.fetch_sub(shrink, Ordering::Relaxed);
+                self.released.notify_one();
+            }
+            "ColumnarSeriesLabelBatch" => {
+                self.label_bytes.fetch_sub(shrink, Ordering::Relaxed);
+                self.labels_released.notify_one();
+            }
+            _ => {}
+        }
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::common::Result<()> {
+        self.account_grow(reservation, additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.current.load(Ordering::Relaxed)
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::print_stderr)]
+async fn narthex_single_partition_streams_windows_and_cancels_after_first_chunk() {
+    const SERIES: u64 = 20_000;
+    let (_env, engine, region) = narthex_region(
+        "prepared-window-streaming",
+        store_api::storage::RegionId::new(94, 0),
+        false,
+    )
+    .await;
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 0);
+    let RegionRequest::Put(mut put) = crate::test_util::sparse_metric_put(key, 1_000, Some(1.0))
+    else {
+        unreachable!();
+    };
+    let template = put.rows.rows[0].clone();
+    put.rows.rows.clear();
+    put.rows.rows.reserve(SERIES as usize);
+    for tsid in 0..SERIES {
+        let mut row = template.clone();
+        let host = format!("host-{tsid:05}");
+        row.values[0].value_data = Some(ValueData::BinaryValue(new_sparse_primary_key(
+            &[&host, "x"],
+            &region.metadata(),
+            10,
+            tsid,
+        )));
+        row.values[1].value_data = Some(ValueData::TimestampMillisecondValue(tsid as i64 + 1_000));
+        row.values[2].value_data = Some(ValueData::F64Value(tsid as f64 + 1.0));
+        put.rows.rows.push(row);
+    }
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
+    flush_region(&engine, region.region_id, None).await;
+    assert_eq!(1, region.version().ssts.series_indexes().len());
+
+    let warmup = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let warmup_binding = labels(warmup.metadata());
+    let warmup_metrics = ExecutionPlanMetricsSet::new();
+    let warmup_source = warmup
+        .prepare_series(
+            &QueryScanContext::default(),
+            &warmup_metrics,
+            &warmup_binding,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let warmup_stream = warmup_source
+        .read_series(0..warmup_source.num_series())
+        .unwrap();
+    let warmup_chunks = warmup_stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(SERIES as usize, warmup_chunks.len());
+    drop(warmup_chunks);
+    drop(warmup_source);
+    drop(warmup);
+
+    let reference = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let reference_binding = labels(reference.metadata());
+    let reference_metrics = ExecutionPlanMetricsSet::new();
+    let reference_context = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let reference_started = std::time::Instant::now();
+    let reference_source = reference
+        .prepare_series(&reference_context, &reference_metrics, &reference_binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(SERIES as usize, reference_source.num_series());
+    let mut reference_stream = reference_source
+        .read_series(0..reference_source.num_series())
+        .unwrap();
+    let mut expected = Vec::new();
+    let reference_first = reference_stream
+        .try_next()
+        .await
+        .unwrap()
+        .expect("reference first chunk");
+    let reference_first_result = reference_started.elapsed();
+    expected.push(reference_first);
+    expected.extend(reference_stream.try_collect::<Vec<_>>().await.unwrap());
+    let reference_eof = reference_started.elapsed();
+    let reference_reported = verbose_metrics(reference.as_ref());
+
+    let scan = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let binding = labels(scan.metadata());
+    let pool = Arc::new(CandidateReservationPool::new());
+    let context = QueryScanContext {
+        memory_pool: pool.clone(),
+        ..Default::default()
+    };
+    assert_eq!(1, scan.properties().num_partitions());
+    assert_eq!(SERIES as usize, expected.len());
+    assert!(expected.iter().all(|chunk| chunk.metric.is_some()));
+    let first_tags = expected[0].metric.as_ref().unwrap().tags();
+    let last_tags = expected.last().unwrap().metric.as_ref().unwrap().tags();
+    assert_ne!(first_tags, last_tags);
+    let expected_rows = rows(&expected);
+    let window_metrics = ExecutionPlanMetricsSet::new();
+    let window_started = std::time::Instant::now();
+    let stream = scan
+        .scan_series_partition(
+            &QueryScanContext {
+                explain_verbose: true,
+                ..context
+            },
+            &window_metrics,
+            0,
+            &binding,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(SeriesOrdering::KeyThenTime, stream.ordering());
+    assert!(same_labels(stream.label_source(), &binding));
+    let mut stream = Box::pin(stream);
+    let first = stream.try_next().await.unwrap().expect("first chunk");
+    let window_first_result = window_started.elapsed();
+    let candidate_growth_at_first = pool.positive_growth.load(Ordering::Relaxed);
+    let candidate_peak_at_first = pool.peak.load(Ordering::Relaxed);
+    assert!(first.is_last);
+    assert_eq!(expected[0].identity, first.identity);
+    assert_eq!(
+        expected[0].metric.as_ref().unwrap().tags(),
+        first.metric.as_ref().unwrap().tags()
+    );
+    let lower_bound = SERIES as usize * size_of::<Candidate>();
+    assert!(candidate_growth_at_first > 0);
+    assert!(
+        candidate_peak_at_first < lower_bound,
+        "candidate reservation peak at first chunk {candidate_peak_at_first} reached full-candidate slot lower bound {lower_bound}"
+    );
+    assert!(
+        candidate_growth_at_first < lower_bound,
+        "positive candidate-reservation growth at first chunk {candidate_growth_at_first} reached full-candidate slot lower bound {lower_bound}"
+    );
+    drop(stream);
+    drop(scan);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.current.load(Ordering::Relaxed) != 0 {
+            pool.released.notified().await;
+        }
+    })
+    .await
+    .expect("candidate reservations must be released after dropping the scan");
+
+    // Candidate slots are gone, but the held chunk still owns its label batch.
+    let held_candidates = pool.current.load(Ordering::Relaxed);
+    let held_label_bytes = pool.label_bytes.load(Ordering::Relaxed);
+    assert_eq!(0, held_candidates);
+    assert!(
+        held_label_bytes > 0,
+        "the held first chunk must retain ColumnarSeriesLabelBatch bytes, got {held_label_bytes} after cancellation"
+    );
+    assert_eq!(
+        expected[0].metric.as_ref().unwrap().tags(),
+        first.metric.as_ref().unwrap().tags()
+    );
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.label_bytes.load(Ordering::Relaxed) != 0 {
+            pool.labels_released.notified().await;
+        }
+    })
+    .await
+    .expect("label batch reservations must be released after dropping the held chunk");
+
+    let scan = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let actual_binding = labels(scan.metadata());
+    let actual_metrics = ExecutionPlanMetricsSet::new();
+    let actual_started = std::time::Instant::now();
+    let actual_stream = scan
+        .scan_series_partition(
+            &QueryScanContext {
+                explain_verbose: true,
+                ..Default::default()
+            },
+            &actual_metrics,
+            0,
+            &actual_binding,
+        )
+        .unwrap()
+        .unwrap();
+    let mut actual_stream = Box::pin(actual_stream);
+    let actual_first = actual_stream
+        .try_next()
+        .await
+        .unwrap()
+        .expect("windowed full-scan first chunk");
+    let actual_first_result = actual_started.elapsed();
+    let mut actual = vec![actual_first];
+    actual.extend(actual_stream.try_collect::<Vec<_>>().await.unwrap());
+    let actual_eof = actual_started.elapsed();
+    let actual_reported = verbose_metrics(scan.as_ref());
+    assert_eq!(1, scan.properties().num_partitions());
+    assert_eq!(expected_rows, rows(&actual));
+    assert_eq!(expected.len(), actual.len());
+    for (expected, actual) in expected.iter().zip(&actual) {
+        assert_eq!(expected.identity, actual.identity);
+        assert_eq!(
+            expected.metric.as_ref().unwrap().tags(),
+            actual.metric.as_ref().unwrap().tags()
+        );
+        assert_eq!(expected.is_last, actual.is_last);
+    }
+    assert!(expected.iter().all(|chunk| chunk.is_last));
+    assert_eq!(1, reference_reported.len());
+    assert!(reference_reported[0]["metrics"]["narthex_metrics"].is_object());
+    assert_eq!(1, actual_reported.len());
+    assert!(actual_reported[0]["metrics"]["narthex_metrics"].is_object());
+    eprintln!(
+        "narthex_window_scan_diagnostic={}",
+        serde_json::json!({
+            "reference": {
+                "narthex_metrics": reference_reported[0]["metrics"]["narthex_metrics"],
+                "chunks": expected.len(),
+                "rows": expected.iter().map(|chunk| chunk.time.len()).sum::<usize>(),
+                "first_result_ms": reference_first_result.as_secs_f64() * 1000.0,
+                "eof_ms": reference_eof.as_secs_f64() * 1000.0,
+            },
+            "windowed_full": {
+                "narthex_metrics": actual_reported[0]["metrics"]["narthex_metrics"],
+                "chunks": actual.len(),
+                "rows": actual.iter().map(|chunk| chunk.time.len()).sum::<usize>(),
+                "first_result_ms": actual_first_result.as_secs_f64() * 1000.0,
+                "cancelled_first_chunk_ms": window_first_result.as_secs_f64() * 1000.0,
+                "candidate_growth_at_cancelled_first": candidate_growth_at_first,
+                "candidate_peak_at_cancelled_first": candidate_peak_at_first,
+                "eof_ms": actual_eof.as_secs_f64() * 1000.0,
+            },
+            "limitation": "sample counts describe selected sample payload operations; fetched bytes are cache-sensitive, not physical object-store bytes"
+        })
+    );
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1263,23 +1620,25 @@ async fn residual_conjuncts_still_filter_discovered_series() {
                 .unwrap();
         let scanner = SeriesScan::new(input);
         let binding = labels(scanner.metadata());
+        let ctx = QueryScanContext::default();
+        let metrics = ExecutionPlanMetricsSet::new();
         let stream = scanner
-            .scan_series_partition(
-                &QueryScanContext::default(),
-                &ExecutionPlanMetricsSet::new(),
-                0,
-                &binding,
-            )
+            .scan_series_partition(&ctx, &metrics, 0, &binding)
             .unwrap()
             .unwrap();
         let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
-        {
-            let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
-            // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
-            assert_eq!(1, prepared.candidates.len());
-            assert_eq!(2, prepared.candidates[0].key.tsid);
-        }
         assert_eq!(vec![(3000, 2.0)], samples(&chunks));
+        // Streamed windows are transient, so discovery is asserted on an explicit
+        // materialization of the same binding instead of the shared cell.
+        scanner
+            .prepare_series(&ctx, &metrics, &binding)
+            .await
+            .unwrap()
+            .expect("materialized preparation must exist");
+        let prepared = scanner.prepared.source.get().unwrap().as_ref().unwrap();
+        // `tag_0 = 'a'` matches both series; only the residual drops `tag_1 = 'x'`.
+        assert_eq!(1, prepared.candidates.len());
+        assert_eq!(2, prepared.candidates[0].key.tsid);
     }
     engine.stop().await.unwrap();
 }
@@ -1376,13 +1735,10 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             let schema = scanner.raw_series_schema(&binding).unwrap().unwrap();
             let explicit = scanner.raw_series_has_explicit_labels(&binding).unwrap();
             assert!(explicit);
+            let ctx = QueryScanContext::default();
+            let metrics = ExecutionPlanMetricsSet::new();
             let stream = scanner
-                .scan_series_partition(
-                    &QueryScanContext::default(),
-                    &ExecutionPlanMetricsSet::new(),
-                    0,
-                    &binding,
-                )
+                .scan_series_partition(&ctx, &metrics, 0, &binding)
                 .unwrap()
                 .unwrap();
             assert_eq!(schema.as_ref(), stream.schema().as_ref());
@@ -1400,22 +1756,27 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
                     .iter()
                     .all(|chunk| chunk.metric.is_some() == explicit)
             );
-            {
-                let prepared = scanner
-                    .prepared
-                    .source
-                    .get()
-                    .expect("columnar source must be prepared");
-                assert_eq!(
-                    identity_only,
-                    prepared.as_ref().unwrap().sample_schema.is_some()
-                );
-            }
             if predicate == col("tag_0").is_null().or(col("tag_0").eq(lit(""))) {
                 assert!(chunks.is_empty());
             } else {
                 assert_eq!(samples(&chunks), vec![(1000, 1.0), (2000, 1.0)]);
             }
+            // Streamed windows are transient, so the shared cell fills only on an explicit
+            // materialization, whose sample schema is asserted apart from the stream.
+            scanner
+                .prepare_series(&ctx, &metrics, &binding)
+                .await
+                .unwrap()
+                .expect("materialized preparation must exist");
+            let prepared = scanner
+                .prepared
+                .source
+                .get()
+                .expect("columnar source must be prepared");
+            assert_eq!(
+                identity_only,
+                prepared.as_ref().unwrap().sample_schema.is_some()
+            );
         }
     }
     engine.stop().await.unwrap();

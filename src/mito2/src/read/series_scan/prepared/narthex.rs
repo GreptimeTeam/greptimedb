@@ -691,29 +691,65 @@ fn convert_batch(
     ))
 }
 
+struct SourceSelection {
+    sample_files: BTreeSet<usize>,
+    series_indexes: Vec<usize>,
+    memtable_ranges: Vec<RowGroupIndex>,
+}
+
+fn select_sources(context: &StreamContext, ranges: &[PartitionRange]) -> Result<SourceSelection> {
+    let mut sample_files = file_indices(context, ranges)?;
+    let series_indexes = context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .positions(|file| {
+            let index_range = file.time_range();
+            sample_files
+                .iter()
+                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        })
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut memtable_ranges = Vec::new();
+    for range in ranges {
+        let metadata = context
+            .ranges
+            .get(range.identifier)
+            .ok_or_else(|| invalid("invalid narthex prepared scan range"))?;
+        for index in &metadata.row_group_indices {
+            if context.is_mem_range_index(*index) && seen.insert(index.index) {
+                memtable_ranges.push(*index);
+            }
+        }
+    }
+    if series_indexes.is_empty() {
+        sample_files.clear();
+    }
+    Ok(SourceSelection {
+        sample_files,
+        series_indexes,
+        memtable_ranges,
+    })
+}
+
+pub(crate) fn can_stream_windows(context: &StreamContext, ranges: &[PartitionRange]) -> bool {
+    select_sources(context, ranges).is_ok_and(|selection| {
+        selection.series_indexes.len() == 1 && selection.memtable_ranges.is_empty()
+    })
+}
+
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
-    let mut indices = file_indices(context, ranges)?;
-    let indexes = context
-        .input
-        .narthex_series_indexes
-        .iter()
-        .positions(|file| {
-            let index_range = file.time_range();
-            indices
-                .iter()
-                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
-        })
-        .collect::<Vec<_>>();
-    // Only the index discovers persisted series. An empty partition rebuild
-    // can leave sample files behind, even when the region ID was reused.
-    if indexes.is_empty() {
-        indices.clear();
-    }
+    let SourceSelection {
+        sample_files: indices,
+        series_indexes: indexes,
+        memtable_ranges,
+    } = select_sources(context, ranges)?;
     const MAX_CONCURRENT_OPENS: usize = 16;
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
@@ -738,33 +774,27 @@ pub(crate) async fn open_sources(
     for (reader, range) in indexes {
         series.push_back((Box::new(reader), Some(range)));
     }
-    let mut seen = BTreeSet::new();
-    for range in ranges {
-        for index in &context.ranges[range.identifier].row_group_indices {
-            if !context.is_mem_range_index(*index) || !seen.insert(index.index) {
-                continue;
-            }
-            for range in context.input.build_mem_ranges(*index) {
-                let encoded = match range.encoded().map(|range| range.data) {
-                    Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
-                    _ => None,
-                };
-                let reader = Arc::new(NarthexMemtableReader {
-                    range,
-                    encoded,
-                    schema: context.input.mapper.input_arrow_schema(false),
-                });
-                let discovery = MemtableSeriesReader::new(
-                    context.input.region_metadata().clone(),
-                    reader.clone(),
-                    pool.clone(),
-                )?;
-                series.push_back((Box::new(discovery), None));
-                samples.push(PreparedSamplesSource {
-                    reader,
-                    file_id: None,
-                });
-            }
+    for index in memtable_ranges {
+        for range in context.input.build_mem_ranges(index) {
+            let encoded = match range.encoded().map(|range| range.data) {
+                Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
+                _ => None,
+            };
+            let reader = Arc::new(NarthexMemtableReader {
+                range,
+                encoded,
+                schema: context.input.mapper.input_arrow_schema(false),
+            });
+            let discovery = MemtableSeriesReader::new(
+                context.input.region_metadata().clone(),
+                reader.clone(),
+                pool.clone(),
+            )?;
+            series.push_back((Box::new(discovery), None));
+            samples.push(PreparedSamplesSource {
+                reader,
+                file_id: None,
+            });
         }
     }
     Ok((samples, series))

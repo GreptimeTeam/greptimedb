@@ -320,6 +320,10 @@ impl FormatReader for ColumnarReader {
         self.schema.clone()
     }
 
+    fn supports_ordered_series(&self) -> bool {
+        true
+    }
+
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema();
         let positions = format::column_positions(&schema);

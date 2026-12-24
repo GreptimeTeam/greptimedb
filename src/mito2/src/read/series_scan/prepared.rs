@@ -22,7 +22,7 @@ mod tests;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
@@ -363,6 +363,36 @@ const INDEX_READ_AHEAD: usize = 8;
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
+fn eligible(reader: &dyn FormatReader) -> bool {
+    reader.supports_ordered_series()
+}
+
+pub(super) async fn prepare_windows(
+    context: Arc<StreamContext>,
+    ranges: Vec<PartitionRange>,
+    labels: RawLabelSource,
+    raw: RawScanPreparation,
+    metrics: PartitionMetrics,
+    scan_pool: Arc<dyn MemoryPool>,
+    sender: tokio::sync::mpsc::Sender<Arc<dyn PreparedSeriesSource>>,
+) -> Result<Arc<dyn PreparedSeriesSource>> {
+    metrics.on_first_poll();
+    let source = PreparedData::prepare_inner(
+        context,
+        ranges,
+        labels,
+        raw,
+        metrics.clone(),
+        scan_pool,
+        Some(sender),
+    )
+    .await?;
+    Ok(Arc::new(ColumnarPreparedSource {
+        data: Arc::new(source),
+        metrics,
+    }))
+}
+
 impl PreparedData {
     async fn prepare(
         context: Arc<StreamContext>,
@@ -375,7 +405,7 @@ impl PreparedData {
         // Direct preparation can overflow a caller's default stack during catalog discovery,
         // as exercised by the Narthex physical COPY test in debug builds.
         let task = common_runtime::spawn_query(async move {
-            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool, None).await
         });
         let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
         task.await.context(crate::error::JoinSnafu)?
@@ -388,6 +418,7 @@ impl PreparedData {
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
+        sender: Option<tokio::sync::mpsc::Sender<Arc<dyn PreparedSeriesSource>>>,
     ) -> Result<Self> {
         let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
         let preparation_metrics = &mut reporter.data;
@@ -398,11 +429,17 @@ impl PreparedData {
         let metadata = input.region_metadata();
         let (samples, mut series) =
             narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
+        let ordered_window_source = series.len() == 1
+            && series.front().is_some_and(|(reader, index_range)| {
+                index_range.is_some() && eligible(reader.as_ref())
+            });
+        let window_sender = sender.filter(|_| ordered_window_source);
         let preparation_start = started;
+        let mut sender_wait = Duration::ZERO;
         preparation_metrics.columnar_prepare_coverage += started.elapsed();
         preparation_metrics.prepare_sample_readers = samples.len() as u64;
         preparation_metrics.prepare_series_indexes = series.len() as u64;
-        let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
+        let mut reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
         let batch_output = matches!(labels, RawLabelSource::Explicit);
@@ -448,9 +485,33 @@ impl PreparedData {
         }
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
+        let raw = Arc::new(raw);
+        let samples = Arc::new(samples);
+        let sample_partition = sample_partition.map(Arc::new);
+        let prepared_data = |candidates: Vec<Candidate>,
+                             reservation: MemoryReservation,
+                             has_large_tag: bool| Self {
+            context: context.clone(),
+            labels: labels.clone(),
+            raw: raw.clone(),
+            sample_schema: sample_schema.clone(),
+            merge_field_start,
+            dedup_append_raw,
+            sample_partition: sample_partition.clone(),
+            has_large_tag,
+            candidates: Arc::new(candidates),
+            samples: samples.clone(),
+            scan_pool: scan_pool.clone(),
+            reservation: Arc::new(reservation),
+        };
         let mut retained_rows = 0_usize;
+        // A window is emitted before the rows after it are known, so the flag only accumulates.
         let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
+        let mut window_last_id = None;
+        let mut unique_series_total = 0_u64;
+        let mut unsorted_runs_total = 0_u64;
+        const WINDOW_CANDIDATES: usize = 4096;
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
                               discovered_ids: Option<Arc<[MetricSeriesId]>>|
@@ -631,6 +692,7 @@ impl PreparedData {
                 preparation_metrics.columnar_prepare_residual += started.elapsed();
                 preparation_metrics.prepare_selected_rows += batch.num_rows() as u64;
                 let started = Instant::now();
+                let sender_wait_snapshot = sender_wait;
                 let mut duplicate_rows = 0_u64;
                 let table = batch
                     .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -664,7 +726,9 @@ impl PreparedData {
                         table_id: table.value(row),
                         tsid: tsid.value(row),
                     };
-                    if candidates.contains(id) {
+                    if (window_sender.is_some() && window_last_id == Some(id))
+                        || candidates.contains(id)
+                    {
                         duplicate_rows += 1;
                     } else {
                         fresh.push((id, row));
@@ -765,6 +829,40 @@ impl PreparedData {
                     } else {
                         None
                     };
+                    if let Some(sender) = &window_sender
+                        && candidates.len() >= WINDOW_CANDIDATES
+                        && window_last_id.is_some_and(|previous| previous != id)
+                    {
+                        let sort_started = Instant::now();
+                        let mut completed = std::mem::take(&mut candidates);
+                        let window_reservation = std::mem::replace(
+                            &mut reservation,
+                            MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool),
+                        );
+                        completed.finish_run(&window_reservation)?;
+                        unique_series_total += completed.len() as u64;
+                        unsorted_runs_total += completed.unsorted_runs();
+                        let window_candidates = completed.into_sorted(&window_reservation)?;
+                        preparation_metrics.columnar_prepare_sort += sort_started.elapsed();
+                        let source: Arc<dyn PreparedSeriesSource> =
+                            Arc::new(ColumnarPreparedSource {
+                                data: Arc::new(prepared_data(
+                                    window_candidates,
+                                    window_reservation,
+                                    has_large_tag,
+                                )),
+                                metrics: metrics.clone(),
+                            });
+                        let wait_started = Instant::now();
+                        let sent = sender
+                            .send(source)
+                            .await
+                            .map_err(|_| invalid("prepared series window receiver closed"));
+                        let waited = wait_started.elapsed();
+                        sender_wait += waited;
+                        sent?;
+                    }
+                    window_last_id = Some(id);
                     let candidate = Candidate {
                         key: id,
                         tags: values,
@@ -775,7 +873,9 @@ impl PreparedData {
                 preparation_metrics.prepare_tag_values += tag_values;
                 preparation_metrics.prepare_duplicate_rows += duplicate_rows;
                 preparation_metrics.prepare_batch_series += batch_series;
-                preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                preparation_metrics.columnar_prepare_candidates += started
+                    .elapsed()
+                    .saturating_sub(sender_wait.saturating_sub(sender_wait_snapshot));
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
@@ -783,26 +883,15 @@ impl PreparedData {
         drop(discovered_id_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
-        preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
-        preparation_metrics.prepare_unique_series = candidates.len() as u64;
-        preparation_metrics.prepare_retained_rows = retained_rows as u64;
+        unique_series_total += candidates.len() as u64;
+        unsorted_runs_total += candidates.unsorted_runs();
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.columnar_prepare_sort += started.elapsed();
-        metrics.record_prepared_discovery(preparation_start.elapsed());
-        Ok(Self {
-            context,
-            labels,
-            raw: Arc::new(raw),
-            sample_schema,
-            merge_field_start,
-            dedup_append_raw,
-            sample_partition: sample_partition.map(Arc::new),
-            has_large_tag,
-            candidates: Arc::new(candidates),
-            samples: Arc::new(samples),
-            scan_pool,
-            reservation: Arc::new(reservation),
-        })
+        preparation_metrics.prepare_unsorted_runs = unsorted_runs_total;
+        preparation_metrics.prepare_unique_series = unique_series_total;
+        preparation_metrics.prepare_retained_rows = retained_rows as u64;
+        metrics.record_prepared_discovery(preparation_start.elapsed().saturating_sub(sender_wait));
+        Ok(prepared_data(candidates, reservation, has_large_tag))
     }
 }
 
@@ -1249,15 +1338,18 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                 yield attach(last)?;
             }
         };
+        let chunks: BoxStream<'static, std::result::Result<RawSeriesChunk, BoxedError>> =
+            Box::pin(chunks);
+        let chunks = measure_output(
+            std::future::ready(Ok(chunks)),
+            self.metrics.clone(),
+            |chunk| chunk.time.len(),
+        );
         Ok(raw::from_stream(
             self.data.raw.schema.clone(),
             self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            measure_output(
-                std::future::ready(Ok(Box::pin(chunks))),
-                self.metrics.clone(),
-                |chunk| chunk.time.len(),
-            ),
+            chunks,
         ))
     }
 }
@@ -1988,10 +2080,25 @@ impl SamplePartitionFilter {
 }
 
 /// Flush completed work even when a limit drops the stream before EOF.
-struct OutputMetrics {
+pub(super) struct OutputMetrics {
     partition: PartitionMetrics,
     local: ScannerMetrics,
     eof: bool,
+}
+
+impl OutputMetrics {
+    pub(super) fn start(partition: PartitionMetrics) -> Self {
+        partition.start_prepared_output();
+        Self {
+            partition,
+            local: ScannerMetrics::default(),
+            eof: false,
+        }
+    }
+
+    pub(super) fn mark_eof(&mut self) {
+        self.eof = true;
+    }
 }
 
 impl Drop for OutputMetrics {
@@ -2008,12 +2115,7 @@ fn measure_output<T: Send + 'static, E: Send + 'static, S>(
 where
     S: futures::Stream<Item = std::result::Result<T, E>> + Send + Unpin + 'static,
 {
-    partition.start_prepared_output();
-    let metrics = OutputMetrics {
-        partition,
-        local: ScannerMetrics::default(),
-        eof: false,
-    };
+    let metrics = OutputMetrics::start(partition);
     Box::pin(async_stream::stream! {
         let mut metrics = metrics;
         metrics.partition.on_first_poll();
