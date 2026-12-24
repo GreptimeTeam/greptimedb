@@ -724,7 +724,7 @@ impl SnapshotStorage for OpenDalStorage {
         self.object_store
             .rename(MANIFEST_TMP_FILE, MANIFEST_FILE)
             .await
-            .context(StorageOperationSnafu {
+            .with_context(|_| StorageOperationSnafu {
                 operation: format!("rename {} to {}", MANIFEST_TMP_FILE, MANIFEST_FILE),
             })
     }
