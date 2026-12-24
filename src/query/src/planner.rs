@@ -762,20 +762,13 @@ impl DfLogicalPlanner {
         }
         let mut table_provider =
             table_provider_for(&self.engine_state, &scheduled_state, &query_ctx)?;
-        let mut protect_ordinary_discovery = false;
         let native_requested = native_route_allowed
             && if native_promql {
                 true
             } else if native_option_stated {
                 false
             } else {
-                let automatic = default_native_route(&mut table_provider, stmt).await?;
-                protect_ordinary_discovery = automatic
-                    && !matches!(
-                        query_ctx.channel(),
-                        session::context::Channel::Prometheus | session::context::Channel::Promql
-                    );
-                automatic
+                default_native_route(&mut table_provider, stmt).await?
             };
         let plan = PromPlanner::stmt_to_plan_with_native_route(
             table_provider,
@@ -784,7 +777,6 @@ impl DfLogicalPlanner {
             promql_annotations,
             native_requested,
             native_requested || !native_route_allowed,
-            protect_ordinary_discovery,
         )
         .await
         .map_err(BoxedError::new)
@@ -2202,36 +2194,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_automatic_tql_discovery_refuses_ordinary_table_matches() {
+    async fn test_native_discovery_ignores_ordinary_tables() {
+        let engine = create_promql_test_engine();
+        let query = r#"{__name__=~"split.*"}"#;
+        for (channel, extension) in [
+            (Channel::HttpSql, None),
+            (Channel::HttpSql, Some("true")),
+            (Channel::Prometheus, None),
+            (Channel::Promql, None),
+        ] {
+            let ctx = promql_query_ctx_with_channel(
+                channel,
+                extension,
+                MetricDiscoveryScope::Unrestricted,
+            );
+            let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
+            assert_typed_empty_inputs(&plan, query);
+        }
+
+        for extension in [None, Some("true")] {
+            let ctx = promql_query_ctx_with_channel(
+                Channel::HttpSql,
+                extension,
+                allowed_discovery_scope(&["some_metric", "split_metric"]),
+            );
+            let plan = plan_promql_query(&engine, r#"{__name__=~".*_metric"}"#, &ctx)
+                .await
+                .unwrap();
+            let formatted = format!("{plan:?}");
+            assert!(formatted.contains("some_metric"), "{formatted}");
+            assert!(!formatted.contains("other_metric"), "{formatted}");
+            assert!(!formatted.contains("split_metric"), "{formatted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tql_discovery_ignores_ordinary_tables_but_named_reads_work() {
         let engine = create_promql_test_engine();
         let ctx = promql_query_ctx_with_channel(
             Channel::HttpSql,
             None,
             MetricDiscoveryScope::Unrestricted,
         );
-        for query in [r#"{__name__=~"split.*"}"#, r#"{__name__=~".*_metric"}"#] {
-            let error = plan_promql_query(&engine, query, &ctx).await.unwrap_err();
-            let message = common_error::ext::ErrorExt::output_msg(&error);
-            assert!(
-                message.contains("ordinary time-series tables"),
-                "{query}: {message}"
-            );
-        }
-
-        for query in [
-            r#"{__name__=~"no_such_.*"}"#,
-            r#"{__name__=~"some_.*"}"#,
-            r#"{__name__=~"phy"}"#,
-        ] {
-            let plan = plan_promql_query(&engine, query, &ctx)
-                .await
-                .unwrap_or_else(|error| panic!("{query}: {error}"));
-            assert!(
-                !fused_series_nodes(&plan).is_empty(),
-                "{query}: {}",
-                plan.display_indent()
-            );
-        }
+        let query = r#"{__name__=~"split.*"}"#;
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &ctx).unwrap();
+        let relation = engine
+            .planner()
+            .plan_relation(&stmt, ctx.clone())
+            .await
+            .unwrap();
+        assert_typed_empty_inputs(&relation, query);
 
         for query in ["split_metric", r#"{__name__="split_metric"}"#] {
             let named = plan_promql_query(&engine, query, &ctx)
@@ -2243,64 +2255,6 @@ mod tests {
                 named.display_indent()
             );
         }
-
-        let stmt = QueryLanguageParser::parse_promql(&prom_query(r#"{__name__=~"split.*"}"#), &ctx)
-            .unwrap();
-        let error = engine
-            .planner()
-            .plan_relation(&stmt, ctx.clone())
-            .await
-            .unwrap_err();
-        let message = common_error::ext::ErrorExt::output_msg(&error);
-        assert!(message.contains("ordinary time-series tables"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn test_ordinary_table_discovery_protection_is_only_for_automatic_tql() {
-        let engine = create_promql_test_engine();
-        let query = r#"{__name__=~"split.*"}"#;
-
-        let explicit_native = promql_query_ctx_with_channel(
-            Channel::HttpSql,
-            Some("true"),
-            MetricDiscoveryScope::Unrestricted,
-        );
-        let plan = plan_promql_query(&engine, query, &explicit_native)
-            .await
-            .unwrap();
-        assert!(!fused_series_nodes(&plan).is_empty());
-
-        for channel in [Channel::Prometheus, Channel::Promql] {
-            let http =
-                promql_query_ctx_with_channel(channel, None, MetricDiscoveryScope::Unrestricted);
-            let plan = plan_promql_query(&engine, query, &http).await.unwrap();
-            assert!(!fused_series_nodes(&plan).is_empty(), "{channel}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_ordinary_table_discovery_respects_the_discovery_scope() {
-        let engine = create_promql_test_engine();
-        let query = r#"{__name__=~"split.*"}"#;
-
-        let denied = promql_query_ctx_with_channel(
-            Channel::HttpSql,
-            None,
-            allowed_discovery_scope(&["some_metric"]),
-        );
-        let plan = plan_promql_query(&engine, query, &denied).await.unwrap();
-        assert!(!fused_series_nodes(&plan).is_empty());
-
-        let allowed = promql_query_ctx_with_channel(
-            Channel::HttpSql,
-            None,
-            allowed_discovery_scope(&["split_metric"]),
-        );
-        let error = plan_promql_query(&engine, query, &allowed)
-            .await
-            .unwrap_err();
-        let message = common_error::ext::ErrorExt::output_msg(&error);
-        assert!(message.contains("ordinary time-series tables"), "{message}");
     }
 
     /// A Narthex-backed relation publishes the native rows, without the per-row name column the

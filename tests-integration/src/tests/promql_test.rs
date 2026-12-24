@@ -12113,6 +12113,75 @@ fn assert_labelled_rows(
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn tql_discovery_ignores_ordinary_tables_but_explicit_names_still_read_them() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, _) = native_test_instance_with_options(
+        GreptimeDbStandaloneBuilder::new("tql_discovery_ordinary_tables"),
+        QueryOptions {
+            experimental_native_promql: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE backing (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE visible_alpha (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "backing");
+        CREATE TABLE visible_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "backing");
+        CREATE TABLE visible_plain (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job));
+        INSERT INTO visible_alpha (job, ts, val) VALUES ('api', 0, 1);
+        INSERT INTO visible_beta (job, ts, val) VALUES ('api', 0, 2);
+        INSERT INTO visible_plain (job, ts, val) VALUES ('api', 0, 1000);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (mode, ctx) in [
+        ("automatic", QueryContext::arc()),
+        ("native", native_query_context(true, 4)),
+    ] {
+        let eval = async |selector: &str| {
+            let sql = format!("TQL EVAL (0, 0, '1s') {selector}");
+            instance
+                .do_query(&sql, ctx.clone())
+                .await
+                .remove(0)
+                .unwrap()
+        };
+        let (_, rows) = native_labelled_rows(eval(r#"{__name__=~"visible_.*"}"#).await).await;
+        assert_labelled_rows(
+            &rows,
+            &[
+                (
+                    0,
+                    labelled(&[("__name__", "visible_alpha"), ("job", "api")]),
+                    1.0,
+                ),
+                (
+                    0,
+                    labelled(&[("__name__", "visible_beta"), ("job", "api")]),
+                    2.0,
+                ),
+            ],
+            mode,
+        );
+        let empty = rows_batches(eval(r#"{__name__=~"visible_pl.*"}"#).await).await;
+        assert!(empty.iter().all(|batch| batch.num_rows() == 0), "{mode}");
+        assert_eq!(
+            native_rows(eval("visible_plain").await, Some("job")).await,
+            vec![(0, "api".to_string(), 1000.0)],
+            "{mode}"
+        );
+    }
+}
+
 /// A nameless selector answers every metric it matches, and each output row keeps its own name:
 /// both metrics carry the same `job="api"` label and differ only in their values, so `__name__`
 /// is what tells their series apart.

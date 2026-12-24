@@ -1779,16 +1779,19 @@ impl PromPlanner {
                     if matches!(scope, MetricDiscoveryScope::Unavailable) {
                         return Ok(declined("metric_discovery_unavailable"));
                     }
-                    let (mut metrics, ordinary_tables) = self
+                    let mut metrics = self
                         .table_provider
-                        .discovery_tables(&effective_schema)
+                        .logical_metric_tables(&effective_schema)
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))
                         .context(DataFusionPlanningSnafu)?;
                     let permitted = match scope {
                         MetricDiscoveryScope::Allowed(allowed) => {
-                            let catalog =
-                                self.table_provider.query_ctx().current_catalog().to_string();
+                            let catalog = self
+                                .table_provider
+                                .query_ctx()
+                                .current_catalog()
+                                .to_string();
                             let permitted = allowed
                                 .iter()
                                 .map(|target| {
@@ -1803,7 +1806,7 @@ impl PromPlanner {
                         }
                         _ => None,
                     };
-                    let visible = |table: &table::TableRef| match &permitted {
+                    metrics.retain(|table| match &permitted {
                         Some((catalog, permitted)) => {
                             let info = table.table_info();
                             // Reject metadata that disagrees with where the table was enumerated.
@@ -1816,22 +1819,7 @@ impl PromPlanner {
                                 ))
                         }
                         None => true,
-                    };
-                    metrics.retain(|table| visible(table));
-                    if self.ctx.protect_ordinary_discovery
-                        && ordinary_tables.iter().any(|table| {
-                            visible(table)
-                                && name_matchers
-                                    .iter()
-                                    .all(|matcher| matcher.is_match(&table.table_info().name))
-                        })
-                    {
-                        return Err(DataFusionError::Plan(
-                            "PromQL metric discovery cannot match ordinary time-series tables by name; name the table explicitly"
-                                .to_string(),
-                        ))
-                        .context(DataFusionPlanningSnafu);
-                    }
+                    });
                     metrics.retain(|table| {
                         name_matchers
                             .iter()

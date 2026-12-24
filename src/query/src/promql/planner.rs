@@ -217,8 +217,6 @@ struct PromPlannerContext {
     selector_matcher: Vec<Matcher>,
     schema_name: Option<String>,
     allow_legacy_narthex: bool,
-    /// Whether automatic TQL name discovery must refuse when an ordinary time-series table matches.
-    protect_ordinary_discovery: bool,
     /// The range in millisecond of range selector. None if there is no range selector.
     range: Option<Millisecond>,
     /// The offset in milliseconds the window of the last planned range selector is folded with,
@@ -401,7 +399,6 @@ impl PromPlanner {
             promql_annotations,
             native_fused,
             native_fused,
-            false,
         )
         .await
     }
@@ -413,11 +410,9 @@ impl PromPlanner {
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
         allow_legacy_narthex: bool,
-        protect_ordinary_discovery: bool,
     ) -> Result<LogicalPlan> {
         let mut ctx = PromPlannerContext::from_eval_stmt(stmt)?;
         ctx.allow_legacy_narthex = allow_legacy_narthex;
-        ctx.protect_ordinary_discovery = protect_ordinary_discovery;
         let mut planner = Self {
             table_provider,
             ctx,

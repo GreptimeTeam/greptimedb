@@ -79,33 +79,16 @@ impl DfTableSourceProvider {
     /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
     /// backing. A selector that names no metric is answered by enumerating these.
     pub async fn logical_metric_tables(&self, schema: &str) -> Result<Vec<TableRef>> {
-        Ok(self.discovery_tables(schema).await?.0)
-    }
-
-    /// The tables a name selector can encounter in `schema`, enumerated in one catalog pass: the
-    /// metric engine's logical tables, and ordinary nonphysical time-series base tables that name
-    /// discovery does not answer.
-    pub async fn discovery_tables(&self, schema: &str) -> Result<(Vec<TableRef>, Vec<TableRef>)> {
-        let mut metric_tables = Vec::new();
-        let mut ordinary_tables = Vec::new();
-        let mut tables =
-            self.catalog_manager
-                .tables(&self.default_catalog, schema, Some(&self.query_ctx));
-        while let Some(table) = tables.try_next().await? {
-            let info = table.table_info();
-            if info.meta.engine == common_catalog::consts::METRIC_ENGINE
-                && !info.is_physical_table()
-            {
-                metric_tables.push(table);
-            } else if info.meta.engine != common_catalog::consts::METRIC_ENGINE
-                && info.table_type == TableType::Base
-                && !info.is_physical_table()
-                && table.schema().timestamp_column().is_some()
-            {
-                ordinary_tables.push(table);
-            }
-        }
-        Ok((metric_tables, ordinary_tables))
+        self.catalog_manager
+            .tables(&self.default_catalog, schema, Some(&self.query_ctx))
+            .try_filter(|table| {
+                std::future::ready(
+                    table.table_info().meta.engine == common_catalog::consts::METRIC_ENGINE
+                        && !table.table_info().is_physical_table(),
+                )
+            })
+            .try_collect()
+            .await
     }
 
     pub fn resolve_table_ref(&self, table_ref: TableReference) -> Result<ResolvedTableReference> {
