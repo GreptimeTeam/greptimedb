@@ -538,6 +538,12 @@ jobs:
           | tee -a "$RUN_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
         python3 greptimedb/.github/scripts/o11ybench-storage.py audit --root "$RUN_ROOT" \
           --report "$RUN_ROOT-query-report.json" --targets "$TARGETS" --allow-trace-query-failures
+    - name: Report query failures
+      if: always()
+      run: |
+        if [[ -d "$RUN_ROOT" && -f o11ybench/scripts/query_failures.py ]]; then
+          python3 o11ybench/scripts/query_failures.py "$RUN_ROOT" | tee -a "$RUN_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
     - name: Stage benchmark artifacts
       if: always()
       run: |
@@ -551,7 +557,7 @@ jobs:
         for arm in . s3 baseline baseline/s3; do
           [[ -d "$RUN_ROOT/$arm" ]] || continue
           mkdir -p "$archive/$arm"
-          for entry in artifact-audit.json metadata runs report report.json report.md ci-summary.md version-comparison.json version-comparison.md; do
+          for entry in artifact-audit.json metadata runs report report.json report.md ci-summary.md query-failures.md version-comparison.json version-comparison.md; do
             if [[ -e "$RUN_ROOT/$arm/$entry" ]]; then
               rsync -a --no-owner --no-group "$RUN_ROOT/$arm/$entry" "$archive/$arm/"
             fi
