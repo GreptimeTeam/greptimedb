@@ -8178,6 +8178,65 @@ fn native_tables_provider_with_tag_types(
     )
 }
 
+/// `metric` with a `host` tag and two `Float64` fields, `value` and `amount`.
+fn native_two_value_field_provider() -> DfTableSourceProvider {
+    let columns = vec![
+        ColumnSchema::new(
+            "host".to_string(),
+            ConcreteDataType::string_datatype(),
+            false,
+        ),
+        ColumnSchema::new(
+            "timestamp".to_string(),
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            false,
+        )
+        .with_time_index(true),
+        ColumnSchema::new(
+            "value".to_string(),
+            ConcreteDataType::float64_datatype(),
+            true,
+        ),
+        ColumnSchema::new(
+            "amount".to_string(),
+            ConcreteDataType::float64_datatype(),
+            true,
+        ),
+    ];
+    let catalog_list = MemoryCatalogManager::with_default_setup();
+    let table_meta = TableMetaBuilder::empty()
+        .schema(Arc::new(Schema::new(columns)))
+        .engine(NATIVE_ENGINE.to_string())
+        .primary_key_indices(vec![0])
+        .value_indices(vec![2, 3])
+        .next_column_id(1024)
+        .build()
+        .unwrap();
+    let table_info = TableInfoBuilder::default()
+        .name("metric")
+        .meta(table_meta)
+        .build()
+        .unwrap();
+    assert!(
+        catalog_list
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "metric".to_string(),
+                table_id: 1024,
+                table: EmptyTable::from_table_info(&table_info),
+            })
+            .is_ok()
+    );
+    DfTableSourceProvider::new(
+        catalog_list,
+        false,
+        QueryContext::arc(),
+        DummyDecoder::arc(),
+        false,
+    )
+}
+
 /// An `or` whose right table has a tag named like the left side's value field.
 ///
 /// The union reports one column per name, so the old raw field name collided with the right side's
@@ -9849,6 +9908,177 @@ async fn native_fused_unsplittable_aggregate_is_declined() {
             "`{query}` groups by a value field, which no state row names"
         );
     }
+}
+
+fn native_group_labels(group: &Grouping) -> Vec<String> {
+    match group {
+        Grouping::By(labels) | Grouping::Without(labels) => {
+            labels.iter().map(ToString::to_string).collect()
+        }
+    }
+}
+
+fn assert_native_split_grouping(plan: &LogicalPlan, query: &str, expected: &[&str]) {
+    let final_node = find_final_split(plan).unwrap_or_else(|| {
+        panic!(
+            "`{query}` must split its aggregate: {}",
+            plan.display_indent()
+        )
+    });
+    let partial = partial_below(final_node).expect("the split has a partial producer");
+    for (stage, node) in [("final", final_node), ("partial", partial)] {
+        let NativeExpr::Aggregate { op, .. } = &node.tree().root().expr else {
+            panic!(
+                "`{query}`: {stage} root is not an aggregate: {}",
+                node.tree()
+            );
+        };
+        assert_eq!(
+            expected
+                .iter()
+                .map(|label| (*label).to_string())
+                .collect::<Vec<_>>(),
+            native_group_labels(&op.group),
+            "`{query}`: {stage} grouping"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_fused_aggregate_drops_a_selected_value_field_from_grouping() {
+    for (query, table, tags, grouped) in [
+        (
+            "max by(value)(avg_over_time(metric[59s] offset 5m)>1)",
+            "metric",
+            &[][..],
+            &[][..],
+        ),
+        (
+            "sum by(le,value)(avg_over_time(bucket[2m] offset 2m))",
+            "bucket",
+            &["le"][..],
+            &["le"][..],
+        ),
+    ] {
+        let provider = native_tables_provider(&[(table, tags, "timestamp", "value")]);
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert_native_split_grouping(&plan, query, grouped);
+        let mut expected_tags = grouped.to_vec();
+        expected_tags.push("__name__");
+        assert_eq!(
+            expected_native_column_names(query, &expected_tags),
+            sorted_column_names(&plan),
+            "`{query}`: {}",
+            plan.display_indent()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_fused_aggregate_keeps_a_tag_named_like_a_value_field() {
+    let query = "sum by(le,value)(avg_over_time(bucket[2m] offset 2m))";
+    let provider = native_tables_provider(&[("bucket", &["le", "value"], "timestamp", "amount")]);
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    assert_native_split_grouping(&plan, query, &["le", "value"]);
+    assert_eq!(
+        expected_native_column_names(query, &["le", "value", "__name__"]),
+        sorted_column_names(&plan),
+        "`{query}`: {}",
+        plan.display_indent()
+    );
+}
+
+#[tokio::test]
+async fn native_fused_averaged_value_field_grouping_keeps_selector_matchers() {
+    let query =
+        r#"sum by(le,value)(avg_over_time(bucket{le="0.5",__field__="value"}[2m] offset 2m))"#;
+    let provider = native_tables_provider(&[("bucket", &["le"], "timestamp", "value")]);
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    assert_native_split_grouping(&plan, query, &["le"]);
+    assert_eq!(
+        expected_native_column_names(query, &["le", "__name__"]),
+        sorted_column_names(&plan),
+        "`{query}`: {}",
+        plan.display_indent()
+    );
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "`{query}`: {}", plan.display_indent());
+    assert!(
+        scans
+            .iter()
+            .any(|scan| scan.filters.contains(&tag_is("le", "0.5"))),
+        "`{query}`: {}",
+        plan.display_indent()
+    );
+}
+
+/// A scalar comparison filters the selector's field, so its grouping drops a value field only
+/// when the selector reads one; a tag beside it stays in the grouping.
+#[tokio::test]
+async fn native_fused_averaged_comparison_drops_grouping_only_for_one_selected_field() {
+    let refused = "max by(value)(avg_over_time(metric[2m]) > 1)";
+    assert_eq!(
+        "cross_series_consumer_over_one_scan",
+        native_decline_reason(refused, native_two_value_field_provider()).await,
+        "`{refused}` filters two selected value fields, which the existing planner refuses"
+    );
+
+    for (query, grouped, tags) in [
+        (
+            r#"max by(value)(avg_over_time(metric{__field__="value"}[2m]) > 1)"#,
+            &[][..],
+            &[][..],
+        ),
+        (
+            r#"max by(host,value)(avg_over_time(metric{__field__="value"}[2m]) > 1)"#,
+            &["host"][..],
+            &["host"][..],
+        ),
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_two_value_field_provider())
+                .await;
+        assert_native_split_grouping(&plan, query, grouped);
+        let mut expected_tags = tags.to_vec();
+        expected_tags.push("__name__");
+        assert_eq!(
+            expected_native_column_names(query, &expected_tags),
+            sorted_column_names(&plan),
+            "`{query}`: {}",
+            plan.display_indent()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_fused_value_field_grouping_stays_refused_outside_averaged_selector() {
+    for query in [
+        "sum by (value) (metric)",
+        "sum by (value) (rate(metric[2m]))",
+        "sum by (value) (avg_over_time(metric[2m]) > bool 1)",
+        "sum by (value) (avg_over_time(metric[2m]) + 1)",
+        "sum by (value) (count by (tag_0) (metric))",
+    ] {
+        let provider = native_tables_provider(&[("metric", &["tag_0"], "timestamp", "value")]);
+        assert_eq!(
+            "cross_series_consumer_over_one_scan",
+            native_decline_reason(query, provider).await,
+            "`{query}` groups by a value field, which no state row names"
+        );
+    }
+    let query = format!(
+        "sum by ({}) (count by (tag_0) (some_metric))",
+        greptime_native_histogram()
+    );
+    assert_eq!(
+        "cross_series_consumer_over_one_scan",
+        native_decline_reason(
+            &query,
+            build_test_native_histogram_table_provider("some_metric").await
+        )
+        .await,
+        "`{query}` keeps the grouping a legacy histogram count preserves"
+    );
 }
 
 /// A `quantile` is native as the one `Complete` aggregate it can be.

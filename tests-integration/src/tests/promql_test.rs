@@ -15877,6 +15877,63 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
     assert_eq!(native_rows.len(), 2);
 }
 
+/// `by (value)` names the metric's numeric field, not a label: both routes group every series into
+/// one unlabelled row per timestamp instead of adding a `value` label.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_max_by_value_field_answers_like_legacy() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_max_by_value_field",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE native_value_phy (
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_value_metric (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_value_phy');
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h1', 0, 2), ('h1', 60000, 6);
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h2', 0, 10), ('h2', 60000, 14);"#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = "max by(value)(avg_over_time(native_value_metric[59s] offset 5m)>1)";
+    let sql = format!("TQL EVAL (300, 360, '60s') {query}");
+    let expected = vec![
+        (300_000, BTreeMap::new(), 10.0),
+        (360_000, BTreeMap::new(), 14.0),
+    ];
+
+    observer.clear();
+    let (native_columns, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(
+        observer.take().name(),
+        "FusedSeriesExec",
+        "{query}: the native route must fuse this statement"
+    );
+    assert_eq!(native_rows, expected, "native: {query}");
+
+    let (legacy_columns, legacy_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+    assert_eq!(legacy_rows, expected, "legacy: {query}");
+    assert_eq!(native_rows, legacy_rows, "{query}");
+    for (route, columns) in [("native", &native_columns), ("legacy", &legacy_columns)] {
+        assert!(
+            columns.iter().all(|column| column != "value"),
+            "{route} {query}: `by(value)` names the numeric field, not a label column: {columns:?}"
+        );
+    }
+}
+
 /// A selection answers natively, and the shape it cannot answer reports Prometheus's own error.
 ///
 /// `limitk` keeps the `k` series of each group that rank first by the hash of their labels, so a
