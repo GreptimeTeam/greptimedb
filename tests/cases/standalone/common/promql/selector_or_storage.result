@@ -1,0 +1,73 @@
+-- Put the two matching hosts in different regions, with a third host that must not match.
+CREATE TABLE or_regions (
+    ts TIMESTAMP TIME INDEX,
+    host STRING,
+    "zone" STRING,
+    v DOUBLE,
+    PRIMARY KEY (host, "zone")
+) PARTITION ON COLUMNS (host) (
+    host < 'b',
+    host >= 'b'
+);
+
+Affected Rows: 0
+
+INSERT INTO or_regions VALUES
+    (0, 'a', 'eu', 1),
+    (0, 'b', NULL, 2),
+    (0, 'c', 'us', 100);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('or_regions');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('or_regions') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+TQL EVAL (0, 0, '1s') sum(or_regions{host="a" or host="b"});
+
++---------------------+-------------------+
+| ts                  | sum(or_regions.v) |
++---------------------+-------------------+
+| 1970-01-01T00:00:00 | 3.0               |
++---------------------+-------------------+
+
+-- An empty label matcher must also select host b, whose zone is NULL.
+TQL EVAL (0, 0, '1s') sum(or_regions{host="a" or zone=""});
+
++---------------------+-------------------+
+| ts                  | sum(or_regions.v) |
++---------------------+-------------------+
+| 1970-01-01T00:00:00 | 3.0               |
++---------------------+-------------------+
+
+TQL EVAL (0, 0, '1s') absent(or_regions{host="x" or host="y"});
+
++---------------------+-----+
+| ts                  | v   |
++---------------------+-----+
+| 1970-01-01T00:00:00 | 1.0 |
++---------------------+-----+
+
+TQL EVAL (0, 0, '1s') or_regions{host="x" or host="y"}[1m];
+
++----+------+------+---+
+| ts | host | zone | v |
++----+------+------+---+
++----+------+------+---+
+
+TQL EVAL (0, 0, '1s') sum(sum_over_time(or_regions{host="a" or zone=""}[1m]));
+
++---------------------+-------------------------------------+
+| ts                  | sum(prom_sum_over_time(ts_range,v)) |
++---------------------+-------------------------------------+
+| 1970-01-01T00:00:00 | 3.0                                 |
++---------------------+-------------------------------------+
+
+DROP TABLE or_regions;
+
+Affected Rows: 0
+
