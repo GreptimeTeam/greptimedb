@@ -10748,6 +10748,7 @@ dependencies = [
  "datafusion-optimizer",
  "datafusion-physical-expr",
  "datatypes",
+ "mito-codec",
  "moka",
  "rand 0.8.5",
  "serde",
@@ -10757,6 +10758,7 @@ dependencies = [
  "sqlparser",
  "store-api",
  "table",
+ "tokio",
 ]
 
 [[package]]
