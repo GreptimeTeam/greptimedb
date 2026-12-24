@@ -481,10 +481,11 @@ impl RegionLeadership {
         }
     }
 
-    /// Promotes a region that caught up to a writable leader and ends its catchup, recording the
-    /// catchup's `candidate_lease_id`. Returns false if the region waits for a reload or was
-    /// stopped.
+    /// Ends catchup and attempts promotion, recording the candidate lease ID on success.
+    /// A stopped instance or one waiting for a reload cannot be promoted.
     pub(crate) fn promote_after_catchup(&self, candidate_lease_id: Option<u64>) -> bool {
+        // The region can take writes under the node lease until its first Leader grant.
+        self.seed_leader_deadline();
         let mut fence = self.promotion_fence.lock().unwrap();
         fence.catching_up = false;
         let promoted = self.try_promote(&fence, true).promoted;
