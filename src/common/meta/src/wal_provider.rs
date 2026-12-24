@@ -478,11 +478,11 @@ mod tests {
             )),
         )
         .await;
-        let topics = topic_pool.topics.clone();
         let provider = WalProvider::Kafka(topic_pool);
         let WalProvider::Kafka(topic_pool) = &provider else {
             unreachable!()
         };
+        let topics = &topic_pool.topics;
 
         // The topic doesn't exist, so no region can use it.
         provider.start().await.unwrap_err();
@@ -502,13 +502,13 @@ mod tests {
         // The allocation prepares the topic once it is available.
         topic_pool
             .topic_creator()
-            .create_topics(&topics)
+            .create_topics(topics)
             .await
             .unwrap();
         let got = provider.allocate(&[0], false).await.unwrap();
         assert_eq!(remote_wal_topics(&got), vec![topics[0].as_str()]);
         assert_eq!(
-            topic_pool.topic_manager().list_topics().await.unwrap(),
+            &topic_pool.topic_manager().list_topics().await.unwrap(),
             topics
         );
         let end_offset = topic_pool
@@ -522,7 +522,7 @@ mod tests {
 
         topic_pool
             .topic_creator()
-            .delete_topics(&topics)
+            .delete_topics(topics)
             .await
             .unwrap();
     }

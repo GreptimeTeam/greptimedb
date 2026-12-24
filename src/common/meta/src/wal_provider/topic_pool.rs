@@ -217,11 +217,12 @@ mod tests {
         let put_available = kv_available.clone();
         let persisted = Arc::new(AtomicBool::new(false));
         let put_persisted = persisted.clone();
+        let range_persisted = persisted.clone();
         let kv_backend = MockKvBackendBuilder::default()
             .range_fn(Arc::new(move |_| {
                 // Once the topic is persisted, the pool doesn't read the kv backend again.
                 ensure!(
-                    !persisted.load(Ordering::Relaxed),
+                    !range_persisted.load(Ordering::Relaxed),
                     UnexpectedSnafu {
                         err_msg: "read after activation"
                     }
@@ -251,6 +252,7 @@ mod tests {
 
         kv_available.store(true, Ordering::Relaxed);
         pool.activate().await.unwrap();
+        assert!(persisted.load(Ordering::Relaxed));
         pool.activate().await.unwrap();
         let end_offset = pool
             .topic_creator()
