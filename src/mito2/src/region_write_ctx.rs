@@ -446,10 +446,13 @@ impl RegionWriteCtx {
                         if group.len() > 1
                             && let Some(result) = mutable.partitions().write_shared(&group)
                         {
+                            // Don't write the mutations again after an error. The memtable may
+                            // already have the part, so its rows would be there twice.
                             let result = result.map(|_| 0).map_err(Arc::new);
                             results.extend(iter::repeat_n(result, group.len()));
                         } else {
-                            // Only the faulty mutations fail.
+                            // If the mutations can't be converted together, nothing is written
+                            // yet. Alone, each of them gets its own result.
                             let write_one = |kvs| mutable.write(&kvs).map(|_| 0).map_err(Arc::new);
                             results.extend(group.into_iter().map(write_one));
                         }
@@ -834,7 +837,7 @@ mod tests {
         ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
         UInt32Array,
     };
-    use datatypes::arrow::datatypes::{DataType, Field, Float64Type, Schema};
+    use datatypes::arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::JsonNativeType;
@@ -1675,10 +1678,10 @@ mod tests {
         rx
     }
 
-    /// Returns the field `v1` of each row in the memtables, in the order of the timestamps. Merges
-    /// the rows of a part that mutations share, as a scan does.
-    fn merged_values(ctx: &RegionWriteCtx) -> Vec<Option<f64>> {
-        let mut values = Vec::new();
+    /// Returns the rows in the memtables, in the order of the timestamps. Merges the rows of a part
+    /// that mutations share, as a scan does.
+    fn merged_batches(ctx: &RegionWriteCtx) -> Vec<DfRecordBatch> {
+        let mut batches = Vec::new();
         let mut memtables = ctx.version.memtables.list_memtables_with_time_ranges();
         memtables.sort_by_key(|(_, time_range)| time_range.to_inclusive());
         for (memtable, _) in memtables {
@@ -1692,11 +1695,17 @@ mod tests {
             let field_start = field_column_start(&ctx.version.metadata, num_columns);
             // Scans filter deleted rows.
             let strategy = FlatLastNonNull::new(field_start, true);
-            for batch in FlatDedupIterator::new(rows, strategy) {
-                let batch = batch.unwrap();
-                let v1 = batch.column_by_name("v1").unwrap();
-                values.extend(v1.as_primitive::<Float64Type>());
-            }
+            batches.extend(FlatDedupIterator::new(rows, strategy).map(|batch| batch.unwrap()));
+        }
+        batches
+    }
+
+    /// Returns the field `v1` of each row of [merged_batches].
+    fn merged_values(ctx: &RegionWriteCtx) -> Vec<Option<f64>> {
+        let mut values = Vec::new();
+        for batch in merged_batches(ctx) {
+            let v1 = batch.column_by_name("v1").unwrap();
+            values.extend(v1.as_primitive::<Float64Type>());
         }
         values
     }
@@ -1818,6 +1827,36 @@ mod tests {
         for waiter in waiters {
             assert_eq!(1, waiter.await.unwrap().unwrap());
         }
+    }
+
+    #[test]
+    fn test_different_columns_in_shared_part() {
+        let ctx = new_write_ctx(&new_last_non_null_region());
+        let metadata = &ctx.version.metadata;
+        // The first write has no `v1`, and the second one has no `v0`.
+        let mutations = [("v1", 0), ("v0", 1)].map(|(missing, sequence)| {
+            let (ts, value) = (iter::once(7), iter::once(Some(1.0)));
+            let kvs =
+                build_key_values_with_ts_seq_values(metadata, "a".into(), 0, ts, value, sequence);
+            let mut mutation = kvs.mutation;
+            let rows = mutation.rows.as_mut().unwrap();
+            let mut names = rows.schema.iter().map(|column| &column.column_name);
+            let index = names.position(|name| name == missing).unwrap();
+            rows.schema.remove(index);
+            rows.rows[0].values.remove(index);
+            KeyValues::new(metadata, mutation).unwrap()
+        });
+        let partitions = ctx.version.memtables.mutable.partitions();
+        partitions.write_shared(&mutations).unwrap().unwrap();
+        let [batch] = &merged_batches(&ctx)[..] else {
+            panic!("expected one batch");
+        };
+        let [v0, v1] = ["v0", "v1"].map(|name| batch.column_by_name(name).unwrap());
+        assert_eq!(&Int64Array::from(vec![7]), v0.as_primitive::<Int64Type>());
+        assert_eq!(
+            &Float64Array::from(vec![1.0]),
+            v1.as_primitive::<Float64Type>()
+        );
     }
 
     fn mutation(timestamps: impl ExactSizeIterator<Item = i64>) -> KeyValues {
