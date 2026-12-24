@@ -79,8 +79,6 @@ pub struct SeqScan {
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
     /// Exact and residual sources prepared for a scalar COUNT, if any.
     statistics_split: Option<StatisticsSplitPlan>,
-    /// Proven and residual inputs prepared for a term filter selection, if any.
-    term_selection: Option<Box<TermSelectionPlan>>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -115,7 +113,6 @@ impl SeqScan {
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
         let statistics_split = stream_ctx.input.statistics_split.take();
-        let term_selection = stream_ctx.input.term_selection.take();
         let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -130,7 +127,6 @@ impl SeqScan {
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
             statistics_split,
-            term_selection,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -730,14 +726,6 @@ impl RegionScanner for SeqScan {
         })
     }
 
-    fn take_term_selection(&mut self) -> Option<TermSelection> {
-        if self.properties.distinguish_partition_range {
-            return None;
-        }
-        let plan = self.term_selection.take()?;
-        Some(Self::term_selection(&self.properties, *plan))
-    }
-
     fn properties(&self) -> &ScannerProperties {
         &self.properties
     }
@@ -766,7 +754,6 @@ impl RegionScanner for SeqScan {
         }
         if !self.properties.prepare(request) {
             self.statistics_split = None;
-            self.term_selection = None;
             self.ranges_narrowed = true;
         }
 
@@ -808,7 +795,6 @@ impl RegionScanner for SeqScan {
             // Prepared counts did not see the dynamic predicate.
             self.properties.mask_for_dyn_filters();
             self.statistics_split = None;
-            self.term_selection = None;
         }
         matched
     }
