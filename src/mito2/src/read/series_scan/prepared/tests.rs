@@ -974,16 +974,21 @@ fn prefilter_distinguishes_colliding_debug_strings() {
     assert_ne!(left.filter_exprs, right.filter_exprs);
 }
 
-#[test]
-fn series_pushdown_preserves_predicate_semantics() {
-    use datafusion_expr::{Expr, Operator};
+fn series_schema() -> Arc<Schema> {
     use datatypes::arrow::datatypes::{DataType, Field};
-    let schema = Arc::new(Schema::new(vec![
+    Arc::new(Schema::new(vec![
         Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
         Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
         Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         Field::new("tag", DataType::Utf8, true),
-    ]));
+    ]))
+}
+
+#[test]
+fn series_pushdown_preserves_predicate_semantics() {
+    use datafusion_expr::{Expr, Operator};
+    use datatypes::arrow::datatypes::DataType;
+    let schema = series_schema();
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -1062,7 +1067,7 @@ fn series_pushdown_preserves_predicate_semantics() {
     let (request, accepted) = series_read_request(&schema, &conjuncts);
     assert_eq!(vec![false], accepted);
     assert!(request.filters.is_empty());
-    assert_eq!(None, request.table_id);
+    assert!(request.table_ids.is_unrestricted());
     // A conjunct the reader cannot apply exactly is kept for the residual filters.
     let unsupported = Expr::Not(Box::new(col("tag").eq(lit("alpha"))));
     let predicate = Predicate::new(vec![unsupported]);
@@ -1099,7 +1104,91 @@ fn series_pushdown_preserves_predicate_semantics() {
     let predicate = Predicate::new(vec![lit(20u32).eq(table)]);
     let conjuncts = predicate_conjuncts(Some(&predicate));
     let request = series_read_request(&schema, &conjuncts).0;
-    assert_eq!(Some(20), request.table_id);
+    assert!(!request.table_ids.contains(10));
+    assert!(request.table_ids.contains(20));
+}
+
+#[test]
+fn table_id_in_list_extracts_exact_table_restriction_for_both_expression_forms() {
+    use datafusion_common::ScalarValue;
+
+    let schema = series_schema();
+    let table_id = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let raw_in = table_id
+        .clone()
+        .in_list(vec![lit(11u32), lit(7u32), lit(11u32)], false);
+    let rewritten = table_id
+        .clone()
+        .eq(lit(7u32))
+        .or(table_id.clone().eq(lit(11u32)));
+    let admitted = |request: &SeriesReadRequest| {
+        [3u32, 7, 9, 11]
+            .into_iter()
+            .filter(|&table_id| request.table_ids.contains(table_id))
+            .collect::<Vec<_>>()
+    };
+
+    for expr in [&raw_in, &rewritten] {
+        let (request, _) = series_read_request(&schema, &[expr]);
+        assert_eq!(vec![7, 11], admitted(&request));
+    }
+
+    for single in [
+        table_id.clone().in_list(vec![lit(7u32)], false),
+        table_id.clone().eq(lit(7u32)),
+    ] {
+        let (request, _) = series_read_request(&schema, &[&single]);
+        assert_eq!(vec![7], admitted(&request));
+    }
+
+    for residual in [
+        table_id.clone().in_list(Vec::new(), false),
+        table_id
+            .clone()
+            .in_list(vec![lit(7u32), lit(ScalarValue::UInt32(None))], false),
+    ] {
+        let (request, accepted) = series_read_request(&schema, &[&residual]);
+        assert_eq!(vec![3, 7, 9, 11], admitted(&request));
+        assert_eq!(vec![false], accepted);
+        assert!(request.filters.is_empty());
+    }
+
+    let nullable_or = table_id
+        .clone()
+        .eq(lit(7u32))
+        .or(table_id.clone().eq(lit(ScalarValue::UInt32(None))));
+    let (request, accepted) = series_read_request(&schema, &[&nullable_or]);
+    assert!(request.table_ids.is_unrestricted());
+    assert_eq!(vec![true], accepted);
+    assert!(request.filter_exprs.contains(&nullable_or));
+
+    for unrestricted in [
+        table_id.clone().in_list(vec![lit(7u32), lit(11u32)], true),
+        table_id.clone().in_list(vec![col("tag")], false),
+        col("tag").in_list(vec![lit("a")], false),
+    ] {
+        let (request, _) = series_read_request(&schema, &[&unrestricted]);
+        assert_eq!(vec![3, 7, 9, 11], admitted(&request));
+    }
+}
+
+#[test]
+fn table_id_in_list_does_not_widen_equality_in_either_order() {
+    let schema = series_schema();
+    let table_id = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let equality = table_id.clone().eq(lit(7u32));
+    let in_list = table_id
+        .clone()
+        .in_list(vec![lit(7u32), lit(9u32), lit(11u32)], false);
+    for conjuncts in [[&equality, &in_list], [&in_list, &equality]] {
+        let (request, accepted) = series_read_request(&schema, &conjuncts);
+        assert_eq!(TableIdSelection::Singleton(7), request.table_ids);
+        assert_eq!(vec![true, true], accepted);
+        assert_eq!(2, request.filters.len());
+        assert_eq!(2, request.filter_exprs.len());
+        assert!(request.filter_exprs.contains(&equality));
+        assert!(request.filter_exprs.contains(&in_list));
+    }
 }
 
 #[tokio::test]
@@ -1329,6 +1418,217 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
             }
         }
     }
+    engine.stop().await.unwrap();
+}
+
+#[test]
+fn sparse_labels_prune_unused_large_value_and_preserve_null_and_empty() {
+    let giant = "x".repeat(8192);
+    let values: ArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some(&giant[..]),
+        Some(""),
+        Some("small"),
+    ]));
+    let keys = UInt32Array::from(vec![Some(1), Some(2), None, Some(3), Some(3)]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
+    let dense = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
+    let dense = compact_label_dictionaries(dense).unwrap();
+    assert!(Arc::ptr_eq(dense.column(0), &dict));
+    let fresh = take_record_batch(&dense, &UInt64Array::from(vec![1, 2, 3, 4])).unwrap();
+    // More rows than non-null slots, but the largest value is no longer referenced.
+    for sparse in [fresh, dense.slice(1, 4)] {
+        let retained = compact_label_dictionaries(sparse).unwrap();
+        assert!(Arc::ptr_eq(retained.schema_ref(), dense.schema_ref()));
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        let strings = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(strings.len(), 2);
+        assert_eq!(
+            dict.keys_iter()
+                .map(|k| k.map(|i| strings.value(i)))
+                .collect::<Vec<_>>(),
+            [Some(""), None, Some("small"), Some("small")]
+        );
+        assert!(dict.get_buffer_memory_size() < giant.len());
+    }
+}
+
+#[test]
+fn label_dictionary_shares_dense_values_and_prunes_sparse_values() {
+    let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..1024).map(|id| format!("{id:0256}")),
+    ));
+    let keys = UInt32Array::from_iter_values(0..1024);
+    let dict: ArrayRef =
+        Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
+    for (rows, shared) in [(768, true), (512, true), (256, false)] {
+        let retained = compact_label_dictionaries(batch.slice(0, rows)).unwrap();
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(Arc::ptr_eq(dict.values(), &values), shared, "rows={rows}");
+        assert_eq!(dict.values().len(), if shared { 1024 } else { rows });
+    }
+}
+
+#[test]
+fn one_fresh_label_does_not_pin_a_dense_dictionary() {
+    let values: ArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some("a"),
+        Some("b"),
+        Some("c"),
+    ]));
+    let keys = UInt32Array::from(vec![1, 2, 3]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
+    let full = compact_label_dictionaries(batch).unwrap();
+    assert!(Arc::ptr_eq(full.column(0), &dict));
+    let fresh = take_record_batch(&full, &UInt64Array::from(vec![2])).unwrap();
+    for sparse in [fresh, full.slice(2, 1)] {
+        let retained = compact_label_dictionaries(sparse).unwrap();
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(dict.values().len(), 1);
+        assert_eq!(dict.key(0), Some(0));
+        assert_eq!(
+            dict.values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "c"
+        );
+    }
+}
+
+#[test]
+fn small_key_slice_keeps_shared_label_values() {
+    let values: ArrayRef = Arc::new(StringArray::from(vec![None, Some("a")]));
+    let keys = UInt32Array::from(vec![1; 1024]);
+    let dict: ArrayRef =
+        Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
+    let retained = compact_label_dictionaries(batch.slice(0, 1)).unwrap();
+    let dict = retained
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert!(Arc::ptr_eq(dict.values(), &values));
+    assert_eq!(dict.key(0), Some(1));
+    assert!(dict.keys().get_buffer_memory_size() < 1024 * size_of::<u32>());
+}
+
+#[tokio::test]
+async fn prepared_labels_share_repeated_values_with_sample_time_filter() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion_common::ScalarValue;
+
+    use crate::cache::{CacheManager, CacheStrategy};
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    let repeated = "x".repeat(256);
+    for id in 0..4 {
+        write_with_tags(
+            &engine,
+            &region,
+            id,
+            1000 + id as i64,
+            Some(1.0),
+            &["a", &repeated],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    let metadata = region.metadata();
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let ctx = QueryScanContext {
+        explain_verbose: false,
+        memory_pool: Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+    };
+    let prepare = async || {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.cache_strategy = strategy.clone();
+        input.predicate = PredicateGroup::new(
+            &metadata,
+            &[
+                col("tag_0").eq(lit("a")),
+                col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(1000), None))),
+            ],
+        )
+        .unwrap();
+        let scan = SeriesScan::new(input);
+        let source = scan
+            .prepare_series(
+                &ctx,
+                &ExecutionPlanMetricsSet::new(),
+                &labels(scan.metadata()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let chunks = source
+            .read_series(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            samples(&chunks),
+            vec![(1001, 1.0), (1002, 1.0), (1003, 1.0)]
+        );
+        let tags = chunks
+            .iter()
+            .map(|chunk| chunk.metric.as_ref().unwrap().get("tag_1").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tags.len(), 3);
+        assert!(
+            tags.iter()
+                .all(|tag| *tag == repeated && tag.as_ptr() == tags[0].as_ptr())
+        );
+        chunks[0].metric.clone().unwrap()
+    };
+
+    let old = prepare().await;
+    let original = old.get("tag_1").unwrap().as_ptr() as usize;
+    let shared = prepare().await;
+    assert_eq!(shared.get("tag_1").unwrap().as_ptr() as usize, original);
+    drop(shared);
+    strategy
+        .index_result_cache()
+        .unwrap()
+        .invalidate_all()
+        .await;
+    let fresh = prepare().await;
+    assert_ne!(fresh.get("tag_1").unwrap().as_ptr() as usize, original);
+    drop(fresh);
+
+    // Only the original label still owns a query reservation, independently of the cache.
+    assert_eq!(old.get("tag_1"), Some(repeated.as_str()));
+    assert_eq!(old.get("tag_1").unwrap().as_ptr() as usize, original);
+    assert!(ctx.memory_pool.reserved() > 0);
+    drop(old);
+    assert_eq!(ctx.memory_pool.reserved(), 0);
     engine.stop().await.unwrap();
 }
 
@@ -2121,6 +2421,162 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
         "{error}"
     );
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::ordinary(1, true)]
+#[case::large(2 * 1024 * 1024, false)]
+#[case::large_minus_one(2 * 1024 * 1024 - 1, true)]
+#[tokio::test]
+async fn explicit_ipc_pages_keep_label_rows(#[case] tag_length: usize, #[case] expect_pages: bool) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    let tag_1 = "a".repeat(tag_length);
+    write_with_tags(&engine, &region, 1, 1000, Some(1.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 1, 2000, Some(2.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 2, 1000, Some(3.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 2, 2000, Some(4.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 3, 1000, Some(5.0), &["a"]).await;
+    write_with_tags(&engine, &region, 3, 2000, Some(6.0), &["a"]).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    for (dictionary, pool, expect_pages) in [
+        (true, QueryScanContext::default().memory_pool, expect_pages),
+        (
+            true,
+            Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)),
+            false,
+        ),
+        (false, QueryScanContext::default().memory_pool, false),
+    ] {
+        let projection = (0..region.metadata().column_metadatas.len()).collect::<Vec<_>>();
+        let mut input = scan_input(&region, projection.clone());
+        if dictionary {
+            input.mapper = Arc::new(
+                FlatProjectionMapper::new(&region.metadata(), projection)
+                    .unwrap()
+                    .with_pk_dictionary_encoding(),
+            );
+        }
+        let scan = SeriesScan::new(input);
+        let prepare_set = ExecutionPlanMetricsSet::new();
+        let prepare_metrics = crate::read::series_scan::new_partition_metrics(
+            &scan.stream_ctx,
+            true,
+            &prepare_set,
+            0,
+            &scan.metrics_list,
+        );
+        let ranges = scan
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let source = scan
+            .prepared
+            .prepare_batches(
+                scan.stream_ctx.clone(),
+                ranges,
+                prepare_metrics,
+                pool.clone(),
+            )
+            .await
+            .unwrap();
+        let batches = source
+            .read_batches(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        drop(source);
+        let reported = verbose_metrics(&scan);
+        let counts = &reported[0]["metrics"]["narthex_metrics"]["counts"];
+        assert!(counts["batches"].as_u64().unwrap() > 0);
+        let pages = counts["ipc_flat_batches"].as_u64().unwrap_or_default();
+        assert_eq!(expect_pages, pages > 0);
+        let schema = batches.first().expect("rows").schema();
+        assert_eq!(
+            schema.field_with_name("tag_1").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        let mut rows = Vec::new();
+        for batch in batches {
+            let tsid = batch
+                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let time = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            let value = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                .unwrap();
+            let tag_0 = batch.column_by_name("tag_0").unwrap();
+            let tag_1 = batch.column_by_name("tag_1").unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    tsid.value(row),
+                    time.value(row),
+                    value.value(row),
+                    string_array_value_at_index(tag_0, row).map(str::to_owned),
+                    tag_1.is_null(row),
+                    string_array_value_at_index(tag_1, row).map(str::to_owned),
+                ));
+            }
+        }
+        let expected = vec![
+            (
+                1,
+                1000,
+                1.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                1,
+                2000,
+                2.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                2,
+                1000,
+                3.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (
+                2,
+                2000,
+                4.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (3, 1000, 5.0, Some("a".to_string()), true, None),
+            (3, 2000, 6.0, Some("a".to_string()), true, None),
+        ];
+        assert!(rows == expected);
+        drop(scan);
+        assert_eq!(0, pool.reserved());
+    }
     engine.stop().await.unwrap();
 }
 
@@ -3047,4 +3503,158 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
+}
+
+fn bound_tag(metadata: &store_api::metadata::RegionMetadata, name: &str) -> BoundTag {
+    BoundTag {
+        column_id: metadata.column_by_name(name).unwrap().column_id,
+        name: Arc::from(name),
+    }
+}
+
+fn narrowed_labels(
+    metadata: store_api::metadata::RegionMetadataRef,
+    names: &[&str],
+) -> RawLabelSource {
+    let logical_tags = names
+        .iter()
+        .map(|name| bound_tag(&metadata, name))
+        .collect::<Vec<_>>()
+        .into();
+    RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: metadata,
+        logical_tags,
+    }
+}
+
+async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
+    let mut env = TestEnv::with_prefix("prepared-projection").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let rule = partition::expr::col("tag_2").eq(Value::from("z"));
+    let mut create = crate::test_util::CreateRequestBuilder::new()
+        .tag_num(3)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .partition_expr_json(Some(rule.as_json_str().unwrap()))
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    create
+        .column_metadatas
+        .splice(0..0, reserved.column_metadatas.into_iter().take(2));
+    create
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    let id = store_api::storage::RegionId::new(44, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let metadata = region.metadata();
+    for (table_id, tsid, tags, timestamp) in [
+        (10u32, 1u64, ["x", "y", "z"], 1000i64),
+        (10, 2, ["x", "w", "z"], 2000),
+        (10, 3, ["x", "absent", "z"], 3000),
+        (10, 4, ["x", "w", "other"], 3500),
+        (11, 1, ["x", "w", "z"], 4000),
+    ] {
+        let key = new_sparse_primary_key(&tags, &metadata, table_id, tsid);
+        engine
+            .handle_request(
+                region.region_id,
+                crate::test_util::sparse_metric_put(key, timestamp, Some(1.0)),
+            )
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    (env, engine, region)
+}
+
+fn projection_scan_input(
+    region: &MitoRegionRef,
+    predicate: Vec<datafusion_expr::Expr>,
+) -> ScanInput {
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        0..version.metadata.column_metadatas.len(),
+    )
+    .unwrap();
+    ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .cloned()
+                .collect(),
+        )
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+        .with_predicate(PredicateGroup::new(&version.metadata, &predicate).unwrap())
+        .build()
+}
+
+fn metric_id(chunk: &RawSeriesChunk) -> (u32, u64) {
+    match &chunk.identity {
+        SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
+        other => panic!("expected metric identity, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies() {
+    use datafusion_expr::Expr;
+
+    let (_env, engine, region) = projection_fixture().await;
+    let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
+    let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
+    scan.set_logical_region(true);
+    let binding = narrowed_labels(scan.metadata(), &["tag_0"]);
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(3, chunks.len());
+    for chunk in &chunks {
+        assert_eq!(1, chunk.time.len());
+        let labels = chunk
+            .metric
+            .as_ref()
+            .expect("bound raw series carry labels");
+        assert_eq!(labels.name(), Some("fixture"));
+        assert_eq!(labels.tags().len(), 1);
+        assert_eq!(labels.get("tag_0"), Some("x"));
+        assert_eq!(labels.get("tag_1"), None);
+        assert_eq!(labels.get("tag_2"), None);
+    }
+    let mut identities = chunks
+        .iter()
+        .map(|chunk| {
+            let (table_id, tsid) = metric_id(chunk);
+            (table_id, tsid, chunk.time.timestamp(0).unwrap())
+        })
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    assert_eq!(
+        identities,
+        [(10u32, 1u64, 1000i64), (10, 2, 2000), (11, 1, 4000)]
+    );
+    engine.stop().await.unwrap();
 }

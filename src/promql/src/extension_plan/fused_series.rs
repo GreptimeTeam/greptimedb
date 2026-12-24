@@ -45,6 +45,7 @@
 //! was not compiled against, or an output schema the conversion cannot classify.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -364,6 +365,37 @@ pub struct FusedSeries {
 /// Version 2 appends the time unit of every input leaf after the version 1 payload; a version 1
 /// payload reads every leaf in milliseconds.
 const FUSED_SERIES_ENVELOPE_VERSION: u32 = 2;
+
+/// Collects the tags an admitted local `Partial` prefix reads, or `None` when `tree` is not one.
+fn local_partial_reads<'a>(
+    tree: &'a NativeTree,
+    tags: &'a [String],
+    needed: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let NativeExpr::Aggregate { input, op } = &tree.root().expr else {
+        return None;
+    };
+    if op.stage != AggregateStage::Partial || op.field_kind != FieldKind::Float {
+        return None;
+    }
+    match &op.group {
+        Grouping::By(labels) => {
+            needed.extend(labels.iter().map(AsRef::as_ref));
+        }
+        Grouping::Without(dropped) => {
+            for tag in tags {
+                if tag != METRIC_NAME && !dropped.iter().any(|label| label.as_ref() == tag.as_str())
+                {
+                    needed.insert(tag.as_str());
+                }
+            }
+        }
+    }
+    crate::native::split::admit_prefix_with(input, |label| {
+        needed.insert(label);
+    })
+    .ok()
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FusedSeriesPayload {
@@ -746,6 +778,38 @@ impl FusedSeries {
     /// What the tree's input was compiled against.
     pub fn binding(&self) -> &FusedSeriesBinding {
         &self.binding
+    }
+
+    /// The labels an admitted local `Partial` aggregate tree reads, or `None` when `tree` is not
+    /// one.
+    pub fn local_partial_reads<'a>(
+        tree: &'a NativeTree,
+        tags: &'a [String],
+    ) -> Option<HashSet<&'a str>> {
+        let mut needed = HashSet::with_capacity(tags.len());
+        local_partial_reads(tree, tags, &mut needed)?;
+        Some(needed)
+    }
+
+    /// Whether `projected` is the full binding or includes labels needed by a local `Partial` projection.
+    pub(crate) fn local_projection_ok(
+        tree: &NativeTree,
+        tags: &[String],
+        projected: &[String],
+    ) -> bool {
+        let bound = move || {
+            tags.iter()
+                .map(String::as_str)
+                .filter(|t| *t != METRIC_NAME)
+        };
+        if projected.iter().map(String::as_str).eq(bound()) {
+            return true;
+        }
+        let Some(needed) = Self::local_partial_reads(tree, tags) else {
+            return false;
+        };
+        let projected: HashSet<&str> = projected.iter().map(String::as_str).collect();
+        bound().all(|tag| !needed.contains(tag) || projected.contains(tag))
     }
 
     /// The physical node that runs raw frame sources as this node's inputs.
@@ -2414,8 +2478,10 @@ fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
         // The provenance flag only says the child is a SeriesScanExec; it does not say the bound
         // tags cover the primary key. Check the child the same way the direct SeriesScanExec branch
-        // does, so a raw source cannot claim disjointness a bare scan would refuse.
-        if !source.is_per_series_scan() {
+        // does, so a raw source cannot claim disjointness a bare scan would refuse. A source that
+        // restores per-chunk metric names also invalidates the single-name proof of the child
+        // binding.
+        if !source.is_per_series_scan() || source.restores_bound_names() {
             return None;
         }
         return complete_series_input(source.children().first()?.as_ref());

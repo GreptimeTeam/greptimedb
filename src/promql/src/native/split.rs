@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use common_query::prelude::OTLP_AGGREGATION_TEMPORALITY_LABEL;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
@@ -398,15 +399,32 @@ pub(crate) fn check_cut(
 ///
 /// A `clamp` whose maximum is below its minimum answers no value, so it is refused too.
 pub(crate) fn admit_prefix(root: &NativeNode) -> DfResult<()> {
+    admit_prefix_with(root, |_| {})
+}
+
+/// [`admit_prefix`], reporting every label the admitted prefix reads through `on_read`.
+pub(crate) fn admit_prefix_with<'a>(
+    root: &'a NativeNode,
+    mut on_read: impl FnMut(&'a str),
+) -> DfResult<()> {
     let mut node = root;
     loop {
         match &node.expr {
             NativeExpr::Map { input, op } => {
                 for map_op in op.ops.iter() {
-                    if let MapOp::Math(MathOp::Clamp { min, max }) = map_op
-                        && max < min
-                    {
-                        return Err(declined("a `clamp` whose maximum is below its minimum"));
+                    match map_op {
+                        MapOp::Math(MathOp::Clamp { min, max }) if max < min => {
+                            return Err(declined("a `clamp` whose maximum is below its minimum"));
+                        }
+                        MapOp::Label(rewrite) => {
+                            for label in rewrite.source_labels() {
+                                on_read(label);
+                            }
+                            if rewrite.keeps_destination() {
+                                on_read(rewrite.destination());
+                            }
+                        }
+                        MapOp::Math(_) | MapOp::Histogram(_) => {}
                     }
                 }
                 node = input;
@@ -439,7 +457,16 @@ pub(crate) fn admit_prefix(root: &NativeNode) -> DfResult<()> {
         _ => false,
     };
     match &node.expr {
-        NativeExpr::Instant { input, .. } | NativeExpr::Window { input, .. } if raw(input) => {
+        NativeExpr::Instant { input, .. } if raw(input) => Ok(()),
+        NativeExpr::Window { input, op } if raw(input) => {
+            if op.window.modifier.is_none()
+                && op
+                    .function
+                    .delta_temporality_kernel(op.window.range_ms)
+                    .is_some()
+            {
+                on_read(OTLP_AGGREGATION_TEMPORALITY_LABEL);
+            }
             Ok(())
         }
         _ => Err(declined(
