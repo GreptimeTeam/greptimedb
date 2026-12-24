@@ -115,7 +115,9 @@ WAL v1 uses compact UTF-8 JSON with padded standard Base64 for binary fields. Th
 
 ## Conditional creation
 
-Freeze the bytes for each `(sequence, epoch)` before the first create attempt. The Worker uses `if_not_exists(true)`. If the response is lost or the object already exists, proceed only after verifying an exact byte match. If the object is absent, the Worker may retry a conditional create with the same bytes. On a mismatch or failure to resolve the attempt within budget, retire the term. Never overwrite an object or prepare different contents at the same key.
+Before the first create attempt, freeze the WAL bytes and reference for `(sequence, epoch)`. The Worker uses `if_not_exists(true)`. If the response is lost or the object already exists, verify an exact byte match before proceeding. If the object is absent, retry only a conditional create with identical bytes. Never overwrite the object.
+
+The Worker keeps the batch frozen after upload until it commits or the term retires. Cancellation only detaches the waiting caller, even if all callers cancel. If the bytes conflict, the creation budget expires without confirmation, or the Worker must otherwise abandon the batch, retire the term before discarding it. Never prepare different bytes for the same key.
 
 # Authority Head v2
 
@@ -156,13 +158,13 @@ All increments check for overflow. After takeover, the latest batch may belong t
 A restricted internal `commit` entry point on `ObjectStoreElection` passes the original term's `FencingToken`, the expected tail T, and the verified WAL reference to the same Authority Writer that handles election.
 
 1. **Prepare.** The Worker obtains the term token from `current_token()`, validates the requests, executes them tentatively at T, and uploads a WAL object with sequence `T.committed_sequence + 1` and predecessor `T.last_batch`. The Writer remains free to renew throughout preparation.
-2. **Validate.** The Writer performs any due renewal, then reads the Head and OpenDAL `Metadata` from the same version. It checks that the local lease is live, the Head owner identifies this process, the token and WAL epochs match the active Head epoch, and the tail still equals T. If renewal becomes due, renew first and repeat validation.
+2. **Validate.** The Writer reads the Head and OpenDAL `Metadata` from the same version. On a transient Head GET failure, keep the frozen batch and retry the GET with backoff, subject to both an attempt limit and a time budget. If renewal is due at any point before CAS, renew first and repeat validation with a fresh read. Verify that the original term and lease are active, the owner identifies this process, the token and WAL epochs match the Head, and the tail still equals T.
 3. **Commit.** Before sending the CAS, the Writer enters `Publishing` to prevent new reads from pinning a snapshot. The Writer advances `write_seq` and the tail on the Head it just read and replaces it using `if_not_changed(&metadata)`. A successful replacement commits the whole batch.
-4. **Install.** After confirmation, the Worker rechecks the original term. If still active, it installs the prepared view and its confirmed sequence together, returns to `Ready`, and replies to each caller. This requires neither a second execution nor a physical tree write. If the term has retired, skip installation and follow the [reply rules below](#uncertain-commit-outcomes). If installation fails, stop serving and recover before admitting reads.
+4. **Install.** After confirmation, the Worker checks the original term and lease, installs the prepared view, advances `applied_sequence` to the confirmed sequence, and reopens reads in `Ready`. This must be one atomic step with respect to retirement and publication by a newer term. Use `Authority::if_active_epoch` or an equivalent guard for this short local transition. Keep remote I/O outside the guard and send replies after releasing it. If the guard rejects the old term, leave the view, sequence, and read admission untouched and follow the [reply rules below](#uncertain-commit-outcomes). If installation fails, stop serving and recover before admitting reads.
 
 ## Renewals, commits, and takeovers
 
-Renewal changes `write_seq` and the object version. If the term and tail still match, reuse the uploaded WAL with the latest Head and Metadata. If the tail changes before the CAS, discard the tentative view, verify the new history, and re-evaluate only requests known to be uncommitted. Conflicting references for the same committed sequence halt service. Never substitute a new token for the original one.
+Renewal changes `write_seq` and the object version. If the term and tail still match, reuse the uploaded WAL with the latest Head and Metadata. If the pre-CAS retry budget runs out or the tail changes, retire the original term before abandoning the batch. Verify any changed history before re-evaluating requests known to be uncommitted. Conflicting references for the same committed sequence halt service. Never substitute a new token for the original one.
 
 If takeover wins the race for a Head version, the old CAS fails. If commit wins, the candidate must reread the Head, reassess takeover eligibility using the new `last_modified`, and preserve the committed tail. On a condition conflict after sending the CAS, the Writer follows Authority's existing retirement and read-back procedure.
 
@@ -198,7 +200,7 @@ After takeover, enter `Recovering` and capture the commit tail from the Head. Wa
 
 The first implementation can fetch by reference serially. Following Mito's `DeltaStorage::fetch_manifests`, recovery can also list candidates in the recovery range and fetch them with bounded concurrency. If two epochs uploaded sequence 42, only the one reachable from the Head counts. Fetch any required reference missing from LIST directly by key. Listings cannot establish commitment.
 
-Replay verified batches in ascending sequence order and each batch in FIFO order. Install the complete view and admit reads and writes only after catching up to the confirmed tail with the same term and lease still active. A late recovery task from an old term cannot replace the new view.
+Replay verified batches in ascending sequence order and each batch in FIFO order. Once the view reaches the confirmed tail, use the same [guarded installation](#publishing-a-wal-batch) to publish the recovered view and reopen service. A stale recovery task cannot replace the active view, roll back `applied_sequence`, or reopen reads.
 
 ## Materialization and reclamation boundary
 
@@ -227,6 +229,8 @@ The tree root, materialized sequence, and corresponding WAL reference must be du
 | Transaction equivalence | Vary batch boundaries and compare replies and replayed state with serial execution. Cover concurrent creation, failure-branch writes, empty and missing values, and range boundaries. |
 | Limits and compatibility | An oversized range delete leaves no partial changes or WAL entry for the rejected request. Use frozen examples to verify old semantics, replay across upgrades, and Head v1 to v2 compatibility. |
 | Publication and fencing | Lose create responses, inject conflicting contents, and race renewal and takeover. Verify frozen bytes, visibility of only reachable objects, and rejection of stale tokens. |
+| Stale Worker installation | Pause the old Worker after a preliminary term check, before the guarded swap. Let a newer term install view 2 and acknowledge the write. Resume the old Worker. Reads must still see view 2 and `applied_sequence` must remain 2. Repeat while reads are gated and verify that the old Worker cannot reopen them. |
+| WAL key reuse | After uploading A, inject transient Head GET failures and cancel callers. Verify that retries retain A's exact bytes and can commit A in the same term. If A must be abandoned, verify retirement before any new batch can claim that sequence. |
 | Lease reads | Pause a reader across takeover. A reader that has yet to validate its snapshot must fail on term loss. A new read between CAS persistence and installation must wait or fail, never return the previous view. |
 | Uncertain outcomes | Delay a CAS beyond timeout and let each side win the race with takeover. Verify bounded read-back and no CAS resend. Unresolved calls end with `Unknown`. |
 | Confirmation after retirement | Lose the CAS response and confirm the exact Head on read-back. Each waiting caller receives its own prepared reply once. A cancelled call receives none. The old term never installs the view or resumes service. |
