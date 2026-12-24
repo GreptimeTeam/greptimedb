@@ -70,6 +70,66 @@ impl OptimizerRule for ScanHintRule {
     }
 }
 
+/// Returns the scan under `[empty projection] -> filter -> [projection]`
+/// when the filter is a conjunction of `[NOT] matches_term` calls with at
+/// least one positive call. The projection under the filter may only hold
+/// columns and `lower(column)`, which common subexpression elimination
+/// extracts from several calls on one column. The engine and the physical
+/// rule check the exact shape of each call.
+fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::TableScan> {
+    let input = match input {
+        LogicalPlan::Projection(projection) if projection.expr.is_empty() => {
+            projection.input.as_ref()
+        }
+        input => input,
+    };
+    let LogicalPlan::Filter(filter) = input else {
+        return None;
+    };
+    let is_term =
+        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
+    let leaves = utils::split_conjunction(&filter.predicate);
+    if !leaves.iter().any(|leaf| is_term(leaf))
+        || !leaves.iter().all(|leaf| match leaf {
+            Expr::Not(inner) => is_term(inner),
+            leaf => is_term(leaf),
+        })
+    {
+        return None;
+    }
+    let input = match filter.input.as_ref() {
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(|expr| match expr {
+                Expr::Column(_) => true,
+                Expr::Alias(alias) => matches!(
+                    alias.expr.as_ref(),
+                    Expr::ScalarFunction(f)
+                        if f.name() == "lower" && matches!(f.args.as_slice(), [Expr::Column(_)])
+                ),
+                _ => false,
+            }) =>
+        {
+            projection.input.as_ref()
+        }
+        input => input,
+    };
+    match input {
+        LogicalPlan::TableScan(scan) => Some(scan),
+        _ => None,
+    }
+}
+
+/// Replaces the table scan at the bottom of a single-input chain.
+fn replace_scan(plan: &LogicalPlan, scan: LogicalPlan) -> Result<LogicalPlan> {
+    if matches!(plan, LogicalPlan::TableScan(_)) {
+        return Ok(scan);
+    }
+    let [input] = plan.inputs()[..] else {
+        return datafusion_common::internal_err!("expected a single-input chain above the scan");
+    };
+    plan.with_new_exprs(plan.expressions(), vec![replace_scan(input, scan)?])
+}
+
 impl ScanHintRule {
     fn optimize(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let mut rewriter = ScanHintRewriter::default();
@@ -80,15 +140,21 @@ impl ScanHintRule {
     }
 
     /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
-    /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan. The cloned
-    /// provider keeps the hint local to this use-site. Residual filters,
-    /// joins, limits and computed projections are deliberately excluded.
+    /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
+    /// over a `matches_term` conjunction on the scan (see
+    /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
+    /// to this use-site. Other residual filters, joins, limits and computed
+    /// projections are deliberately excluded.
     fn set_metadata_aggr_hint(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(mut aggregate) = plan else {
             return Ok(Transformed::no(plan));
         };
-        let LogicalPlan::TableScan(scan) = aggregate.input.as_ref() else {
-            return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+        let (scan, term_filtered) = match aggregate.input.as_ref() {
+            LogicalPlan::TableScan(scan) => (scan, false),
+            input => match scan_under_term_filter(input) {
+                Some(scan) => (scan, true),
+                None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+            },
         };
         if !aggregate.group_expr.is_empty()
             || aggregate.aggr_expr.is_empty()
@@ -123,7 +189,9 @@ impl ScanHintRule {
                 Some(StatAggrKind::Count) => {
                     let count_all_rows = match function.params.args.as_slice() {
                         [] => true,
-                        [Expr::Column(column)] => &column.name == time_index_name,
+                        // Only a literal argument survives the filter unchanged
+                        // for the physical rule to prove.
+                        [Expr::Column(column)] => !term_filtered && &column.name == time_index_name,
                         [Expr::Literal(value, _)] => !value.is_null(),
                         _ => false,
                     };
@@ -132,7 +200,7 @@ impl ScanHintRule {
                     }
                     hint = hint.with_exact_rows(true);
                 }
-                Some(StatAggrKind::Min) => {
+                Some(StatAggrKind::Min) if !term_filtered => {
                     let is_time_index = matches!(
                         function.params.args.as_slice(),
                         [Expr::Column(column)] if &column.name == time_index_name
@@ -142,7 +210,7 @@ impl ScanHintRule {
                     }
                     hint = hint.with_column(time_index.column_id, ColumnStatFlags::min());
                 }
-                Some(StatAggrKind::Max) => {
+                Some(StatAggrKind::Max) if !term_filtered => {
                     let is_time_index = matches!(
                         function.params.args.as_slice(),
                         [Expr::Column(column)] if &column.name == time_index_name
@@ -152,7 +220,7 @@ impl ScanHintRule {
                     }
                     hint = hint.with_column(time_index.column_id, ColumnStatFlags::max());
                 }
-                None => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
+                _ => return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))),
             }
         }
         if hint.is_empty() {
@@ -162,7 +230,13 @@ impl ScanHintRule {
         provider.with_metadata_aggr_hint(hint);
         let mut scan = scan.clone();
         scan.source = std::sync::Arc::new(DefaultTableSource::new(std::sync::Arc::new(provider)));
-        aggregate.input = std::sync::Arc::new(LogicalPlan::TableScan(scan));
+        let scan = LogicalPlan::TableScan(scan);
+        let input = if term_filtered {
+            replace_scan(&aggregate.input, scan)?
+        } else {
+            scan
+        };
+        aggregate.input = std::sync::Arc::new(input);
         Ok(Transformed::yes(LogicalPlan::Aggregate(aggregate)))
     }
 

@@ -46,7 +46,9 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{
+    ScanInput, StatisticsSplitPlan, StreamContext, residual_properties,
+};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
@@ -146,39 +148,8 @@ impl SeqScan {
 
     /// Keeps the original deduplication groups when removing exact files.
     fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let input = &self.stream_ctx.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
-            .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
-        let ranges = self
-            .stream_ctx
-            .ranges
-            .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
-            .collect();
-        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
-            residual,
-            ranges,
-            self.stream_ctx.query_start,
-        ));
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
+        let mut part = Self::with_stream_ctx(self.stream_ctx.residual(remaining_file_indices)?);
+        part.properties = residual_properties(part.properties, &self.properties);
         Some(Box::new(part))
     }
 

@@ -941,7 +941,7 @@ mod tests {
     #[tokio::test]
     async fn lost_worker_reply_retries_metadata_without_caching() {
         let manager = CacheManager::builder().sst_meta_cache_size(8192).build();
-        // The second load must succeed on the same worker that ran the panicking job.
+        // The second load needs the only slot back from the panicking job.
         manager
             .narthex_load_pool
             .get_or_init(|| LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));

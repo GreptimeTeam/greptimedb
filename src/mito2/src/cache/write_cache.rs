@@ -585,9 +585,7 @@ impl WriteCache {
             start.elapsed(),
         );
 
-        let index_value = IndexValue {
-            file_size: bytes_written,
-        };
+        let index_value = IndexValue::new(bytes_written);
         // Register to file cache
         self.file_cache.put(index_key, index_value).await;
 
@@ -1545,10 +1543,7 @@ mod tests {
         let region_id = RegionId::new(1024, 1);
         let file_id = FileId::random();
         let key = IndexKey::new(region_id, file_id, FileType::Parquet);
-        write_cache
-            .file_cache()
-            .put(key, IndexValue { file_size: 1 })
-            .await;
+        write_cache.file_cache().put(key, IndexValue::new(1)).await;
 
         let downloaded =
             download_if_absent(&write_cache, key, "missing/path.parquet", &remote_store, 1)

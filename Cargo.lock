@@ -2514,6 +2514,7 @@ dependencies = [
  "anyhow",
  "common-error",
  "common-macro",
+ "libc",
  "mappings",
  "pprof_util",
  "snafu 0.8.6",
@@ -10748,6 +10749,7 @@ dependencies = [
  "datafusion-optimizer",
  "datafusion-physical-expr",
  "datatypes",
+ "mito-codec",
  "moka",
  "rand 0.8.5",
  "serde",
@@ -10757,6 +10759,7 @@ dependencies = [
  "sqlparser",
  "store-api",
  "table",
+ "tokio",
 ]
 
 [[package]]

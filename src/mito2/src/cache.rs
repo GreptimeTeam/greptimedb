@@ -19,6 +19,7 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+mod local;
 pub(crate) mod manifest_cache;
 pub(crate) mod preload;
 pub(crate) mod range_cache;
@@ -69,7 +70,6 @@ pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapper
 
 use crate::cache::cache_size::parquet_meta_size;
 use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
 use crate::cache::range_cache::RangeScanCacheValue;
 #[cfg(feature = "enterprise")]
@@ -89,6 +89,12 @@ use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use file_cache::IndexKey;
+pub use file_cache::{FileType, IndexKey as FileCacheKey};
+pub use local::{
+    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
+    LocalFileUsage, LocalFileWriter,
+};
 
 /// Finds a typed shared error through the range-reader I/O wrappers.
 pub(crate) fn find_shared_page_source<E: std::error::Error + Send + Sync + 'static>(
@@ -1314,6 +1320,9 @@ pub struct CacheManager {
 
 pub type CacheManagerRef = Arc<CacheManager>;
 
+/// Default number of Narthex cache loads that run at once.
+const DEFAULT_NARTHEX_LOAD_WORKERS: NonZeroUsize = NonZeroUsize::new(384).unwrap();
+
 /// Internal override, read once when the engine starts its Narthex load pool.
 const NARTHEX_LOAD_WORKERS_ENV: &str = "GREPTIME_NARTHEX_CACHE_LOAD_WORKERS";
 
@@ -1324,9 +1333,9 @@ fn narthex_load_workers(value: Option<&str>) -> NonZeroUsize {
         {
             return workers;
         }
-        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using the scan I/O default");
+        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using {DEFAULT_NARTHEX_LOAD_WORKERS}");
     }
-    NonZeroUsize::new(crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES).unwrap_or(NonZeroUsize::MIN)
+    DEFAULT_NARTHEX_LOAD_WORKERS
 }
 
 impl CacheManager {
@@ -2307,11 +2316,11 @@ mod tests {
 
     #[test]
     fn test_narthex_load_workers() {
-        let default = crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
-        assert_eq!(narthex_load_workers(None).get(), default);
+        let default = DEFAULT_NARTHEX_LOAD_WORKERS;
+        assert_eq!(narthex_load_workers(None), default);
         assert_eq!(narthex_load_workers(Some("3")).get(), 3);
         for invalid in ["0", "-1", "many", &usize::MAX.to_string()] {
-            assert_eq!(narthex_load_workers(Some(invalid)).get(), default);
+            assert_eq!(narthex_load_workers(Some(invalid)), default);
         }
     }
 
