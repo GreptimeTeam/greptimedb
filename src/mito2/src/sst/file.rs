@@ -2501,6 +2501,11 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
+        // A newer Bloom blob still serves the Bloom backend; native requires an exact match.
+        assert!(
+            file_meta(FULLTEXT_BLOOM_VERSION + 1)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
         // Tantivy blobs record 0 and must be rebuilt.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
