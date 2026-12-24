@@ -230,6 +230,7 @@ macro_rules! http_tests {
                 test_narthex_histogram_companion_concurrent,
                 test_narthex_histogram_companion_admin,
                 test_narthex_histogram_companion_manual_ddl,
+                test_narthex_companion_ignored_without_metric_engine,
                 test_prometheus_remote_write_experimental_narthex,
                 test_prometheus_narthex_checks_resolved_destinations,
                 test_prometheus_labels_series_experimental_narthex,
@@ -10036,6 +10037,192 @@ async fn companion_client(
     .build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
     (instance, client)
+}
+
+pub async fn test_narthex_companion_ignored_without_metric_engine(store_type: StorageType) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use servers::prom_remote_write::validation::PromValidationMode;
+    use tests_integration::test_util::execute_sql;
+
+    struct CountingPromInterceptor(AtomicUsize);
+
+    impl servers::interceptor::PromStoreProtocolInterceptor for CountingPromInterceptor {
+        type Error = servers::error::Error;
+
+        fn pre_write(
+            &self,
+            _write_req: &RowInsertRequests,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn pre_write_exemplars(
+            &self,
+            _exemplars: &operator::insert::ExemplarBatch,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DenyMetricWrite;
+
+    impl auth::PermissionChecker for DenyMetricWrite {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROM_STORE_WRITE
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => targets
+                    .iter()
+                    .any(|target| target.table == "denied_histogram"),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let interceptor = Arc::new(CountingPromInterceptor(AtomicUsize::new(0)));
+    let plugins = Plugins::default();
+    plugins.insert::<servers::interceptor::PromStoreProtocolInterceptorRef<servers::error::Error>>(
+        interceptor.clone(),
+    );
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyMetricWrite));
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "nx_companion_disabled_metric_engine",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let frontend = instance.fe_instance().clone();
+    for sql in [
+        "CREATE TABLE greptime_physical_table \
+         (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        "CREATE TABLE greptime_physical_table_histograms \
+         (ts TIMESTAMP(3) TIME INDEX, val DOUBLE)",
+    ] {
+        execute_sql(&frontend, sql).await;
+    }
+
+    let server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(frontend.clone())
+        .with_prom_handler(
+            frontend.clone(),
+            Some(frontend),
+            false,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    // A mixed PRW v2 request without experimental_narthex must bypass Narthex
+    // companion validation when prom_store.with_metric_engine = false, while
+    // keeping pre_write interceptors and table permission checks active.
+    write_companion(
+        &client,
+        "/v1/prometheus/write",
+        "ordinary_histogram",
+        Some("ordinary_scalar"),
+        true,
+    )
+    .await;
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 2);
+    validate_data(
+        "ordinary mito tables created",
+        &client,
+        "SELECT table_name, engine FROM information_schema.tables \
+         WHERE table_schema = 'public' \
+           AND table_name IN ('ordinary_histogram', 'ordinary_scalar') \
+         ORDER BY table_name",
+        "[[\"ordinary_histogram\",\"mito\"],[\"ordinary_scalar\",\"mito\"]]",
+    )
+    .await;
+    validate_data(
+        "ordinary histogram row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_histogram",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "ordinary scalar row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_scalar",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "colliding ordinary table untouched",
+        &client,
+        "SELECT COUNT(*) FROM greptime_physical_table_histograms",
+        "[[0]]",
+    )
+    .await;
+
+    // Table permission checks still run in ordinary mode.
+    let denied = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "denied_histogram"), ("job", "api")],
+        vec![Histogram {
+            count: Some(Count::CountInt(2)),
+            sum: 3.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_deltas: vec![2],
+            timestamp: 3000,
+            ..Default::default()
+        }],
+    );
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&denied.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    let status = res.status();
+    let headers = res.headers();
+    let body = res.text().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_remote_write_v2_written_headers_with_histograms(&headers, "0", "0");
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 3);
+    assert_companion_table_count(&client, "denied_histogram", "[[0]]").await;
+
+    instance.guard.remove_all().await;
 }
 
 pub async fn test_narthex_histogram_companion(store_type: StorageType) {

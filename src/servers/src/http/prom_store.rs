@@ -40,6 +40,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
+use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::IntoError;
 use snafu::prelude::*;
 use table::requests::{
@@ -234,6 +235,11 @@ pub(crate) async fn ingest_remote_write_v1(
     body: Bytes,
     body_reserved_bytes: u64,
 ) -> std::result::Result<PromWriteResult, PromWriteError> {
+    let mut query_ctx = Arc::unwrap_or_clone(query_ctx);
+    query_ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx {
+        with_metric_engine: state.prom_store_with_metric_engine,
+    }));
+    let query_ctx = Arc::new(query_ctx);
     let result = ingest_remote_write_v1_inner(
         state,
         pipeline_info,
@@ -503,6 +509,9 @@ pub(crate) async fn ingest_remote_write_v2(
     } = state;
 
     let mut query_ctx = query_ctx;
+    query_ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx {
+        with_metric_engine: *prom_store_with_metric_engine,
+    }));
     let req = match decode_remote_write_v2(
         is_zstd,
         body,

@@ -1449,6 +1449,13 @@ WITH(
         use servers::http::test_helpers::TestClient;
         use session::protocol_ctx::{OtlpMetricCtx, ProtocolCtx};
 
+        if servers::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "test_otlp_logical_batcher_alignment",
+        ) {
+            return;
+        }
+
         // Fixed workload, only the batcher opt-in changes. Compare stored rows,
         // schema evolution and visibility under the configured acknowledgement policy.
         let mut results = Vec::new();
