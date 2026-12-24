@@ -648,7 +648,6 @@ mod tests {
     use datatypes::vectors::{Helper, UInt8Vector, UInt64Vector};
     use futures::FutureExt;
     use futures::future::BoxFuture;
-    use index::fulltext_index::search::RowId;
     use object_store::ObjectStore;
     use object_store::services::Memory;
     use puffin::puffin_manager::{PuffinManager, PuffinWriter};
@@ -1050,7 +1049,7 @@ mod tests {
     ) -> impl Fn(
         Vec<(ColumnId, Vec<(bool, &str)>)>,
         Option<BitVec>,
-    ) -> BoxFuture<'static, Option<BTreeSet<RowId>>> {
+    ) -> BoxFuture<'static, Option<BTreeSet<u32>>> {
         let (d, factory) = PuffinManagerFactory::new_for_test_async(prefix).await;
         let table_dir = "table0".to_string();
         let sst_file_id = FileId::random();
@@ -1127,7 +1126,7 @@ mod tests {
                 resp.map(|r| {
                     r.into_iter()
                         .filter(|(_, ranges)| !ranges.is_empty())
-                        .map(|(row_group_id, _)| row_group_id as RowId)
+                        .map(|(row_group_id, _)| row_group_id as u32)
                         .collect()
                 })
             }
@@ -1135,7 +1134,7 @@ mod tests {
         }
     }
 
-    fn rows(row_ids: impl IntoIterator<Item = RowId>) -> BTreeSet<RowId> {
+    fn rows(row_ids: impl IntoIterator<Item = u32>) -> BTreeSet<u32> {
         row_ids.into_iter().collect()
     }
 

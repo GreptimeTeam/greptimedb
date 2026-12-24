@@ -78,16 +78,6 @@ impl CacheScope {
     pub fn id(self) -> u32 {
         self.id
     }
-
-    /// Bucket the window covers.
-    pub fn bucket_id(self) -> i64 {
-        self.bucket_id
-    }
-
-    /// Owner key of the region that acquired the window.
-    pub fn owner(self) -> u64 {
-        self.owner
-    }
 }
 
 /// `scope_id == 0` marks an empty slot.
@@ -129,8 +119,6 @@ struct OwnerScopes {
     version: u64,
     buckets: Vec<(i64, u32)>,
 }
-
-impl OwnerScopes {}
 
 /// Never reuses a scope id, so a stale scope cannot name a live entry.
 #[derive(Debug, Default)]
@@ -846,11 +834,6 @@ impl SeriesWriteFilter {
     /// Window this filter stands for.
     pub fn scope(&self) -> CacheScope {
         self.scope
-    }
-
-    /// Whether the window can still admit a skip.
-    pub fn is_active(&self) -> bool {
-        self.cache.scope_is_active(self.scope)
     }
 
     /// Decision for a series whose rows span `range` in this write.

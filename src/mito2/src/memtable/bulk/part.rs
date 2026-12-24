@@ -1502,24 +1502,35 @@ impl EncodedBulkPart {
         })
     }
 
+    pub(super) fn read_narthex(
+        &self,
+        context: BulkIterContextRef,
+        sequence: Option<SequenceRange>,
+        mem_scan_metrics: Option<MemScanMetrics>,
+        selection: crate::series_index::format::SampleSelection,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let EncodedBulkPayload::Narthex(part) = &self.payload else {
+            return None;
+        };
+        let mut blocks = part.blocks(self.schema.clone());
+        blocks.selection = selection;
+        Some(Box::new(BulkPartBatchIter::with_source(
+            BatchSource::Narthex(blocks),
+            context,
+            sequence,
+            self.metadata.num_series as usize,
+            mem_scan_metrics,
+        )))
+    }
+
     pub(crate) fn read(
         &self,
         context: BulkIterContextRef,
         sequence: Option<SequenceRange>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
-        let parquet_part = match &self.payload {
-            EncodedBulkPayload::Parquet(part) => part,
-            EncodedBulkPayload::Narthex(part) => {
-                let iter = BulkPartBatchIter::with_source(
-                    BatchSource::Narthex(part.blocks(self.schema.clone())),
-                    context,
-                    sequence,
-                    self.metadata.num_series as usize,
-                    mem_scan_metrics,
-                );
-                return Ok(Some(Box::new(iter)));
-            }
+        let EncodedBulkPayload::Parquet(parquet_part) = &self.payload else {
+            return Ok(self.read_narthex(context, sequence, mem_scan_metrics, Default::default()));
         };
         let parquet_metadata = &parquet_part.metadata;
         // Compute skip_fields for row group pruning from the configured pre-filter mode.
@@ -2069,7 +2080,7 @@ impl MultiBulkPart {
         let iterators = self
             .batches
             .iter()
-            .map(bulk_primary_keys)
+            .map(|batch| bulk_primary_keys(batch, None))
             .collect::<Option<Vec<_>>>()?;
         Some(Box::new(iterators.into_iter().flatten()))
     }
@@ -2298,8 +2309,21 @@ impl MultiBulkPart {
 /// Reads only the primary-key array of an already materialized bulk batch.
 pub(crate) fn bulk_primary_keys(
     batch: &RecordBatch,
+    sequence: Option<SequenceRange>,
 ) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-    let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
+    use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
+
+    let column = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME)?;
+    let filtered;
+    let column = if let Some(sequence) = sequence {
+        let mask = sequence
+            .filter(batch.column_by_name(SEQUENCE_COLUMN_NAME)?)
+            .ok()?;
+        filtered = datatypes::arrow::compute::filter(column.as_ref(), &mask).ok()?;
+        &filtered
+    } else {
+        column
+    };
     let (values, indices) =
         if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
             (
@@ -2317,7 +2341,7 @@ pub(crate) fn bulk_primary_keys(
     // prefix to skip repetitions, even when the dictionary repeats a value.
     let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
     let data = bytes::Bytes::from_owner(buffer);
-    let rows = batch.num_rows();
+    let rows = column.len();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {
         if row == rows {
