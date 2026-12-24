@@ -158,8 +158,18 @@ fn plan_fused_series(
         })
         .collect::<Option<Vec<_>>>()
     {
+        let compute_partitions = if adaptive {
+            explicit_inputs
+                .iter()
+                .map(|input| input.properties().output_partitioning().partition_count())
+                .max()
+                .unwrap_or(1)
+                .clamp(1, target_partitions.max(1))
+        } else {
+            target_partitions
+        };
         return fused
-            .to_execution_plan_with_parallelism(inputs, target_partitions)
+            .to_execution_plan_with_parallelism(inputs, compute_partitions)
             .map(Some);
     }
     let Some(scans) = physical_inputs
@@ -377,6 +387,7 @@ mod tests {
         raw_series_frame_schema_with_ordering, series_frame_ordering,
     };
     use common_recordbatch::{EmptyRecordBatchStream, SendableRecordBatchStream};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::DFSchema;
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
@@ -403,8 +414,12 @@ mod tests {
         METRIC_NAME, PromExtensionPlanner, SeriesScanExec, fused_scan_width, normalize_raw_union,
         plan_fused_series, series_scan_width,
     };
-    use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
-    use crate::native::plan::{BoundInput, NativeExpr, NativeNode, NativeTree, NativeType};
+    use crate::extension_plan::{
+        FusedSeries, FusedSeriesBinding, SeriesRepartitionExec, SeriesRouting,
+    };
+    use crate::native::plan::{
+        BoundInput, BoundInstant, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    };
 
     fn raw_frame(ordering: SeriesOrdering) -> Arc<datafusion::arrow::datatypes::Schema> {
         let series = SeriesSchema {
@@ -742,6 +757,132 @@ mod tests {
             };
             assert_eq!(expected, width);
         }
+    }
+
+    fn raw_instant_fused(grid_len: u64) -> FusedSeries {
+        let grid = Arc::new(
+            EvalGrid::try_deferred(GridSpec::try_new(0, 60_000, grid_len).unwrap()).unwrap(),
+        );
+        let fields: Arc<[FieldSpec]> = Arc::from([FieldSpec {
+            name: Arc::from("val"),
+        }]);
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: Arc::clone(&fields),
+            eval_grid: None,
+        }));
+        let evaluated = NativeType::Samples(Arc::new(SeriesSchema {
+            fields,
+            eval_grid: Some(Arc::clone(&grid)),
+        }));
+        let tree = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Instant {
+                input: Box::new(NativeNode {
+                    expr: NativeExpr::Input(BoundInput {
+                        output: raw.clone(),
+                        source_index: 0,
+                        ordering: SeriesOrdering::Contiguous,
+                        time_unit: Default::default(),
+                    }),
+                    output: raw,
+                }),
+                op: BoundInstant {
+                    lookback_ms: 0,
+                    offset_ms: 0,
+                    at_ms: None,
+                    value: InstantValue::Sample,
+                    output_grid: Arc::clone(&grid),
+                },
+            },
+            output: evaluated,
+        })
+        .expect("raw samples bind an instant selector");
+        let child = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(
+                DFSchema::try_from(raw_frame(SeriesOrdering::Contiguous).as_ref().clone())
+                    .expect("the frame schema is legal"),
+            ),
+        });
+        let output = Schema::new(vec![
+            Field::new("val", DataType::Float64, true),
+            Field::new(METRIC_NAME, DataType::Utf8, true),
+            Field::new(
+                "time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]);
+        FusedSeries::try_new(
+            Arc::from("cpu"),
+            tree,
+            FusedSeriesBinding {
+                grid,
+                metric_name: Some(Arc::from("cpu")),
+                time_index: "time".to_string(),
+                tags: vec![METRIC_NAME.to_string()],
+            },
+            vec![child],
+            Arc::new(DFSchema::try_from(output).expect("the output schema is legal")),
+        )
+        .expect("the node binds one explicit raw input")
+    }
+
+    #[test]
+    fn adaptive_fused_explicit_raw_keeps_input_width_without_router() {
+        for grid_len in [2, 8192] {
+            let node = raw_instant_fused(grid_len);
+            let input =
+                Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Contiguous)).with_partitions(3))
+                    as Arc<dyn ExecutionPlan>;
+            let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+                .expect("the explicit frame is supported")
+                .expect("the fused plan is built");
+            assert_eq!(3, plan.properties().output_partitioning().partition_count());
+            assert!(
+                plan.children()[0]
+                    .downcast_ref::<SeriesRepartitionExec>()
+                    .is_none()
+            );
+            assert!(Arc::ptr_eq(plan.children()[0], &input));
+        }
+    }
+
+    #[test]
+    fn adaptive_fused_explicit_interleaved_raw_still_routes() {
+        let node = raw_instant_fused(2);
+        let input =
+            Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Interleaved)).with_partitions(3))
+                as Arc<dyn ExecutionPlan>;
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+            .expect("the explicit frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(3, plan.properties().output_partitioning().partition_count());
+        let children = plan.children();
+        let router = children[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("interleaved inputs require routing");
+        assert_eq!(3, router.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, router.routing_policy());
+        assert!(Arc::ptr_eq(router.children()[0], &input));
+    }
+
+    #[test]
+    fn nonadaptive_fused_explicit_raw_routes_to_configured_width() {
+        let node = raw_instant_fused(2);
+        let input =
+            Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Contiguous)).with_partitions(3))
+                as Arc<dyn ExecutionPlan>;
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, false)
+            .expect("the explicit frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(8, plan.properties().output_partitioning().partition_count());
+        let children = plan.children();
+        let router = children[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("the explicit width requires routing");
+        assert_eq!(8, router.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, router.routing_policy());
+        assert!(Arc::ptr_eq(router.children()[0], &input));
     }
 
     #[test]
