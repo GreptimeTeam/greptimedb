@@ -418,6 +418,13 @@ fn path_points_to_struct(
 /// The remainder is a sibling of explicitly materialized fields, so prefix matching a
 /// requested path cannot find it. These leaves are needed when an explicit path is absent
 /// or an explicitly materialized object may have additional children in the remainder.
+pub(crate) fn find_json_remainder_leaves(
+    parquet_schema_desc: &SchemaDescriptor,
+    root_idx: usize,
+) -> Vec<usize> {
+    find_remainder_leaves(parquet_schema_desc, root_idx)
+}
+
 fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize) -> Vec<usize> {
     parquet_schema_desc
         .columns()

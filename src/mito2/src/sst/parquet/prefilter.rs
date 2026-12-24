@@ -54,7 +54,7 @@ use crate::error::{
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
-use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
+use crate::sst::parquet::json_leaf::{JsonBinding, JsonLeafBindings};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
     RowGroupReaderBuilder, SimpleFilterContext,
@@ -417,7 +417,7 @@ pub(crate) fn build_reader_filter_plan(
         if let Some(filter_ctx) =
             SimpleFilterContext::new_opt_with_bindings(metadata, expected_metadata, expr, bindings)
         {
-            let is_bound = filter_ctx.leaf_binding().is_some();
+            let is_bound = filter_ctx.json_binding().is_some();
             if !enable_predicate_prefilter {
                 if !is_bound {
                     remaining_simple_filters.push(filter_ctx);
@@ -493,7 +493,7 @@ pub(crate) fn build_reader_filter_plan(
             bindings,
         ) && can_direct_prefilter(filter.semantic_type())
         {
-            if filter.leaf_binding().is_some() {
+            if filter.json_binding().is_some() {
                 if enable_json_leaf_prefilter {
                     prefilter_physical_filters.push(filter);
                 }
@@ -560,7 +560,7 @@ pub(crate) fn build_reader_filter_plan(
         remaining_simple_filters.extend(
             prefilter_simple_filters
                 .into_iter()
-                .filter(|filter_ctx| filter_ctx.leaf_binding().is_none()),
+                .filter(|filter_ctx| filter_ctx.json_binding().is_none()),
         );
         remaining_simple_filters.extend(pk_filter_contexts);
         ReaderFilterPlan {
@@ -596,6 +596,11 @@ pub(crate) struct PrefilterContext {
 }
 
 impl PrefilterContext {
+    #[cfg(test)]
+    pub(crate) fn simple_filters(&self) -> &[SimpleFilterContext] {
+        &self.filters
+    }
+
     /// Returns true when the dynamic filter at `physical_filters[idx]` contributes no mask
     /// for this row group: no snapshot was captured, or the snapshot references no column.
     ///
@@ -679,7 +684,7 @@ impl PrefilterContextBuilder {
 
         let mut prefilter_column_names = HashSet::new();
         for filter_ctx in &filters {
-            if filter_ctx.leaf_binding().is_some() {
+            if filter_ctx.json_binding().is_some() {
                 continue;
             }
             if let MaybeFilter::Filter(filter) = filter_ctx.filter() {
@@ -692,7 +697,7 @@ impl PrefilterContextBuilder {
         }
 
         for filter_ctx in &physical_filters {
-            if filter_ctx.leaf_binding().is_none() {
+            if filter_ctx.json_binding().is_none() {
                 prefilter_column_names.insert(filter_ctx.column_name().to_string());
             }
         }
@@ -701,12 +706,12 @@ impl PrefilterContextBuilder {
             .iter()
             .filter_map(|filter_ctx| {
                 filter_ctx
-                    .leaf_binding()
+                    .json_binding()
                     .map(|binding| binding.root_column_name().to_string())
             })
             .chain(physical_filters.iter().filter_map(|filter_ctx| {
                 filter_ctx
-                    .leaf_binding()
+                    .json_binding()
                     .map(|binding| binding.root_column_name().to_string())
             }))
             .collect::<HashSet<_>>();
@@ -748,8 +753,8 @@ impl PrefilterContextBuilder {
             // The bound leaf filters are the part of this plan added on top of the PK and
             // column filters that already justify the pass, so they are what it gives up
             // when they push it over the budget those filters meet on their own.
-            filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
-            physical_filters.retain(|filter_ctx| filter_ctx.leaf_binding().is_none());
+            filters.retain(|filter_ctx| filter_ctx.json_binding().is_none());
+            physical_filters.retain(|filter_ctx| filter_ctx.json_binding().is_none());
         }
 
         let proven_simple_filters =
@@ -847,7 +852,7 @@ fn eligible_simple_filter<'a>(
     read_format: &FlatReadFormat,
     filter_ctx: &'a SimpleFilterContext,
 ) -> Option<(&'a SimpleFilterEvaluator, Value)> {
-    if filter_ctx.semantic_type() != SemanticType::Field || filter_ctx.leaf_binding().is_some() {
+    if filter_ctx.semantic_type() != SemanticType::Field || filter_ctx.json_binding().is_some() {
         return None;
     }
     let filter = filter_ctx.filter().as_filter()?;
@@ -959,22 +964,23 @@ fn prefilter_projection(
         parquet_schema,
         projection_indices(&column_names, &prefilter_ctx.arrow_schema),
     );
-    let mut leaf_indices = entries
-        .iter()
-        .filter_map(|entry| match entry.kind {
+    let mut leaf_indices = Vec::new();
+    for entry in entries {
+        let binding = match entry.kind {
             PrefilterEntryKind::Simple(idx) => prefilter_ctx
                 .filters
                 .get(idx)
-                .and_then(|filter| filter.leaf_binding())
-                .map(JsonLeafBinding::leaf_index),
+                .and_then(SimpleFilterContext::json_binding),
             PrefilterEntryKind::Physical(idx) => prefilter_ctx
                 .physical_filters
                 .get(idx)
-                .and_then(|filter| filter.leaf_binding())
-                .map(JsonLeafBinding::leaf_index),
+                .and_then(PhysicalFilterContext::json_binding),
             PrefilterEntryKind::PkGroup => None,
-        })
-        .collect::<Vec<_>>();
+        };
+        if let Some(binding) = binding {
+            binding.append_leaf_indices(&mut leaf_indices);
+        }
+    }
     leaf_indices.sort_unstable();
     leaf_indices.dedup();
     if !leaf_indices.is_empty() {
@@ -1323,7 +1329,7 @@ fn prefilter_column_names_for_entries(
         match entry.kind {
             PrefilterEntryKind::Simple(idx) => {
                 let filter_ctx = &prefilter_ctx.filters[idx];
-                if filter_ctx.leaf_binding().is_some() {
+                if filter_ctx.json_binding().is_some() {
                     continue;
                 }
                 if let MaybeFilter::Filter(filter) = filter_ctx.filter() {
@@ -1332,7 +1338,7 @@ fn prefilter_column_names_for_entries(
             }
             PrefilterEntryKind::Physical(idx) => {
                 let filter_ctx = &prefilter_ctx.physical_filters[idx];
-                if filter_ctx.leaf_binding().is_none() {
+                if filter_ctx.json_binding().is_none() {
                     prefilter_column_names.insert(filter_ctx.column_name().to_string());
                 }
             }
@@ -1441,7 +1447,7 @@ fn prefilter_cache_entries<'a>(
         })
         .map(move |(idx, filter_ctx)| {
             let expr_strs = smallvec![filter_ctx.expr_str().to_string()];
-            let key = filter_ctx.leaf_binding().is_none().then(|| {
+            let key = filter_ctx.json_binding().is_none().then(|| {
                 PrefilterKey::new(
                     file_id,
                     row_group_idx,
@@ -1463,7 +1469,7 @@ fn prefilter_cache_entries<'a>(
         .filter(|(_, filter_ctx)| filter_ctx.is_immutable())
         .map(move |(idx, filter_ctx)| {
             let expr_strs = smallvec![filter_ctx.expr_str().to_string()];
-            let key = filter_ctx.leaf_binding().is_none().then(|| {
+            let key = filter_ctx.json_binding().is_none().then(|| {
                 PrefilterKey::new(
                     file_id,
                     row_group_idx,
@@ -1625,9 +1631,9 @@ pub(crate) fn primary_key_filter_mask(
 fn filter_column_array(
     batch: &RecordBatch,
     column_name: &str,
-    leaf: Option<&JsonLeafBinding>,
+    binding: Option<&JsonBinding>,
 ) -> Option<ArrayRef> {
-    if let Some(binding) = leaf {
+    if let Some(binding) = binding {
         return binding.array_in_batch(batch);
     }
     let (idx, _) = batch.schema().column_with_name(column_name)?;
@@ -1645,11 +1651,11 @@ fn eval_simple_filter_mask(
         MaybeFilter::Pruned => return Ok(BooleanBuffer::new_unset(batch.num_rows())),
     };
 
-    let binding = filter_ctx.leaf_binding();
+    let binding = filter_ctx.json_binding();
     let Some(column) = filter_column_array(batch, filter.column_name(), binding) else {
         if binding.is_some() {
             debug!(
-                "Kept all rows: prefilter batch of file {} has no leaf of column {}",
+                "Kept all rows: prefilter batch of file {} has no bound JSON2 value for column {}",
                 file_path,
                 filter.column_name()
             );
@@ -1680,11 +1686,11 @@ pub(crate) fn evaluate_physical_mask(
     filter: &Arc<dyn PhysicalExpr>,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
-    let binding = filter_ctx.leaf_binding();
+    let binding = filter_ctx.json_binding();
     let Some(column) = filter_column_array(batch, filter_ctx.column_name(), binding) else {
         if binding.is_some() {
             debug!(
-                "Kept all rows: prefilter batch of file {} has no leaf of column {}",
+                "Kept all rows: prefilter batch of file {} has no bound JSON2 value for column {}",
                 file_path,
                 filter_ctx.column_name()
             );
