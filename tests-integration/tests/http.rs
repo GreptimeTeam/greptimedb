@@ -3128,8 +3128,10 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         .header("x-greptime-hints", "query.experimental_native_promql=true")
         .send()
         .await;
-    assert_eq!(res.status(), StatusCode::OK, "instant matrix selector");
-    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    let status = res.status();
+    let text = res.text().await;
+    assert_eq!(status, StatusCode::OK, "instant matrix selector: {text}");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
     assert_eq!(body.status, "success", "instant matrix: {:?}", body.error);
     assert_eq!(
         serde_json::to_value(&body.data).unwrap(),
@@ -3540,9 +3542,13 @@ async fn test_prometheus_native_multi_discovery_permissions() {
         "resultType": "matrix",
         "result": [{"metric": {}, "values": [[0.0, "33.0"]]}]
     });
-    for query in [dual_regex, restricted] {
-        let res = query_range(&client, query, true).await;
-        assert_eq!(res.status(), StatusCode::OK, "{query}");
+    for (query, unset) in [(dual_regex, false), (restricted, false), (dual_regex, true)] {
+        let res = if unset {
+            query_range_unset(&client, query).await
+        } else {
+            query_range(&client, query, true).await
+        };
+        assert_eq!(res.status(), StatusCode::OK, "{query}, unset={unset}");
         let text = res.text().await;
         assert!(
             !text.contains("deny_secret") && !text.contains("1000"),
@@ -3573,7 +3579,6 @@ async fn test_prometheus_native_multi_discovery_permissions() {
     assert_denied(&client, unresolvable, true, unresolvable).await;
 
     assert_denied(&client, dual_regex, false, "legacy dual regex").await;
-    assert_denied_unset(&client, dual_regex, "default-off dual regex").await;
     assert_denied_unset(&client, restricted, "default-off mixed regex aggregate").await;
 
     let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
