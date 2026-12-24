@@ -1,6 +1,10 @@
 on:
   schedule:
-    - cron: "0 15 * * 1-5"
+    # 23:00 Asia/Shanghai, everything. Conditions below treat any schedule other
+    # than the batch one as this run.
+    - cron: "0 15 * * *"
+    # 05:00, 11:00, and 17:00 Asia/Shanghai: a batch run of the PR suites on main.
+    - cron: "0 3,9,21 * * *"
   merge_group:
   pull_request:
     types: [ opened, synchronize, reopened, ready_for_review ]
@@ -113,8 +117,8 @@ jobs:
         run: make check-udeps
 
   check-riscv64:
-    # Keep platform coverage on the weekday schedule and allow manual checks.
-    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    # Keep platform coverage on the nightly schedule and allow manual checks.
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && ((github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *') || github.event_name == 'workflow_dispatch') }}
     needs: [github-script-tests]
     name: Check riscv64 build
     runs-on: ubuntu-latest
@@ -143,8 +147,8 @@ jobs:
         run: cargo check --locked --workspace --all-targets --features servers/dashboard --target riscv64gc-unknown-linux-gnu
 
   check-windows:
-    # Keep platform coverage on the weekday schedule and allow manual checks.
-    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    # Keep platform coverage on the nightly schedule and allow manual checks.
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && ((github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *') || github.event_name == 'workflow_dispatch') }}
     needs: [github-script-tests]
     name: Check Windows build
     runs-on: windows-2022
@@ -249,7 +253,7 @@ jobs:
           UNITTEST_LOG_DIR: "__unittest_logs"
 
   coverage:
-    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' }}
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *' }}
     needs: [github-script-tests]
     runs-on: ubuntu-22.04-8-cores
     timeout-minutes: 60
@@ -313,3 +317,24 @@ jobs:
           flags: rust
           fail_ci_if_error: false
           verbose: true
+
+  report-batch:
+    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event.schedule == '0 3,9,21 * * *' }}
+    name: Report batch result
+    needs: [github-script-tests, conflict-check, clippy, fmt, check-udeps, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # report-ci-failure opens or closes an issue.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyborg
+      - name: Report CI status
+        working-directory: cyborg
+        run: pnpm tsx bin/report-ci-failure.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CI_REPORT_STATUS: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}

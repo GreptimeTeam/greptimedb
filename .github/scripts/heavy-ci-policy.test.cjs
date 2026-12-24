@@ -5,8 +5,9 @@ const { test } = require('node:test');
 const workflows = resolve(__dirname, '../workflows');
 const integration = readFileSync(resolve(workflows, 'integration.yml'), 'utf8');
 const suites = ['fuzztest', 'unstable-fuzztest', 'distributed-fuzztest', 'distributed-fuzztest-with-chaos'];
+const batchCron = '0 3,9,21 * * *';
 const prerequisites = ['prepare-fuzz-targets', 'build-greptime-ci'];
-function enabled(job, { event = 'pull_request', action = 'synchronize', draft = false, attempt = 1, profile = 'none', repository = 'GreptimeTeam/greptimedb', outputs = {}, results = {}, cancelled = false, workflow = integration } = {}) {
+function enabled(job, { event = 'pull_request', action = 'synchronize', draft = false, attempt = 1, profile = 'none', repository = 'GreptimeTeam/greptimedb', outputs = {}, results = {}, cancelled = false, workflow = integration, schedule } = {}) {
   const block = workflow.split(`  ${job}:\n`)[1].split(/\n  [a-z][\w-]*:/)[0];
   if (block.includes("needs['github-script-tests']")) {
     assert.match(block, /^    needs: \[.*github-script-tests.*\]/m);
@@ -14,7 +15,7 @@ function enabled(job, { event = 'pull_request', action = 'synchronize', draft = 
   const expression = block.match(/^    if: \$\{\{ (.+) \}\}/m)[1];
   // These job guards use only operators whose semantics match JS for this fixture.
   return new Function('github', 'inputs', 'needs', 'cancelled', `return (${expression});`)(
-    { repository, event_name: event, event: { action, pull_request: { draft } }, run_attempt: attempt },
+    { repository, event_name: event, event: { action, schedule, pull_request: { draft } }, run_attempt: attempt },
     { fuzz_profile: profile, ci_command: false },
     { scope: { outputs }, ...Object.fromEntries(['github-script-tests', 'build', ...prerequisites].map(name => [name, { result: results[name] || 'success' }])) },
     () => cancelled
@@ -44,6 +45,25 @@ test('core integration tests run on every ready PR update and on schedule', () =
     assert.equal(enabled(job), true, job);
     assert.equal(enabled(job, { draft: true }), false, job);
     assert.equal(enabled(job, { event: 'schedule' }), true, job);
+  }
+});
+test('batch schedule runs the PR suites on main and leaves the rest to the nightly run', () => {
+  const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
+  for (const workflow of [rust, integration]) {
+    assert.ok(workflow.includes(`- cron: "${batchCron}"`));
+  }
+  const batch = { event: 'schedule', schedule: batchCron };
+  for (const job of ['build', 'sqlness', 'sqlness-kvbackend', 'compat', 'export-import-v2-e2e', 'run-multi-lang-tests']) {
+    assert.equal(enabled(job, batch), true, job);
+  }
+  for (const job of ['clippy', 'test']) assert.equal(enabled(job, { ...batch, workflow: rust }), true, job);
+  for (const [workflow, jobs] of [
+    [integration, [...suites, ...prerequisites]], [rust, ['coverage', 'check-windows', 'check-riscv64']],
+  ]) {
+    for (const job of jobs) {
+      assert.equal(enabled(job, { ...batch, workflow }), false, job);
+      assert.equal(enabled(job, { event: 'schedule', schedule: '0 15 * * *', workflow }), true, job);
+    }
   }
 });
 test('merge groups run Clippy, and placeholders report only Integration CI checks', () => {

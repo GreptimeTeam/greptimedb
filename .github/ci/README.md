@@ -90,7 +90,7 @@ Add the `ci:full` label to the pull request and click "Re-run all jobs". The
 label is read through the API at run time, not from the event payload, so one
 added after the first run still counts. `/ci` dispatch
 (`.github/scripts/ci-slash.py`), the `CI_SCOPE_FORCE_ALL` repository variable
-and the weekday schedule also run everything: the classifier returns a forced
+and scheduled runs also run everything: the classifier returns a forced
 plan there. The merge queue does not run Integration CI, so a wrong skip is
 exercised only after the change lands. None of the gated jobs is a required
 check.
