@@ -1889,20 +1889,27 @@ mod tests {
         write_file(&cache, object, b"payload!").await.unwrap();
         let mut reader = cache.open(object).await.unwrap().unwrap();
 
-        // Park the first read on its own thread, then stop waiting for it.
+        // Park the next read inside its blocking task.
         let gate = Arc::new(ReadGate::default());
         *lock(&reader.state.gate) = Some(gate.clone());
-        let state = reader.state.clone();
-        let first = std::thread::spawn(move || state.read(0, 8));
-        wait_until(|| gate.is_started()).await;
 
-        // The retry is served while the first read is still parked: they share no lock.
-        assert_eq!(reader.read_range(0..8).await.unwrap().as_ref(), b"payload!");
+        // Start a public `read_range`, wait until its blocking task parks, then drop the caller.
+        let mut cancelled = Box::pin(reader.read_range(0..8));
+        tokio::select! {
+            _ = wait_until(|| gate.is_started()) => {}
+            result = &mut cancelled => panic!("the read finished instead of parking: {result:?}"),
+        }
+        drop(cancelled);
 
-        // Releasing the parked read lets it finish on its own.
+        // The retry is served while the parked read is still in flight: they share no lock.
+        let retried = timeout(Duration::from_secs(5), reader.read_range(0..8))
+            .await
+            .expect("the retry blocked behind the cancelled read")
+            .unwrap();
+
+        // Release before asserting, so a regression fails the timeout instead of hanging.
         gate.release();
-        let parked = first.join().expect("the parked read panicked");
-        assert_eq!(parked.unwrap().as_ref(), b"payload!");
+        assert_eq!(retried.as_ref(), b"payload!");
     }
 
     #[tokio::test]
