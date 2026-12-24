@@ -751,12 +751,17 @@ fn resolve_value(
 ) -> Result<()> {
     let index = schema_info.index.get(&column_name).copied();
 
-    let is_field_column = index
-        .map(|index| schema_info.schema[index].semantic_type == SemanticType::Field)
-        .unwrap_or_else(|| decide_semantic(p_ctx, &column_name) == SemanticType::Field);
     if p_ctx.channel == Channel::Prometheus
-        && is_field_column
         && let Some(value) = decode_f64_bits(&value)
+        && index
+            .map(|index| schema_info.schema[index].semantic_type)
+            .or_else(|| {
+                schema_info
+                    .find_column_schema_in_table(&column_name)
+                    .map(|column| column.semantic_type)
+            })
+            .unwrap_or_else(|| decide_semantic(p_ctx, &column_name))
+            == SemanticType::Field
     {
         resolve_schema(
             index,
@@ -1232,6 +1237,40 @@ transform:
             return Err("expected string reading".into());
         };
         assert_eq!(reading, &expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_first_prometheus_marker_uses_existing_field_schema()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let params = GreptimePipelineParams::default();
+        let context = PipelineContext::new(
+            &PipelineDefinition::GreptimeIdentityPipeline(None),
+            &params,
+            Channel::Prometheus,
+        );
+        let mut schema_info = SchemaInfo::default();
+        schema_info.set_table(Some(MemTable::table(
+            "events",
+            RecordBatch::new_empty(Arc::new(Schema::new(vec![DatatypeColumnSchema::new(
+                "reading",
+                ConcreteDataType::float64_datatype(),
+                true,
+            )]))),
+        )));
+        let stale_nan = f64::from_bits(0x7ff0_0000_0000_0002);
+        let mut row = Vec::new();
+        resolve_value(
+            encode_f64_bits(stale_nan),
+            "reading".to_string(),
+            &mut row,
+            &mut schema_info,
+            &context,
+        )?;
+        let Some(ValueData::F64Value(value)) = &row[0].value_data else {
+            return Err("expected float64 reading".into());
+        };
+        assert_eq!(value.to_bits(), stale_nan.to_bits());
         Ok(())
     }
 
