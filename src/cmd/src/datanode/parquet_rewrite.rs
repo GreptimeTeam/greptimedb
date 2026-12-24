@@ -594,7 +594,32 @@ mod tests {
         let input = dir.path().join("input.parquet");
         let output = dir.path().join("output.parquet");
         // 16 rows of one repeated 1 KiB value, in row groups of 4 rows.
-        let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
+        let stale_schema_metadata = std::collections::HashMap::from([
+            (
+                JSON2_REMAINDER_PATHS_KEY.to_string(),
+                "stale-embedded-paths".to_string(),
+            ),
+            (
+                DEDUPED_SST_KEY.to_string(),
+                "stale-embedded-dedup".to_string(),
+            ),
+            (
+                MAX_ROW_GROUP_VALUE_BYTES_KEY.to_string(),
+                "stale-embedded-bytes".to_string(),
+            ),
+            (
+                MAX_ROW_VALUE_WIDTH_KEY.to_string(),
+                "stale-embedded-width".to_string(),
+            ),
+        ]);
+        let field_metadata = std::collections::HashMap::from([(
+            mito2::sst::PARQUET_FIELD_ID_KEY.to_string(),
+            "7".to_string(),
+        )]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("body", DataType::Utf8, false).with_metadata(field_metadata)],
+            stale_schema_metadata,
+        ));
         let value = "x".repeat(1024);
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -608,6 +633,10 @@ mod tests {
         metadata.push(KeyValue::new(
             JSON2_REMAINDER_PATHS_KEY.to_string(),
             "stale".to_string(),
+        ));
+        metadata.push(KeyValue::new(
+            "greptime:test".to_string(),
+            "value".to_string(),
         ));
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(4))
@@ -655,6 +684,40 @@ mod tests {
             value_of(MAX_ROW_GROUP_VALUE_BYTES_KEY)
         );
         assert_eq!(1024.to_string(), value_of(MAX_ROW_VALUE_WIDTH_KEY));
+        assert!(
+            key_values
+                .iter()
+                .any(|kv| kv.key == "greptime:test" && kv.value.as_deref() == Some("value"))
+        );
+
+        let arrow_metadata: Vec<_> = key_values
+            .iter()
+            .filter(|kv| kv.key == parquet::arrow::ARROW_SCHEMA_META_KEY)
+            .cloned()
+            .collect();
+        assert_eq!(1, arrow_metadata.len());
+        let embedded = parquet::arrow::parquet_to_arrow_schema(
+            rewritten.file_metadata().schema_descr(),
+            Some(&arrow_metadata),
+        )
+        .unwrap();
+        for key in [
+            JSON2_REMAINDER_PATHS_KEY,
+            DEDUPED_SST_KEY,
+            MAX_ROW_GROUP_VALUE_BYTES_KEY,
+            MAX_ROW_VALUE_WIDTH_KEY,
+        ] {
+            assert!(!embedded.metadata().contains_key(key), "{key}");
+        }
+        assert_eq!(
+            embedded
+                .field_with_name("body")
+                .unwrap()
+                .metadata()
+                .get(mito2::sst::PARQUET_FIELD_ID_KEY)
+                .map(String::as_str),
+            Some("7")
+        );
     }
 
     #[test]

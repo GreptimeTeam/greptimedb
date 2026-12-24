@@ -81,7 +81,8 @@ use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
-    skip_statistics, var_len_value_bytes,
+    skip_statistics, strip_json2_remainder_paths_metadata, strip_json2_remainder_paths_schema,
+    var_len_value_bytes,
 };
 
 const INIT_DICT_VALUE_CAPACITY: usize = 8;
@@ -1719,6 +1720,7 @@ impl BulkPartEncoder {
                 schema: arrow_schema,
             }));
         }
+        let arrow_schema = strip_json2_remainder_paths_schema(&arrow_schema);
         let mut iter_start = Instant::now();
         // The first non-empty batch decides which columns skip statistics.
         let first = loop {
@@ -1745,10 +1747,11 @@ impl BulkPartEncoder {
 
         for batch_result in std::iter::once(Ok(first)).chain(iter) {
             metrics.iter_cost += iter_start.elapsed();
-            let batch = batch_result?;
+            let mut batch = batch_result?;
             if batch.num_rows() == 0 {
                 continue;
             }
+            strip_json2_remainder_paths_metadata(&mut batch);
 
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
@@ -1822,7 +1825,7 @@ impl BulkPartEncoder {
             );
         }
         let mut buf = Vec::with_capacity(4096);
-        let arrow_schema = part.batch.schema();
+        let arrow_schema = strip_json2_remainder_paths_schema(part.batch.schema_ref());
 
         let file_metadata = {
             let props = self.writer_props_for(&part.batch);
@@ -2387,6 +2390,7 @@ pub(crate) fn bulk_primary_keys(
 #[cfg(test)]
 mod tests {
     use api::v1::{Row, WriteHint};
+    use common_query::json_get::JsonPathSegment;
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
         BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
@@ -2402,6 +2406,12 @@ mod tests {
 
     use super::*;
     use crate::memtable::bulk::context::BulkIterContext;
+    use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+    use crate::sst::parquet::json_path_stats::PathStats;
+    use crate::sst::parquet::json_path_stats::test_util::{
+        assert_clean_schema, assert_two_group_path_stats, embedded_arrow_schema,
+        json2_batch_with_key, stale_json2_batches, with_stale_path_stats,
+    };
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
 
@@ -4210,5 +4220,75 @@ mod tests {
             part.first_dense_pk_bounds_with_codec(&metadata, &*converter),
             None
         );
+    }
+
+    #[test]
+    fn test_encode_record_batch_iter_strips_stale_json2_path_stats_metadata() {
+        let (metadata, batches, expected_fields) = stale_json2_batches();
+        let mut arrow_schema = (*batches[0].schema()).clone();
+        arrow_schema.metadata.insert(
+            JSON2_REMAINDER_PATHS_KEY.to_string(),
+            "stale-schema".to_string(),
+        );
+        arrow_schema
+            .metadata
+            .insert("greptime:keep".to_string(), "kept".to_string());
+        let iter: BoxedRecordBatchIterator = Box::new(batches.into_iter().map(Ok));
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+        let encoded = encoder
+            .encode_record_batch_iter(
+                iter,
+                Arc::new(arrow_schema),
+                0,
+                2,
+                0..=1,
+                &mut BulkPartEncodeMetrics::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let parquet_metadata = encoded.parquet_metadata().unwrap();
+        assert_eq!(4, encoded.metadata().num_rows);
+        assert_two_group_path_stats(parquet_metadata);
+        let embedded = embedded_arrow_schema(parquet_metadata);
+        assert_clean_schema(&embedded, &expected_fields);
+        assert_clean_schema(&encoded.schema(), &expected_fields);
+    }
+
+    #[test]
+    fn test_encode_part_strips_stale_json2_path_stats_metadata() {
+        let (metadata, batch) = json2_batch_with_key("a");
+        let batch = with_stale_path_stats(batch, "stale-a");
+        let expected_fields = batch.schema().fields().clone();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 2,
+            min_timestamp: 1,
+            sequence: 1,
+            min_sequence: 1,
+            timestamp_index: 1,
+            raw_data: None,
+        };
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+        let encoded = encoder.encode_part(&part).unwrap().unwrap();
+
+        let parquet_metadata = encoded.parquet_metadata().unwrap();
+        let stats = PathStats::from_metadata(parquet_metadata).expect("missing direct path stats");
+        assert_eq!(1, parquet_metadata.num_row_groups());
+        assert_eq!(
+            vec![2],
+            parquet_metadata
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows())
+                .collect::<Vec<_>>()
+        );
+        let key = |segment: &str| vec![JsonPathSegment::Key(segment.to_string())];
+        assert!(stats.may_contain("j", 0, &key("a")));
+        assert!(!stats.may_contain("j", 0, &key("b")));
+
+        let embedded = embedded_arrow_schema(parquet_metadata);
+        assert_clean_schema(&embedded, &expected_fields);
+        assert_clean_schema(&encoded.schema(), &expected_fields);
     }
 }

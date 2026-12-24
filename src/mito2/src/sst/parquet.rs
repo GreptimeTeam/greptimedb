@@ -20,7 +20,7 @@ use std::sync::Arc;
 use api::v1::SemanticType;
 use common_base::readable_size::ReadableSize;
 use datatypes::arrow::array::{AsArray, OffsetSizeTrait};
-use datatypes::arrow::datatypes::DataType;
+use datatypes::arrow::datatypes::{DataType, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::json::JsonSettings;
 use datatypes::schema::ColumnEncoding;
@@ -201,6 +201,33 @@ pub const MAX_ROW_VALUE_WIDTH_KEY: &str = "greptime:max_row_value_width";
 /// Written by the path stats tracker of the writer that produced the file, so it describes that
 /// file's row groups only.
 pub const JSON2_REMAINDER_PATHS_KEY: &str = "greptime:json2_remainder_paths_v1";
+
+/// Removes the JSON2 remainder path statistics entry from the top-level schema metadata of
+/// `batch`.
+///
+/// The entry read from an input Parquet file describes that file's row groups. A writer
+/// rebuilds it for the new file from the batches it actually writes.
+pub(crate) fn strip_json2_remainder_paths_metadata(batch: &mut RecordBatch) {
+    if batch
+        .schema_ref()
+        .metadata()
+        .contains_key(JSON2_REMAINDER_PATHS_KEY)
+    {
+        batch
+            .schema_metadata_mut()
+            .remove(JSON2_REMAINDER_PATHS_KEY);
+    }
+}
+
+/// Returns `schema` without the JSON2 remainder path statistics entry in its top-level metadata.
+pub(crate) fn strip_json2_remainder_paths_schema(schema: &SchemaRef) -> SchemaRef {
+    if !schema.metadata().contains_key(JSON2_REMAINDER_PATHS_KEY) {
+        return schema.clone();
+    }
+    let mut cleaned = (**schema).clone();
+    cleaned.metadata.remove(JSON2_REMAINDER_PATHS_KEY);
+    Arc::new(cleaned)
+}
 
 /// Tracks, over the row groups of a file, the largest [var_len_value_bytes] of a row group and
 /// the largest of those bytes per row. Row groups are cut every `row_group_rows` rows from the

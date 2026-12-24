@@ -1922,3 +1922,98 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::sync::Arc;
+
+    use common_query::json_get::JsonPathSegment;
+    use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
+    use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datatypes::arrow::record_batch::RecordBatch;
+    use datatypes::json::JsonSettings;
+    use parquet::file::metadata::ParquetMetaData;
+    use store_api::metadata::RegionMetadataRef;
+
+    use super::PathStats;
+    use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+    use crate::test_util::sst_util::new_json2_record_batch_with_settings;
+
+    pub(crate) fn json2_batch_with_key(key: &str) -> (RegionMetadataRef, RecordBatch) {
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new(key, DataType::Int64, true)),
+            Arc::new(Int64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+        )]);
+        let settings = JsonSettings::try_new(Vec::new(), Some(0)).unwrap();
+        new_json2_record_batch_with_settings(settings, root).unwrap()
+    }
+
+    pub(crate) fn with_stale_path_stats(mut batch: RecordBatch, stale: &str) -> RecordBatch {
+        batch
+            .schema_metadata_mut()
+            .insert(JSON2_REMAINDER_PATHS_KEY.to_string(), stale.to_string());
+        batch
+            .schema_metadata_mut()
+            .insert("greptime:keep".to_string(), "kept".to_string());
+        batch
+    }
+
+    pub(crate) fn stale_json2_batches() -> (RegionMetadataRef, Vec<RecordBatch>, Fields) {
+        let (metadata, batch_a) = json2_batch_with_key("a");
+        let (_, batch_b) = json2_batch_with_key("b");
+        assert_eq!(batch_a.schema().fields(), batch_b.schema().fields());
+        let batches = vec![
+            with_stale_path_stats(batch_a, "stale-a"),
+            with_stale_path_stats(batch_b, "stale-b"),
+        ];
+        let fields = batches[0].schema().fields().clone();
+        (metadata, batches, fields)
+    }
+
+    pub(crate) fn assert_two_group_path_stats(metadata: &ParquetMetaData) {
+        let stats = PathStats::from_metadata(metadata).expect("missing direct path stats");
+        assert_eq!(2, metadata.num_row_groups());
+        assert_eq!(
+            vec![2, 2],
+            metadata
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows())
+                .collect::<Vec<_>>()
+        );
+        let key = |segment: &str| vec![JsonPathSegment::Key(segment.to_string())];
+        assert!(stats.may_contain("j", 0, &key("a")));
+        assert!(!stats.may_contain("j", 0, &key("b")));
+        assert!(stats.may_contain("j", 1, &key("b")));
+        assert!(!stats.may_contain("j", 1, &key("a")));
+    }
+
+    pub(crate) fn assert_clean_schema(schema: &Schema, expected_fields: &Fields) {
+        assert!(!schema.metadata().contains_key(JSON2_REMAINDER_PATHS_KEY));
+        assert_eq!(
+            Some(&"kept".to_string()),
+            schema.metadata().get("greptime:keep")
+        );
+        assert_eq!(expected_fields, schema.fields());
+    }
+
+    pub(crate) fn embedded_arrow_schema(metadata: &ParquetMetaData) -> Schema {
+        use base64::prelude::{BASE64_STANDARD, Engine};
+        let encoded = metadata
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .find(|kv| kv.key == parquet::arrow::ARROW_SCHEMA_META_KEY)
+            .and_then(|kv| kv.value.as_deref())
+            .expect("embedded ARROW:schema");
+        let bytes = BASE64_STANDARD.decode(encoded).unwrap();
+        let slice = if bytes.len() > 8 && bytes[..4] == [0xff; 4] {
+            &bytes[8..]
+        } else {
+            &bytes[..]
+        };
+        let message = datatypes::arrow::ipc::root_as_message(slice).unwrap();
+        datatypes::arrow::ipc::convert::fb_to_schema(message.header_as_schema().unwrap())
+    }
+}
