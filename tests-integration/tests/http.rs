@@ -3335,8 +3335,8 @@ async fn test_prometheus_native_bare_selector_over_discovery_limit() {
     let bare = r#"{__name__=~"^many_metric_[0-9]{4}$"}"#;
     let sum_query = format!("sum({bare})");
     let legacy = r#"{__name__=~"many_metric_(0000|0001)"}"#;
-    let cases: [(&str, &str, Option<&str>, &[usize], bool); 3] = [
-        ("native bare", bare, Some(NATIVE), &all, false),
+    let cases = [
+        ("native bare", bare, Some(NATIVE), all.as_slice(), false),
         (
             "default Flat aggregate",
             sum_query.as_str(),
