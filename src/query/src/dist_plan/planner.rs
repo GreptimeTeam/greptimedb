@@ -687,6 +687,19 @@ impl DistExtensionPlanner {
                 break 'pruning all_regions;
             }
 
+            let mut simplified_regions = Vec::new();
+            let mut residual_partitions = None;
+            if partitioned_by_table_id {
+                let Some((regions, residual)) =
+                    simplify_metric_partitions(table_info.table_id(), partitions)
+                else {
+                    debug!("Could not simplify partition rules for table {table_name}");
+                    break 'pruning all_regions;
+                };
+                simplified_regions = regions;
+                residual_partitions = Some(residual);
+            }
+
             // Repartition publishes new bounds before staging regions serve them. If any route is
             // staging, skip hash inference for the whole table. MergeScanExec carries no partition
             // version on the region request; it instead rechecks the route layout at execution.
@@ -700,38 +713,6 @@ impl DistExtensionPlanner {
             } else {
                 PredicateExtractor::extract_scan_equalities(logical_plan, &partition_columns)
             };
-
-            let logical_metric_id = if partitioned_by_table_id {
-                Some(table_info.table_id())
-            } else {
-                validated_physical_metric_logical_table_id(
-                    table_info.as_ref(),
-                    physical_table_id,
-                    physical_table_route.as_ref(),
-                    logical_plan,
-                    &scan_equalities,
-                    partitions,
-                )
-            };
-            let mut simplified_regions = Vec::new();
-            let mut residual_partitions = None;
-            if let Some(logical_metric_id) = logical_metric_id {
-                let simplified = simplify_metric_partitions(logical_metric_id, partitions);
-                if partitioned_by_table_id {
-                    let Some((regions, residual)) = simplified else {
-                        debug!("Could not simplify partition rules for table {table_name}");
-                        break 'pruning all_regions;
-                    };
-                    simplified_regions = regions;
-                    residual_partitions = Some(residual);
-                } else if let Some((regions, residual)) = simplified
-                    && residual.is_empty()
-                    && regions.len() == 1
-                {
-                    simplified_regions = regions;
-                    residual_partitions = Some(residual);
-                }
-            }
 
             // Rules that simplify to true impose no constraints on the SQL predicates.
             // Send only the residual rules to the constraint pruner.
@@ -940,92 +921,6 @@ impl DistExtensionPlanner {
             .await
             .map(|plan| (plan.regions, plan.series_disjoint))
     }
-}
-
-/// Returns the exact logical table ID of a physical metric table scan whose single scan
-/// requires one exact `UInt32` `__table_id`, or `None` to keep the conservative path.
-fn validated_physical_metric_logical_table_id(
-    table_info: &TableInfo,
-    physical_table_id: TableId,
-    route: &PhysicalTableRouteValue,
-    logical_plan: &LogicalPlan,
-    scan_equalities: &[PartitionExpr],
-    partitions: &[PartitionInfo],
-) -> Option<TableId> {
-    if table_info.meta.engine != METRIC_ENGINE_NAME
-        || !table_info.is_physical_table()
-        || physical_table_id != table_info.table_id()
-    {
-        return None;
-    }
-    let table_id_column = table_info
-        .meta
-        .schema
-        .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)?;
-    if table_id_column.data_type != ConcreteDataType::uint32_datatype()
-        || table_id_column.is_nullable()
-    {
-        return None;
-    }
-    let logical_table_id = exact_metric_logical_table_id(scan_equalities)?;
-    if !has_single_table_scan(logical_plan) {
-        return None;
-    }
-    if !metric_partitions_match_route(physical_table_id, &route.region_routes, partitions) {
-        return None;
-    }
-    Some(logical_table_id)
-}
-
-fn metric_partitions_match_route(
-    physical_table_id: TableId,
-    routes: &[RegionRoute],
-    partitions: &[PartitionInfo],
-) -> bool {
-    routes.len() == partitions.len()
-        && routes.iter().zip(partitions).all(|(route, partition)| {
-            route.region.id == partition.id
-                && route.region.id.table_id() == physical_table_id
-                && !route.is_leader_staging()
-                && !route.is_ignore_all_writes()
-        })
-}
-
-fn exact_metric_logical_table_id(scan_equalities: &[PartitionExpr]) -> Option<TableId> {
-    let mut exact: Option<TableId> = None;
-    for equality in scan_equalities {
-        let (Operand::Column(column), Operand::Value(value)) = (equality.lhs(), equality.rhs())
-        else {
-            continue;
-        };
-        if column != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
-            continue;
-        }
-        let Value::UInt32(table_id) = value else {
-            return None;
-        };
-        if let Some(previous) = exact
-            && previous != *table_id
-        {
-            return None;
-        }
-        exact = Some(*table_id);
-    }
-    exact
-}
-
-fn has_single_table_scan(plan: &LogicalPlan) -> bool {
-    let mut scans = 0usize;
-    plan.apply_with_subqueries(|node| {
-        if matches!(node, LogicalPlan::TableScan(_)) {
-            scans += 1;
-            if scans > 1 {
-                return Ok(TreeNodeRecursion::Stop);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })
-    .is_ok_and(|_| scans == 1)
 }
 
 enum SimplifiedPartitionExpr {

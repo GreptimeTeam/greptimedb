@@ -96,11 +96,16 @@ impl ConstraintPruner {
             if hash_equalities.is_empty() {
                 return Ok(all_regions);
             }
+            let region_zero_needed = !Self::hash_routes_covered(
+                &hash_equalities,
+                &all_regions,
+                &all_partition_expressions,
+            );
             let regions = all_regions
                 .into_iter()
                 .zip(&all_partition_expressions)
                 .filter_map(|(region, rule)| {
-                    (region.region_number() == 0
+                    (region.region_number() == 0 && region_zero_needed
                         || hash_equalities.iter().all(|eq| eq.may_match(rule)))
                     .then_some(region)
                 })
@@ -115,6 +120,8 @@ impl ConstraintPruner {
                 .map(IcebergHashEquality::as_constraint),
         );
         let partition_expr_offset = all_expressions.len();
+        let region_zero_needed =
+            !Self::hash_routes_covered(&hash_equalities, &all_regions, &all_partition_expressions);
         all_expressions.extend(all_partition_expressions);
         let collider = match Collider::new(&all_expressions) {
             Ok(collider) => collider,
@@ -132,6 +139,7 @@ impl ConstraintPruner {
             &all_regions,
             query_expressions.len(),
             partition_expr_offset,
+            region_zero_needed,
         );
         debug!(
             "Constraint pruning (cost {}ms): {} -> {} regions",
@@ -147,6 +155,7 @@ impl ConstraintPruner {
         all_regions: &[RegionId],
         query_expr_count: usize,
         partition_expr_offset: usize,
+        region_zero_needed: bool,
     ) -> Vec<RegionId> {
         // In partition::collider, Collider::new visits sources in index order and
         // Collider::collide_expr appends each source's OR branches together. Both partition_point
@@ -165,9 +174,8 @@ impl ConstraintPruner {
                     return None;
                 }
                 let region = all_regions[route[0].source_expr_index - partition_expr_offset];
-                // Persisted rules are loaded without checking coverage. Writes in a gap go to
-                // region 0, so even a fully covered layout may scan one extra region here.
-                let hash_matches = region.region_number() == 0
+                // Writes in an uncovered hash route go to region 0.
+                let hash_matches = (region.region_number() == 0 && region_zero_needed)
                     || hash_atomics
                         .chunk_by(Self::same_source_expr)
                         .all(|constraint| Self::atomic_sets_overlap(constraint, route));
@@ -176,6 +184,21 @@ impl ConstraintPruner {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    fn hash_routes_covered(
+        equalities: &[IcebergHashEquality<'_>],
+        regions: &[RegionId],
+        rules: &[PartitionExpr],
+    ) -> bool {
+        !equalities.is_empty()
+            && equalities.iter().all(|equality| {
+                equality.routing_values().iter().all(|value| {
+                    regions.iter().zip(rules).any(|(region, rule)| {
+                        region.region_number() != 0 && equality.definitely_matches(rule, value)
+                    })
+                })
+            })
     }
 
     fn same_source_expr(lhs: &AtomicExpr, rhs: &AtomicExpr) -> bool {
@@ -354,29 +377,39 @@ impl IcebergHashEquality<'_> {
     }
 
     fn may_match(&self, rule: &PartitionExpr) -> bool {
-        // The lower and upper bounds of a bucket must admit the same routing value.
         self.routing_values()
             .iter()
-            .any(|value| self.rule_admits(rule, value))
+            .any(|value| self.rule_admits(rule, value, false))
     }
 
-    fn rule_admits(&self, rule: &PartitionExpr, routing_value: &Value) -> bool {
+    fn definitely_matches(&self, rule: &PartitionExpr, routing_value: &Value) -> bool {
+        self.rule_admits(rule, routing_value, true)
+    }
+
+    fn rule_admits(
+        &self,
+        rule: &PartitionExpr,
+        routing_value: &Value,
+        require_known: bool,
+    ) -> bool {
         match (rule.lhs(), rule.op(), rule.rhs()) {
             (Operand::Expr(lhs), RestrictedOp::And, Operand::Expr(rhs)) => {
-                self.rule_admits(lhs, routing_value) && self.rule_admits(rhs, routing_value)
+                self.rule_admits(lhs, routing_value, require_known)
+                    && self.rule_admits(rhs, routing_value, require_known)
             }
             (Operand::Expr(lhs), RestrictedOp::Or, Operand::Expr(rhs)) => {
-                self.rule_admits(lhs, routing_value) || self.rule_admits(rhs, routing_value)
+                self.rule_admits(lhs, routing_value, require_known)
+                    || self.rule_admits(rhs, routing_value, require_known)
             }
             (Operand::IcebergHash(hash), op, Operand::Value(bound))
                 if hash.column() == self.column
                     && matches!(bound, Value::Int32(_) | Value::Null) =>
             {
                 // Value orders NULL before every non-NULL hash, just as write routing does.
-                partition_comparison_matches(op, routing_value.cmp(bound)).unwrap_or(true)
+                partition_comparison_matches(op, routing_value.cmp(bound)).unwrap_or(!require_known)
             }
             // Other dimensions and unknown bounds can satisfy this branch.
-            _ => true,
+            _ => !require_known,
         }
     }
 }
@@ -544,6 +577,65 @@ mod tests {
         assert!(keeps(1, or_rule, &host_eq)); // Time alone can match.
         assert!(keeps(0, and_rule.clone(), &host_eq)); // Unmatched writes.
         assert!(keeps(1, and_rule, &[])); // No scan-local equality.
+    }
+
+    #[test]
+    fn test_hash_coverage_eliminates_region_zero_for_literal_and_null_routes() {
+        let host = Value::from("covered");
+        let Value::Int32(hash_value) = IcebergHash::evaluate_value(&host).unwrap() else {
+            unreachable!()
+        };
+        let hash = Operand::IcebergHash(IcebergHash::new("host"));
+        let partitions = vec![
+            create_test_partition_info(
+                0,
+                Some(hash.clone().eq(Value::Int32(hash_value.wrapping_add(1)))),
+            ),
+            create_test_partition_info(1, Some(hash.clone().eq(Value::Int32(hash_value)))),
+            create_test_partition_info(2, Some(hash.clone().eq(Value::Null))),
+        ];
+        let host_eq = col("host").eq(host);
+        let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+            std::slice::from_ref(&host_eq),
+            &partitions,
+            HashMap::from_iter([("host".to_string(), ConcreteDataType::string_datatype())]),
+            std::slice::from_ref(&host_eq),
+        )
+        .unwrap();
+        regions.sort_unstable();
+        assert_eq!(regions, [RegionId::new(1, 1), RegionId::new(1, 2)]);
+
+        let unknown_residual_partitions = vec![
+            create_test_partition_info(
+                0,
+                Some(hash.clone().eq(Value::Int32(hash_value.wrapping_add(1)))),
+            ),
+            create_test_partition_info(
+                1,
+                Some(
+                    hash.clone()
+                        .eq(Value::Int32(hash_value))
+                        .and(col("residual").eq(Value::Int32(1))),
+                ),
+            ),
+            create_test_partition_info(2, Some(hash.clone().eq(Value::Null))),
+        ];
+        let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+            std::slice::from_ref(&host_eq),
+            &unknown_residual_partitions,
+            HashMap::from_iter([("host".to_string(), ConcreteDataType::string_datatype())]),
+            std::slice::from_ref(&host_eq),
+        )
+        .unwrap();
+        regions.sort_unstable();
+        assert_eq!(
+            regions,
+            [
+                RegionId::new(1, 0),
+                RegionId::new(1, 1),
+                RegionId::new(1, 2)
+            ]
+        );
     }
 
     #[test]
