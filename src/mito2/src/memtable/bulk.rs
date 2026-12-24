@@ -1102,8 +1102,19 @@ struct MultiBulkRangeIterBuilder {
 }
 
 impl IterBuilder for BulkRangeIterBuilder {
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        // Coalescing raw writes sorts them without deduplicating them.
+        self.sequence.is_some()
+    }
+
     fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        part::bulk_primary_keys(&self.part.batch)
+        // Coalesced writes can straddle the leader view. Filter before
+        // collapsing repeated keys so an older visible row keeps its series.
+        let sequence = self.sequence.filter(
+            |range| !matches!(range, SequenceRange::LtEq { max } if self.part.sequence <= *max),
+        );
+        part::bulk_primary_keys(&self.part.batch, sequence)
     }
 
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
@@ -1224,6 +1235,20 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
             // Return an empty iterator if no data to read
             Ok(Box::new(std::iter::empty()))
         }
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let iter = self.part.read_narthex(
+            self.context.clone(),
+            self.sequence,
+            None,
+            crate::series_index::format::SampleSelection::SelectedIds(ids),
+        )?;
+        Some(charged(iter, &self.charges))
     }
 
     fn record_batch_schema_hint(&self) -> Option<SchemaRef> {
