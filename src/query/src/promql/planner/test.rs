@@ -992,7 +992,7 @@ const NATIVE_ENGINE: &str = MITO_ENGINE;
 
 #[derive(Clone, Copy)]
 enum PhysicalTableLayout {
-    Shared { tags_nullable: bool },
+    Shared { tags_nullable: bool, narthex: bool },
     PerLogical,
 }
 
@@ -1007,6 +1007,7 @@ async fn build_test_table_provider_with_tsid_tag_names(
         logical_field_order,
         PhysicalTableLayout::Shared {
             tags_nullable: true,
+            narthex: false,
         },
     )
     .await
@@ -1066,6 +1067,7 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         logical_field_order,
         PhysicalTableLayout::Shared {
             tags_nullable: true,
+            narthex,
         },
         logical_times,
         physical_partition_key_indices,
@@ -1088,7 +1090,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
     let physical_table_name = "phy";
     let physical_table_id = 999u32;
     let physical_tags_nullable = match layout {
-        PhysicalTableLayout::Shared { tags_nullable } => tags_nullable,
+        PhysicalTableLayout::Shared { tags_nullable, .. } => tags_nullable,
         PhysicalTableLayout::PerLogical => true,
     };
     let physical_tag_names = tag_names
@@ -1166,7 +1168,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
         options
             .extra_options
             .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
-        if narthex {
+        if matches!(layout, PhysicalTableLayout::Shared { narthex: true, .. }) {
             options.extra_options.insert(
                 store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
                 "narthex".to_string(),
@@ -2785,6 +2787,7 @@ async fn native_metric_discovery_keeps_missing_tag_rows_on_non_nullable_physical
         None,
         PhysicalTableLayout::Shared {
             tags_nullable: false,
+            narthex: false,
         },
     )
     .await;
