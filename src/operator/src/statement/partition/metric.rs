@@ -14,6 +14,7 @@
 
 //! CREATE and SHOW CREATE handling for physical metric table hash partitions.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use api::v1::CreateTableExpr;
@@ -31,9 +32,16 @@ use store_api::metric_engine_consts::{
     PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
 use table::metadata::{TableInfo, TableInfoRef};
-use table::requests::{METRIC_PARTITION_COLUMNS, METRIC_TABLE_PARTITIONS_KEY};
+use table::requests::{
+    METRIC_PARTITION_COLUMNS, METRIC_TABLE_PARTITIONS_KEY, REPARTITION_COLUMN_HINT_KEY,
+};
 
 use crate::error::{InvalidPartitionSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
+
+/// Partition count of a physical metric table created without partition settings.
+/// Enterprise keeps one partition because Auto Repartition cannot split hash partitions.
+pub(crate) const DEFAULT_METRIC_TABLE_PARTITIONS: u32 =
+    if cfg!(feature = "enterprise") { 1 } else { 16 };
 
 const PHYSICAL_TABLE_REQUIRED: &str = "metric_table_partitions requires a physical metric table";
 
@@ -69,13 +77,53 @@ pub(crate) fn validate_create_like(table: &TableInfo, partitions: &Partitions) -
     Ok(())
 }
 
+/// Rejects repartition targets that divide a physical metric table by `__tsid`.
+/// A single target only merges partitions, so tables already split by `__tsid`
+/// can still be merged back.
+#[cfg(any(test, not(feature = "enterprise")))]
+pub(crate) fn reject_tsid_split(
+    table: &TableInfo,
+    explicit_columns: Option<&[String]>,
+    targets: &[PartitionExpr],
+) -> Result<()> {
+    if table.meta.engine != METRIC_ENGINE_NAME || !table.is_physical_table() {
+        return Ok(());
+    }
+    let mut columns = HashSet::new();
+    if targets.len() > 1 {
+        for target in targets {
+            target.collect_column_names(&mut columns);
+        }
+    }
+    columns.extend(explicit_columns.unwrap_or_default().iter().cloned());
+    ensure!(
+        !columns.contains(DATA_SCHEMA_TSID_COLUMN_NAME),
+        NotSupportedSnafu {
+            feat: "partitioning a physical metric table by __tsid requires GreptimeDB Enterprise; use __table_id instead"
+        }
+    );
+    Ok(())
+}
+
 /// Consumes the CREATE-only option. The region request retains the user schema.
+/// Without any partition setting, a physical metric table gets `default_count` partitions.
 pub(crate) fn expand(
     create: &mut CreateTableExpr,
     partitions: Option<&Partitions>,
+    default_count: u32,
 ) -> Result<Option<MetricPartitions>> {
     let Some(value) = create.table_options.remove(METRIC_TABLE_PARTITIONS_KEY) else {
-        return Ok(None);
+        // The column hint is only valid on an unpartitioned table.
+        let use_default = is_physical_metric(create)
+            && partitions.is_none()
+            && !create
+                .table_options
+                .contains_key(REPARTITION_COLUMN_HINT_KEY);
+        return if use_default {
+            metric_partitions(default_count)
+        } else {
+            Ok(None)
+        };
     };
     ensure!(
         is_physical_metric(create),
@@ -95,6 +143,14 @@ pub(crate) fn expand(
         }
         .build()
     })?;
+    metric_partitions(count)
+}
+
+/// One partition leaves the table unpartitioned, so it can choose its keys later.
+fn metric_partitions(count: u32) -> Result<Option<MetricPartitions>> {
+    if count == 1 {
+        return Ok(None);
+    }
     let exprs = hash_partitions(count)?;
     let keys = METRIC_PARTITION_COLUMNS.map(String::from).to_vec();
     MultiDimPartitionRule::try_new(keys.clone(), vec![], exprs.clone(), true)
@@ -129,14 +185,18 @@ pub(crate) fn catalog_columns(
 
 /// Reconstructs the shorthand only while the live rules still match the original
 /// equal-width split. Region order may change independently of the expressions.
+/// An unpartitioned table is rendered as one partition, so replaying the statement
+/// does not apply the default count.
 pub(crate) fn restore_shorthand(
     table: &mut TableInfoRef,
     partitions: &[PartitionInfoWithVersion],
 ) -> bool {
-    if !table.has_metric_partition_keys() {
-        return false;
-    }
-    let Some(count) = matching_count(partitions) else {
+    let count = if table.has_metric_partition_keys() {
+        matching_count(partitions)
+    } else {
+        is_unpartitioned_physical_metric(table).then_some(1)
+    };
+    let Some(count) = count else {
         return false;
     };
     Arc::make_mut(table)
@@ -152,6 +212,18 @@ fn is_physical_metric(create: &CreateTableExpr) -> bool {
         && create
             .table_options
             .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+}
+
+/// A column hint already keeps a replayed CREATE unpartitioned.
+fn is_unpartitioned_physical_metric(table: &TableInfo) -> bool {
+    table.meta.engine == METRIC_ENGINE_NAME
+        && table.is_physical_table()
+        && table.meta.partition_key_indices.is_empty()
+        && !table
+            .meta
+            .options
+            .extra_options
+            .contains_key(REPARTITION_COLUMN_HINT_KEY)
 }
 
 fn hash_partitions(count: u32) -> Result<Vec<PartitionExpr>> {
@@ -192,9 +264,16 @@ fn matching_count(partitions: &[PartitionInfoWithVersion]) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use partition::expr::col;
+    use session::context::QueryContext;
+    use sql::dialect::GreptimeDbDialect;
+    use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::statement::Statement;
     use store_api::storage::RegionId;
 
     use super::*;
+    use crate::expr_helper;
+    use crate::statement::ddl::create_table_info;
 
     #[test]
     fn test_metric_table_partitions_match_live_rules() {
@@ -218,5 +297,103 @@ mod tests {
         assert_eq!(matching_count(&routes), None);
         routes[0].partition_expr = None;
         assert_eq!(matching_count(&routes), None);
+    }
+
+    fn physical_table(options: &str, default_count: u32) -> (Vec<PartitionExpr>, TableInfoRef) {
+        let mut create = create_expr(&format!(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+             ENGINE=metric WITH (physical_metric_table=''{options})"
+        ));
+        let (exprs, keys) = expand(&mut create, None, default_count)
+            .unwrap()
+            .map(|metric| (metric.expressions, metric.keys))
+            .unwrap_or_default();
+        let info = create_table_info(&create, keys).unwrap();
+        (exprs, Arc::new(info))
+    }
+
+    fn create_expr(sql: &str) -> CreateTableExpr {
+        let stmt =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .remove(0);
+        let Statement::CreateTable(stmt) = stmt else {
+            unreachable!()
+        };
+        expr_helper::create_to_expr(&stmt, &QueryContext::arc()).unwrap()
+    }
+
+    #[test]
+    fn test_default_partitions() {
+        for (options, expected) in [
+            ("", 16),
+            (", sst_format='narthex'", 16),
+            (", metric_table_partitions='1'", 0),
+            (", metric_table_partitions='4'", 4),
+            (", 'repartition.column.hint'='host'", 0),
+        ] {
+            assert_eq!(physical_table(options, 16).0.len(), expected, "{options}");
+        }
+        assert!(physical_table("", 1).0.is_empty());
+
+        for sql in [
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)
+             ENGINE=metric WITH (on_physical_table='phy')",
+        ] {
+            assert!(expand(&mut create_expr(sql), None, 16).unwrap().is_none());
+        }
+        let explicit = Partitions {
+            column_list: vec!["host".into()],
+            exprs: vec![],
+        };
+        let mut create = create_expr(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='')",
+        );
+        assert!(expand(&mut create, Some(&explicit), 16).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_unpartitioned_table_replays_as_one_partition() {
+        for (options, expected) in [
+            ("", Some("1")),
+            (", 'repartition.column.hint'='host'", None),
+        ] {
+            let (_, mut table) = physical_table(options, 1);
+            assert_eq!(restore_shorthand(&mut table, &[]), expected.is_some());
+            assert_eq!(
+                table
+                    .meta
+                    .options
+                    .extra_options
+                    .get(METRIC_TABLE_PARTITIONS_KEY)
+                    .map(String::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_reject_tsid_split() {
+        let (_, table) = physical_table("", 16);
+        let id = || col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+        let tsid = || col(DATA_SCHEMA_TSID_COLUMN_NAME);
+        let by_id = [id().lt(Value::UInt32(10)), id().gt_eq(Value::UInt32(10))];
+        let by_tsid = [
+            tsid().lt(Value::UInt64(10)),
+            tsid().gt_eq(Value::UInt64(10)),
+        ];
+        let keys = METRIC_PARTITION_COLUMNS.map(String::from);
+
+        reject_tsid_split(&table, None, &by_id).unwrap();
+        reject_tsid_split(&table, Some(&keys[..1]), &by_id).unwrap();
+        // Merging partitions that an Enterprise cluster split by __tsid.
+        reject_tsid_split(&table, None, &by_tsid[..1]).unwrap();
+
+        // The catalog keys already include __tsid, so a split can omit ON COLUMNS.
+        let err = reject_tsid_split(&table, None, &by_tsid).unwrap_err();
+        assert!(err.to_string().contains("Enterprise"), "{err}");
+        assert!(reject_tsid_split(&table, Some(&keys), &by_id).is_err());
     }
 }

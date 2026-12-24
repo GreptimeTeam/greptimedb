@@ -11188,6 +11188,14 @@ pub async fn test_prometheus_narthex_metadata_without_samples(store_type: Storag
     .build()
     .await;
     let client = prom_client(&instance).await;
+    // The test hides one series index, so every metric must share a region.
+    let response = execute_sql(
+        &client,
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
 
     prom_write(
         &client,

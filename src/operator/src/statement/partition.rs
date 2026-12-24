@@ -30,6 +30,8 @@ use sql::statements::create::Partitions;
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::metadata::{TableInfo, TableInfoRef};
 
+#[cfg(not(feature = "enterprise"))]
+pub(crate) use self::metric::reject_tsid_split;
 pub(crate) use self::metric::{catalog_columns, validate_create_like, validate_logical_create};
 use crate::error::{
     ColumnDataTypeSnafu, ColumnNotFoundSnafu, InvalidPartitionColumnsSnafu, InvalidPartitionSnafu,
@@ -44,7 +46,11 @@ pub(crate) fn prepare_table_partitions(
     partitions: Option<Partitions>,
     ctx: &QueryContextRef,
 ) -> Result<(Vec<PartitionExpr>, TableInfo)> {
-    if let Some(metric) = metric::expand(create, partitions.as_ref())? {
+    if let Some(metric) = metric::expand(
+        create,
+        partitions.as_ref(),
+        metric::DEFAULT_METRIC_TABLE_PARTITIONS,
+    )? {
         return Ok((metric.expressions, create_table_info(create, metric.keys)?));
     }
     let (exprs, columns) = parse_partitions(create, partitions, ctx)?;
