@@ -1534,19 +1534,21 @@ async fn read_block(
     }
     metrics.columnar_decode += decode_started.elapsed();
     if boundary {
-        decoder.release();
         let remaining = columns
             .into_iter()
             .filter(|column| column.role != 1)
             .collect::<Vec<_>>();
-        fetch_columns(
-            reader,
-            &remaining,
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
+        if !remaining.is_empty() {
+            decoder.release();
+            fetch_columns(
+                reader,
+                &remaining,
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        }
     }
     let decode_started = Instant::now();
     if allow_float_put

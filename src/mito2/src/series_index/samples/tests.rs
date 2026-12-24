@@ -3268,7 +3268,8 @@ async fn blocks_cut_by_the_window_share_reads_unless_it_may_miss_their_samples()
             usize::MAX,
             u64::MAX,
         ),
-        // Reaches the last sample, so no block needs a second read.
+        // Reaches the first or the last sample, so no block needs a second read.
+        (gapped(None), -10, 1, 24, u64::MAX),
         (gapped(None), 999_999, 1_000_100, 24, u64::MAX),
     ] {
         let handle = build(&format, &store, m.clone(), &[batch(&m, &input, true)]).await;
