@@ -2181,7 +2181,7 @@ mod tests {
             .unwrap_err();
         let message = common_error::ext::ErrorExt::output_msg(&error);
         assert!(
-            message.contains("metric_discovery_unavailable"),
+            message.contains("metric discovery is unavailable for this query"),
             "{message}"
         );
         let explicit_false =

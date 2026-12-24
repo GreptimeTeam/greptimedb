@@ -1887,7 +1887,7 @@ impl PromPlanner {
                             // Known limitation: a literal `!=` is not treated as a literal `!~`.
                             // It names a column the table must carry, so discovery leaves every
                             // candidate to the per-table resolution, where a table without the
-                            // column declines with `field_selector_names_a_column_the_table_lacks`
+                            // column declines because the field selector names a missing column
                             // and a table whose one field is that column reads no field.
                             let keeps = |table: &table::TableRef| {
                                 // `is_match` states what each operator selects, `!~` included. A

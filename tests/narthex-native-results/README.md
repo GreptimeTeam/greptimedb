@@ -48,7 +48,7 @@ any answer is read.
   expression: <reason>` where the mainline planner answers an empty table or a `vector(...)` row.
   The refused shapes and their reasons are listed in #10772; the goldens record the decline.
 - An input error reaches the client with a different status and wording than the mainline planner
-  (`end < start` becomes `statement_grid_unavailable`; a zero subquery step, an empty `label_join`
+  (`end < start` becomes `the statement evaluation grid is unavailable`; a zero subquery step, an empty `label_join`
   source label and an invalid `label_replace` regex become `Internal error during building DataFusion
   plan`). Tracked in #10772.
 - The `scalar` golden drops `cpu2` at `00:03:20` in `count(...) by (cpu)`: on this route an all-NULL
