@@ -1415,6 +1415,7 @@ mod tests {
         DistExtensionPlanner, physical_regions_disjoint, physical_route_routed_by_keys,
         routes_match_partition_layout,
     };
+    use crate::dist_plan::predicate_extractor::MAX_IN_LIST_VALUES;
     use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput, MergeScanExec};
     use crate::promql::native_compile::{compile_selectors, statement_grid};
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
@@ -2245,13 +2246,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metric_physical_table_scan_prunes_table_id_hash_equality() {
-        let table_id = 1025u32;
-        let Value::Int32(hash) = IcebergHash::evaluate_value(&Value::UInt32(table_id)).unwrap()
-        else {
-            unreachable!("UInt32 hashes to Int32");
+    async fn metric_physical_table_scan_prunes_table_id_hash_equalities() {
+        let id_hashing_to = |range: std::ops::RangeInclusive<i32>| {
+            (1025u32..)
+                .find(|id| {
+                    let hash = IcebergHash::evaluate_value(&Value::UInt32(*id)).unwrap();
+                    matches!(hash, Value::Int32(hash) if range.contains(&hash))
+                })
+                .unwrap()
         };
-        assert!((0..1_073_741_824).contains(&hash));
+        let in_13 = id_hashing_to(i32::MIN..=-1);
+        let in_12 = id_hashing_to(0..=1_073_741_823);
+        let in_0 = id_hashing_to(1_073_741_824..=i32::MAX);
         let hash_dim = Operand::IcebergHash(IcebergHash::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
         let routes = vec![
             region_route(13, Some(hash_dim.clone().lt(Value::Int32(0)))),
@@ -2279,21 +2285,38 @@ mod tests {
             None,
         )
         .await;
-        let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
-            .unwrap()
-            .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))
-            .unwrap()
-            .build()
-            .unwrap();
-
-        let (regions, _) = planner
-            .get_regions_for_benchmark(
-                &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
-                &plan,
-            )
-            .await
-            .unwrap();
-        assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
+        let id = || df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+        let id_in = |ids: Vec<u32>| id().in_list(ids.into_iter().map(lit).collect(), false);
+        for (predicate, expected) in [
+            (id().eq(lit(in_12)), vec![12]),
+            (id_in(vec![in_12, in_13]), vec![12, 13]),
+            // The optimizer turns a short IN list into this form.
+            (id().eq(lit(in_12)).or(id().eq(lit(in_13))), vec![12, 13]),
+            (id_in(vec![in_0, in_12]), vec![0, 12]),
+            (id_in(vec![in_12; MAX_IN_LIST_VALUES]), vec![12]),
+            (id_in(vec![in_12; MAX_IN_LIST_VALUES + 1]), vec![0, 12, 13]),
+        ] {
+            let plan =
+                LogicalPlanBuilder::scan_with_filters("physical", physical.clone(), None, vec![])
+                    .unwrap()
+                    .filter(predicate)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+            let (mut regions, _) = planner
+                .get_regions_for_benchmark(
+                    &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
+                    &plan,
+                )
+                .await
+                .unwrap();
+            regions.sort_unstable();
+            let expected = expected
+                .into_iter()
+                .map(|number| RegionId::new(PHYSICAL_TABLE_ID, number))
+                .collect::<Vec<_>>();
+            assert_eq!(regions, expected);
+        }
     }
 
     #[tokio::test]
