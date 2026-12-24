@@ -872,9 +872,20 @@ enum WitnessOutcome {
         items: Vec<(RawInput, usize)>,
         witnesses: HashMap<MetricSeriesId, PutWitness>,
         supported: bool,
+        /// Held while the witnesses narrow the selection.
+        witnesses_reservation: Option<MemoryReservation>,
     },
     Stream(RawInputStream),
     Retry,
+}
+
+enum WitnessFold {
+    /// The input was folded into the witness map.
+    Observed,
+    /// The input has a shape the witness proof cannot use.
+    Unsupported,
+    /// The pool or the allocator denied the witness map's next table.
+    Denied,
 }
 
 fn raw_input_memory(input: &RawInput) -> usize {
@@ -894,11 +905,52 @@ fn raw_input_memory(input: &RawInput) -> usize {
     }
 }
 
+/// An upper bound on the bytes a witness map holding `capacity` entries has allocated.
+///
+/// Follows the current `std` map layout (hashbrown): four buckets per three usable entries in
+/// the smallest table and eight per seven above, plus one control byte per bucket, so three
+/// buckets per entry cover it. This is a charging estimate, not an API guarantee.
+fn witness_map_bytes(capacity: usize) -> Option<usize> {
+    capacity
+        .checked_mul(3)?
+        .checked_mul(size_of::<(MetricSeriesId, PutWitness)>() + 1)
+}
+
+/// Returns the witness of `id`, charging the witness map's next table before it grows.
+///
+/// A rehash frees the replaced table only after the new one holds every entry, so the
+/// reservation covers both tables while the map grows and then shrinks to the retained one.
+/// Returns `None` when the pool or the allocator denies the growth.
+fn admit_witness<'m>(
+    witnesses: &'m mut HashMap<MetricSeriesId, PutWitness>,
+    id: MetricSeriesId,
+    reservation: &MemoryReservation,
+) -> Option<&'m mut PutWitness> {
+    if witnesses.len() < witnesses.capacity() || witnesses.contains_key(&id) {
+        return Some(witnesses.entry(id).or_default());
+    }
+    let grown = witness_map_bytes(witnesses.capacity().checked_mul(2)?.max(7))?;
+    if reservation.try_grow(grown).is_err() {
+        return None;
+    }
+    if witnesses.try_reserve(1).is_err() {
+        let _ = reservation.try_shrink(grown);
+        return None;
+    }
+    let retained = witness_map_bytes(witnesses.capacity())?;
+    let replaced = reservation.size().saturating_sub(retained);
+    if replaced != 0 {
+        let _ = reservation.try_shrink(replaced);
+    }
+    Some(witnesses.entry(id).or_default())
+}
+
 fn observe_witness_batch(
     input: &RawInput,
     witnesses: &mut HashMap<MetricSeriesId, PutWitness>,
+    reservation: &MemoryReservation,
     other_max: Option<i64>,
-) -> bool {
+) -> WitnessFold {
     // filter_visibility already checked the region unit and removed invisible rows.
     let timestamps = |column: &ArrayRef| {
         datatypes::timestamp::timestamp_array_to_primitive(column).map(|(time, _)| time)
@@ -906,19 +958,19 @@ fn observe_witness_batch(
     match input {
         RawInput::Flat(batch) => {
             if batch.num_rows() == 0 {
-                return true;
+                return WitnessFold::Observed;
             }
             let Some(keys) = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME) else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             let Some(operations) = batch.column_by_name(OP_TYPE_COLUMN_NAME) else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             let Ok(ids) = SampleIds::new(keys.as_ref()) else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             let time = other_max.and_then(|_| {
                 timestamps(batch.column(time_index_column_index(batch.num_columns())))
@@ -927,12 +979,14 @@ fn observe_witness_batch(
             let mut row = 0;
             while row < rows {
                 let Ok((id, end)) = ids.run(row, rows) else {
-                    return false;
+                    return WitnessFold::Unsupported;
                 };
                 let run_all_put = (row..end).all(|index| {
                     !operations.is_null(index) && operations.value(index) == OpType::Put as u8
                 });
-                let witness = witnesses.entry(id).or_default();
+                let Some(witness) = admit_witness(witnesses, id, reservation) else {
+                    return WitnessFold::Denied;
+                };
                 witness.non_put |= !run_all_put;
                 witness.newer |= other_max.is_none_or(|bound| {
                     time.as_ref()
@@ -940,7 +994,7 @@ fn observe_witness_batch(
                 });
                 row = end;
             }
-            true
+            WitnessFold::Observed
         }
         RawInput::Dense {
             batch,
@@ -948,33 +1002,38 @@ fn observe_witness_batch(
             columns,
         } => {
             let Some(operations) = batch.columns().get(columns[3]) else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
-                return false;
+                return WitnessFold::Unsupported;
             };
             if operations.len() != batch.num_rows() {
-                return false;
+                return WitnessFold::Unsupported;
             }
             let all = operations.null_count() == 0
                 && operations
                     .values()
                     .iter()
                     .all(|&op| op == OpType::Put as u8);
-            let witness = witnesses.entry(*key).or_default();
+            let Some(witness) = admit_witness(witnesses, *key, reservation) else {
+                return WitnessFold::Denied;
+            };
             witness.non_put |= !all;
             witness.newer |= other_max.is_none_or(|bound| {
                 timestamps(batch.column(columns[1]))
                     .is_some_and(|time| max(&time).is_some_and(|t| t > bound))
             });
-            true
+            WitnessFold::Observed
         }
         RawInput::FloatPut { key, block } => {
             // FloatPut blocks contain strictly increasing millisecond timestamps.
             let time = block.time.view();
-            witnesses.entry(*key).or_default().newer |= time.len() != 0
+            let Some(witness) = admit_witness(witnesses, *key, reservation) else {
+                return WitnessFold::Denied;
+            };
+            witness.newer |= time.len() != 0
                 && other_max.is_none_or(|bound| time.timestamp(time.len() - 1) > bound);
-            true
+            WitnessFold::Observed
         }
     }
 }
@@ -994,6 +1053,7 @@ fn replay_buffered(
 async fn consume_witness_stream(
     mut stream: RawInputStream,
     reservation: Arc<MemoryReservation>,
+    scan_pool: &Arc<dyn MemoryPool>,
     used_bytes: &mut usize,
     observe: bool,
     other_max: Option<i64>,
@@ -1001,6 +1061,7 @@ async fn consume_witness_stream(
 ) -> Result<WitnessOutcome> {
     let mut items = Vec::new();
     let mut witnesses = HashMap::new();
+    let mut witnesses_reservation: Option<MemoryReservation> = None;
     let mut supported = true;
     loop {
         let next = stream.try_next().await;
@@ -1011,6 +1072,7 @@ async fn consume_witness_stream(
                     items,
                     witnesses,
                     supported,
+                    witnesses_reservation,
                 });
             }
             Err(Error::ScanMemoryExhausted { .. }) => return Ok(WitnessOutcome::Retry),
@@ -1034,7 +1096,14 @@ async fn consume_witness_stream(
         }
         *used_bytes += bytes;
         if observe && supported {
-            supported = observe_witness_batch(&input, &mut witnesses, other_max);
+            let charge = witnesses_reservation.get_or_insert_with(|| {
+                MemoryConsumer::new("ColumnarSamplesWitnesses").register(scan_pool)
+            });
+            match observe_witness_batch(&input, &mut witnesses, charge, other_max) {
+                WitnessFold::Observed => {}
+                WitnessFold::Unsupported => supported = false,
+                WitnessFold::Denied => return Ok(WitnessOutcome::Retry),
+            }
         }
         items.push((input, bytes));
     }
@@ -1467,6 +1536,7 @@ impl PreparedData {
                         match consume_witness_stream(
                             source_stream,
                             buffer_reservation.clone(),
+                            &scan_pool,
                             &mut buffered_bytes,
                             observe,
                             other_max,
@@ -1481,7 +1551,12 @@ impl PreparedData {
                                 retry = true;
                                 break;
                             }
-                            WitnessOutcome::Complete { items, witnesses, supported } => {
+                            WitnessOutcome::Complete {
+                                items,
+                                witnesses,
+                                supported,
+                                witnesses_reservation: _witnesses_reservation,
+                            } => {
                                 if !items.is_empty() {
                                     source_slots[index] = Some(replay_buffered(
                                         items,
