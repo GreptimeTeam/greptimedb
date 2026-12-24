@@ -52,7 +52,8 @@ pub enum PartitionDim {
 }
 
 impl PartitionDim {
-    fn from_operand(operand: &Operand) -> Option<Self> {
+    /// Returns the dimension of a column or partition function operand.
+    pub fn from_operand(operand: &Operand) -> Option<Self> {
         match operand {
             Operand::Column(column) => Some(Self::Column(column.clone())),
             Operand::IcebergHash(hash) => Some(Self::IcebergHash(hash.clone())),
@@ -60,6 +61,15 @@ impl PartitionDim {
         }
     }
 
+    /// The physical column supplying this dimension.
+    pub fn column(&self) -> &str {
+        match self {
+            Self::Column(column) => column,
+            Self::IcebergHash(hash) => hash.column(),
+        }
+    }
+
+    /// Builds the dimension operand for a partition predicate.
     pub fn to_operand(&self) -> Operand {
         match self {
             Self::Column(column) => Operand::Column(column.clone()),
