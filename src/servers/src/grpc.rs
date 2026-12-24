@@ -28,7 +28,7 @@ use api::v1::health_check_server::{HealthCheck, HealthCheckServer};
 use api::v1::{HealthCheckRequest, HealthCheckResponse};
 use async_trait::async_trait;
 use common_telemetry::{error, info, warn};
-use futures::FutureExt;
+use futures::StreamExt;
 use http::{HeaderName, Method};
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_server::ArrowMetricsServiceServer;
 use servers_api::error::{AlreadyStartedSnafu, Result, StartGrpcSnafu, TcpBindSnafu};
@@ -210,9 +210,22 @@ impl Server for GrpcServer {
             builder = builder.add_service(otel_arrow_service);
         }
 
+        // tonic keeps `incoming` until every connection has closed, so a shutdown signal
+        // alone leaves the listener open: new connections queue in the kernel unserved
+        // and are reset when it finally drops. Ending the stream drops the listener at
+        // once, so new connections are refused while in-flight requests drain.
+        let incoming = futures::stream::unfold(
+            (Box::pin(incoming), rx),
+            |(mut incoming, mut rx)| async move {
+                tokio::select! {
+                    _ = &mut rx => None,
+                    conn = incoming.next() => conn.map(|conn| (conn, (incoming, rx))),
+                }
+            },
+        );
         let serve_task = common_runtime::spawn_global(async move {
             if let Err(e) = builder
-                .serve_with_incoming_shutdown(incoming, rx.map(drop))
+                .serve_with_incoming_shutdown(incoming, std::future::pending::<()>())
                 .await
                 .context(StartGrpcSnafu)
             {
@@ -515,10 +528,11 @@ mod flight_tests {
             .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
+        let addr = server.bind_addr().unwrap();
         let client = Client::with_query_and_control_managers(
             Default::default(),
             Default::default(),
-            vec![server.bind_addr().unwrap().to_string()],
+            vec![addr.to_string()],
         );
         let server = Arc::new(server);
 
@@ -536,6 +550,10 @@ mod flight_tests {
         assert!(
             !shutdown.is_finished(),
             "shutdown returned while a request was in flight"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "the listener accepts connections during the drain"
         );
 
         release.notify_one();
