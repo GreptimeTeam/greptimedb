@@ -3015,7 +3015,7 @@ impl PromPlanner {
     async fn resolve_regional_placement<'a>(
         &self,
         compiled_inputs: &[CompiledInput],
-        prepared: &'a [PreparedInput],
+        prepared: &[PreparedInput],
         tree: &NativeTree,
         runtime_source_tags: &[Vec<String>],
         candidates: bool,
