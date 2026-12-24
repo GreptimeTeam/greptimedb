@@ -92,6 +92,7 @@ use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 #[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
@@ -1347,6 +1348,17 @@ impl IndexBuildTask {
             IndexTarget::ColumnId(id) => (*id, None),
             IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
         };
+        // Only the native fulltext creator skips targets, and queries read a native
+        // target only from a native blob. A legacy Tantivy or a Bloom generation of the
+        // target is unusable, so the rebuild records the skip instead of keeping it.
+        if kind == IndexKind::Fulltext {
+            return source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+                    && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            });
+        }
         let has_descriptors = source
             .indexes
             .iter()
@@ -4563,12 +4575,13 @@ mod tests {
             json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
         let column = IndexTarget::ColumnId(1);
         let path = IndexTarget::new_json_path(1, vec!["a".into()]).unwrap();
-        let indexed = |json_path: Option<Vec<String>>| ColumnIndexMetadata {
+        let indexed_as = |json_path: Option<Vec<String>>, version| ColumnIndexMetadata {
             column_id: 1,
             json_path,
             created_indexes: smallvec![IndexType::FulltextIndex],
-            ..Default::default()
+            fulltext_bloom_version: version,
         };
+        let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
         let mut indexer = Indexer {
             skipped: vec![(IndexKind::Fulltext, column.clone())],
             ..Default::default()
@@ -4578,8 +4591,10 @@ mod tests {
             (vec![], false, false),
             (vec![indexed(Some(vec!["a".into()]))], true, false),
             (vec![indexed(None)], true, true),
-            // Legacy file-level descriptors may cover any target.
-            (vec![], true, true),
+            // Legacy Tantivy and Bloom generations cannot serve a native target.
+            (vec![indexed_as(None, 0)], true, false),
+            (vec![indexed_as(None, FULLTEXT_BLOOM_VERSION)], true, false),
+            (vec![], true, false),
         ] {
             let source = FileMeta {
                 indexes,
