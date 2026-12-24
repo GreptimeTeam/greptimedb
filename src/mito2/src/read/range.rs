@@ -440,6 +440,7 @@ impl RangeMeta {
     #[cfg(feature = "enterprise")]
     fn push_extension_ranges(input: &ScanInput, metas: &mut Vec<RangeMeta>) {
         for (i, range) in input.extension_ranges().iter().enumerate() {
+            let range = range.info();
             let index = input.num_memtables() + input.num_files() + i;
             let num_rows = range.num_rows() as usize;
             metas.push(RangeMeta {

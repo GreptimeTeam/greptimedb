@@ -874,37 +874,18 @@ impl Memtable for BulkMemtable {
 
 impl BulkMemtable {
     fn fork_inner(&self, id: MemtableId, metadata: &RegionMetadataRef) -> Arc<BulkMemtable> {
-        Arc::new(Self {
+        Arc::new(Self::new_with_row_group_size_and_encoding(
             id,
-            config: self.config.clone(),
-            parts: Arc::new(RwLock::new(BulkParts::default())),
-            metadata: metadata.clone(),
-            alloc_tracker: Arc::new(AllocTracker::new(self.alloc_tracker.write_buffer_manager())),
-            max_timestamp: AtomicI64::new(i64::MIN),
-            min_timestamp: AtomicI64::new(i64::MAX),
-            max_sequence: AtomicU64::new(0),
-            min_sequence: AtomicU64::new(u64::MAX),
-            num_rows: AtomicUsize::new(0),
-            written_bytes: AtomicUsize::new(0),
-            compactor: Arc::new(Mutex::new(
-                MemtableCompactor::new(
-                    metadata.region_id,
-                    id,
-                    self.config.clone(),
-                    self.row_group_size,
-                    self.float_field_encoding,
-                )
-                .with_narthex_format(self.narthex_format),
-            )),
-            compact_dispatcher: self.compact_dispatcher.clone(),
-            compacting: Arc::new(AtomicBool::new(false)),
-            possibly_flushed: AtomicBool::new(false),
-            append_mode: self.append_mode,
-            merge_mode: self.merge_mode,
-            row_group_size: self.row_group_size,
-            float_field_encoding: self.float_field_encoding,
-            narthex_format: self.narthex_format,
-        })
+            self.config.clone(),
+            metadata.clone(),
+            self.alloc_tracker.write_buffer_manager(),
+            self.compact_dispatcher.clone(),
+            self.append_mode,
+            self.merge_mode,
+            self.row_group_size,
+            self.float_field_encoding,
+            self.narthex_format,
+        ))
     }
 
     /// Creates a new BulkMemtable with the default row group size.
@@ -917,30 +898,6 @@ impl BulkMemtable {
         append_mode: bool,
         merge_mode: MergeMode,
     ) -> Self {
-        Self::new_with_row_group_size(
-            id,
-            config,
-            metadata,
-            write_buffer_manager,
-            compact_dispatcher,
-            append_mode,
-            merge_mode,
-            DEFAULT_ROW_GROUP_SIZE,
-        )
-    }
-
-    /// Creates a new BulkMemtable with the given `row_group_size`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_row_group_size(
-        id: MemtableId,
-        config: BulkMemtableConfig,
-        metadata: RegionMetadataRef,
-        write_buffer_manager: Option<WriteBufferManagerRef>,
-        compact_dispatcher: Option<Arc<CompactDispatcher>>,
-        append_mode: bool,
-        merge_mode: MergeMode,
-        row_group_size: usize,
-    ) -> Self {
         Self::new_with_row_group_size_and_encoding(
             id,
             config,
@@ -949,7 +906,7 @@ impl BulkMemtable {
             compact_dispatcher,
             append_mode,
             merge_mode,
-            row_group_size,
+            DEFAULT_ROW_GROUP_SIZE,
             FloatFieldEncoding::default(),
             false,
         )
@@ -1102,8 +1059,19 @@ struct MultiBulkRangeIterBuilder {
 }
 
 impl IterBuilder for BulkRangeIterBuilder {
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        // Coalescing raw writes sorts them without deduplicating them.
+        self.sequence.is_some()
+    }
+
     fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        part::bulk_primary_keys(&self.part.batch)
+        // Coalesced writes can straddle the leader view. Filter before
+        // collapsing repeated keys so an older visible row keeps its series.
+        let sequence = self.sequence.filter(
+            |range| !matches!(range, SequenceRange::LtEq { max } if self.part.sequence <= *max),
+        );
+        part::bulk_primary_keys(&self.part.batch, sequence)
     }
 
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
@@ -1224,6 +1192,20 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
             // Return an empty iterator if no data to read
             Ok(Box::new(std::iter::empty()))
         }
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let iter = self.part.read_narthex(
+            self.context.clone(),
+            self.sequence,
+            None,
+            crate::series_index::format::SampleSelection::SelectedIds(ids),
+        )?;
+        Some(charged(iter, &self.charges))
     }
 
     fn record_batch_schema_hint(&self) -> Option<SchemaRef> {

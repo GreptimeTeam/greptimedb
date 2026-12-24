@@ -39,8 +39,10 @@ use crate::error::{
     ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result,
     ScanMemoryExhaustedSnafu,
 };
+#[cfg(feature = "enterprise")]
+use crate::extension::{ExtensionRange, NarthexReadRequest, NarthexReader};
 use crate::read::range::RowGroupIndex;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::prepared::{PreparedSamplesSource, SeriesDiscovery, invalid};
 use crate::series_index::ROW_COUNT_COLUMN;
@@ -57,6 +59,17 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN, is_metric_engine_internal_column,
 };
 
+fn is_memtable(context: &StreamContext, index: RowGroupIndex) -> bool {
+    #[cfg(feature = "enterprise")]
+    if matches!(
+        context.input.extension_range(index.index),
+        Some(ExtensionRange::Narthex(_))
+    ) {
+        return true;
+    }
+    context.is_mem_range_index(index)
+}
+
 /// Validates every assignment before opening authoritative objects. Missing support is an
 /// error, never permission to read narthex files through the legacy adapter.
 pub(crate) fn file_indices(
@@ -70,7 +83,7 @@ pub(crate) fn file_indices(
             .get(range.identifier)
             .ok_or_else(|| invalid("invalid narthex prepared scan range"))?;
         for index in &range.row_group_indices {
-            if context.is_mem_range_index(*index) {
+            if is_memtable(context, *index) {
                 continue;
             }
             if !context.is_file_range_index(*index) {
@@ -109,7 +122,7 @@ pub(crate) struct MetadataTagPlan {
     request: SeriesReadRequest,
     output_columns: Vec<usize>,
     index_files: Vec<usize>,
-    mem_ranges: Vec<crate::memtable::MemtableRange>,
+    mem_ranges: Vec<MemtableSource>,
     meta_schema: SchemaRef,
     metadata_tags: Vec<u32>,
     partition_filter: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
@@ -144,9 +157,9 @@ impl MetadataTagPlan {
                 "metadata tag scans require a non-compaction Narthex region",
             ));
         }
-        if input.has_extension_ranges() || !input.filter_deleted {
+        if input.has_flat_extension_ranges() || !input.filter_deleted {
             return Err(invalid(
-                "metadata tag scans cannot carry extension or deletion semantics",
+                "metadata tag scans cannot carry flat extensions or deletion semantics",
             ));
         }
         if ranges_narrowed {
@@ -426,7 +439,7 @@ impl MetadataTagPlan {
                 .get(range.identifier)
                 .ok_or_else(|| invalid("invalid Narthex metadata scan range"))?;
             for index in &range.row_group_indices {
-                if context.is_mem_range_index(*index) {
+                if is_memtable(&context, *index) {
                     continue;
                 }
                 if !context.is_file_range_index(*index) {
@@ -482,8 +495,16 @@ impl MetadataTagPlan {
                 index,
                 row_group_index: -1,
             }) {
-                mem_ranges.push(range);
+                mem_ranges.push(MemtableSource::Local(range));
             }
+        }
+
+        #[cfg(feature = "enterprise")]
+        for index in source_slice(input.extension_ranges().len(), partition, num_partitions) {
+            let ExtensionRange::Narthex(reader) = &input.extension_ranges()[index] else {
+                return Err(invalid("Narthex metadata scan requires series keys"));
+            };
+            mem_ranges.push(MemtableSource::Remote(reader.clone()));
         }
 
         Ok(Self {
@@ -520,27 +541,22 @@ impl MetadataTagPlan {
         Box::pin(async_stream::try_stream! {
             metrics.on_first_poll();
             let reservation = MemoryConsumer::new("NarthexMetadataTags").register(&memory_pool);
-            for index_file in index_files {
-                let input = &context.input;
-                let file = &input.narthex_series_indexes[index_file];
-                let mut reader = ColumnarReader::open_cached(
-                    input.access_layer.object_store().clone(),
-                    file.clone(),
-                    &input.access_layer.build_region_dir(file.region_id()),
-                    input.cache_strategy.narthex_cache(),
+            // Keep the output charged across yield, including when the stream is cancelled.
+            let convert = |raw: &RecordBatch| {
+                convert_metadata_batch(
+                    &output_schema,
+                    &output_columns,
+                    raw,
+                    partition_filter.as_ref(),
+                    reservation.new_empty(),
                 )
-                .await?;
-                reader.adapt_tags(input.region_metadata())?;
+            };
+            for index_file in index_files {
+                let (reader, _) = open_series_index(&context, index_file).await?;
                 let reader_schema = reader.schema();
-                let mut projection_indices = Vec::with_capacity(request.projection.len());
-                for name in &request.projection {
-                    let index = reader_schema
-                        .index_of(name)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    projection_indices.push(index);
-                }
+                let indices = projection_indices(&reader_schema, &request.projection)?;
                 let projected = reader_schema
-                    .project(&projection_indices)
+                    .project(&indices)
                     .map_err(|error| invalid(error.to_string()))?;
                 if &projected != raw_schema.as_ref() {
                     Err(invalid(
@@ -549,40 +565,37 @@ impl MetadataTagPlan {
                 }
                 let mut stream = reader.read(request.clone())?;
                 while let Some(raw) = stream.try_next().await? {
-                    let (output, bytes) = convert_metadata_batch(
-                        &output_schema,
-                        &output_columns,
-                        &raw,
-                        partition_filter.as_ref(),
-                        &reservation,
-                    )?;
-                    if output.num_rows() == 0 {
-                        reservation.shrink(bytes);
-                        continue;
+                    if let Some((output, _charge)) = convert(&raw)? {
+                        yield output;
                     }
-                    yield output;
-                    reservation.shrink(bytes);
                 }
             }
-            for range in &mem_ranges {
+            for source in &mem_ranges {
+                #[cfg(not(feature = "enterprise"))]
+                let MemtableSource::Local(range) = source;
+                #[cfg(feature = "enterprise")]
+                let range = match source {
+                    MemtableSource::Local(range) => range,
+                    MemtableSource::Remote(reader) => {
+                        let mut stream = reader
+                            .clone()
+                            .read(NarthexReadRequest::Series(request.projection.clone()));
+                        while let Some(raw) = stream.try_next().await? {
+                            if let Some((output, _charge)) = convert(&raw)? {
+                                yield output;
+                            }
+                        }
+                        continue;
+                    }
+                };
                 if let Some(encoded) = range.encoded()
                     && let crate::memtable::EncodedData::Narthex(part) = encoded.data
                 {
                     for raw in part.series().read_memory(&raw_schema, &request) {
                         let raw = raw?;
-                        let (output, bytes) = convert_metadata_batch(
-                            &output_schema,
-                            &output_columns,
-                            &raw,
-                            partition_filter.as_ref(),
-                            &reservation,
-                        )?;
-                        if output.num_rows() == 0 {
-                            reservation.shrink(bytes);
-                            continue;
+                        if let Some((output, _charge)) = convert(&raw)? {
+                            yield output;
                         }
-                        yield output;
-                        reservation.shrink(bytes);
                     }
                     continue;
                 }
@@ -610,19 +623,9 @@ impl MetadataTagPlan {
                     if raw.num_rows() == 0 {
                         continue;
                     }
-                    let (output, bytes) = convert_metadata_batch(
-                        &output_schema,
-                        &output_columns,
-                        &raw,
-                        partition_filter.as_ref(),
-                        &reservation,
-                    )?;
-                    if output.num_rows() == 0 {
-                        reservation.shrink(bytes);
-                        continue;
+                    if let Some((output, _charge)) = convert(&raw)? {
+                        yield output;
                     }
-                    yield output;
-                    reservation.shrink(bytes);
                 }
             }
             metrics.on_finish();
@@ -635,8 +638,8 @@ fn convert_metadata_batch(
     output_columns: &[usize],
     raw: &RecordBatch,
     partition_filter: Option<&Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
-    reservation: &MemoryReservation,
-) -> Result<(common_recordbatch::RecordBatch, usize)> {
+    reservation: MemoryReservation,
+) -> Result<Option<(common_recordbatch::RecordBatch, MemoryReservation)>> {
     let raw_bytes = raw.get_array_memory_size();
     reservation
         .try_grow(raw_bytes)
@@ -654,7 +657,7 @@ fn convert_metadata_batch(
         .try_grow(output_bytes)
         .context(ScanMemoryExhaustedSnafu)?;
     reservation.shrink(raw_bytes);
-    Ok((output, output_bytes))
+    Ok((output.num_rows() > 0).then_some((output, reservation)))
 }
 
 fn convert_batch(
@@ -742,31 +745,28 @@ pub(crate) async fn open_sources(
     let mut seen = BTreeSet::new();
     for range in ranges {
         for index in &context.ranges[range.identifier].row_group_indices {
-            if !context.is_mem_range_index(*index) || !seen.insert(index.index) {
+            if context.is_file_range_index(*index) || !seen.insert(index.index) {
+                continue;
+            }
+            let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
+                let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
+                samples.push(PreparedSamplesSource {
+                    reader: discovery.samples.clone(),
+                    file_id: None,
+                    time_range,
+                });
+                series.push_back((Box::new(discovery), None));
+            };
+            #[cfg(feature = "enterprise")]
+            if let Some(ExtensionRange::Narthex(reader)) =
+                context.input.extension_range(index.index)
+            {
+                add_source(MemtableSource::Remote(reader.clone()), None);
                 continue;
             }
             let time_range = context.input.memtables[index.index].container_time_range();
             for range in context.input.build_mem_ranges(*index) {
-                let encoded = match range.encoded().map(|range| range.data) {
-                    Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
-                    _ => None,
-                };
-                let reader = Arc::new(NarthexMemtableReader {
-                    range,
-                    encoded,
-                    schema: context.input.mapper.input_arrow_schema(false),
-                });
-                let discovery = MemtableSeriesReader::new(
-                    context.input.region_metadata().clone(),
-                    reader.clone(),
-                    pool.clone(),
-                )?;
-                series.push_back((Box::new(discovery), None));
-                samples.push(PreparedSamplesSource {
-                    reader,
-                    file_id: None,
-                    time_range,
-                });
+                add_source(MemtableSource::Local(range), time_range);
             }
         }
     }
@@ -788,6 +788,170 @@ async fn open_series_index(
     .await?;
     reader.adapt_tags(input.region_metadata())?;
     Ok((reader, file.time_range()))
+}
+
+/// Reads only the leader's pinned memtable ranges. A part spanning the read
+/// fence may already have deduplicated an older value against a later write.
+#[cfg(feature = "enterprise")]
+pub(crate) fn leader_tail(
+    input: ScanInput,
+    upper: u64,
+    read: NarthexReadRequest,
+) -> Result<crate::read::stream::ScanBatchStream> {
+    use crate::read::stream::ScanBatch;
+
+    let mut ranges = Vec::new();
+    for index in 0..input.num_memtables() {
+        for range in input.build_mem_ranges(RowGroupIndex {
+            index,
+            row_group_index: -1,
+        }) {
+            if range.stats().min_sequence > upper {
+                continue;
+            }
+            if range.stats().max_sequence > upper && !range.filters_unmerged_versions() {
+                return crate::error::StaleLeaderViewSnafu {
+                    region_id: input.region_metadata().region_id,
+                }
+                .fail();
+            }
+            ranges.push(range);
+        }
+    }
+    Ok(Box::pin(async_stream::try_stream! {
+        match read {
+            NarthexReadRequest::Series(columns) => {
+                let pool = store_api::region_engine::QueryScanContext::default().memory_pool;
+                let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
+                for range in ranges {
+                    let source = MemtableSource::Local(range);
+                    let discovery = MemtableSeriesReader::new(&input, source, pool.clone());
+                    let (mut request, _) =
+                        super::series_read_request(&discovery.schema, &conjuncts);
+                    request.projection.clone_from(&columns);
+                    request.time_range = input.time_range;
+                    let mut batches = discovery.read(request)?;
+                    while let Some(batch) = batches.try_next().await? {
+                        yield ScanBatch::RecordBatch(batch);
+                    }
+                }
+            }
+            NarthexReadRequest::Samples(ids) => {
+                // A single remote merge input must stay ordered even when writes
+                // overlap. Keep all versions, sequence numbers and delete markers.
+                let batches = selected_ranges(&input, ranges, ids)?;
+                for batch in batches {
+                    let batch = batch?;
+                    let size = input.batch_size();
+                    for offset in (0..batch.num_rows()).step_by(size) {
+                        let len = size.min(batch.num_rows() - offset);
+                        yield ScanBatch::RecordBatch(batch.slice(offset, len));
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// Applies the selection to each source before merging. Otherwise every
+/// partition would merge all series and drop most of the merged rows.
+#[cfg(feature = "enterprise")]
+fn selected_ranges(
+    input: &ScanInput,
+    ranges: Vec<crate::memtable::MemtableRange>,
+    ids: Vec<crate::series_index::MetricSeriesId>,
+) -> Result<crate::memtable::BoxedRecordBatchIterator> {
+    use crate::memtable::BoxedRecordBatchIterator;
+    use crate::read::flat_merge::FlatMergeIterator;
+
+    let schema = input.mapper.input_arrow_schema(false);
+    let projection: Arc<Vec<_>> = Arc::new(
+        schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                input
+                    .region_metadata()
+                    .column_by_name(field.name())
+                    .is_none_or(|c| c.semantic_type != SemanticType::Tag)
+            })
+            .map(|(index, _)| index)
+            .collect(),
+    );
+    let ids: Arc<[_]> = ids.into();
+    let mut iters = Vec::<BoxedRecordBatchIterator>::with_capacity(ranges.len());
+    for range in ranges {
+        let iter = range.build_selected_iter(ids.clone())?;
+        let columns = projection.clone();
+        let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.clone());
+        iters.push(Box::new(iter.filter_map(move |batch| {
+            batch
+                .and_then(|batch| {
+                    let batch = batch.project(&columns).context(ComputeArrowSnafu)?;
+                    select_samples(batch, &selection)
+                })
+                .transpose()
+        })));
+    }
+    if iters.len() == 1 {
+        return Ok(iters.remove(0));
+    }
+    let schema = Arc::new(schema.project(&projection).context(ComputeArrowSnafu)?);
+    Ok(Box::new(FlatMergeIterator::new(
+        schema,
+        iters,
+        input.batch_size(),
+    )?))
+}
+
+#[cfg(feature = "enterprise")]
+fn select_samples(
+    batch: RecordBatch,
+    selection: &crate::series_index::format::SampleSelection,
+) -> Result<Option<RecordBatch>> {
+    use crate::series_index::samples::{SampleIds, encode_metric_prefix};
+    use crate::sst::parquet::flat_format::primary_key_column_index;
+    use datatypes::arrow::array::{
+        ArrayBuilder, BinaryBuilder, BooleanArray, BooleanBufferBuilder, DictionaryArray,
+    };
+    use datatypes::arrow::datatypes::UInt32Type;
+
+    // Labels were resolved during series discovery. Keep only the native
+    // identity prefix in the dictionary sent across the wire.
+    let key_index = primary_key_column_index(batch.num_columns());
+    let ids = SampleIds::new(batch.column(key_index).as_ref())?;
+    let mut mask = BooleanBufferBuilder::new(batch.num_rows());
+    let mut keys = BinaryBuilder::new();
+    let mut indices = Vec::new();
+    let mut start = 0;
+    while start < batch.num_rows() {
+        let (id, end) = ids.run(start, batch.num_rows())?;
+        let selected = selection.includes(id);
+        mask.append_n(end - start, selected);
+        if selected {
+            indices.extend(std::iter::repeat_n(keys.len() as u32, end - start));
+            keys.append_value(encode_metric_prefix(id));
+        }
+        start = end;
+    }
+    if indices.is_empty() {
+        return Ok(None);
+    }
+    let batch = if indices.len() == batch.num_rows() {
+        batch
+    } else {
+        filter_record_batch(&batch, &BooleanArray::new(mask.finish(), None))
+            .context(ComputeArrowSnafu)?
+    };
+    let mut columns = batch.columns().to_vec();
+    columns[key_index] = Arc::new(
+        DictionaryArray::<UInt32Type>::try_new(UInt32Array::from(indices), Arc::new(keys.finish()))
+            .context(ComputeArrowSnafu)?,
+    );
+    RecordBatch::try_new(batch.schema(), columns)
+        .context(NewRecordBatchSnafu)
+        .map(Some)
 }
 
 pub(super) async fn open_samples(
@@ -874,10 +1038,11 @@ struct MemtableSeriesReader {
 
 impl MemtableSeriesReader {
     fn new(
-        metadata: RegionMetadataRef,
-        samples: Arc<NarthexMemtableReader>,
+        input: &ScanInput,
+        source: MemtableSource,
         pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Result<Self> {
+    ) -> Self {
+        let metadata = input.region_metadata().clone();
         let tags = metadata
             .primary_key_columns()
             .filter(|column| {
@@ -897,12 +1062,12 @@ impl MemtableSeriesReader {
         ];
         fields.extend(tags);
         let schema = Arc::new(Schema::new(fields));
-        Ok(Self {
+        Self {
             metadata,
             schema,
-            samples,
+            samples: Arc::new(NarthexMemtableReader::new(source, input)),
             pool,
-        })
+        }
     }
 }
 
@@ -920,6 +1085,12 @@ impl FormatReader for MemtableSeriesReader {
 
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let schema = self.schema.clone();
+        #[cfg(feature = "enterprise")]
+        if let MemtableSource::Remote(reader) = &self.samples.source {
+            return Ok(reader
+                .clone()
+                .read(NarthexReadRequest::Series(request.projection)));
+        }
         if let Some(part) = &self.samples.encoded {
             let part = part.clone();
             return Ok(Box::pin(async_stream::try_stream! {
@@ -1071,12 +1242,18 @@ fn project_series(mut batch: RecordBatch, request: &SeriesReadRequest) -> Result
     batch.project(&projection).context(ComputeArrowSnafu)
 }
 
+enum MemtableSource {
+    Local(crate::memtable::MemtableRange),
+    #[cfg(feature = "enterprise")]
+    Remote(Arc<dyn NarthexReader>),
+}
+
 /// Reopens the pinned memtable range for independent selected-series reads. Discovery
 /// projects only keys at this boundary; no rows are merged or deduplicated before the
 /// prepared source combines memory and persisted samples.
 struct NarthexMemtableReader {
     encoded: Option<crate::series_index::samples::bulk::NarthexBulkPart>,
-    range: crate::memtable::MemtableRange,
+    source: MemtableSource,
     schema: SchemaRef,
 }
 
@@ -1124,6 +1301,22 @@ impl<I> Drop for EncodedMemIter<I> {
 }
 
 impl NarthexMemtableReader {
+    fn new(source: MemtableSource, input: &ScanInput) -> Self {
+        let encoded = match &source {
+            MemtableSource::Local(range) => match range.encoded().map(|range| range.data) {
+                Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
+                _ => None,
+            },
+            #[cfg(feature = "enterprise")]
+            MemtableSource::Remote(_) => None,
+        };
+        Self {
+            source,
+            encoded,
+            schema: input.mapper.input_arrow_schema(false),
+        }
+    }
+
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
@@ -1177,10 +1370,31 @@ impl SamplesFormatReader for NarthexMemtableReader {
             };
             return Ok(Box::pin(stream::iter(measured)));
         }
+        #[cfg(not(feature = "enterprise"))]
+        let MemtableSource::Local(range) = &self.source;
+        #[cfg(feature = "enterprise")]
+        let range = match &self.source {
+            MemtableSource::Local(range) => range,
+            MemtableSource::Remote(reader) => {
+                let reader = reader.clone();
+                let selection = request.selection.clone();
+                let batches = async_stream::try_stream! {
+                    let ids = selection.ids().ok_or_else(|| invalid("unselected remote samples"))?;
+                    // Consecutive chunks preserve merge order and bound each request.
+                    for chunk in ids.chunks(crate::sst::parquet::DEFAULT_READ_BATCH_SIZE) {
+                        let mut stream = reader.clone().read(NarthexReadRequest::Samples(chunk.to_vec()));
+                        while let Some(batch) = stream.try_next().await? {
+                            yield batch;
+                        }
+                    };
+                };
+                return Ok(selected_samples(Box::pin(batches), request, None));
+            }
+        };
         // This shortcut emits synthetic rows for series identities, so it contributes
         // to discovery time without counting them as memtable samples.
         if request.projection.is_empty()
-            && let Some(keys) = self.range.primary_keys()
+            && let Some(keys) = range.primary_keys()
         {
             return Ok(Box::pin(async_stream::try_stream! {
                 let schema = Arc::new(Schema::empty());
@@ -1201,29 +1415,37 @@ impl SamplesFormatReader for NarthexMemtableReader {
             .metrics
             .as_ref()
             .map(|_| crate::memtable::MemScanMetrics::default());
-        let iter = self
-            .range
-            .build_record_batch_iter(None, mem_metrics.clone())?;
-        Ok(Box::pin(async_stream::try_stream! {
-            let _report = MemReport(request.metrics.clone().zip(mem_metrics));
-            for batch in iter {
-                let batch = batch?;
-                let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
-                    .ok_or_else(|| invalid("narthex memtable requires a primary key"))?;
-                let ids = crate::series_index::samples::SampleIds::new(keys.as_ref())?;
-                let projection = projection_indices(batch.schema_ref(), &request.projection)?;
-                let projected = batch.project(&projection).context(ComputeArrowSnafu)?;
-                let mut start = 0;
-                while start < batch.num_rows() {
-                    let (id, end) = ids.run(start, batch.num_rows())?;
-                    if request.includes(id) {
-                        yield SamplesBatch::Metric { batch: projected.slice(start, end-start), id };
-                    }
-                    start = end;
-                }
-            }
-        }))
+        let iter = range.build_record_batch_iter(None, mem_metrics.clone())?;
+        Ok(selected_samples(stream::iter(iter), request, mem_metrics))
     }
+}
+
+fn selected_samples(
+    mut batches: impl futures::Stream<Item = Result<RecordBatch>> + Send + Unpin + 'static,
+    request: SamplesReadRequest,
+    mem_metrics: Option<crate::memtable::MemScanMetrics>,
+) -> BoxStream<'static, Result<SamplesBatch>> {
+    Box::pin(async_stream::try_stream! {
+        let _report = MemReport(request.metrics.clone().zip(mem_metrics));
+        while let Some(batch) = batches.try_next().await? {
+            let keys = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)
+                .ok_or_else(|| invalid("narthex memtable requires a primary key"))?;
+            let ids = crate::series_index::samples::SampleIds::new(keys.as_ref())?;
+            let projection = projection_indices(batch.schema_ref(), &request.projection)?;
+            let projected = batch.project(&projection).context(ComputeArrowSnafu)?;
+            let mut start = 0;
+            while start < batch.num_rows() {
+                let (id, end) = ids.run(start, batch.num_rows())?;
+                if request.includes(id) {
+                    yield SamplesBatch::Metric {
+                        batch: projected.slice(start, end - start),
+                        id,
+                    };
+                }
+                start = end;
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1247,6 +1469,95 @@ mod tests {
     use crate::test_util::{
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn remote_sample_requests_are_lazy_and_bounded() {
+        use common_time::Timestamp;
+        use datatypes::arrow::array::BinaryArray;
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+
+        use crate::extension::{InclusiveTimeRange, RangeInfo};
+        use crate::series_index::MetricSeriesId;
+        use crate::series_index::format::SampleSelection;
+        use crate::series_index::samples::encode_metric_prefix;
+        use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
+
+        #[derive(Debug, Default)]
+        struct Reader(Mutex<Vec<Vec<MetricSeriesId>>>);
+
+        impl RangeInfo for Reader {
+            fn num_rows(&self) -> u64 {
+                0
+            }
+            fn time_range(&self) -> InclusiveTimeRange {
+                (Timestamp::new_millisecond(0), Timestamp::new_millisecond(1))
+            }
+            fn num_row_groups(&self) -> u64 {
+                1
+            }
+        }
+
+        impl NarthexReader for Reader {
+            fn read(
+                self: Arc<Self>,
+                request: NarthexReadRequest,
+            ) -> crate::read::BoxedRecordBatchStream {
+                let NarthexReadRequest::Samples(ids) = request else {
+                    panic!("expected selected samples");
+                };
+                let key = encode_metric_prefix(ids[0]);
+                self.0.lock().unwrap().push(ids);
+                let keys = BinaryArray::from(vec![key.as_slice()]);
+                let batch = RecordBatch::try_from_iter([
+                    (PRIMARY_KEY_COLUMN_NAME, Arc::new(keys) as ArrayRef),
+                    ("value", Arc::new(UInt64Array::from(vec![1])) as ArrayRef),
+                ])
+                .unwrap();
+                stream::iter([Ok(batch.clone()), Ok(batch)]).boxed()
+            }
+        }
+
+        let remote = Arc::new(Reader::default());
+        let reader = NarthexMemtableReader {
+            source: MemtableSource::Remote(remote.clone()),
+            encoded: None,
+            schema: Arc::new(Schema::empty()),
+        };
+        let selection = SampleSelection::from_sorted_ids(
+            (0..=DEFAULT_READ_BATCH_SIZE as u64).map(|tsid| MetricSeriesId { table_id: 1, tsid }),
+        );
+        let request = SamplesReadRequest {
+            projection: vec!["value".to_string()],
+            selection: selection.clone(),
+            ..Default::default()
+        };
+        let mut first = reader.read(request.clone()).unwrap();
+        assert!(remote.0.lock().unwrap().is_empty());
+        let Some(SamplesBatch::Metric { batch, id }) = first.try_next().await.unwrap() else {
+            panic!("expected a sample");
+        };
+        assert_eq!(id.tsid, 0);
+        assert_eq!(batch.num_columns(), 1);
+        drop(first);
+        let expected = selection
+            .ids()
+            .unwrap()
+            .chunks(DEFAULT_READ_BATCH_SIZE)
+            .collect::<Vec<_>>();
+        assert_eq!(remote.0.lock().unwrap().as_slice(), &expected[..1]);
+
+        // An independent read starts at the first ID and drains each chunk in order.
+        remote.0.lock().unwrap().clear();
+        let batches = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 4);
+        assert_eq!(remote.0.lock().unwrap().as_slice(), expected);
+    }
 
     fn metadata_tags_stream(
         context: Arc<StreamContext>,
@@ -2515,6 +2826,7 @@ mod tests {
         }
         assert_eq!(1, total_ranges);
         assert_eq!(1, encoded_ranges);
+
         let table_index = metadata
             .column_index_by_name(TABLE_ID_COLUMN)
             .ok_or_else(|| invalid("test region must have a table id column"))?;
@@ -2708,6 +3020,472 @@ mod tests {
         );
         assert!(generic.try_next().await.unwrap().is_none());
         engine.stop().await.unwrap();
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn narthex_mixed_extension_scan() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_recordbatch::QueryMemoryTracker;
+        use common_time::range::TimestampRange;
+        use datatypes::arrow::datatypes::Float64Type;
+        use store_api::region_engine::{QueryScanContext, RegionScanner};
+        use store_api::storage::ScanRequest;
+
+        use crate::cache::CacheStrategy;
+        use crate::extension::{
+            ExtensionRangeProvider, ExtensionSources, InclusiveTimeRange, MemtableTail, RangeInfo,
+        };
+        use crate::read::scan_region::ScanRegion;
+        use crate::read::stream::ScanBatch;
+        use crate::region::MitoRegionRef;
+        use crate::sst::FormatType;
+
+        struct Provider(MitoRegionRef);
+
+        #[derive(Debug)]
+        struct Tail {
+            region: MitoRegionRef,
+            tail: MemtableTail,
+            flushed: u64,
+            upper: u64,
+            schema: u64,
+        }
+
+        impl RangeInfo for Tail {
+            fn time_range(&self) -> InclusiveTimeRange {
+                self.tail.time_range
+            }
+
+            fn num_rows(&self) -> u64 {
+                self.tail.num_rows
+            }
+
+            fn num_row_groups(&self) -> u64 {
+                1
+            }
+        }
+
+        impl NarthexReader for Tail {
+            fn read(
+                self: Arc<Self>,
+                read: NarthexReadRequest,
+            ) -> crate::read::BoxedRecordBatchStream {
+                let request = ScanRequest {
+                    memtable_max_sequence: Some(self.upper),
+                    ..Default::default()
+                };
+                Box::pin(async_stream::try_stream! {
+                    let mut stream = self.region
+                        .scan_leader_tail(request, self.flushed, self.schema, read)
+                        .await?;
+                    while let Some(batch) = stream.try_next().await? {
+                        let ScanBatch::RecordBatch(batch) = batch else {
+                            panic!("expected a leader tail record batch");
+                        };
+                        yield batch;
+                    }
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ExtensionRangeProvider for Provider {
+            async fn find_sources(
+                &self,
+                _format: FormatType,
+                _flushed: u64,
+                time: TimestampRange,
+                _request: &ScanRequest,
+            ) -> Result<ExtensionSources> {
+                let sources = self.0.capture_narthex_sources(time)?;
+                let (flushed, upper, schema) = (
+                    sources.flushed_sequence,
+                    sources.committed_sequence,
+                    sources.schema_version,
+                );
+                Ok(self.0.narthex_scan_sources(sources, |tail| {
+                    Arc::new(Tail {
+                        region: self.0.clone(),
+                        tail,
+                        flushed,
+                        upper,
+                        schema,
+                    })
+                }))
+            }
+        }
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let id = RegionId::new(10844, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await?;
+        let region = engine.get_region(id).unwrap();
+        let put = |tsid, tag| {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 10, tsid);
+            engine.handle_request(id, sparse_metric_put(key, 1000, Some(tsid as f64)))
+        };
+        let follower_version = region.version();
+        put(1, "sst").await?;
+        flush_region(&engine, id, None).await;
+        let scan = |limit| {
+            let mut scan = ScanRegion::new(
+                follower_version.clone(),
+                region.access_layer(),
+                ScanRequest::default(),
+                CacheStrategy::Disabled,
+            )
+            .with_max_concurrent_scan_files(1)
+            .with_scan_memory_tracker(QueryMemoryTracker::builder(limit).build());
+            scan.set_extension_range_provider(Box::new(Provider(region.clone())));
+            scan
+        };
+        let mut sources = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        sources.schema_version += 1;
+        let ExtensionSources::Narthex(stale) =
+            region.narthex_scan_sources(sources, |_| unreachable!())
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            stale.prepare(&mut region.version(), &ScanRequest::default()),
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
+        scan(1 << 24).series_scan().await?.check_scan_limit()?;
+        put(2, "tail").await?;
+        assert!(matches!(
+            scan(0).series_scan().await?.check_scan_limit(),
+            Err(crate::error::Error::TooManyFilesToRead { .. })
+        ));
+        let scanner = scan(1 << 24).series_scan().await?;
+        let mut stream = scanner.build_stream().await?;
+        let mut values = vec![];
+        while let Some(batch) = stream.try_next().await? {
+            let data = batch.df_record_batch();
+            values.extend_from_slice(
+                data.column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values(),
+            );
+        }
+        values.sort_by(f64::total_cmp);
+        assert_eq!(values, [1.0, 2.0]);
+        scanner.check_scan_limit()?;
+
+        let tiny = Arc::new(GreedyMemoryPool::new(1));
+        let ctx = QueryScanContext {
+            memory_pool: tiny.clone(),
+            ..Default::default()
+        };
+        let scanner = scan(1 << 24).series_scan().await?;
+        let mut stream = scanner.scan_partition(&ctx, &Default::default(), 0)?;
+        assert!(stream.try_next().await.is_err());
+        drop(stream);
+        assert_eq!(tiny.reserved(), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn leader_tail_series_at_coalesced_boundary()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::range::TimestampRange;
+        use store_api::storage::ScanRequest;
+
+        use crate::read::stream::ScanBatch;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let id = RegionId::new(10843, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        // Keep the small writes in raw fragments until they coalesce.
+        create
+            .options
+            .remove("memtable.bulk.encode_bytes_threshold");
+        create.options.remove("memtable.bulk.encode_row_threshold");
+        create.options.remove("memtable.bulk.merge_threshold");
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(id).unwrap();
+        let put = |tsid, tag, ts| {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 10, tsid);
+            engine.handle_request(id, sparse_metric_put(key, ts, Some(1.0)))
+        };
+        put(1, "old", 1000).await?;
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        // The 64th small write coalesces the raw fragments across the fence.
+        put(1, "old", 1001).await?;
+        for ts in 1002..1064 {
+            put(2, "new", ts).await?;
+        }
+        let memtables = region.version().memtables.list_memtables();
+        let ranges = memtables[0].ranges(
+            None,
+            crate::memtable::RangesOptions::default().with_keys_only(true),
+        )?;
+        assert_eq!(ranges.ranges.len(), 1);
+        let raw = ranges.ranges.values().next().unwrap();
+        assert_eq!(raw.primary_keys().unwrap().count(), 2);
+        assert!(!raw.filters_unmerged_versions());
+        assert!(raw.stats().max_sequence > view.committed_sequence);
+        let mut stream = region
+            .scan_leader_tail(
+                ScanRequest {
+                    memtable_max_sequence: Some(view.committed_sequence),
+                    ..Default::default()
+                },
+                view.flushed_sequence,
+                view.schema_version,
+                NarthexReadRequest::Series(vec![TSID_COLUMN.to_string()]),
+            )
+            .await?;
+        let mut ids = vec![];
+        while let Some(ScanBatch::RecordBatch(batch)) = stream.try_next().await? {
+            ids.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+        }
+        assert_eq!(ids, [1]);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn leader_tail_selects_encoded_blocks_before_decoding()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::range::TimestampRange;
+        use datatypes::arrow::datatypes::Float64Type;
+        use store_api::storage::ScanRequest;
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+
+        use crate::read::stream::ScanBatch;
+        use crate::series_index::MetricSeriesId;
+        use crate::series_index::samples::SampleIds;
+        use crate::series_index::samples::reader::DECODED_MEMTABLE_ROWS;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(10842, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.merge_threshold".into(), "4".into());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(region_id).unwrap();
+        let mut ids = Vec::new();
+        for tsid in 1..=4 {
+            let key = new_sparse_primary_key(&[&tsid.to_string()], &region.metadata(), 10, tsid);
+            engine
+                .handle_request(region_id, sparse_metric_put(key, 1000, Some(tsid as f64)))
+                .await?;
+            ids.push(MetricSeriesId { table_id: 10, tsid });
+        }
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false)?;
+        }
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        let mut decoded = Vec::new();
+        for size in [4, 2, 1] {
+            let before = DECODED_MEMTABLE_ROWS.get();
+            let mut actual = Vec::new();
+            for chunk in ids.chunks(size) {
+                let mut stream = region
+                    .scan_leader_tail(
+                        ScanRequest {
+                            memtable_max_sequence: Some(view.committed_sequence),
+                            ..Default::default()
+                        },
+                        view.flushed_sequence,
+                        view.schema_version,
+                        NarthexReadRequest::Samples(chunk.to_vec()),
+                    )
+                    .await?;
+                while let Some(ScanBatch::RecordBatch(batch)) = stream.try_next().await? {
+                    let keys = SampleIds::new(
+                        batch
+                            .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                            .unwrap()
+                            .as_ref(),
+                    )?;
+                    let values = batch
+                        .column_by_name("field_0")
+                        .unwrap()
+                        .as_primitive::<Float64Type>();
+                    for row in 0..batch.num_rows() {
+                        let id = keys.id(row)?;
+                        assert_eq!(values.value(row), id.tsid as f64);
+                        actual.push(id);
+                    }
+                }
+            }
+            assert_eq!(actual, ids);
+            decoded.push(DECODED_MEMTABLE_ROWS.get() - before);
+        }
+        assert_eq!(decoded, [4, 4, 4]);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn leader_tail_reads_at_discovery_or_requests_a_new_view()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::range::TimestampRange;
+        use datafusion_expr::{col, lit};
+        use datatypes::arrow::datatypes::Float64Type;
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+        use store_api::storage::{MetadataTagScan, ScanRequest};
+
+        use crate::read::stream::{ScanBatch, ScanBatchStream};
+        use crate::series_index::MetricSeriesId;
+        use crate::series_index::samples::SampleIds;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(10838, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.merge_threshold".into(), "3".into());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(region_id).unwrap();
+        let id = MetricSeriesId {
+            table_id: 10,
+            tsid: 1,
+        };
+        let put = |tsid, tag, value| {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), id.table_id, tsid);
+            engine.handle_request(region_id, sparse_metric_put(key, 1000, Some(value)))
+        };
+        put(id.tsid, "a", 1.0).await?;
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        let scan = |upper| {
+            region.scan_leader_tail(
+                ScanRequest {
+                    memtable_max_sequence: Some(upper),
+                    ..Default::default()
+                },
+                view.flushed_sequence,
+                view.schema_version,
+                NarthexReadRequest::Samples(vec![id]),
+            )
+        };
+        let check = async |mut stream: ScanBatchStream, value: f64| -> Result<()> {
+            let Some(ScanBatch::RecordBatch(batch)) = stream.try_next().await? else {
+                panic!("expected a selected sample");
+            };
+            assert_eq!(1, batch.num_rows());
+            let keys = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME).unwrap();
+            assert_eq!(id, SampleIds::new(keys.as_ref())?.id(0)?);
+            let values = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>();
+            assert_eq!(value, values.value(0));
+            assert!(stream.try_next().await?.is_none());
+            Ok(())
+        };
+
+        // Raw writes still contain the earlier version of the same point.
+        put(id.tsid, "a", 2.0).await?;
+        check(scan(view.committed_sequence).await?, 1.0).await?;
+
+        // Compaction can discard it. A successful empty stream would lose data.
+        put(2, "b", 3.0).await?;
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false)?;
+        }
+        assert!(matches!(
+            scan(view.committed_sequence).await,
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
+        let fresh = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        check(scan(fresh.committed_sequence).await?, 2.0).await?;
+        let mut series = region
+            .scan_leader_tail(
+                ScanRequest {
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(id.table_id)),
+                    filters: vec![col("tag_0").eq(lit("a"))],
+                    memtable_max_sequence: Some(fresh.committed_sequence),
+                    ..Default::default()
+                },
+                fresh.flushed_sequence,
+                fresh.schema_version,
+                NarthexReadRequest::Series(vec![TSID_COLUMN.to_string()]),
+            )
+            .await?;
+        let Some(ScanBatch::RecordBatch(batch)) = series.try_next().await? else {
+            panic!("expected a matching series");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch.column(0).as_primitive::<UInt64Type>().value(0),
+            id.tsid
+        );
+        assert!(series.try_next().await?.is_none());
+
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn narthex_sources_keep_series_indexes_across_a_compacted_time_gap()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::Timestamp;
+        use common_time::range::TimestampRange;
+        use store_api::region_engine::RegionRole;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let id = RegionId::new(10839, 0);
+        let create = sparse_metric_create_request("narthex");
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(id).unwrap();
+        for (tsid, tag, ts) in [(1, "left", 1000), (2, "right", 5000)] {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 10, tsid);
+            engine
+                .handle_request(id, sparse_metric_put(key, ts, Some(1.0)))
+                .await?;
+            flush_region(&engine, id, None).await;
+        }
+
+        let instant = Some(Timestamp::new_millisecond(3000));
+        let gap = TimestampRange::new_inclusive(instant, instant);
+        let before = region.capture_narthex_sources(gap)?;
+        assert!(before.files.is_empty());
+        assert!(before.series_indexes.is_empty());
+
+        let compact = store_api::region_request::RegionCompactRequest {
+            options: api::v1::region::compact_request::Options::StrictWindow(
+                api::v1::region::StrictWindow { window_seconds: 60 },
+            ),
+            ..Default::default()
+        };
+        engine
+            .handle_request(id, RegionRequest::Compact(compact))
+            .await?;
+        let after = region.capture_narthex_sources(gap)?;
+        assert_eq!(1, after.files.len());
+        // Neither index overlaps the query, but both cover the new sample file.
+        assert_eq!(2, after.series_indexes.len());
+        assert!(after.tail.is_none());
+
+        engine.set_region_role(id, RegionRole::Follower)?;
+        assert!(matches!(
+            region.capture_narthex_sources(gap),
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
+        engine.stop().await?;
+        Ok(())
     }
 
     #[tokio::test]

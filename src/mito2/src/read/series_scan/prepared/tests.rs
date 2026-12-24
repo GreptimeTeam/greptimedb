@@ -4514,3 +4514,157 @@ async fn last_row_disjoint_delete_only_newest_keeps_older_put() {
     assert_eq!(rows, vec![(10, 1, 1031, 10_031.0)]);
     engine.stop().await.unwrap();
 }
+
+fn bound_tag(metadata: &store_api::metadata::RegionMetadata, name: &str) -> BoundTag {
+    BoundTag {
+        column_id: metadata.column_by_name(name).unwrap().column_id,
+        name: Arc::from(name),
+    }
+}
+
+fn narrowed_labels(
+    metadata: store_api::metadata::RegionMetadataRef,
+    names: &[&str],
+) -> RawLabelSource {
+    let logical_tags = names
+        .iter()
+        .map(|name| bound_tag(&metadata, name))
+        .collect::<Vec<_>>()
+        .into();
+    RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: metadata,
+        logical_tags,
+    }
+}
+
+async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
+    let mut env = TestEnv::with_prefix("prepared-projection").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let rule = partition::expr::col("tag_2").eq(Value::from("z"));
+    let mut create = crate::test_util::CreateRequestBuilder::new()
+        .tag_num(3)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .partition_expr_json(Some(rule.as_json_str().unwrap()))
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    create
+        .column_metadatas
+        .splice(0..0, reserved.column_metadatas.into_iter().take(2));
+    create
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    let id = store_api::storage::RegionId::new(44, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let metadata = region.metadata();
+    for (table_id, tsid, tags, timestamp) in [
+        (10u32, 1u64, ["x", "y", "z"], 1000i64),
+        (10, 2, ["x", "w", "z"], 2000),
+        (10, 3, ["x", "absent", "z"], 3000),
+        (10, 4, ["x", "w", "other"], 3500),
+        (11, 1, ["x", "w", "z"], 4000),
+    ] {
+        let key = new_sparse_primary_key(&tags, &metadata, table_id, tsid);
+        engine
+            .handle_request(
+                region.region_id,
+                crate::test_util::sparse_metric_put(key, timestamp, Some(1.0)),
+            )
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    (env, engine, region)
+}
+
+fn projection_scan_input(
+    region: &MitoRegionRef,
+    predicate: Vec<datafusion_expr::Expr>,
+) -> ScanInput {
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        0..version.metadata.column_metadatas.len(),
+    )
+    .unwrap();
+    ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .cloned()
+                .collect(),
+        )
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+        .with_predicate(PredicateGroup::new(&version.metadata, &predicate).unwrap())
+        .build()
+}
+
+fn metric_id(chunk: &RawSeriesChunk) -> (u32, u64) {
+    match &chunk.identity {
+        SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
+        other => panic!("expected metric identity, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies() {
+    use datafusion_expr::Expr;
+
+    let (_env, engine, region) = projection_fixture().await;
+    let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
+    let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
+    scan.set_logical_region(true);
+    let binding = narrowed_labels(scan.metadata(), &["tag_0"]);
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(3, chunks.len());
+    for chunk in &chunks {
+        assert_eq!(1, chunk.time.len());
+        let labels = chunk
+            .metric
+            .as_ref()
+            .expect("bound raw series carry labels");
+        assert_eq!(labels.name(), Some("fixture"));
+        assert_eq!(labels.tags().len(), 1);
+        assert_eq!(labels.get("tag_0"), Some("x"));
+        assert_eq!(labels.get("tag_1"), None);
+        assert_eq!(labels.get("tag_2"), None);
+    }
+    let mut identities = chunks
+        .iter()
+        .map(|chunk| {
+            let (table_id, tsid) = metric_id(chunk);
+            (table_id, tsid, chunk.time.timestamp(0).unwrap())
+        })
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    assert_eq!(
+        identities,
+        [(10u32, 1u64, 1000i64), (10, 2, 2000), (11, 1, 4000)]
+    );
+    engine.stop().await.unwrap();
+}
