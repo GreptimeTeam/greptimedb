@@ -270,6 +270,9 @@ impl WalProvider {
         match self {
             WalProvider::RaftEngine => Ok(vec![WalOptions::RaftEngine; num_regions]),
             WalProvider::Kafka(topic_manager) => {
+                if num_regions == 0 {
+                    return Ok(vec![]);
+                }
                 topic_manager.activate().await?;
                 let options_batch = topic_manager
                     .select_batch(num_regions)?
@@ -381,8 +384,10 @@ mod tests {
     use common_wal::maybe_skip_kafka_integration_test;
     use common_wal::test_util::get_kafka_endpoints;
     use rskafka::client::partition::OffsetAt;
+    use uuid::Uuid;
 
     use super::*;
+    use crate::ddl::utils::map_to_procedure_error;
     use crate::error::Error;
     use crate::kv_backend::memory::MemoryKvBackend;
     use crate::test_util::test_kafka_topic_pool;
@@ -467,15 +472,13 @@ mod tests {
             get_kafka_endpoints(),
             1,
             false,
-            Some("test_allocate_after_failed_start"),
+            Some(&format!(
+                "test_allocate_after_failed_start_{}",
+                Uuid::new_v4()
+            )),
         )
         .await;
         let topics = topic_pool.topics.clone();
-        topic_pool
-            .topic_creator()
-            .delete_topics(&topics)
-            .await
-            .unwrap();
         let provider = WalProvider::Kafka(topic_pool);
         let WalProvider::Kafka(topic_pool) = &provider else {
             unreachable!()
@@ -483,7 +486,10 @@ mod tests {
 
         // The topic doesn't exist, so no region can use it.
         provider.start().await.unwrap_err();
-        provider.allocate(&[0], false).await.unwrap_err();
+        assert!(provider.allocate(&[], false).await.unwrap().is_empty());
+        let err = provider.allocate(&[0], false).await.unwrap_err();
+        // The create table procedure retries the allocation.
+        assert!(map_to_procedure_error(err).is_retry_later());
         assert!(
             topic_pool
                 .topic_manager()
@@ -513,6 +519,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(end_offset, 1);
+
+        topic_pool
+            .topic_creator()
+            .delete_topics(&topics)
+            .await
+            .unwrap();
     }
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
