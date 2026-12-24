@@ -80,7 +80,7 @@ use crate::error::{
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
+use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider, ExtensionSources};
 use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
@@ -401,6 +401,19 @@ impl ScanRegion {
         self
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) async fn leader_tail(
+        self,
+        upper: SequenceNumber,
+        read: crate::extension::NarthexRead,
+    ) -> Result<ScanBatchStream> {
+        // Field predicates, deletes and the final limit belong after the merge
+        // with persisted samples. The original limit remains a read hint.
+        let keys_only = matches!(read, crate::extension::NarthexRead::Series(_));
+        let input = self.scan_input_with_keys_only(keys_only).await?;
+        crate::read::series_scan::prepared::narthex::leader_tail(input, upper, read)
+    }
+
     pub(crate) fn set_filter_deleted(&mut self, filter_deleted: bool) {
         self.filter_deleted = filter_deleted;
     }
@@ -532,7 +545,11 @@ impl ScanRegion {
 
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    async fn scan_input(mut self) -> Result<ScanInput> {
+    async fn scan_input(self) -> Result<ScanInput> {
+        self.scan_input_with_keys_only(false).await
+    }
+
+    async fn scan_input_with_keys_only(mut self, keys_only: bool) -> Result<ScanInput> {
         let metadata_tag_scan = self.request.metadata_tag_scan.clone();
         if metadata_tag_scan.is_some() {
             if self.version.options.sst_format != Some(crate::sst::FormatType::Narthex) {
@@ -595,9 +612,35 @@ impl ScanRegion {
         // covered.
         let allow_partial =
             (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+        let time_range = self.build_time_range_predicate();
+        #[cfg(feature = "enterprise")]
+        let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
+            && let Some(provider) = self.extension_range_provider.take()
+        {
+            let format = self.version.options.sst_format.unwrap_or_default();
+            let sources = provider
+                .find_sources(
+                    format,
+                    self.version.flushed_sequence,
+                    time_range,
+                    &self.request,
+                )
+                .await?;
+            match sources {
+                ExtensionSources::Ranges(ranges) => (Some(ranges), false),
+                ExtensionSources::Native(scan) => {
+                    let ranges = scan.prepare(&mut self.version, &self.request)?;
+                    // A denied exact read can still carry a preselected local file list.
+                    // Re-select from the leader's version without changing the denial.
+                    self.exact_selection = None;
+                    (Some(ranges), true)
+                }
+            }
+        } else {
+            (None, false)
+        };
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
-        let time_range = self.build_time_range_predicate();
         let predicate = PredicateGroup::new(metadata, &self.request.filters)?;
 
         let read_col_ids =
@@ -634,7 +677,13 @@ impl ScanRegion {
             }
             .fail();
         }
-        let memtables = self.version.memtables.list_memtables_with_time_ranges();
+        #[cfg(not(feature = "enterprise"))]
+        let replace_memtables = false;
+        let memtables = if replace_memtables {
+            Vec::new()
+        } else {
+            self.version.memtables.list_memtables_with_time_ranges()
+        };
         // Skip empty memtables and memtables out of time range.
         let mut mem_range_builders = Vec::new();
         // Narthex may serve raw-series output, which deduplicates append rows.
@@ -655,6 +704,7 @@ impl ScanRegion {
                 )
             };
 
+        let keys_only = keys_only || metadata_tag_scan.is_some();
         for (m, partition_range) in memtables {
             // check if memtable is empty by reading stats.
             let Some((start, end)) = m.stats().time_range() else {
@@ -665,7 +715,7 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let ranges_in_memtable = if metadata_tag_scan.is_some() {
+            let ranges_in_memtable = if keys_only {
                 m.ranges(None, RangesOptions::default().with_keys_only(true))?
             } else {
                 m.ranges(
@@ -686,7 +736,7 @@ impl ScanRegion {
             for range in ranges_in_memtable.ranges.into_values() {
                 let stats = range.stats().clone();
                 let container = range.captured_time_range().or(partition_range);
-                if metadata_tag_scan.is_some()
+                if keys_only
                     && let Some((start, end)) = container
                     && !TimestampRange::new_inclusive(Some(start), Some(end))
                         .intersects(&time_range)
@@ -792,9 +842,7 @@ impl ScanRegion {
             .with_query_stat_counters(self.query_stat_counters)
             .with_metadata_tag_scan(metadata_tag_scan.clone());
         #[cfg(feature = "enterprise")]
-        let input = if !self.request.skip_sst_files
-            && let Some(provider) = self.extension_range_provider
-        {
+        let input = if let Some(ranges) = extension_ranges {
             if sequence_range.is_some() {
                 // Defense in depth: the engine already rejects exact
                 // sequence-range reads on follower regions with an extension
@@ -811,9 +859,7 @@ impl ScanRegion {
                 }
                 .fail();
             }
-            let ranges = provider
-                .find_extension_ranges(self.version.flushed_sequence, time_range, &self.request)
-                .await?;
+
             debug!("Find extension ranges: {ranges:?}");
             input.with_extension_ranges(ranges)
         } else {
@@ -1113,7 +1159,7 @@ impl ScanRegion {
 }
 
 /// Returns true if the time range of a SST `file` matches the `predicate`.
-fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
+pub(crate) fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
     if predicate == &TimestampRange::min_to_max() {
         return true;
     }
@@ -1768,12 +1814,14 @@ impl ScanInput {
     }
 
     #[cfg(feature = "enterprise")]
-    pub(crate) fn has_extension_ranges(&self) -> bool {
-        !self.extension_ranges.is_empty()
+    pub(crate) fn has_flat_extension_ranges(&self) -> bool {
+        self.extension_ranges
+            .iter()
+            .any(|range| range.narthex_reader().is_none())
     }
 
     #[cfg(not(feature = "enterprise"))]
-    pub(crate) fn has_extension_ranges(&self) -> bool {
+    pub(crate) fn has_flat_extension_ranges(&self) -> bool {
         false
     }
 
@@ -4375,8 +4423,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_exact_sequence_selection_preserves_range_and_fallback() {
+    #[tokio::test]
+    async fn test_exact_sequence_selection_preserves_range_and_fallback() {
         let request = ScanRequest {
             exact_sequence_range: true,
             memtable_min_sequence: Some(1),
@@ -4401,6 +4449,36 @@ mod tests {
         let (files, range) = exact_sequence_range(&request, &version).unwrap();
         assert!(files.is_empty());
         assert_eq!(Some(SequenceRange::GtLtEq { min: 1, max: 2 }), range);
+
+        #[cfg(feature = "enterprise")]
+        {
+            struct Provider;
+            impl crate::extension::ExtensionRangeProvider for Provider {}
+
+            // The engine denies exactness on followers but keeps its file selection.
+            // Only an actual exact range is incompatible with extension streams.
+            let env = SchedulerEnv::new().await;
+            let scan = || {
+                let mut scan = ScanRegion::new(
+                    version.clone(),
+                    env.access_layer.clone(),
+                    request.clone(),
+                    CacheStrategy::Disabled,
+                );
+                scan.set_extension_range_provider(Box::new(Provider));
+                scan
+            };
+            assert!(matches!(
+                scan().scan_input().await,
+                Err(crate::error::Error::SequenceRangeUnsupported { .. })
+            ));
+            let input = scan()
+                .with_exact_selection((files, None))
+                .scan_input()
+                .await
+                .unwrap();
+            assert!(input.sequence_range.is_none());
+        }
 
         let skip_sst_request = ScanRequest {
             skip_sst_files: true,

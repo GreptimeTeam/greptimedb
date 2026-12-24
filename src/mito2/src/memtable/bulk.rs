@@ -1102,6 +1102,12 @@ struct MultiBulkRangeIterBuilder {
 }
 
 impl IterBuilder for BulkRangeIterBuilder {
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        // Coalescing raw writes sorts them without deduplicating them.
+        self.sequence.is_some()
+    }
+
     fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
         part::bulk_primary_keys(&self.part.batch)
     }

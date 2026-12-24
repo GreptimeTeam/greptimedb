@@ -932,6 +932,13 @@ pub type BoxedPrimaryKeyIterator = Box<dyn Iterator<Item = Bytes> + Send>;
 /// Builder to build an iterator to read the range.
 /// The builder should know the projection and the predicate to build the iterator.
 pub trait IterBuilder: Send + Sync {
+    /// Whether this iterator enforces a sequence fence on all original row
+    /// versions. A compacted part may already have discarded older versions.
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        false
+    }
+
     /// Returns the iterator to read the range.
     fn build(&self, metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator>;
 
@@ -1081,6 +1088,11 @@ pub struct MemtableRange {
 }
 
 impl MemtableRange {
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn filters_unmerged_versions(&self) -> bool {
+        self.context.builder.filters_unmerged_versions()
+    }
+
     /// Creates a new range from context and stats.
     pub fn new(context: MemtableRangeContextRef, stats: MemtableStats) -> Self {
         Self {
