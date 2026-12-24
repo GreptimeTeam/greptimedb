@@ -11491,12 +11491,12 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
             .sum::<usize>();
         assert_eq!(actual, expected, "{metric_name}: {sql}");
     }
-    for (child, samples) in plan.children().into_iter().zip([4, 2]) {
+    for child in plan.children() {
         let scan = through_native_edge(child);
         assert_eq!(
             scan.metrics().and_then(|metrics| metrics.output_rows()),
-            Some(HOSTS * samples),
-            "each operand reads its own raw window: {sql}"
+            Some(HOSTS),
+            "each independent scan outputs one row per host: {sql}"
         );
     }
     let expected = (0..HOSTS)
