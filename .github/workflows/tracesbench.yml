@@ -540,6 +540,7 @@ jobs:
           --report "$RUN_ROOT-query-report.json" --targets "$TARGETS" --allow-trace-query-failures
     - name: Report query failures
       if: always()
+      shell: bash
       run: |
         if [[ -d "$RUN_ROOT" && -f o11ybench/scripts/query_failures.py ]]; then
           python3 o11ybench/scripts/query_failures.py "$RUN_ROOT" | tee -a "$RUN_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
