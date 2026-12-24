@@ -247,6 +247,9 @@ macro_rules! define_from_tonic_status {
                     .unwrap_or_else(|| match e.code() {
                         tonic::Code::Cancelled => StatusCode::Cancelled,
                         tonic::Code::DeadlineExceeded => StatusCode::DeadlineExceeded,
+                        // No GreptimeDB status: the peer was unreachable or refused the
+                        // connection, as a restarting datanode or metasrv does.
+                        tonic::Code::Unavailable => StatusCode::StorageUnavailable,
                         _ => StatusCode::Internal,
                     });
 
@@ -254,7 +257,11 @@ macro_rules! define_from_tonic_status {
                     .unwrap_or_else(|| e.message().to_string());
                 let retry_hint = metadata_value(&e, $crate::GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or($crate::ext::RetryHint::NonRetryable);
+                    .unwrap_or(if e.code() == tonic::Code::Unavailable {
+                        $crate::ext::RetryHint::Retryable
+                    } else {
+                        $crate::ext::RetryHint::NonRetryable
+                    });
 
                 Self::$Variant {
                     code,

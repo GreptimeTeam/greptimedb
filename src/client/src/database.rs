@@ -1347,6 +1347,8 @@ mod tests {
         let actual: Error = status.into();
 
         assert!(actual.should_retry());
+        assert_eq!(actual.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(actual.retry_hint(), RetryHint::Retryable);
     }
 
     #[tokio::test]
