@@ -21272,7 +21272,7 @@ async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
         "(hist * on(tag_0) floats) * time()",
     ] {
         assert_eq!(
-            "no native kernel supports this operator and sample-type combination",
+            "a native histogram cannot be combined with a dynamic scalar",
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the dynamic-scalar kernel does not scale a histogram"
         );
