@@ -58,8 +58,8 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, native_tree_supported, pointwise_input,
-    uniform_field_kind,
+    binary_output_field_kind, fused_output_tags, native_tree_failure, native_tree_supported,
+    pointwise_input, uniform_field_kind,
 };
 use promql::native::segment::{
     self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
@@ -1647,8 +1647,8 @@ impl PromPlanner {
         ) else {
             return Ok(declined("no_output_kind_for_the_pair"));
         };
-        if !native_tree_supported(&tree) {
-            return Ok(declined("runtime_refuses_the_composed_tree"));
+        if let Some(reason) = native_tree_failure(&tree) {
+            return Ok(declined(reason));
         }
         let expression = expr.to_string();
         let metadata = match format {
@@ -2894,8 +2894,10 @@ impl PromPlanner {
         // `limitk` or `count_values` groupings; it does not cover data-dependent errors raised while
         // executing the tree. A plan split over regions commits to the fused node without the split
         // or a segment above it, so it checks itself the same way before that choice.
-        if (multi_input || per_source_inputs) && !native_tree_supported(&tree) {
-            return Ok(declined("runtime_refuses_the_tree"));
+        if (multi_input || per_source_inputs)
+            && let Some(reason) = native_tree_failure(&tree)
+        {
+            return Ok(declined(reason));
         }
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation

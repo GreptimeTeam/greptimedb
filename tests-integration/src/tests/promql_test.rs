@@ -2352,6 +2352,35 @@ async fn native_result_rows(output: Output) -> Vec<(i64, String, f64)> {
     native_rows(output, Some("host")).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_histogram_quantile_missing_table_returns_no_rows() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_histogram_quantile_missing_table",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+
+    for expression in [
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value=~"foo"}[2m] offset 2m))) > 5"#,
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value="foo"}[2m] offset 2m))) > 0.5"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {expression}");
+        observer.clear();
+        let output = native_tql_output(&instance, &sql, true).await;
+        let batches = rows_batches(output).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0,
+            "{sql}"
+        );
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "{sql}"
+        );
+    }
+}
+
 /// An append-mode table writes one series and timestamp twice - `(a, 1000)` as both `1` and `5` -
 /// and both routes answer `5`: the merge order puts the row written last first, so the raw stream
 /// and the existing plan collapse the tie to it.
@@ -16725,15 +16754,14 @@ async fn native_promql_answers_mito_cross_table_grouping_by_metric_name() {
     );
 }
 
-/// `count_values` over a union: a grouping by metric name answers, an outer fold over one refuses.
+/// `count_values` over a union answers natively for a grouping by metric name and by an absent
+/// label.
 ///
 /// `by (__name__)` folds the two inputs into two groups that differ only in their metric name;
-/// `by (val)` names a label no series carries, so both inputs fall into one group and the outer
-/// `sum` folds what `count_values` wrote there - that fold over a two-input tree is the shape the
-/// runtime does not execute, so the route refuses it and the existing planner's label set for it is
-/// what this test pins.
+/// `by (val)` names a label no series carries, so both inputs fall into one group, which
+/// `count_values` and an outer `sum` over it both run on the native route.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_count_values_groupings_over_a_union() {
+async fn native_promql_answers_count_values_groupings_over_a_union() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_count_values_groups",
@@ -16766,9 +16794,11 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
 
     // `count_values` writes the value it counted into the label the first argument names, so each
     // row carries that label beside the group's own labels. `val` is no label of either series, so
-    // the second query groups both inputs together and counts each of them once.
-    let by_name = r#"count_values by (__name__) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"})"#;
-    let by_field = r#"sum(count_values by (val) ("sample", native_cv_demo{host="a"} or native_cv_other{host="b"}))"#;
+    // the `by (val)` queries group both inputs together and count each of them once.
+    let pair = r#"native_cv_demo{host="a"} or native_cv_other{host="b"}"#;
+    let by_name = format!(r#"count_values by (__name__) ("sample", {pair})"#);
+    let by_field_inner = format!(r#"count_values by (val) ("sample", {pair})"#);
+    let by_field = format!("sum({by_field_inner})");
     let counted = |name: &str| {
         std::collections::BTreeMap::from([
             ("__name__".to_string(), name.to_string()),
@@ -16800,14 +16830,29 @@ async fn native_promql_declines_count_values_groupings_over_a_union() {
     );
 
     let sql = format!("TQL EVAL (0, 0, '1s') {by_field}");
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", by_field).await;
-    // The existing planner answers the shape, and its label set is the one this test pins.
-    let (_, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert!(observer.fused().is_some(), "{by_field} runs natively");
     assert_eq!(
         vec![(0, std::collections::BTreeMap::new(), 2.0)],
-        legacy_rows,
-        "{by_field}: the full label sets of every row, not only the values"
+        native_rows,
+        "{by_field}: absent val remains absent"
+    );
+
+    let sql = format!("TQL EVAL (0, 0, '1s') {by_field_inner}");
+    observer.clear();
+    let (_, native_rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert!(observer.fused().is_some(), "{by_field_inner} runs natively");
+    assert_eq!(
+        vec![(
+            0,
+            std::collections::BTreeMap::from([("sample".to_string(), "1".to_string())]),
+            2.0
+        )],
+        native_rows,
+        "{by_field_inner}: the written sample label alone, with no val label"
     );
 }
 
@@ -16938,12 +16983,9 @@ async fn native_promql_rewrites_the_label_count_values_writes() {
     );
 }
 
-/// `topk`/`bottomk` key their groups by series labels, and `by (val)` names no label a series
-/// carries: `val` is the value field, not a label. A grouping by a value field needs a per-point
-/// adapter the runtime does not have, so the route refuses the statement; a label grouping still
-/// runs natively, which is what the second half of the test holds.
+/// `topk`/`bottomk` group by actual series labels; absent `val` remains absent even when it names a field.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_a_value_field_ranking_grouping() {
+async fn native_promql_ranking_groups_only_by_present_labels() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_ranking_value_field",
@@ -16975,14 +17017,20 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
     .await;
 
     let pair = r#"native_rank_demo{host="x"} or native_rank_other{host="y"}"#;
-    // No series carries a `val` label, so the grouping names the value field: the route refuses the
-    // statement rather than answer one group per sample value.
     for query in [
         format!("topk by (val) (1, {pair})"),
         format!("bottomk by (val) (1, {pair})"),
     ] {
         let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-        assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", &query).await;
+        observer.clear();
+        let rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+        let expected = if query.starts_with("topk") {
+            vec![(0, "y".to_string(), 8.0)]
+        } else {
+            vec![(0, "x".to_string(), 2.0)]
+        };
+        assert_eq!(rows, expected, "{query}: absent `val` forms one group");
     }
 
     // A label grouping is what the native node does honor, so it still runs natively and keeps every
@@ -16993,7 +17041,119 @@ async fn native_promql_declines_a_value_field_ranking_grouping() {
     assert_eq!(observer.take().name(), "FusedSeriesExec");
     let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
     assert_eq!(native_rows, legacy_rows);
-    assert_eq!(native_rows.len(), 2);
+    assert_eq!(
+        native_rows,
+        vec![(0, "x".to_string(), 2.0), (0, "y".to_string(), 8.0)]
+    );
+}
+
+/// `by (value)` retains the actual series label rather than normalizing based on a field name.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_max_by_value_field_keeps_only_actual_labels() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_max_by_value_field",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"CREATE TABLE native_value_phy (
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_value_metric (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            "value" DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_value_phy');
+        CREATE TABLE native_amount_phy (
+            ts TIMESTAMP TIME INDEX,
+            amount DOUBLE
+        ) ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE native_amount_metric (
+            host STRING,
+            ts TIMESTAMP TIME INDEX,
+            amount DOUBLE,
+            PRIMARY KEY (host)
+        ) ENGINE=metric WITH ("on_physical_table" = 'native_amount_phy');
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h1', 0, 2), ('h1', 60000, 6);
+        INSERT INTO native_value_metric (host, ts, "value") VALUES ('h2', 0, 10), ('h2', 60000, 14);
+        INSERT INTO native_amount_metric (host, ts, amount) VALUES ('h1', 0, 2), ('h1', 60000, 6);
+        INSERT INTO native_amount_metric (host, ts, amount) VALUES ('h2', 0, 10), ('h2', 60000, 14);"#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expected = vec![
+        (300_000, BTreeMap::new(), 10.0),
+        (360_000, BTreeMap::new(), 14.0),
+    ];
+    for query in [
+        "max by(value)(native_value_metric)",
+        "max by(value)(native_amount_metric)",
+        "max by(value)(avg_over_time(native_value_metric[59s] offset 5m)>1)",
+        "max by(value)(avg_over_time(native_amount_metric[59s] offset 5m)>1)",
+    ] {
+        let sql = if query.contains("avg_over_time") {
+            format!("TQL EVAL (300, 360, '60s') {query}")
+        } else {
+            format!("TQL EVAL (0, 60, '60s') {query}")
+        };
+        let expected_rows = if query.contains("avg_over_time") {
+            expected.clone()
+        } else {
+            vec![(0, BTreeMap::new(), 10.0), (60_000, BTreeMap::new(), 14.0)]
+        };
+        observer.clear();
+        let (columns, rows) =
+            native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+        assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+        assert_eq!(rows, expected_rows, "{query}");
+        assert!(
+            columns.iter().all(|column| column != "value"),
+            "{query}: {columns:?}"
+        );
+    }
+
+    let query =
+        r#"max by(value)(label_replace(native_value_metric, "value", "$1", "host", "(.*)"))"#;
+    let sql = format!("TQL EVAL (0, 60, '60s') {query}");
+    observer.clear();
+    let (columns, rows) =
+        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(observer.take().name(), "FusedSeriesExec", "{query}");
+    assert_eq!(
+        rows,
+        vec![
+            (
+                0,
+                BTreeMap::from([("value".to_string(), "h1".to_string())]),
+                2.0
+            ),
+            (
+                60_000,
+                BTreeMap::from([("value".to_string(), "h1".to_string())]),
+                6.0
+            ),
+            (
+                0,
+                BTreeMap::from([("value".to_string(), "h2".to_string())]),
+                10.0
+            ),
+            (
+                60_000,
+                BTreeMap::from([("value".to_string(), "h2".to_string())]),
+                14.0
+            ),
+        ],
+        "{query}"
+    );
+    assert!(
+        columns.iter().any(|column| column == "value"),
+        "{query}: {columns:?}"
+    );
 }
 
 /// A selection answers natively, and the shape it cannot answer reports Prometheus's own error.
@@ -17094,16 +17254,9 @@ async fn native_promql_answers_a_ranked_selection() {
     assert_eq!(rows, vec![(0, "a".to_string(), 8.0)], "{query}");
 }
 
-/// A tree the native runtime cannot execute is refused, naming that cause.
-///
-/// The multi-input route skips the aggregate split, and the split is what refuses a tree the runtime
-/// cannot run. The native node is chosen while planning the logical plan, so the refusal is decided
-/// there and reported as the statement's cause rather than planned around. A grouping by a value
-/// field needs a per-point adapter the runtime does not have, so it is checked here on the shape
-/// that would otherwise reach the node: two aggregates, one per logical table of one physical
-/// table, which is the multi-input case. The existing planner still answers the statement.
+/// Nested grouping by a field-named label keeps its actual series-label semantics.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
+async fn native_promql_nested_count_grouping_by_a_field_name() {
     common_telemetry::init_default_ut_logging();
     let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_unexecutable_tree",
@@ -17134,18 +17287,10 @@ async fn native_promql_declines_a_tree_the_runtime_cannot_execute() {
     )
     .await;
 
-    // The outer `count` clears the labels the inner grouping writes, so no column check stops this
-    // one: the refusal is the grouping by a value field, which the runtime has no adapter for.
     let query = "count(count by (val) (native_unexec_demo)) / sum(native_unexec_other)";
     let sql = format!("TQL EVAL (0, 0, '1s') {query}");
-    let (_, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert!(
-        !legacy_rows.is_empty(),
-        "{query}: the existing plan must answer this, otherwise the refusal is the only answer"
-    );
-
-    assert_native_decline(&instance, &sql, "runtime_refuses_the_tree", query).await;
+    let (_, rows) = native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+    assert_eq!(rows, vec![(0, BTreeMap::new(), 0.0625)], "native: {query}");
 }
 
 /// A tag column named `__name__` contradicts the metric name the table gives every series it holds,
@@ -20466,7 +20611,7 @@ async fn native_promql_scalar_multi_field_is_declined() {
     )
     .await;
     let sql = "TQL EVAL (0, 0, '1s') scalar(native_scalar_multi)";
-    assert_native_decline(&instance, sql, "runtime_refuses_the_tree", sql).await;
+    assert_native_decline(&instance, sql, "scalar_requires_one_field", sql).await;
 }
 
 /// A dynamic classic histogram quantile matches each equivalent constant-phi evaluation.
