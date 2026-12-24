@@ -414,16 +414,6 @@ fn pick_closed_merge_candidates(
         {
             return;
         }
-        // With a single output, a unit without conflicts would join an overlap
-        // merge at any size: it neither adds outputs nor unbalances a component.
-        if !reduces_files
-            && !limits.splits_output
-            && range.clone().any(|p| {
-                units[p].conflicts == 0 && !pairs[p].iter().any(|other| range.contains(other))
-            })
-        {
-            return;
-        }
         // Stateless/manual picks compare all intervals in one slot, retaining
         // their original efficiency ordering and first-interval tie breaker.
         let best = &mut best[usize::from(per_class && !reduces_files)];
@@ -432,6 +422,18 @@ fn pick_closed_merge_candidates(
             is_more_efficient(benefit, stats.size, candidate.benefit, candidate.size)
         });
         if !better {
+            return;
+        }
+        // With a single output, a unit without conflicts would join an overlap
+        // merge at any size: it neither adds outputs nor unbalances a component.
+        if !reduces_files
+            && !limits.splits_output
+            && range.clone().any(|p| {
+                let first = pairs[p].partition_point(|&other| other < range.start);
+                units[p].conflicts == 0
+                    && pairs[p].get(first).is_none_or(|&other| other >= range.end)
+            })
+        {
             return;
         }
         let units = &units[range.clone()];
