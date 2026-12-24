@@ -125,10 +125,10 @@ impl ConstraintPruner {
             Ok(collider) => collider,
             Err(err) => {
                 debug!(
-                    "Failed to create unified collider: {}, returning all regions conservatively",
+                    "Failed to create unified collider: {}, pruning by hash equalities only",
                     err
                 );
-                return Ok(all_regions);
+                return Ok(hash_candidates.into_iter().collect());
             }
         };
 
@@ -681,19 +681,29 @@ mod tests {
                     PartitionExpr::new(Operand::Expr(lhs), RestrictedOp::Or, Operand::Expr(rhs))
                 })
                 .unwrap();
-            let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
-                std::slice::from_ref(&id_in),
-                &partitions,
-                HashMap::from_iter([("id".to_string(), ConcreteDataType::uint32_datatype())]),
-                std::slice::from_ref(&id_in),
-                Some("id"),
-            )
-            .unwrap();
-            regions.sort_unstable();
+            let prune_with = |query: PartitionExpr| {
+                let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
+                    &[query],
+                    &partitions,
+                    HashMap::from_iter([
+                        ("id".to_string(), ConcreteDataType::uint32_datatype()),
+                        ("tsid".to_string(), ConcreteDataType::uint64_datatype()),
+                    ]),
+                    std::slice::from_ref(&id_in),
+                    Some("id"),
+                )
+                .unwrap();
+                regions.sort_unstable();
+                regions
+                    .into_iter()
+                    .map(|region| region.region_number())
+                    .collect::<Vec<_>>()
+            };
+            let regions = prune_with(id_in.clone());
+            // The collider rejects an OR under AND, which must not discard the hash result.
+            let combined = id_in.clone().and(col("tsid").gt_eq(Value::UInt64(100)));
+            assert_eq!(prune_with(combined), regions);
             regions
-                .into_iter()
-                .map(|region| region.region_number())
-                .collect::<Vec<_>>()
         };
 
         assert_eq!(prune(vec![Value::UInt32(1), Value::UInt32(3)]), [1, 3]);

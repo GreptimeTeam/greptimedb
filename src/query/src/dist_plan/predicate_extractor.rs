@@ -25,8 +25,7 @@ use datafusion_expr::{Expr, LogicalPlan, Operator};
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 
-/// Longest IN list converted into a partition constraint. A longer list usually reaches every
-/// region, so it is left out and all regions stay candidates.
+/// Longest IN list used for region pruning. A longer list adds no partition constraint.
 pub(crate) const MAX_IN_LIST_VALUES: usize = 1024;
 
 /// Extracts a list of [`PartitionExpr`] from given [`LogicalPlan`]
