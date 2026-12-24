@@ -15,6 +15,7 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -250,17 +251,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let mut converter = BulkPartConverter::new(
-                &self.metadata,
-                bulk_schema.clone(),
-                kvs.num_rows(),
-                self.primary_key_codec.clone(),
-                // Always store primary keys for bulk mode.
-                true,
-            );
-            converter.append_key_values(kvs)?;
-            let part = converter.convert()?;
-
+            let part = self.convert_mutations(slice::from_ref(kvs), bulk_schema)?;
             return self.write_bulk_inner(part);
         }
 
@@ -289,6 +280,63 @@ impl TimePartitions {
 
         // Slow path: We have to split kvs by partitions.
         self.write_multi_parts(kvs, &parts)
+    }
+
+    /// Converts mutations into one bulk part.
+    fn convert_mutations(
+        &self,
+        mutations: &[KeyValues],
+        bulk_schema: &SchemaRef,
+    ) -> Result<BulkPart> {
+        let mut converter = BulkPartConverter::new(
+            &self.metadata,
+            bulk_schema.clone(),
+            mutations.iter().map(|kvs| kvs.num_rows()).sum(),
+            self.primary_key_codec.clone(),
+            // Always store primary keys for bulk mode.
+            true,
+        );
+        for kvs in mutations {
+            converter.append_key_values(kvs)?;
+        }
+        converter.convert()
+    }
+
+    /// Returns whether several mutations can share a bulk part.
+    pub(crate) fn can_share_parts(&self) -> bool {
+        // JSON2 columns take their type from the rows, so each mutation needs its own part.
+        let mut columns = self.metadata.column_metadatas.iter();
+        self.bulk_schema.is_some()
+            && !columns.any(|column| column.column_schema.data_type.is_json2())
+    }
+
+    /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
+    /// if there is no such partition.
+    pub(crate) fn partition_of(&self, kvs: &KeyValues) -> Option<Timestamp> {
+        let mut starts = kvs.iter().map(|kv| {
+            let ts = kv.timestamp().try_into_timestamp().ok()??;
+            partition_start_timestamp(ts, self.part_duration)
+        });
+        let start = starts.next()??;
+        starts.all(|other| other == Some(start)).then_some(start)
+    }
+
+    /// Writes several mutations as one bulk part, see [Self::can_share_parts]. Returns `None` if
+    /// they can't be converted together, and writes nothing then.
+    pub(crate) fn write_shared(&self, mutations: &[KeyValues]) -> Option<Result<()>> {
+        // Safety: Mutations can only share a part if there is a bulk schema.
+        let bulk_schema = self.bulk_schema.as_ref().unwrap();
+        match self.convert_mutations(mutations, bulk_schema) {
+            Ok(part) => Some(self.write_bulk_inner(part)),
+            Err(err) => {
+                debug!(
+                    "Failed to convert {} mutations of region {} together: {err:?}",
+                    mutations.len(),
+                    self.metadata.region_id
+                );
+                None
+            }
+        }
     }
 
     /// Writes a bulk part.
