@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Byte-range reads shared by Parquet, Narthex, and index readers.
+
 use std::ops::Range;
 use std::time::Instant;
 
@@ -19,47 +21,45 @@ use bytes::Bytes;
 use common_telemetry::trace;
 use object_store::ObjectStore;
 
-const FETCH_PARALLELISM: usize = 8;
+/// Maximum number of concurrent range reads per reader.
+pub(crate) const FETCH_PARALLELISM: usize = 8;
+
+/// Default maximum gap in bytes between ranges coalesced into one read.
 pub(crate) const MERGE_GAP: usize = 512 * 1024;
 
-/// Asynchronously fetches byte ranges from an object store.
-///
-/// * `FETCH_PARALLELISM` - The number of concurrent fetch operations.
-/// * `MERGE_GAP` - The maximum gap size (in bytes) to merge small byte ranges for optimized fetching.
-pub async fn fetch_byte_ranges(
-    file_path: &str,
-    object_store: ObjectStore,
-    ranges: &[Range<u64>],
-) -> object_store::Result<Vec<Bytes>> {
-    fetch_byte_ranges_with_gap(file_path, object_store, ranges, MERGE_GAP).await
-}
-
-pub(crate) async fn fetch_byte_ranges_with_gap(
-    file_path: &str,
-    object_store: ObjectStore,
+/// Fetches ranges in request order, coalescing gaps up to `gap` bytes.
+pub(crate) async fn fetch(
+    store: &ObjectStore,
+    path: &str,
     ranges: &[Range<u64>],
     gap: usize,
 ) -> object_store::Result<Vec<Bytes>> {
-    let total_size = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
     let start = Instant::now();
 
-    let result = object_store
-        .reader_with(file_path)
+    let reader = store
+        .reader_with(path)
         .concurrent(FETCH_PARALLELISM)
         .gap(gap)
-        .await?
-        .fetch(ranges.to_vec())
-        .await?
-        .into_iter()
-        .map(|buf| buf.to_bytes())
-        .collect::<Vec<_>>();
+        .await?;
+    let result = fetch_from_reader(&reader, ranges.to_vec()).await?;
 
     trace!(
         "Fetch {} bytes from '{}' in object store, cost: {:?}",
-        total_size,
-        file_path,
+        result.iter().map(Bytes::len).sum::<usize>(),
+        path,
         start.elapsed()
     );
 
     Ok(result)
+}
+
+/// Fetches ranges through an existing reader, preserving its I/O settings.
+pub(crate) async fn fetch_from_reader(
+    reader: &object_store::Reader,
+    ranges: Vec<Range<u64>>,
+) -> object_store::Result<Vec<Bytes>> {
+    reader
+        .fetch(ranges)
+        .await
+        .map(|buffers| buffers.into_iter().map(|b| b.to_bytes()).collect())
 }

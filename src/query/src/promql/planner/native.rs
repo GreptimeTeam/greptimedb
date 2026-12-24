@@ -32,12 +32,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::series_frame::raw_series_frame_schema_with_ordering;
+use common_query::series_frame::frame_schema_with;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{Column, DFSchema, DFSchemaRef};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::UserDefinedLogicalNode;
+use datafusion::logical_expr::TableSource;
 use datafusion::logical_expr::{
     EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
 };
@@ -46,12 +47,13 @@ use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
+use datatypes::series::frame::FrameLabelMode;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
 use futures::future::BoxFuture;
 use promql::extension_plan::{
-    FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
+    FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
+    InputLocality, RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
 };
 use promql::native::plan::{
@@ -60,14 +62,14 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, RegionalPlacement, SelectorRoute, canonical_boundary_stages,
-    canonical_local_prefix, contains_canonical_merge, contains_global_consumer,
-    evaluated_frame_stages, region_local_segment, regional_placement, segment_tree,
-    with_row_name_column,
+    self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
+    build_regional_binary_pair, canonical_boundary_stages, canonical_local_prefix,
+    contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
+    region_local_segment, regional_placement, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_empty_discovered_input, is_sourced_plan, pointwise_operand,
+    is_sourced_plan, is_typed_empty_input, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
@@ -78,18 +80,21 @@ use promql_parser::parser::{
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
-use store_api::region_engine::RawLabelSource;
+use table::metadata::TableInfo;
 
+use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
     DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
-    InfoInput, bind_evaluated_binary, bind_evaluated_broadcast, compile_selectors_with_grid,
-    compile_statement_with_grid, constant_value, info_input, statement_grid, subquery_child_grid,
+    CompiledInputOrigin, InfoInput, bind_evaluated_binary, bind_evaluated_broadcast,
+    compile_selectors_with_grid, compile_statement_with_grid, constant_value, info_input,
+    statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -162,10 +167,6 @@ pub(crate) fn native_raw_plan_bounds_region_reads(plan: &Arc<dyn ExecutionPlan>)
     walk(plan.as_ref(), &mut fused) && fused > 0
 }
 
-/// What one discovered metric contributes: the shared schema, its time column, the tags the union
-/// reports, and the one metric name the single-source shape carries.
-type DiscoveredSelectorMetadata = (Arc<SeriesSchema>, String, Vec<String>, Arc<str>);
-
 /// One prepared occurrence of a selector.
 type PreparedInput = (
     // scan
@@ -183,6 +184,44 @@ type PreparedInput = (
     // `split_series`: a partition column is not a tag, so one series can span regions.
     bool,
 );
+
+/// A physical table a discovered metric scans, resolved once per backing table.
+#[derive(Clone)]
+struct DiscoveredPhysical {
+    table_ref: TableReference,
+    source: Arc<dyn TableSource>,
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    table: table::TableRef,
+}
+
+/// One logical metric a discovered scan answers for.
+struct DiscoveredMember {
+    metric: Arc<str>,
+    logical_id: u32,
+    tags: Vec<String>,
+    projected_names: Vec<String>,
+}
+
+/// One scan shared by the compatible discovered metrics it was built for.
+struct DiscoveredScanGroup {
+    physical: DiscoveredPhysical,
+    /// The value fields this group reads from its physical table.
+    fields: Vec<String>,
+    members: Vec<DiscoveredMember>,
+}
+
+/// The canonical layout a discovered selector publishes; a group naming its value field
+/// differently re-declares it to this layout.
+struct DiscoveredLayout {
+    schema: Arc<SeriesSchema>,
+    fields: Vec<String>,
+    time: String,
+    /// The first discovered metric's name, bound when the selector reads only that metric.
+    metric: Arc<str>,
+}
+
+/// The output tags, row tags, value fields and time column a statement's rows layout publishes.
+type RowsLayout = (Vec<String>, Vec<String>, Vec<String>, String);
 
 /// A fully placed native operand and the evaluated layout its frame carries.
 struct NativeFramePlan {
@@ -280,7 +319,180 @@ pub(crate) fn take_reported_decline() -> Option<&'static str> {
     REPORTED_DECLINE.with(|reported| reported.replace(None))
 }
 
+/// The labels each source occurrence of `fused` carries, including `__name__` when the node binds
+/// a metric name.
+pub(crate) fn fused_source_tags(fused: &FusedSeries) -> Vec<Vec<String>> {
+    let binding = fused.binding();
+    let mut tags = binding.tags.clone();
+    if binding.metric_name.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+        tags.push(METRIC_NAME.to_string());
+    }
+    let source_count = fused
+        .tree()
+        .root()
+        .inputs()
+        .into_iter()
+        .map(|input| input.source_index + 1)
+        .max()
+        .unwrap_or_default();
+    vec![tags; source_count]
+}
+
+/// The regional match over `fused`, when it pairs two same-table scans. The result names the
+/// labels its matching determines and both operands and result keep unchanged.
+pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinaryPair> {
+    if fused.format() != FusedOutputFormat::PlainRows
+        || fused.is_canonical_producer()
+        || fused.reads_aggregate_state()
+    {
+        return None;
+    }
+    let children = fused.children();
+    if children.len() != 2 || !same_table_scans(children) {
+        return None;
+    }
+    let source_tags = fused_source_tags(fused);
+    build_regional_binary_pair(fused.tree().root(), &source_tags)
+}
+
+/// What the native region-local nodes of a plan require of the physical route.
+#[derive(Default)]
+pub(crate) struct RegionalRoute {
+    pair: Option<RegionalBinaryPair>,
+    single_region: bool,
+    whole_series: bool,
+}
+
+impl RegionalRoute {
+    /// The admitted regional binary pair, if the plan holds one.
+    pub(crate) fn pair(&self) -> Option<&RegionalBinaryPair> {
+        self.pair.as_ref()
+    }
+
+    /// Whether a bare multi-scan node that no matching key routes together
+    /// requires the complete physical route to have one region.
+    pub(crate) fn requires_single_region(&self) -> bool {
+        self.single_region
+    }
+
+    /// Whether a native node over bare scans requires routes that keep every series in one region.
+    pub(crate) fn requires_whole_series_routes(&self) -> bool {
+        self.whole_series
+    }
+}
+
+/// Whether `fused` reads bare table scans and so needs every series to stay in one region.
+pub(crate) fn requires_whole_series_route(fused: &FusedSeries) -> bool {
+    !fused.is_canonical_producer()
+        && !fused.children().is_empty()
+        && fused
+            .children()
+            .iter()
+            .all(|child| matches!(child, LogicalPlan::TableScan(_)))
+}
+
+/// The regional and whole-series route requirements anywhere in `plan`.
+///
+/// The first admitted pair ends the walk.
+pub(crate) fn regional_route_on_plan(
+    plan: &LogicalPlan,
+) -> datafusion::common::Result<RegionalRoute> {
+    let mut route = RegionalRoute::default();
+    plan.apply(|plan| {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+        {
+            let pair = regional_binary_pair(fused);
+            if pair.is_none() && requires_single_region_route(fused) {
+                route.single_region = true;
+            }
+            route.whole_series |= requires_whole_series_route(fused);
+            if let Some(pair) = pair {
+                route.pair = Some(pair);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(route)
+}
+
+/// The physical partition keys of a plain table layout that a match can carry unchanged: each
+/// must be a non-null string tag column and not a reserved `__` label.
+fn regional_routing_keys(table_info: &TableInfo) -> Option<Vec<String>> {
+    let meta = &table_info.meta;
+    let columns = meta.schema.column_schemas();
+    let partition_keys = &meta.partition_key_indices;
+    if partition_keys.is_empty() {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(partition_keys.len());
+    for &index in partition_keys {
+        let column = columns.get(index)?;
+        if column.is_time_index()
+            || column.is_nullable()
+            || !column.data_type.is_string()
+            || column.name.is_empty()
+            || column.name.starts_with("__")
+            || keys.iter().any(|key| key == &column.name)
+        {
+            return None;
+        }
+        keys.push(column.name.clone());
+    }
+    Some(keys)
+}
+
+/// The physical partition keys when the resolved table is a plain layout and an admitted pair
+/// determines and keeps every one of them unchanged.
+pub(crate) fn regional_binary_pair_table_matches(
+    table_info: &TableInfo,
+    pair: &RegionalBinaryPair,
+) -> Option<Vec<String>> {
+    let keys = regional_routing_keys(table_info)?;
+    keys.iter().all(|key| pair.preserves(key)).then_some(keys)
+}
+
 impl PromPlanner {
+    /// Selects the fields a selector reads and refuses a missing, text or empty selection.
+    fn admit_selected_fields<'a>(
+        field_column_matcher: Option<&[Matcher]>,
+        table_fields: &[String],
+        field_data_type: impl Fn(&str) -> Option<&'a ArrowDataType>,
+    ) -> Option<Vec<String>> {
+        let reads_a_field_selection = field_column_matcher.is_some();
+        let selected_fields = match field_column_matcher {
+            Some(field_matchers) => {
+                let Ok(fields) = Self::field_columns_selected_by(field_matchers, table_fields)
+                else {
+                    return declined("field_selector_names_a_column_the_table_lacks");
+                };
+                fields
+            }
+            None => table_fields.to_vec(),
+        };
+        let mut fields = Vec::with_capacity(selected_fields.len());
+        for name in &selected_fields {
+            let Some(data_type) = field_data_type(name.as_str()) else {
+                return declined("field_missing_from_source_schema");
+            };
+            if Self::string_value_data_type(data_type).is_none() {
+                fields.push(name.clone());
+            }
+        }
+        if fields.len() != selected_fields.len() {
+            return declined(if reads_a_field_selection {
+                "field_selector_names_a_text_column"
+            } else {
+                "text_field_is_not_a_table_key"
+            });
+        }
+        if fields.is_empty() {
+            return declined("selector_reads_no_field");
+        }
+        Some(fields)
+    }
+
     /// Builds the scan of the one logical table the current context is bound to. The caller has
     /// already preprocessed this selector's matchers and set the context to its table. Only a named
     /// selector takes the no-row shortcut; a discovered table always yields a scan its caller wraps.
@@ -300,75 +512,51 @@ impl PromPlanner {
             return Ok(declined("selector_without_table_or_time_index"));
         };
         let tags = self.ctx.tag_columns.clone();
-        // A `__field__` matcher selects among the table's field columns, resolved as the existing
-        // plan resolves it; one naming a column the table lacks refuses the statement.
         let reads_a_field_selection = self.ctx.field_column_matcher.is_some();
-        let selected_fields = match &self.ctx.field_column_matcher {
-            Some(field_matchers) => {
-                let Ok(fields) =
-                    Self::field_columns_selected_by(field_matchers, &self.ctx.field_columns)
-                else {
-                    return Ok(declined("field_selector_names_a_column_the_table_lacks"));
-                };
-                fields
-            }
-            None => self.ctx.field_columns.clone(),
-        };
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
         let mut input = self.create_table_scan_plan(table_ref).await?;
         let selector_reads_no_row = named_selector
             && selector_matches_no_row(&matchers, alternative_groups, input.schema());
-        // This route declares no text value and one value column per field kind, so a text column
-        // is read only where the table keys by it, as a label; otherwise it has no place here.
-        let mut fields = Vec::with_capacity(selected_fields.len());
-        let mut reads_a_text_column = false;
-        for name in &selected_fields {
-            let Some(data_type) = Self::field_column_type(input.schema(), name) else {
-                return Ok(declined("field_missing_from_source_schema"));
-            };
-            if Self::string_value_data_type(data_type).is_some() {
-                reads_a_text_column = true;
-            } else {
-                fields.push(name.clone());
-            }
-        }
-        if reads_a_text_column {
-            return Ok(declined(if reads_a_field_selection {
-                "field_selector_names_a_text_column"
-            } else {
-                "text_field_is_not_a_table_key"
-            }));
-        }
-        if fields.is_empty() {
-            return Ok(declined("selector_reads_no_field"));
-        }
+        let Some(fields) = Self::admit_selected_fields(
+            self.ctx.field_column_matcher.as_deref(),
+            &self.ctx.field_columns,
+            |name| Self::field_column_type(input.schema(), name),
+        ) else {
+            return Ok(None);
+        };
         let mut read: Vec<&str> = tags.iter().map(String::as_str).collect();
         read.push(time.as_str());
         read.extend(fields.iter().map(String::as_str));
-        if row_matchers_need_a_dropped_column(&matchers, alternative_groups, input.schema(), &read)
-        {
+        let input_schema = input.schema();
+        if row_matchers_need_a_dropped_column(
+            &matchers,
+            alternative_groups,
+            |name| Self::find_case_sensitive_column(input_schema, name),
+            &read,
+        ) {
             return Ok(declined(
                 "field_selector_and_row_matcher_need_different_columns",
             ));
         }
         let logical_scan = metric_scan_and_table_id(&input);
         let has_verified_metric_rewrite = logical_scan.is_some();
+        let verified_logical_id = logical_scan.as_ref().map(|(_, _, id)| *id);
         // Two logical tables over one physical table scan the same table; only their ids tell the
         // metrics apart.
-        if let Some((_, _, table_id)) = &logical_scan
+        if let Some(table_id) = verified_logical_id
             && !selector_reads_no_row
         {
             match *logical_scan_id {
-                None => *logical_scan_id = Some(*table_id),
-                Some(first) if first != *table_id => *logical_ids_differ = true,
+                None => *logical_scan_id = Some(table_id),
+                Some(first) if first != table_id => *logical_ids_differ = true,
                 Some(_) => {}
             }
         }
         let scan = match logical_scan {
             Some((mut scan, predicate, _)) => {
                 let Some(projection) =
-                    field_first_projection(&scan, &selected_fields, &self.ctx.field_columns)
+                    field_first_projection(&scan, &fields, &self.ctx.field_columns)
                 else {
                     return Ok(declined("field_missing_from_source_schema"));
                 };
@@ -398,11 +586,9 @@ impl PromPlanner {
                         if !reads_a_field_selection {
                             plain
                         } else {
-                            let Some(projection) = field_first_projection(
-                                &plain,
-                                &selected_fields,
-                                &self.ctx.field_columns,
-                            ) else {
+                            let Some(projection) =
+                                field_first_projection(&plain, &fields, &self.ctx.field_columns)
+                            else {
                                 return Ok(declined("field_missing_from_source_schema"));
                             };
                             let scan = TableScanBuilder::from(plain)
@@ -485,7 +671,7 @@ impl PromPlanner {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
         }
         if selector_reads_no_row {
-            let empty = empty_discovered_frame(&series_schema)?;
+            let empty = typed_empty_frame(&series_schema)?;
             return Ok(Some((
                 empty,
                 series_schema,
@@ -541,23 +727,489 @@ impl PromPlanner {
         )))
     }
 
-    async fn routes_keep_series_in_one_region(
+    /// Plans a discovered selector's logical metrics, grouping compatible metrics on one physical
+    /// table before building one scan for their group.
+    async fn prepare_discovered_metrics(
+        &mut self,
+        metrics: Vec<table::TableRef>,
+        matchers: &Matchers,
+        alternative_groups: &[AlternativeGroup],
+        logical_scan_id: &mut Option<u32>,
+        logical_ids_differ: &mut bool,
+        statement_kind: &mut Option<FieldKind>,
+    ) -> Result<Option<(PreparedInput, Option<DiscoveredScanGroup>)>> {
+        let schema_name = self.ctx.schema_name.clone();
+        let field_column_matcher = self.ctx.field_column_matcher.clone();
+        let single_metric = metrics.len() == 1;
+        let mut groups: Vec<DiscoveredScanGroup> = Vec::new();
+        let mut shared_groups: std::collections::HashMap<u32, usize> =
+            std::collections::HashMap::new();
+        let mut physical_cache: std::collections::HashMap<String, Option<DiscoveredPhysical>> =
+            std::collections::HashMap::new();
+        let mut layout: Option<DiscoveredLayout> = None;
+        let mut selector_tags: Vec<String> = Vec::new();
+        let mut discovered_partitioned = false;
+        let mut discovered_split_series = false;
+        for table in metrics {
+            let info = table.table_info();
+            let logical_name = info.name.as_str();
+            let logical_schema = table.schema();
+            let Some(time_column) = logical_schema.timestamp_column() else {
+                let table_ref = if let Some(schema_name) = &schema_name {
+                    TableReference::partial(schema_name.as_str(), logical_name)
+                } else {
+                    TableReference::bare(logical_name)
+                };
+                return TimeIndexNotFoundSnafu {
+                    table: table_ref.to_quoted_string(),
+                }
+                .fail();
+            };
+            let time = time_column.name.clone();
+            let logical_fields: Vec<String> = info.meta.field_column_names().cloned().collect();
+            let tags: Vec<String> = info
+                .meta
+                .row_key_column_names()
+                .filter(|column| {
+                    column.as_str() != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+                        && column.as_str() != DATA_SCHEMA_TSID_COLUMN_NAME
+                })
+                .cloned()
+                .collect();
+            let physical = if info.meta.engine == METRIC_ENGINE_NAME {
+                match info
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                {
+                    Some(physical_name) => {
+                        let reads_backing_from_itself = physical_name.as_str() == logical_name;
+                        let cached = if reads_backing_from_itself {
+                            None
+                        } else {
+                            physical_cache.get(physical_name.as_str()).cloned()
+                        };
+                        match cached {
+                            Some(resolved) => resolved,
+                            None => {
+                                let logical_ref = if let Some(schema_name) = &schema_name {
+                                    TableReference::partial(schema_name.as_str(), logical_name)
+                                } else {
+                                    TableReference::bare(logical_name)
+                                };
+                                let resolved =
+                                    match self.metric_physical_scan(&logical_ref, &table).await? {
+                                        Some((table_ref, source)) => {
+                                            let schema = source.schema();
+                                            Some(DiscoveredPhysical {
+                                                table_ref,
+                                                table: self.table_from_source(&source)?,
+                                                source,
+                                                schema,
+                                            })
+                                        }
+                                        None => None,
+                                    };
+                                if !reads_backing_from_itself {
+                                    physical_cache.insert(physical_name.clone(), resolved.clone());
+                                }
+                                resolved
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let Some(physical) = physical else {
+                return Ok(declined("discovered_metric_has_no_physical_backing"));
+            };
+            let physical_schema = physical.schema.clone();
+            let physical_table_schema = physical.table.schema_ref();
+            for column in logical_fields
+                .iter()
+                .chain(tags.iter())
+                .chain(std::iter::once(&time))
+            {
+                if !physical_table_schema.contains_column(column.as_str()) {
+                    return Err(DataFusionError::Plan(format!("No field named {column}.")))
+                        .context(DataFusionPlanningSnafu);
+                }
+            }
+            let Some(fields) = Self::admit_selected_fields(
+                field_column_matcher.as_deref(),
+                &logical_fields,
+                |name| {
+                    physical_table_schema
+                        .column_index_by_name(name)
+                        .map(|index| physical_schema.field(index).data_type())
+                },
+            ) else {
+                return Ok(None);
+            };
+            let mut read: Vec<&str> = tags.iter().map(String::as_str).collect();
+            read.push(time.as_str());
+            read.extend(fields.iter().map(String::as_str));
+            if row_matchers_need_a_dropped_column(
+                matchers,
+                alternative_groups,
+                |name| {
+                    if is_metric_engine_internal_column(name) {
+                        return None;
+                    }
+                    logical_fields
+                        .iter()
+                        .chain(tags.iter())
+                        .chain(std::iter::once(&time))
+                        .find(|column| column.as_str() == name)
+                        .cloned()
+                },
+                &read,
+            ) {
+                return Ok(declined(
+                    "field_selector_and_row_matcher_need_different_columns",
+                ));
+            }
+            let logical_id = info.ident.table_id;
+            match *logical_scan_id {
+                None => *logical_scan_id = Some(logical_id),
+                Some(first) if first != logical_id => *logical_ids_differ = true,
+                Some(_) => {}
+            }
+            let mut projected_names = fields.clone();
+            for name in tags
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(time.as_str()))
+                .chain([
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                    DATA_SCHEMA_TSID_COLUMN_NAME,
+                ])
+            {
+                if logical_fields.iter().any(|field| field.as_str() == name) {
+                    continue;
+                }
+                if physical_table_schema.contains_column(name) {
+                    projected_names.push(name.to_string());
+                }
+            }
+            let reads_non_nullable_string_tag = projected_names.iter().any(|name| {
+                physical_table_schema
+                    .column_index_by_name(name.as_str())
+                    .is_some_and(|index| {
+                        let field = physical_schema.field(index);
+                        !field.is_nullable()
+                            && Self::string_value_data_type(field.data_type()).is_some()
+                    })
+            });
+            let physical_info = physical.table.table_info();
+            let table_meta = &physical_info.meta;
+            let partitioned = table_meta.partition_column_names().next().is_some();
+            if !supports_native_raw_series(&table_meta.engine) {
+                return Ok(declined("engine_without_raw_series_scanner"));
+            }
+            if tags.iter().any(|tag| tag == METRIC_NAME) {
+                return Ok(declined("tag_named_metric_name"));
+            }
+            let split_series = !table_meta
+                .partition_column_names()
+                .all(|column| tags.iter().any(|tag| tag == column));
+            let read_types = fields
+                .iter()
+                .map(|field| {
+                    physical_table_schema
+                        .column_index_by_name(field.as_str())
+                        .map(|index| read_field_type(physical_schema.field(index).data_type()))
+                })
+                .collect::<Vec<_>>();
+            let Some(field_kind) =
+                uniform_field_kind(read_types.iter().map(|data_type| data_type.as_ref()))
+            else {
+                return Ok(declined("mixed_field_kinds"));
+            };
+            if statement_kind.is_some_and(|kind| kind != field_kind) {
+                return Ok(declined("selectors_disagree_on_field_kind"));
+            }
+            *statement_kind = Some(field_kind);
+            let metric: Arc<str> = Arc::from(logical_name);
+            layout.get_or_insert_with(|| DiscoveredLayout {
+                schema: Arc::new(SeriesSchema {
+                    fields: fields
+                        .iter()
+                        .map(|name| FieldSpec {
+                            name: Arc::from(name.as_str()),
+                        })
+                        .collect::<Vec<_>>()
+                        .into(),
+                    eval_grid: None,
+                }),
+                fields: fields.clone(),
+                time: time.clone(),
+                metric: Arc::clone(&metric),
+            });
+            discovered_partitioned |= partitioned;
+            discovered_split_series |= split_series;
+            selector_tags.extend(tags.iter().cloned());
+            selector_tags.push(METRIC_NAME.to_string());
+            let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
+                && physical_info.is_physical_table()
+                && !reads_non_nullable_string_tag)
+                .then_some(physical_info.ident.table_id);
+            let member = DiscoveredMember {
+                metric,
+                logical_id,
+                tags,
+                projected_names,
+            };
+            if let Some(key) = key
+                && let Some(group) = shared_groups
+                    .get(&key)
+                    .and_then(|&index| groups.get_mut(index))
+            {
+                group.members.push(member);
+                continue;
+            }
+            if groups.len() >= MAX_DISCOVERED_SCANS {
+                return Err(DataFusionError::Plan(format!(
+                    "the selector plans more than {MAX_DISCOVERED_SCANS} independent scans; narrow it"
+                )))
+                .context(DataFusionPlanningSnafu);
+            }
+            if let Some(key) = key {
+                shared_groups.insert(key, groups.len());
+            }
+            groups.push(DiscoveredScanGroup {
+                physical,
+                fields: fields.clone(),
+                members: vec![member],
+            });
+        }
+        let Some(DiscoveredLayout {
+            schema,
+            fields,
+            time,
+            metric: first_metric,
+        }) = layout
+        else {
+            return Ok(declined("discovered_selectors_disagree_on_their_layout"));
+        };
+        selector_tags.sort();
+        selector_tags.dedup();
+        let metric = single_metric.then_some(first_metric);
+        let mut sources = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let group_fields = group.fields.clone();
+            let (source, unit) = self.plan_discovered_scan_group(
+                group,
+                &group.members,
+                matchers,
+                alternative_groups,
+                None,
+            )?;
+            sources.push((source, group_fields, unit));
+        }
+        // Bound each scan in its stored unit, but publish one unit above the union.
+        let union_unit =
+            RawTimeUnit::finest(sources.iter().map(|(_, _, unit)| *unit)).unwrap_or_default();
+        let mut plans = Vec::with_capacity(sources.len());
+        for (source, group_fields, unit) in sources {
+            let time_unit = (unit != union_unit).then_some((unit, union_unit));
+            let source = if group_fields == fields && time_unit.is_none() {
+                source
+            } else if fields.len() == 1 && group_fields.len() == 1 {
+                LogicalPlan::Extension(Extension {
+                    node: Arc::new(
+                        FrameRedeclare::try_new(source, fields[0].clone(), time_unit)
+                            .context(DataFusionPlanningSnafu)?,
+                    ),
+                })
+            } else {
+                return Err(DataFusionError::Plan(format!(
+                    "discovered metric has an unsupported field layout; expected {:?}, found {:?}",
+                    fields, group_fields,
+                )))
+                .context(DataFusionPlanningSnafu);
+            };
+            plans.push(source);
+        }
+        let mut plans = plans.into_iter();
+        let Some(first) = plans.next() else {
+            return Err(DataFusionError::Internal(
+                "discovered selector has no source plan".into(),
+            ))
+            .context(DataFusionPlanningSnafu);
+        };
+        let plan = if plans.len() == 0 {
+            first
+        } else {
+            let union = std::iter::once(first).chain(plans).map(Arc::new).collect();
+            LogicalPlan::Union(
+                Union::try_new_with_loose_types(union).context(DataFusionPlanningSnafu)?,
+            )
+        };
+        // Only a single physical group can supply independent regional producers.
+        let regional = match groups.as_slice() {
+            [group] if (2..=MAX_DISCOVERED_SCANS).contains(&group.members.len()) => groups.pop(),
+            _ => None,
+        };
+        Ok(Some((
+            (
+                plan,
+                schema,
+                metric,
+                time,
+                selector_tags,
+                discovered_partitioned,
+                discovered_split_series,
+            ),
+            regional,
+        )))
+    }
+
+    /// Builds the one source a compatible group of discovered metrics reads.
+    fn plan_discovered_scan_group(
+        &self,
+        group: &DiscoveredScanGroup,
+        members: &[DiscoveredMember],
+        matchers: &Matchers,
+        alternative_groups: &[AlternativeGroup],
+        time_filter: Option<DfExpr>,
+    ) -> Result<(LogicalPlan, RawTimeUnit)> {
+        let DiscoveredScanGroup {
+            physical, fields, ..
+        } = group;
+        let source_table_schema = physical.table.schema_ref();
+        let mut projection = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for field in fields {
+            let Some(index) = source_table_schema.column_index_by_name(field.as_str()) else {
+                return Err(DataFusionError::Plan(format!(
+                    "discovered field {field} is missing from the physical table"
+                )))
+                .context(DataFusionPlanningSnafu);
+            };
+            if seen.insert(index) {
+                projection.push(index);
+            }
+        }
+        let field_count = projection.len();
+        for member in members {
+            for name in &member.projected_names {
+                if let Some(index) = source_table_schema.column_index_by_name(name)
+                    && seen.insert(index)
+                {
+                    projection.push(index);
+                }
+            }
+        }
+        projection[field_count..].sort_unstable();
+        let Some(first_member) = members.first() else {
+            return Err(DataFusionError::Internal(
+                "discovered scan group has no member".into(),
+            ))
+            .context(DataFusionPlanningSnafu);
+        };
+        let mut scan = TableScanBuilder::new(physical.table_ref.clone(), physical.source.clone())
+            .with_projection(Some(projection))
+            .build()
+            .context(DataFusionPlanningSnafu)?;
+        let projected_scan = LogicalPlan::TableScan(scan.clone());
+        let scan_schema = projected_scan.schema();
+        let id_column = DfExpr::Column(Column::from_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
+        let id_filter = if let [member] = members {
+            id_column.eq(datafusion::prelude::lit(member.logical_id))
+        } else {
+            let ids = members
+                .iter()
+                .map(|member| datafusion::prelude::lit(member.logical_id))
+                .collect();
+            id_column.in_list(ids, false)
+        };
+        let mut filters = vec![id_filter];
+        filters.extend(Self::matchers_to_expr(matchers.clone(), scan_schema)?);
+        filters.extend(alternative_conjuncts(alternative_groups, scan_schema)?);
+        filters.extend(time_filter);
+        scan.filters = filters;
+        let unit = RawTimeUnit::from(self.scan_time_unit(&scan)?);
+        let scan_plan = LogicalPlan::TableScan(scan);
+        let source = if members.len() == 1 {
+            let mut tags = first_member.tags.clone();
+            tags.push(METRIC_NAME.to_string());
+            RawSeriesSource::try_new(
+                Arc::clone(&first_member.metric),
+                tags,
+                fields.clone(),
+                scan_plan,
+            )
+            .context(DataFusionPlanningSnafu)?
+        } else {
+            let mut tags = Vec::new();
+            let mut bindings = Vec::with_capacity(members.len());
+            for member in members {
+                tags.extend(member.tags.iter().cloned());
+                bindings.push((member.logical_id, Arc::clone(&member.metric)));
+            }
+            tags.push(METRIC_NAME.to_string());
+            tags.sort();
+            tags.dedup();
+            RawSeriesSource::try_new_with_bindings(bindings, tags, fields.clone(), scan_plan)
+                .context(DataFusionPlanningSnafu)?
+        };
+        Ok((
+            LogicalPlan::Extension(Extension {
+                node: Arc::new(source),
+            }),
+            unit,
+        ))
+    }
+
+    /// Whether every series of `scan` stays in one region, and the route it proves: its table
+    /// identity and physical partition keys, which are empty when the complete route is one region.
+    async fn table_route_facts(
         &self,
         scan: &LogicalPlan,
         query_engine_state: &QueryEngineState,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<ColocationRoute>)> {
         let (LogicalPlan::TableScan(scan), Some(partition_rule_manager)) =
             (scan, query_engine_state.partition_rule_manager())
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let table = self.table_from_source(&scan.source)?;
-        Ok(crate::dist_plan::table_series_disjoint(
-            query_engine_state.catalog_manager(),
-            partition_rule_manager,
-            &table.table_info(),
-        )
-        .await)
+        let info = table.table_info();
+        let Some((physical_table_id, physical_table_route)) =
+            crate::dist_plan::table_series_disjoint(
+                query_engine_state.catalog_manager(),
+                partition_rule_manager,
+                &info,
+            )
+            .await
+        else {
+            return Ok((false, None));
+        };
+        if physical_table_id != info.ident.table_id {
+            return Ok((true, None));
+        }
+        let partition_keys = if crate::dist_plan::physical_route_single_region(
+            physical_table_id,
+            &physical_table_route.region_routes,
+        ) {
+            Vec::new()
+        } else {
+            let Some(partition_keys) = regional_routing_keys(info.as_ref()) else {
+                return Ok((true, None));
+            };
+            partition_keys
+        };
+        Ok((
+            true,
+            Some(ColocationRoute {
+                table_id: info.ident.table_id,
+                partition_keys: partition_keys.into(),
+            }),
+        ))
     }
 
     /// The unit of the time index `scan` reads.
@@ -930,13 +1582,17 @@ impl PromPlanner {
         if statement.spec() != grid.spec() {
             return Ok(declined("operand_grids_differ"));
         }
-        let tree = match compile_statement_with_grid(&stmt, statement) {
-            Ok(tree) => tree,
+        let compiled = match compile_statement_with_grid(&stmt, statement) {
+            Ok(compiled) => compiled,
             Err(DataFusionError::NotImplemented(_)) => {
                 return Ok(declined("scalar_operand_has_no_kernel"));
             }
             Err(error) => return Err(error).context(DataFusionPlanningSnafu),
         };
+        if !compiled.inputs.is_empty() {
+            return Ok(declined("scalar_operand_is_not_data_free"));
+        }
+        let tree = compiled.tree;
         let evaluated = matches!(
             &tree.root().output,
             NativeType::Scalar(scalar) if scalar.spec() == grid.spec()
@@ -1074,21 +1730,22 @@ impl PromPlanner {
         let Some(stmt) = self.native_statement(prom_expr) else {
             return Ok(declined("statement_has_no_evaluation_grid"));
         };
-        // `@ start()` and `@ end()` inside the subquery still resolve against the statement's
-        // bounds.
-        let child_grid = if let Some(subquery) = subquery_root {
-            let Ok(outer) = statement_grid(&stmt) else {
-                return Ok(declined("subquery_outer_grid_unavailable"));
-            };
-            let Some(child) =
-                subquery_child_grid(&stmt, &outer, subquery).context(DataFusionPlanningSnafu)?
-            else {
-                return Ok(declined("subquery_has_no_child_grid"));
-            };
-            Some(child.grid)
-        } else {
-            None
+        // A subquery root whose grid names no evaluation point answers nothing; `@ start()` and
+        // `@ end()` still resolve against the statement's bounds.
+        let child_grid = match subquery_root {
+            Some(subquery) => {
+                let Ok(outer) = statement_grid(&stmt) else {
+                    return Ok(declined("subquery_outer_grid_unavailable"));
+                };
+                Some(
+                    subquery_child_grid(&stmt, &outer, subquery)
+                        .context(DataFusionPlanningSnafu)?
+                        .grid,
+                )
+            }
+            None => None,
         };
+        let reads_nothing = child_grid.as_ref().is_some_and(|grid| grid.spec().len == 0);
         let effective_expr = match subquery_root {
             Some(subquery) => subquery.expr.as_ref(),
             None => &stmt.expr,
@@ -1116,13 +1773,33 @@ impl PromPlanner {
             if sample_window.is_some() {
                 compile_stmt.lookback_delta = Duration::ZERO;
             }
-            let tree = match compile_statement_with_grid(&compile_stmt, Arc::clone(&grid)) {
-                Ok(tree) => tree,
+            let compiled = match compile_statement_with_grid(&compile_stmt, Arc::clone(&grid)) {
+                Ok(compiled) => compiled,
                 Err(DataFusionError::NotImplemented(_)) => {
                     return Ok(declined("no_kernel_for_the_statement_shape"));
                 }
                 Err(error) => return Err(error).context(DataFusionPlanningSnafu),
             };
+            let tree = compiled.tree;
+            let mut children = Vec::with_capacity(compiled.inputs.len());
+            let mut source_tags = Vec::with_capacity(compiled.inputs.len());
+            for input in compiled.inputs.iter() {
+                match &input.origin {
+                    CompiledInputOrigin::TypedEmpty { tags, .. } => {
+                        let Some(tags) = tags else {
+                            return Ok(declined("data_free_root_has_no_labels"));
+                        };
+                        children.push(typed_empty_frame(&input.schema)?);
+                        source_tags.push(tags.clone());
+                    }
+                    CompiledInputOrigin::Selector { .. } => {
+                        return Err(DataFusionError::Internal(
+                            "a data-free statement compiled a selector input".into(),
+                        ))
+                        .context(DataFusionPlanningSnafu);
+                    }
+                }
+            }
             // A frame consumer decodes series, and a composition binds a scalar side as the scalar
             // it is, so a scalar published as a frame could not be read.
             let evaluated = matches!(
@@ -1132,7 +1809,7 @@ impl PromPlanner {
             if format == FusedOutputFormat::SeriesFrame && !evaluated {
                 return Ok(declined("frame_operand_is_not_evaluated"));
             }
-            let Some(output_tags) = fused_output_tags(tree.root(), &[]) else {
+            let Some(output_tags) = fused_output_tags(tree.root(), &source_tags) else {
                 return Ok(declined("data_free_root_has_no_labels"));
             };
 
@@ -1147,7 +1824,8 @@ impl PromPlanner {
                     Some((tree.root().output.clone(), output_tags.clone()))
                 }
             };
-            // A data-free tree reads no input, so every field it answers is a float.
+            // A statement without selectors answers float fields, including over typed empty
+            // subquery inputs.
             let output_schema = match format {
                 FusedOutputFormat::PlainRows => {
                     let Some(schema) = fused_output_schema(
@@ -1171,6 +1849,15 @@ impl PromPlanner {
                     )
                 }
             };
+            // The body is still planned for the statement's layout, but no rows are published.
+            if reads_nothing {
+                return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+                    EmptyRelation {
+                        produce_one_row: false,
+                        schema: output_schema,
+                    },
+                ))));
+            }
             let node = FusedSeries::try_new_with_format(
                 Arc::from(expression.as_str()),
                 tree,
@@ -1180,7 +1867,7 @@ impl PromPlanner {
                     tags: Vec::new(),
                     metric_name: None,
                 },
-                Vec::new(),
+                children,
                 output_schema,
                 format,
             )
@@ -1197,6 +1884,7 @@ impl PromPlanner {
             )));
         }
         let original_context = self.ctx.clone();
+        let mut regional_groups = HashMap::new();
         let preparation = async {
             let mut prepared: Vec<PreparedInput> = Vec::new();
             let mut logical_scan_id: Option<u32> = None;
@@ -1211,8 +1899,8 @@ impl PromPlanner {
                 if let Some(reason) = alternatives.merge_refusal() {
                     return Ok(declined(reason));
                 }
-                // A nameless selector enumerates the schema's logical metric tables, one scan each,
-                // unioned into one input.
+                // A nameless selector enumerates the schema's logical metric tables; compatible
+                // metrics on one physical table share a scan, and the groups union into one input.
                 if discovers_metric_name(selector) {
                     let name_matchers = alternatives.shared.find_matchers(METRIC_NAME);
                     let mut ordinary_matchers = alternatives.shared.clone();
@@ -1291,143 +1979,96 @@ impl PromPlanner {
                                     .map(|group| &group.rows)
                                     .any(keeps))
                     });
-                    metrics.sort_by_key(|table| table.table_info().name.clone());
-                    if metrics.len() > MAX_DISCOVERED_METRICS {
-                        return Err(DataFusionError::Plan(format!(
-                            "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
-                            metrics.len()
-                        )))
-                        .context(DataFusionPlanningSnafu);
+                    // A discovered table carries one value field, so a `__field__` selection
+                    // decides whether the table is a source of this selector at all: the `=~`
+                    // matchers union, a `!~` matcher leaves out the tables its regex selects, and
+                    // a selection no field passes matches no table.
+                    if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
+                        let carries = |table: &table::TableRef, matcher: &Matcher| {
+                            table
+                                .table_info()
+                                .meta
+                                .field_column_names()
+                                .any(|column| matcher.is_match(column))
+                        };
+                        if let [field] = matchers
+                            && field.op == MatchOp::Equal
+                        {
+                            metrics.retain(|table| carries(table, field));
+                        } else if !matchers
+                            .iter()
+                            .any(|matcher| matches!(matcher.op, MatchOp::Equal | MatchOp::NotEqual))
+                        {
+                            // Known limitation: a literal `!=` is not treated as a literal `!~`.
+                            // It names a column the table must carry, so discovery leaves every
+                            // candidate to the per-table resolution, where a table without the
+                            // column declines with `field_selector_names_a_column_the_table_lacks`
+                            // and a table whose one field is that column reads no field.
+                            let keeps = |table: &table::TableRef| {
+                                // `is_match` states what each operator selects, `!~` included. A
+                                // `=~` matcher selecting the field keeps the table, as
+                                // `field_columns_selected_by` unions them, a `!~` matcher
+                                // selecting it drops the table, and stated positives selecting
+                                // nothing leave the table no source - where discovery stops short
+                                // of reading every field.
+                                let info = table.table_info();
+                                let field = info
+                                    .meta
+                                    .field_column_names()
+                                    .next()
+                                    .expect("a logical metric table carries one value field");
+                                let stated = matchers
+                                    .iter()
+                                    .any(|matcher| matches!(matcher.op, MatchOp::Re(_)));
+                                let selected = matchers.iter().any(|matcher| {
+                                    matches!(matcher.op, MatchOp::Re(_)) && matcher.is_match(field)
+                                });
+                                let left = matchers
+                                    .iter()
+                                    .filter(|matcher| matches!(matcher.op, MatchOp::NotRe(_)))
+                                    .all(|matcher| matcher.is_match(field));
+                                left && (!stated || selected)
+                            };
+                            metrics.retain(keeps);
+                        }
                     }
+                    metrics.sort_by(|left, right| {
+                        left.table_info().name.cmp(&right.table_info().name)
+                    });
                     if metrics.is_empty() {
                         // Planned as an empty input: the existing planner would raise
-                        // `TableNameNotFound`. Its fields come from the `__field__` matcher; a
-                        // matcher that needs table columns to resolve declines.
-                        let Some(fields) =
-                            empty_discovered_fields(self.ctx.field_column_matcher.as_deref())
-                        else {
-                            return Ok(declined("field_matcher_has_no_empty_layout"));
-                        };
+                        // `TableNameNotFound`, and a `__field__` selection no candidate's field
+                        // passes reads no table. Its fields come from the `__field__` matcher, or
+                        // the default field when no matcher states a name.
                         prepared.push(empty_discovered_input(
                             self.ctx
                                 .time_index_column
                                 .clone()
                                 .unwrap_or_else(|| DEFAULT_TIME_INDEX_COLUMN.to_string()),
-                            empty_discovered_series_schema(fields),
+                            empty_discovered_series_schema(empty_discovered_fields(
+                                self.ctx.field_column_matcher.as_deref(),
+                            )),
                         )?);
                         continue;
                     }
-                    let mut sources = Vec::with_capacity(metrics.len());
-                    let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
-                    let mut discovered_partitioned = false;
-                    let mut discovered_split_series = false;
-                    for table in metrics {
-                        self.ctx.table_name = Some(table.table_info().name.clone());
-                        if self.setup_context().await?.is_some() {
-                            return Ok(declined("discovered_table_has_no_data"));
-                        }
-                        let Some((
-                            scan,
-                            schema,
-                            metric,
-                            time,
-                            mut tags,
-                            partitioned,
-                            split_series,
-                        )) = self
-                            .prepare_one_scan(
-                                matchers.clone(),
-                                &alternatives.groups,
-                                &mut logical_scan_id,
-                                &mut logical_ids_differ,
-                                &mut statement_kind,
-                                false,
-                            )
-                            .await?
-                        else {
-                            // `prepare_one_scan` already recorded the cause.
-                            return Ok(None);
-                        };
-                        discovered_partitioned |= partitioned;
-                        discovered_split_series |= split_series;
-                        let Some(metric) = metric else {
-                            return Ok(declined("discovered_selector_names_no_metric"));
-                        };
-                        // `__name__` is part of a discovered series' identity: it separates metrics
-                        // with equal labels.
-                        if !tags.iter().any(|tag| tag == METRIC_NAME) {
-                            tags.push(METRIC_NAME.to_string());
-                        }
-                        let fields = schema
-                            .fields
-                            .iter()
-                            .map(|field| field.name.to_string())
-                            .collect();
-                        sources.push(LogicalPlan::Extension(Extension {
-                            node: Arc::new(
-                                RawSeriesSource::try_new(
-                                    metric.clone(),
-                                    tags.clone(),
-                                    fields,
-                                    scan,
-                                )
-                                .context(DataFusionPlanningSnafu)?,
-                            ),
-                        }));
-                        if let Some((first_schema, _, union_tags, _)) = &mut selector_metadata {
-                            let first_fields = first_schema
-                                .fields
-                                .iter()
-                                .map(|field| field.name.as_ref())
-                                .collect::<Vec<_>>();
-                            let metric_fields = schema
-                                .fields
-                                .iter()
-                                .map(|field| field.name.as_ref())
-                                .collect::<Vec<_>>();
-                            if first_fields != metric_fields {
-                                return Err(DataFusionError::Plan(format!(
-                                    "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
-                                    table.table_info().name,
-                                    first_fields,
-                                    metric_fields,
-                                )))
-                                .context(DataFusionPlanningSnafu);
-                            }
-                            union_tags.extend(tags);
-                            union_tags.sort();
-                            union_tags.dedup();
-                        } else {
-                            selector_metadata = Some((schema, time, tags, metric));
-                        }
-                    }
-                    let Some((schema, time, mut tags, single_metric)) = selector_metadata else {
-                        return Ok(declined("discovered_selectors_disagree_on_their_layout"));
-                    };
-                    tags.sort();
-                    tags.dedup();
-                    let (union, metric) = if sources.len() == 1 {
-                        (sources.pop().unwrap(), Some(single_metric))
-                    } else {
-                        (
-                            LogicalPlan::Union(
-                                Union::try_new_with_loose_types(
-                                    sources.into_iter().map(Arc::new).collect(),
-                                )
-                                .context(DataFusionPlanningSnafu)?,
-                            ),
-                            None,
+                    let Some((one, regional)) = self
+                        .prepare_discovered_metrics(
+                            metrics,
+                            &matchers,
+                            &alternatives.groups,
+                            &mut logical_scan_id,
+                            &mut logical_ids_differ,
+                            &mut statement_kind,
                         )
+                        .await?
+                    else {
+                        return Ok(None);
                     };
-                    prepared.push((
-                        union,
-                        schema,
-                        metric,
-                        time,
-                        tags,
-                        discovered_partitioned,
-                        discovered_split_series,
-                    ));
+                    if let Some(group) = regional {
+                        regional_groups
+                            .insert(prepared.len(), (group, matchers, alternatives.groups));
+                    }
+                    prepared.push(one);
                     continue;
                 }
                 let matchers =
@@ -1459,7 +2100,6 @@ impl PromPlanner {
                     )
                     .await?
                 else {
-                    // `prepare_one_scan` already recorded the cause.
                     return Ok(None);
                 };
                 prepared.push(one);
@@ -1497,20 +2137,11 @@ impl PromPlanner {
         // nameless input that is neither sourced nor empty has no name to bind.
         if reads_presence(prom_expr)
             && prepared.iter().any(|(scan, _, metric, ..)| {
-                !is_empty_discovered_input(scan) && metric.is_none() && !is_sourced_plan(scan)
+                !is_typed_empty_input(scan) && metric.is_none() && !is_sourced_plan(scan)
             })
         {
             return Ok(declined("presence_over_a_nameless_selector"));
         }
-        // Scans over more than one table (or more than one metric logical table id) are read
-        // through their own sources and the node runs above the regions. Empty inputs read no
-        // table.
-        let cross_table = !same_table_scans(
-            prepared
-                .iter()
-                .map(|(scan, ..)| scan)
-                .filter(|scan| !is_empty_discovered_input(scan)),
-        ) || logical_ids_differ;
         // An unknown empty selector takes its field layout from the first selector with a known
         // layout in the other operand of its enclosing set operation, since set operators pair
         // fields by position. Otherwise it takes the statement's first known layout, or keeps the
@@ -1531,25 +2162,9 @@ impl PromPlanner {
             else {
                 continue;
             };
-            prepared[index].0 = empty_discovered_frame(&schema)?;
+            prepared[index].0 = typed_empty_frame(&schema)?;
             prepared[index].1 = Arc::clone(&schema);
         }
-        let has_known_layout_input = prepared.iter().any(has_known_layout);
-        let Some((_, _, metric, _, tags, ..)) = prepared
-            .iter()
-            .find(|(scan, ..)| !is_empty_discovered_input(scan))
-            .or_else(|| prepared.first())
-        else {
-            return Ok(declined("statement_prepared_no_readable_input"));
-        };
-        let Some((_, _, _, time, ..)) = prepared
-            .iter()
-            .find(|input| has_known_layout(input))
-            .or_else(|| prepared.first())
-        else {
-            return Ok(declined("statement_prepared_no_readable_input"));
-        };
-        let (metric, time, tags) = (metric.clone(), time.clone(), tags.clone());
         // The compiler binds selectors in the same pre-order as
         // `collect_selectors_with_set_operations`; a mismatch is an internal error.
         let identities: Vec<(Option<String>, Matchers, i64, Option<i64>)> = selectors
@@ -1572,6 +2187,16 @@ impl PromPlanner {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let runtime_tags = |(_, _, metric, _, tags, _, _): &PreparedInput| {
+            let mut tags = tags.clone();
+            if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                tags.push(METRIC_NAME.to_string());
+            }
+            tags
+        };
+        // Each selector's runtime label names, `__name__` included for a metric-bound scan; a typed
+        // empty subquery body derives the labels it publishes from them while it is compiled.
+        let selector_tags = prepared.iter().map(runtime_tags).collect::<Vec<_>>();
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
@@ -1607,6 +2232,7 @@ impl PromPlanner {
             Arc::clone(&grid),
             // An aggregate's state depends on it: a `sum` over histograms is not a float sum.
             statement_kind,
+            &selector_tags,
         ) {
             Ok(v) => v,
             Err(DataFusionError::NotImplemented(_)) => {
@@ -1614,6 +2240,16 @@ impl PromPlanner {
             }
             Err(e) => return Err(e).context(DataFusionPlanningSnafu),
         };
+        // Every prepared selector is bound once; a typed empty subquery body binds its selectors
+        // into one input, so `compiled.inputs` is not the binding count.
+        if bind_index.get() != prepared.len() {
+            return Err(DataFusionError::Internal(format!(
+                "the compiler bound {} selectors but the planner prepared {}",
+                bind_index.get(),
+                prepared.len()
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
         // A range selector root drops rows stale in any field, so it does not also become stored
         // rows. Rows answer the statement; a frame is a binary operand and keeps reading samples.
         if sample_window.is_some() {
@@ -1623,35 +2259,157 @@ impl PromPlanner {
         {
             compiled.tree = tree;
         }
-        if compiled.inputs.len() != prepared.len() {
-            return Err(DataFusionError::Internal(
-                "the compiled tree reads a different number of inputs than the planner prepared"
-                    .into(),
-            ))
-            .context(DataFusionPlanningSnafu);
+        // The output time column keeps the name the prepared sources publish; remapping a
+        // selector to a typed empty frame must not change it.
+        let statement_time = prepared
+            .iter()
+            .find(|input| has_known_layout(input))
+            .or_else(|| prepared.first())
+            .map(|(_, _, _, time, ..)| time.clone());
+        let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
+        for (index, compiled_input) in compiled.inputs.iter().enumerate() {
+            if compiled_input.source_index != index {
+                return Ok(declined("compiled_sources_out_of_order"));
+            }
+            match &compiled_input.origin {
+                CompiledInputOrigin::Selector { binding_index, .. } => {
+                    let Some(entry) = prepared.get(*binding_index) else {
+                        return Err(DataFusionError::Internal(
+                            "the compiled tree reads a selector the planner did not prepare".into(),
+                        ))
+                        .context(DataFusionPlanningSnafu);
+                    };
+                    used_prepared.push(entry.clone());
+                }
+                CompiledInputOrigin::TypedEmpty {
+                    layout_binding,
+                    tags,
+                    ..
+                } => {
+                    let (metric, time) = (*layout_binding)
+                        .and_then(|binding| prepared.get(binding))
+                        .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
+                        .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
+                    let Some(tags) = tags else {
+                        return Ok(declined("typed_empty_has_no_output_tags"));
+                    };
+                    let schema = Arc::clone(&compiled_input.schema);
+                    used_prepared.push((
+                        typed_empty_frame(&schema)?,
+                        schema,
+                        metric,
+                        time,
+                        tags.clone(),
+                        false,
+                        false,
+                    ));
+                }
+            }
+        }
+        prepared = used_prepared;
+        // Scans over more than one table (or more than one metric logical table id) are read
+        // through their own sources and the node runs above the regions. Empty inputs read no
+        // table.
+        let cross_table = !same_table_scans(
+            prepared
+                .iter()
+                .map(|(scan, ..)| scan)
+                .filter(|scan| !is_typed_empty_input(scan)),
+        ) || logical_ids_differ;
+        let has_known_layout_input = prepared.iter().any(has_known_layout);
+        let Some((_, _, metric, _, tags, _, _)) = prepared
+            .iter()
+            .find(|(scan, ..)| !is_typed_empty_input(scan))
+            .or_else(|| prepared.first())
+        else {
+            return Ok(declined("statement_prepared_no_readable_input"));
+        };
+        let Some(time) = statement_time else {
+            return Ok(declined("statement_prepared_no_readable_input"));
+        };
+        let (metric, tags) = (metric.clone(), tags.clone());
+        let multi_input = prepared.len() > 1;
+        // The tags each input declares for the output layout. With several inputs, `__name__` is
+        // declared so a grouping keeps two metrics apart; a single input only gets it appended by
+        // `with_row_name_column`.
+        let source_tags = prepared
+            .iter()
+            .map(|(_, _, metric, _, tags, _, _)| {
+                let mut tags = tags.clone();
+                if multi_input && metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                    tags.push(METRIC_NAME.to_string());
+                }
+                tags
+            })
+            .collect::<Vec<_>>();
+        // Each input's runtime label set, `__name__` included for a metric-bound scan.
+        let runtime_source_tags = prepared.iter().map(runtime_tags).collect::<Vec<_>>();
+        // The one metric each input is bound to, `None` for a multi-metric discovered selector. The
+        // canonical pass uses it to decide whether dropping `__name__` can merge series.
+        let runtime_source_metrics = prepared
+            .iter()
+            .map(|(_, _, metric, _, _, _, _)| metric.clone())
+            .collect::<Vec<_>>();
+        let any_partitioned = prepared.iter().any(|input| input.5);
+        let source_kind = |index: usize| match compiled.inputs.get(index).map(|input| &input.origin)
+        {
+            Some(CompiledInputOrigin::TypedEmpty { output_kind, .. }) => *output_kind,
+            Some(CompiledInputOrigin::Selector { .. }) | None => statement_kind,
+        };
+        // The root's kind, which every output column follows; it can differ from the inputs'
+        // (`count_over_time(h[5m])` is a float).
+        let root_kind = match statement_kind {
+            Some(FieldKind::Histogram) => match compiled
+                .tree
+                .root()
+                .output_field_kind_by_source(&source_kind)
+            {
+                Some(root_kind) => root_kind,
+                None => return Ok(declined("root_declares_no_field_kind")),
+            },
+            Some(FieldKind::Float) | None => FieldKind::Float,
+        };
+        // Before any placement or scan work, the answer is the statement's own layout without rows.
+        if reads_nothing {
+            let Some((_, row_tags, root_fields, rows_time)) = rows_layout(
+                &expression,
+                compiled.tree.root(),
+                &source_tags,
+                None,
+                time,
+                has_known_layout_input,
+            ) else {
+                return Ok(None);
+            };
+            let Some(schema) =
+                fused_output_schema(&expression, &root_fields, &row_tags, &rows_time, root_kind)?
+            else {
+                return Ok(declined("output_column_names_collide"));
+            };
+            return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
+                EmptyRelation {
+                    produce_one_row: false,
+                    schema,
+                },
+            ))));
         }
         // The unit each input hands its timestamps over in, which its evaluation is bound to.
         let mut input_time_units = Vec::with_capacity(prepared.len());
         for (index, (compiled_input, (scan, _, _, time, ..))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
-            if compiled_input.source_index != index {
-                return Ok(declined("compiled_sources_out_of_order"));
-            }
-            let (start, end, inclusive) = compiled_input
-                .requirement
+            let CompiledInputOrigin::Selector { requirement, .. } = &compiled_input.origin else {
+                input_time_units.push(RawTimeUnit::Millisecond);
+                continue;
+            };
+            let (start, end, inclusive) = requirement
                 .raw_scan_bounds()
                 .context(DataFusionPlanningSnafu)?;
             if let LogicalPlan::Extension(extension) = scan
-                && extension.node.as_any().is::<RawSeriesSource>()
+                && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
             {
-                let mut inputs = extension
-                    .node
-                    .inputs()
-                    .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
+                let mut input = source.input().clone();
+                let LogicalPlan::TableScan(table_scan) = &mut input else {
                     return Err(DataFusionError::Internal(
                         "RawSeriesSource input is not a TableScan".into(),
                     ))
@@ -1664,7 +2422,7 @@ impl PromPlanner {
                 input_time_units.push(RawTimeUnit::from(unit));
                 let replacement = extension
                     .node
-                    .with_exprs_and_inputs(vec![], inputs)
+                    .with_exprs_and_inputs(vec![], vec![input])
                     .context(DataFusionPlanningSnafu)?;
                 *scan = LogicalPlan::Extension(Extension { node: replacement });
             } else if let LogicalPlan::Union(union) = scan {
@@ -1672,12 +2430,16 @@ impl PromPlanner {
                 // bounded on its own column.
                 let mut union_unit = None;
                 for child in &mut union.inputs {
-                    let LogicalPlan::Extension(extension) = child.as_ref() else {
+                    // A child that re-declares its value field reads through the same source
+                    // below the re-declaration.
+                    let Some((redeclare, extension)) = discovered_child_source(child.as_ref())
+                    else {
                         return Err(DataFusionError::Internal(format!(
                             "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
+                    let redeclare = redeclare.map(|wrapper| Arc::clone(&wrapper.node));
                     let source = extension
                         .node
                         .as_any()
@@ -1688,8 +2450,8 @@ impl PromPlanner {
                             ))
                         })
                         .context(DataFusionPlanningSnafu)?;
-                    let mut inputs = source.inputs().into_iter().cloned().collect::<Vec<_>>();
-                    let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
+                    let mut input = source.input().clone();
+                    let LogicalPlan::TableScan(table_scan) = &mut input else {
                         return Err(DataFusionError::Internal(format!(
                             "RawSeriesSource child at {index} is not backed by a TableScan"
                         )))
@@ -1712,23 +2474,26 @@ impl PromPlanner {
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
-                    // Logical metrics on different physical tables may disagree on the unit, and
-                    // the union is one input read in one unit. Answering needs a per-source
-                    // rescale, which the planned fix puts on the wire (#10767).
+                    // Each source is bounded in its own unit, which is the unit its scan stores.
                     let unit = self.scan_time_unit(table_scan)?;
-                    if *union_unit.get_or_insert(unit) != unit {
-                        return Ok(declined("discovered_metrics_disagree_on_time_unit"));
-                    }
+                    let stored = RawTimeUnit::from(unit);
+                    union_unit = RawTimeUnit::finest(union_unit.into_iter().chain([stored]));
                     let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
                     let replacement = extension
                         .node
-                        .with_exprs_and_inputs(vec![], inputs)
+                        .with_exprs_and_inputs(vec![], vec![input])
                         .context(DataFusionPlanningSnafu)?;
-                    *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
+                    let mut rebuilt = LogicalPlan::Extension(Extension { node: replacement });
+                    if let Some(redeclare) = redeclare {
+                        let node = redeclare
+                            .with_exprs_and_inputs(vec![], vec![rebuilt])
+                            .context(DataFusionPlanningSnafu)?;
+                        rebuilt = LogicalPlan::Extension(Extension { node });
+                    }
+                    *child = Arc::new(rebuilt);
                 }
-                input_time_units
-                    .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
+                input_time_units.push(union_unit.unwrap_or_default());
             } else if let LogicalPlan::Extension(extension) = scan
                 && let Some(source) = extension.node.as_any().downcast_ref::<RowSeriesSource>()
             {
@@ -1783,7 +2548,8 @@ impl PromPlanner {
                         .output
                         .samples()
                         .is_some_and(|schema| schema.eval_grid.is_none())
-                        && input.output_field_kind(statement_kind) == Some(FieldKind::Histogram)
+                        && input.output_field_kind_by_source(&source_kind)
+                            == Some(FieldKind::Histogram)
                         && input
                             .inputs()
                             .into_iter()
@@ -1799,38 +2565,6 @@ impl PromPlanner {
                 "range_selector_root_over_a_sub_millisecond_time_index",
             ));
         }
-        let multi_input = selectors.len() > 1;
-        // The tags each input declares for the output layout. With several inputs, `__name__` is
-        // declared so a grouping keeps two metrics apart; a single input only gets it appended by
-        // `with_row_name_column`.
-        let source_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, ..)| {
-                let mut tags = tags.clone();
-                if multi_input && metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
-        // Each input's runtime label set, `__name__` included for a metric-bound scan.
-        let runtime_source_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, ..)| {
-                let mut tags = tags.clone();
-                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
-        // The one metric each input is bound to, `None` for a multi-metric discovered selector. The
-        // canonical pass uses it to decide whether dropping `__name__` can merge series.
-        let runtime_source_metrics = prepared
-            .iter()
-            .map(|(_, _, metric, ..)| metric.clone())
-            .collect::<Vec<_>>();
-        let any_partitioned = prepared.iter().any(|input| input.5);
         // Inserts a `NativeExpr::Merge` where a label rewrite can give two series one label set.
         let tree = match promql::native::canonicalize::merge_label_rewrites(
             &compiled.tree,
@@ -1862,92 +2596,208 @@ impl PromPlanner {
             && !canonical_merge
             && !prepared
                 .iter()
-                .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
+                .any(|(scan, ..)| is_sourced_plan(scan) || is_typed_empty_input(scan))
             && native_tree_supported(&tree);
-        // The exception: a splittable aggregate over one bare scan keeps it bare, so the dist
-        // analyzer runs the `Partial` on the regions, which ship aggregate state instead of raw
-        // samples, and the `Final` merges the states above them. A `Partial` cannot reconcile a
-        // series split across regions, so the routes must prove none is. Histogram inputs stay
-        // above too: the infos a `Partial` records on skipped histogram samples go to the
-        // collector of the process that runs it.
-        let split = if required_placement && selectors.len() == 1 {
+        // The trees a splittable fold runs as, if the existing split admits it. A shape the split
+        // cannot carry leaves this `None`; an error keeps its original report point. A tree whose
+        // inputs are all evaluated frames has none to split: `split_aggregate` refuses that tree
+        // rather than declining it.
+        let single_input = selectors.len() == 1;
+        let reads_raw_series = tree.root().inputs().into_iter().any(|input| {
+            input
+                .output
+                .samples()
+                .is_some_and(|schema| schema.eval_grid.is_none())
+        });
+        let split = if required_placement && single_input && reads_raw_series {
             FusedSeries::split_aggregate(&tree, &time)
         } else {
             Ok(None)
         };
-        let partial_candidate = single_bare_scan
-            && statement_kind != Some(FieldKind::Histogram)
-            && required_placement
-            && matches!(&split, Ok(Some(_)));
-        let partial_on_regions = if partial_candidate {
-            let (scan, ..) = &prepared[0];
-            self.routes_keep_series_in_one_region(scan, query_engine_state)
-                .await?
-        } else {
-            false
-        };
-        // The compiler assigns a distinct source index to each selector occurrence. Fetch
-        // the routing fact once per table, before folding the tree from those occurrences.
-        let placement =
-            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
-                let mut routes = vec![SelectorRoute::default(); prepared.len()];
-                let mut tables = HashMap::new();
-                for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(prepared.iter())
-                {
-                    let LogicalPlan::TableScan(table) = scan else {
-                        continue;
-                    };
-                    if metric.is_none() {
-                        continue;
-                    }
-                    let proved = if let Some(proved) = tables.get(&table.table_name) {
-                        *proved
-                    } else {
-                        let proved = self
-                            .routes_keep_series_in_one_region(scan, query_engine_state)
-                            .await?;
-                        tables.insert(table.table_name.clone(), proved);
-                        proved
-                    };
-                    if !*split || proved {
-                        routes[input.source_index] = SelectorRoute {
-                            whole_series: proved,
-                            keys_survive_metadata_drop: keys_survive_metadata_drop(
-                                tags.iter().map(String::as_str),
-                            ),
-                        };
-                    }
-                }
-                let candidates = single_bare_scan && subquery_root.is_none();
-                if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
-                        .context(DataFusionPlanningSnafu)?
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let window_on_regions = single_bare_scan
-            && !required_placement
-            && placement.as_ref().is_some_and(RegionalPlacement::at_root);
-        let regional_scan = partial_on_regions || window_on_regions;
-        let per_source_inputs = cross_table
-            || (spans_regions && !regional_scan)
-            || (any_partitioned && canonical_merge)
-            || (multi_input
-                && (any_partitioned
-                    || required_placement
-                    || prepared
-                        .iter()
-                        .any(|(scan, ..)| is_empty_discovered_input(scan))));
-        let any_split_series =
-            !regional_scan && prepared.iter().any(|(.., split_series)| *split_series);
+        let split_candidate = matches!(&split, Ok(Some(_)));
+        let has_split_series = prepared.iter().any(|input| input.6);
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
             .collect::<Vec<_>>();
+        // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
+        // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
+        // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
+        // series split across regions, so the routes must prove none is. Histogram inputs stay
+        // above too: the infos a `Partial` records on skipped histogram samples go to the
+        // collector of the process that runs it.
+        // The shared source can prove routing, but its placeholder name cannot bind a
+        // regional producer. Keep name-grouped folds on the shared restoration path.
+        let routing_scan = |index: usize| {
+            let scan = &bare_scans[index];
+            if let LogicalPlan::Extension(extension) = scan
+                && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+                && source.restores_bound_names()
+            {
+                let CompiledInputOrigin::Selector { binding_index, .. } =
+                    &compiled.inputs[index].origin
+                else {
+                    return None;
+                };
+                if source.merges_label_sets()
+                    || !regional_groups.contains_key(binding_index)
+                    || (split_candidate
+                        && fused_output_tags(root, &source_tags)
+                            .is_some_and(|tags| tags.iter().any(|tag| tag == METRIC_NAME)))
+                {
+                    return None;
+                }
+                return Some(source.input());
+            }
+            segment::discovered_raw_sources(scan)?
+                .into_iter()
+                .next()
+                .map(RawSeriesSource::input)
+        };
+        let (partial_candidate, partial_on_regions) = {
+            let discovered =
+                if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
+                    routing_scan(0)
+                } else {
+                    None
+                };
+            let partial_candidate = (single_bare_scan || discovered.is_some())
+                && native_tree_supported(&tree)
+                && statement_kind != Some(FieldKind::Histogram)
+                && required_placement
+                && split_candidate;
+            let partial_input = discovered.unwrap_or(&bare_scans[0]);
+            let partial_on_regions = if partial_candidate {
+                self.table_route_facts(partial_input, query_engine_state)
+                    .await?
+                    .0
+            } else {
+                false
+            };
+            (partial_candidate, partial_on_regions)
+        };
+        // The compiler assigns a distinct source index to each selector occurrence. Fetch
+        // the routing fact once per table, before folding the tree from those occurrences.
+        let placement = if spans_regions
+            && !partial_candidate
+            && statement_kind == Some(FieldKind::Float)
+        {
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
+            let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
+            for (input, (scan, _, metric, _, tags, _, split)) in
+                compiled.inputs.iter().zip(prepared.iter())
+            {
+                let (table_name, bare_scan) = match scan {
+                    LogicalPlan::TableScan(table) if metric.is_some() => (&table.table_name, scan),
+                    _ => {
+                        let Some(bare @ LogicalPlan::TableScan(table)) =
+                            routing_scan(input.source_index)
+                        else {
+                            continue;
+                        };
+                        (&table.table_name, bare)
+                    }
+                };
+                let (proved, colocation) = if let Some(cached) = tables.get(table_name).cloned() {
+                    cached
+                } else {
+                    let facts = self
+                        .table_route_facts(bare_scan, query_engine_state)
+                        .await?;
+                    tables.insert(table_name.clone(), facts.clone());
+                    facts
+                };
+                if !*split || proved {
+                    routes[input.source_index] = SelectorRoute {
+                        whole_series: proved,
+                        keys_survive_metadata_drop: keys_survive_metadata_drop(
+                            // A discovered source names its metric separately; that synthetic
+                            // name is not one of its stored key tags.
+                            tags.iter()
+                                .map(String::as_str)
+                                .filter(|tag| *tag != METRIC_NAME),
+                        ),
+                        colocation: if !cross_table && format == FusedOutputFormat::PlainRows {
+                            colocation
+                        } else {
+                            None
+                        },
+                    };
+                }
+            }
+            let candidates = single_bare_scan && subquery_root.is_none();
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                    .context(DataFusionPlanningSnafu)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Only materialize member scans for an actual regional cut. Rebuild the matchers
+        // against each member's projection so absent labels still compare as empty strings.
+        for (index, input) in compiled.inputs.iter().enumerate() {
+            if !partial_on_regions && !placement.as_ref().is_some_and(|p| p.cuts_source(index)) {
+                continue;
+            }
+            let CompiledInputOrigin::Selector {
+                binding_index,
+                requirement,
+            } = &input.origin
+            else {
+                continue;
+            };
+            let Some((group, matchers, alternatives)) = regional_groups.get(binding_index) else {
+                continue;
+            };
+            let (start, end, inclusive) = requirement
+                .raw_scan_bounds()
+                .context(DataFusionPlanningSnafu)?;
+            let Some(LogicalPlan::TableScan(scan)) = routing_scan(index) else {
+                continue;
+            };
+            let filter = scan_time_filter(
+                start,
+                end,
+                inclusive,
+                &prepared[index].3,
+                self.scan_time_unit(scan)?,
+            );
+            let mut plans = Vec::with_capacity(group.members.len());
+            for member in &group.members {
+                let (plan, _) = self.plan_discovered_scan_group(
+                    group,
+                    std::slice::from_ref(member),
+                    matchers,
+                    alternatives,
+                    Some(filter.clone()),
+                )?;
+                plans.push(Arc::new(plan));
+            }
+            prepared[index].0 = LogicalPlan::Union(
+                Union::try_new_with_loose_types(plans).context(DataFusionPlanningSnafu)?,
+            );
+        }
+        let regional_pair_placed = placement
+            .as_ref()
+            .is_some_and(RegionalPlacement::is_regional_pair);
+        let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
+            && (regional_pair_placed || !required_placement);
+        let window_on_regions = single_bare_scan && placed_root;
+        // A regional pair is a root placement too: the regions evaluate the match, so its scans
+        // stay bare.
+        let regional_scan = partial_on_regions || window_on_regions || regional_pair_placed;
+        let per_source_inputs = !placed_root
+            && (cross_table
+                || (spans_regions && !regional_scan)
+                || (any_partitioned && canonical_merge)
+                || (multi_input
+                    && (any_partitioned
+                        || required_placement
+                        || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan)))));
+
+        let any_split_series = !regional_scan && has_split_series;
         let per_source = prepared
             .iter()
             .map(|(_, _, metric, time_index, tags, ..)| {
@@ -1957,7 +2807,7 @@ impl PromPlanner {
         let children = prepared
             .into_iter()
             .map(|(scan, schema, metric, _, tags, _, split_series)| {
-                if is_empty_discovered_input(&scan) {
+                if is_typed_empty_input(&scan) {
                     return Ok(scan);
                 }
                 // A split series always needs a raw source to reconcile its fragments, even when
@@ -1983,17 +2833,6 @@ impl PromPlanner {
             })
             .collect::<std::result::Result<Vec<_>, DataFusionError>>()
             .context(DataFusionPlanningSnafu)?;
-        // The root's kind, which every output column follows; it can differ from the inputs'
-        // (`count_over_time(h[5m])` is a float).
-        let root_kind = match statement_kind {
-            Some(FieldKind::Histogram) => {
-                match root.output_field_kind(Some(FieldKind::Histogram)) {
-                    Some(root_kind) => root_kind,
-                    None => return Ok(declined("root_declares_no_field_kind")),
-                }
-            }
-            Some(FieldKind::Float) | None => FieldKind::Float,
-        };
         let frame_metadata = if format == FusedOutputFormat::SeriesFrame {
             let NativeType::Samples(schema) = &root.output else {
                 return Ok(declined("frame_operand_is_not_samples"));
@@ -2046,21 +2885,34 @@ impl PromPlanner {
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
                     return Ok(declined("frame_operand_needs_an_evaluated_layout"));
                 }
-                let Some(rawinput) = children.into_iter().next() else {
-                    return Ok(declined("split_aggregate_has_no_input"));
+                let inputs = if partial_on_regions
+                    && let Some(sources) = segment::discovered_raw_sources(&children[0])
+                {
+                    sources
+                        .into_iter()
+                        .map(segment::DiscoveredRawSource::from)
+                        .collect()
+                } else {
+                    let Some(rawinput) = children.into_iter().next() else {
+                        return Ok(declined("split_aggregate_has_no_input"));
+                    };
+                    vec![segment::DiscoveredRawSource {
+                        input: rawinput,
+                        tags: tags.clone(),
+                        metric: metric.clone(),
+                    }]
                 };
-                let publish_grid = Arc::clone(&grid);
                 let node = plan_split_aggregate(
                     Arc::from(expression.as_str()),
                     partial,
                     final_tree,
                     FusedSeriesBinding {
-                        grid: publish_grid,
+                        grid: Arc::clone(&grid),
                         time_index: time.clone(),
                         tags,
                         metric_name: metric,
                     },
-                    rawinput,
+                    inputs,
                     value_schema,
                     format,
                 )?;
@@ -2076,38 +2928,15 @@ impl PromPlanner {
                 )));
             }
         }
-        let output_tags = match &tree.root().output {
-            NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match &frame_metadata {
-                Some((_, tags)) => tags.clone(),
-                None => match fused_output_tags(tree.root(), &source_tags) {
-                    Some(output_tags) => output_tags,
-                    None => return Ok(declined("root_has_no_output_labels")),
-                },
-            },
-            NativeType::AggregateState(_) => {
-                return Ok(declined("aggregate_state_is_not_a_statement_answer"));
-            }
-        };
-        let row_tags = with_row_name_column(tree.root(), output_tags.clone());
-        let Some(root_fields) = native_root_fields(tree.root()) else {
-            return Ok(declined("root_has_no_value_columns"));
-        };
-        // With only unknown empty inputs, the time index is the synthetic `time` column
-        // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout. A known
-        // layout keeps its own time index name, which the rows layout refuses on collision.
-        let time = if has_known_layout_input {
-            time
-        } else {
-            let value_names = expression_field_names(&expression, &root_fields);
-            if value_names
-                .iter()
-                .any(|name| row_tags.iter().any(|tag| tag == name))
-            {
-                return Ok(declined("value_column_collides_with_a_tag"));
-            }
-            free_time_index(&time, &value_names, &row_tags)
+        let Some((output_tags, row_tags, root_fields, time)) = rows_layout(
+            &expression,
+            tree.root(),
+            &source_tags,
+            frame_metadata.as_ref().map(|(_, tags)| tags.as_slice()),
+            time,
+            has_known_layout_input,
+        ) else {
+            return Ok(None);
         };
 
         let mut children = children;
@@ -2179,9 +3008,10 @@ impl PromPlanner {
                 grid,
             )));
         }
-        if required_placement
-            || matches!(locality, InputLocality::SinglePartition)
-            || placed_operands
+        if !regional_pair_placed
+            && (required_placement
+                || matches!(locality, InputLocality::SinglePartition)
+                || placed_operands)
         {
             let segment_metric = if cross_table { None } else { metric.clone() };
             // Once placement has produced its operands, or a scan may hold only a fragment of a
@@ -2372,19 +3202,18 @@ impl PromPlanner {
     }
 }
 
-/// The typed empty input of a discovered selector that matched no metric table.
-///
-/// An empty raw-series frame with explicit labels, no metric name, and `schema`'s fields. The
-/// planner may later re-lay it out to match a set-operation sibling.
+/// The typed empty input of a discovered selector that matched no metric table: an empty raw-series
+/// frame with explicit labels, no metric name, and `schema`'s fields.
 fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Result<PreparedInput> {
-    let input = empty_discovered_frame(&schema)?;
+    let input = typed_empty_frame(&schema)?;
     Ok((input, schema, None, time_index, Vec::new(), false, false))
 }
 
-fn empty_discovered_frame(schema: &SeriesSchema) -> Result<LogicalPlan> {
-    let frame =
-        raw_series_frame_schema_with_ordering(schema, &RawLabelSource::Explicit, NATIVE_ORDERING)
-            .context(DataFusionPlanningSnafu)?;
+/// An empty explicit-label series frame declaring `schema`; a raw or evaluated schema decides its
+/// content.
+fn typed_empty_frame(schema: &SeriesSchema) -> Result<LogicalPlan> {
+    let frame = frame_schema_with(schema, FrameLabelMode::Explicit, None, NATIVE_ORDERING)
+        .context(DataFusionPlanningSnafu)?;
     Ok(LogicalPlan::EmptyRelation(EmptyRelation {
         produce_one_row: false,
         schema: Arc::new(
@@ -2409,11 +3238,11 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
-/// the remaining operators keep it. `None` when nothing is left to declare.
-fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
+/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a
+/// name.
+fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Vec<String> {
     let Some(matchers) = matchers else {
-        return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
+        return vec![DEFAULT_FIELD_COLUMN.to_string()];
     };
     let mut fields = Vec::with_capacity(matchers.len());
     for matcher in matchers
@@ -2424,14 +3253,10 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
             fields.push(matcher.value.clone());
         }
     }
-    if !fields.is_empty() {
-        return Some(fields);
+    if fields.is_empty() {
+        fields.push(DEFAULT_FIELD_COLUMN.to_string());
     }
-    // No matcher states a name, so the default field is the one these operators keep or drop.
-    let keeps_default = matchers
-        .iter()
-        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
-    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+    fields
 }
 
 /// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
@@ -2525,6 +3350,31 @@ fn reads_presence(expr: &PromExpr) -> bool {
     presence.0
 }
 
+/// The raw source a discovered union child reads, and the re-declaration above it.
+fn discovered_child_source(plan: &LogicalPlan) -> Option<(Option<&Extension>, &Extension)> {
+    let LogicalPlan::Extension(extension) = plan else {
+        return None;
+    };
+    if extension.node.as_any().is::<RawSeriesSource>() {
+        return Some((None, extension));
+    }
+    if !extension.node.as_any().is::<FrameRedeclare>() {
+        return None;
+    }
+    let inputs = plan.inputs();
+    let [input] = inputs.as_slice() else {
+        return None;
+    };
+    let LogicalPlan::Extension(source) = *input else {
+        return None;
+    };
+    source
+        .node
+        .as_any()
+        .is::<RawSeriesSource>()
+        .then_some((Some(extension), source))
+}
+
 /// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
 /// absent, and applies the matchers above the scan: a file-engine scan uses filters only to prune.
 fn row_source_input(
@@ -2578,7 +3428,7 @@ fn bind_row_source_filters(
     inclusive: bool,
     time: &str,
 ) -> std::result::Result<(LogicalPlan, ArrowTimeUnit), DataFusionError> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::common::tree_node::Transformed;
 
     let unit = match source
         .input()
@@ -2804,29 +3654,71 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
+/// `frame_tags` replaces the tags derived from the root when a frame already carries them. A
+/// synthetic time column (when no input reads a table) moves off a value or tag collision.
+fn rows_layout(
+    expression: &str,
+    root: &NativeNode,
+    source_tags: &[Vec<String>],
+    frame_tags: Option<&[String]>,
+    time: String,
+    has_known_layout_input: bool,
+) -> Option<RowsLayout> {
+    let output_tags = match &root.output {
+        NativeType::Scalar(_) => Vec::new(),
+        NativeType::Samples(_) => match frame_tags {
+            Some(tags) => tags.to_vec(),
+            None => match fused_output_tags(root, source_tags) {
+                Some(tags) => tags,
+                None => return declined("root_has_no_output_labels"),
+            },
+        },
+        NativeType::AggregateState(_) => {
+            return declined("aggregate_state_is_not_a_statement_answer");
+        }
+    };
+    let row_tags = with_row_name_column(root, output_tags.clone());
+    let Some(root_fields) = native_root_fields(root) else {
+        return declined("root_has_no_value_columns");
+    };
+    let time = if has_known_layout_input {
+        time
+    } else {
+        let value_names = expression_field_names(expression, &root_fields);
+        if value_names
+            .iter()
+            .any(|name| row_tags.iter().any(|tag| tag == name))
+        {
+            return declined("value_column_collides_with_a_tag");
+        }
+        free_time_index(&time, &value_names, &row_tags)
+    };
+    Some((output_tags, row_tags, root_fields, time))
+}
+
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
-/// `rawinput`; the returned node runs the `Final` aggregate and the suffix in `format`. The
-/// physical planner puts a `SeriesRepartitionExec` between them. `value_schema`'s value columns
-/// must match the partial state's accumulator count.
+/// each input in `inputs`, bound to that input's metric and tags. One partial feeds the returned
+/// node's `Final` aggregate directly; several are unioned without deduplicating their state
+/// frames, and the single `Final` merges every group's contributions. The returned node runs the
+/// `Final` aggregate and the suffix in `format` under `binding`. The physical planner puts a
+/// `SeriesRepartitionExec` between them. `value_schema`'s value columns must match the partial
+/// state's accumulator count.
 fn plan_split_aggregate(
     promql: Arc<str>,
     partial: NativeTree,
     final_tree: NativeTree,
     binding: FusedSeriesBinding,
-    rawinput: LogicalPlan,
+    inputs: Vec<segment::DiscoveredRawSource>,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
 ) -> Result<FusedSeries> {
-    let state_accumulators = match &partial.root().output {
-        NativeType::AggregateState(state) => state.accumulators.len(),
-        _ => {
-            return Err(DataFusionError::Plan(format!(
-                "the partial tree for `{promql}` does not produce aggregate state"
-            )))
-            .context(DataFusionPlanningSnafu);
-        }
+    let NativeType::AggregateState(state) = &partial.root().output else {
+        return Err(DataFusionError::Plan(format!(
+            "the partial tree for `{promql}` does not produce aggregate state"
+        )))
+        .context(DataFusionPlanningSnafu);
     };
     // Value columns are all floats or all histograms, which need not match the state's kind.
     let histogram_type = native_histogram_value_type().as_arrow_type();
@@ -2837,28 +3729,45 @@ fn plan_split_aggregate(
             field.data_type() == &ArrowDataType::Float64 || field.data_type() == &histogram_type
         })
         .count();
-    if values != state_accumulators {
+    let accumulators = state.accumulators.len();
+    if values != accumulators {
         return Err(DataFusionError::Plan(format!(
-            "the partial state for `{promql}` has {state_accumulators} accumulator(s), but the output schema declares \
+            "the partial state for `{promql}` has {accumulators} accumulator(s), but the output schema declares \
              {values} value column(s)"
         )))
         .context(DataFusionPlanningSnafu);
     }
     // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
-    let partial_binding = FusedSeriesBinding {
-        grid: match &partial.root().output {
-            NativeType::AggregateState(state) => Arc::clone(&state.grid),
-            _ => Arc::clone(&binding.grid),
-        },
-        ..binding.clone()
+    let grid = Arc::clone(&state.grid);
+    let mut partials = Vec::with_capacity(inputs.len());
+    let produce = |tree: NativeTree, input: segment::DiscoveredRawSource| -> Result<LogicalPlan> {
+        let node = FusedSeries::try_new_state_export(
+            Arc::clone(&promql),
+            tree,
+            FusedSeriesBinding {
+                grid: Arc::clone(&grid),
+                time_index: binding.time_index.clone(),
+                tags: input.tags,
+                metric_name: input.metric,
+            },
+            vec![input.input],
+        )
+        .context(DataFusionPlanningSnafu)?;
+        Ok(LogicalPlan::Extension(Extension {
+            node: Arc::new(node),
+        }))
     };
-    let partial = FusedSeries::try_new_state_export(
-        Arc::clone(&promql),
-        partial,
-        partial_binding,
-        vec![rawinput],
-    )
-    .context(DataFusionPlanningSnafu)?;
+    for input in inputs {
+        partials.push(produce(partial.clone(), input)?);
+    }
+    let state_input = if partials.len() == 1 {
+        partials.remove(0)
+    } else {
+        LogicalPlan::Union(
+            Union::try_new_with_loose_types(partials.into_iter().map(Arc::new).collect())
+                .context(DataFusionPlanningSnafu)?,
+        )
+    };
     let output_schema = match format {
         FusedOutputFormat::PlainRows => value_schema,
         FusedOutputFormat::SeriesFrame => {
@@ -2871,9 +3780,7 @@ fn plan_split_aggregate(
         promql,
         final_tree,
         binding,
-        vec![LogicalPlan::Extension(Extension {
-            node: Arc::new(partial),
-        })],
+        vec![state_input],
         output_schema,
         format,
     )
@@ -2962,8 +3869,8 @@ pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPl
     })
 }
 
-/// The most metric tables one discovered selector will scan; more is a planning error.
-const MAX_DISCOVERED_METRICS: usize = 1024;
+/// The most independent scans one discovered selector may plan; more is a planning error.
+pub(crate) const MAX_DISCOVERED_SCANS: usize = 1024;
 
 /// What a selector reads, and the rows each of its `or` alternatives keeps.
 ///
@@ -3104,7 +4011,7 @@ fn alternative_conjuncts(groups: &[AlternativeGroup], schema: &DFSchemaRef) -> R
 fn row_matchers_need_a_dropped_column(
     matchers: &Matchers,
     groups: &[AlternativeGroup],
-    schema: &DFSchemaRef,
+    find_column: impl Fn(&str) -> Option<String>,
     read: &[&str],
 ) -> bool {
     let named = matchers
@@ -3112,7 +4019,7 @@ fn row_matchers_need_a_dropped_column(
         .iter()
         .chain(groups.iter().flat_map(|group| group.rows.matchers.iter()))
         .filter(|matcher| !names_what_is_read(matcher))
-        .filter_map(|matcher| PromPlanner::find_case_sensitive_column(schema, &matcher.name));
+        .filter_map(|matcher| find_column(&matcher.name));
     named
         .into_iter()
         .any(|column| !read.contains(&column.as_str()))
@@ -3312,7 +4219,7 @@ fn collect_selectors_with_set_operations<'a>(
 /// or an empty discovery carry none.
 fn has_known_layout(input: &PreparedInput) -> bool {
     let (scan, _, metric, ..) = input;
-    !is_empty_discovered_input(scan) || metric.is_some()
+    !is_typed_empty_input(scan) || metric.is_some()
 }
 
 /// The index of the input with a known layout each unknown empty input is laid out by, in
@@ -3466,14 +4373,14 @@ mod tests {
     use promql::native::plan::{
         NativeExpr, NativeNode, NativeTree, fused_output_tags, reads_across_series,
     };
-    use promql::native::segment::{cut_segments, region_local_segment};
+    use promql::native::segment::{cut_segments, independent_scan_pair, region_local_segment};
     use session::context::QueryContextBuilder;
 
     use super::{
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
-        independent_scan_pair, native_promql_requested, native_promql_resolved,
-        native_raw_plan_bounds_region_reads, scan_time_filter, subtree_aggregate_operands,
+        native_promql_requested, native_promql_resolved, native_raw_plan_bounds_region_reads,
+        scan_time_filter, subtree_aggregate_operands,
     };
 
     /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.
@@ -4023,6 +4930,7 @@ mod tests {
             let routes = [SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                ..Default::default()
             }];
             let placement = regional_placement(&tree, &routes, &[], true)
                 .unwrap()

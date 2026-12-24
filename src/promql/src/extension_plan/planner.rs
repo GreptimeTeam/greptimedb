@@ -38,9 +38,9 @@ use table::table::scan::{
 };
 
 use crate::extension_plan::{
-    Absent, EmptyMetric, FusedSeries, HistogramFold, InstantManipulate, RangeManipulate,
-    RawSeriesSource, RowSeriesSource, RowSeriesSourceExec, ScalarCalculate, SeriesDivide,
-    SeriesNormalize, SeriesRepartitionExec, UnionDistinctOn,
+    Absent, EmptyMetric, FrameRedeclare, FusedSeries, HistogramFold, InstantManipulate,
+    RangeManipulate, RawSeriesSource, RowSeriesSource, RowSeriesSourceExec, ScalarCalculate,
+    SeriesDivide, SeriesNormalize, SeriesRepartitionExec, UnionDistinctOn,
 };
 
 pub struct PromExtensionPlanner;
@@ -89,6 +89,8 @@ impl ExtensionPlanner for PromExtensionPlanner {
                 config.execution.target_partitions,
                 adaptive_scan_parallelism(config),
             )
+        } else if let Some(node) = node.as_any().downcast_ref::<FrameRedeclare>() {
+            node.to_execution_plan(physical_inputs[0].clone()).map(Some)
         } else if let Some(node) = node.as_any().downcast_ref::<RawSeriesSource>() {
             let config = session.config_options();
             plan_raw_series_source(
