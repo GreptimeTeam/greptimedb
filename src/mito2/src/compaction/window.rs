@@ -247,6 +247,7 @@ fn build_output(windows: BTreeMap<i64, (i64, Vec<FileHandle>)>) -> Vec<Compactio
             filter_deleted: false,
             flushed_sequence: 0,
             output_time_range,
+            unselected_ranges: None,
         };
         outputs.push(output);
     }

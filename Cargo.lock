@@ -2514,6 +2514,7 @@ dependencies = [
  "anyhow",
  "common-error",
  "common-macro",
+ "libc",
  "mappings",
  "pprof_util",
  "snafu 0.8.6",

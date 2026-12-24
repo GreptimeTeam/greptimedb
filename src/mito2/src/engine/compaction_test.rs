@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +44,8 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::{CompactionListener, EventListener};
 use crate::read::scan_region::Scanner;
-use crate::sst::file::RegionFileId;
+use crate::region::MitoRegionRef;
+use crate::sst::file::{FileHandle, RegionFileId};
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, column_metadata_to_column_schema, put_rows,
@@ -953,6 +954,7 @@ fn serialized_pick_of_all_files(
             filter_deleted: true,
             flushed_sequence: version.flushed_sequence,
             output_time_range: None,
+            unselected_ranges: None,
         }],
         time_window_size: 3600,
         ..Default::default()
@@ -1015,15 +1017,49 @@ async fn compact_remotely(
     job.stop_purger_scheduler().await.unwrap();
 }
 
-/// A merge that proves no other SST overlaps it can drop row sequences. One that proves nothing
-/// must keep them, or an old row could beat a newer version outside the merge.
-#[tokio::test]
-async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
-    use datatypes::arrow::datatypes::{Float64Type, UInt64Type};
+/// Reads the row sequences of a Narthex SST by timestamp in milliseconds.
+async fn narthex_row_sequences(region: &MitoRegionRef, file: &FileHandle) -> BTreeMap<i64, u64> {
+    use datatypes::arrow::datatypes::UInt64Type;
     use futures::TryStreamExt;
 
     use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
     use crate::series_index::samples::reader::SamplesReader;
+
+    let batches = SamplesReader::open(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region.access_layer.build_region_dir(region.region_id),
+    )
+    .await
+    .unwrap()
+    .read(SamplesReadRequest {
+        projection: vec!["ts".to_string(), "__sequence".to_string()],
+        ..Default::default()
+    })
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let ts = batch.column_by_name("ts").unwrap();
+            let sequences = batch.column_by_name("__sequence").unwrap();
+            ts.as_primitive::<TimestampMillisecondType>()
+                .values()
+                .iter()
+                .copied()
+                .zip(sequences.as_primitive::<UInt64Type>().values().to_vec())
+        })
+        .collect()
+}
+
+/// A merge that proves no other SST overlaps it can drop row sequences. One that proves nothing
+/// must keep them, or an old row could beat a newer version outside the merge.
+#[tokio::test]
+async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
+    use datatypes::arrow::datatypes::Float64Type;
+
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
@@ -1085,31 +1121,8 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
             panic!("expected one merged file, got {}", files.len());
         };
         let file_sequence = file.meta_ref().sequence.unwrap().get();
-        let batches = SamplesReader::open(
-            region.access_layer.object_store().clone(),
-            (*file).clone(),
-            &region.access_layer.build_region_dir(region_id),
-        )
-        .await
-        .unwrap()
-        .read(SamplesReadRequest {
-            projection: vec!["__sequence".to_string()],
-            ..Default::default()
-        })
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-        let sequences = batches
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .column(0)
-                    .as_primitive::<UInt64Type>()
-                    .values()
-                    .to_vec()
-            })
-            .collect::<HashSet<_>>();
+        let sequences = narthex_row_sequences(&region, file).await;
+        let sequences = sequences.into_values().collect::<HashSet<_>>();
         if proves_no_overlap {
             assert_eq!(HashSet::from([file_sequence]), sequences);
         } else {
@@ -1145,6 +1158,118 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
         assert_eq!(vec![(1000, 10.0), (2000, 20.0), (3000, 3.0)], rows);
         engine.stop().await.unwrap();
     }
+}
+
+/// A merge next to an SST that shares one of its timestamps drops the row sequences elsewhere and
+/// keeps the ones at that timestamp, where the other SST holds a newer version.
+#[rstest::rstest]
+#[case::known_ranges(true)]
+#[case::from_older_datanode(false)]
+#[tokio::test]
+async fn test_narthex_compaction_keeps_row_sequences_inside_unselected_ssts(
+    #[case] known_ranges: bool,
+) {
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    engine
+        .handle_request(region_id, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    let key = new_sparse_primary_key(
+        &["a"],
+        &engine.get_region(region_id).unwrap().metadata(),
+        42,
+        7,
+    );
+    // The middle SST is newer than the first one and older than the last one.
+    for rows in [
+        [(1000, 1.0), (2000, 2.0)].as_slice(),
+        &[(2000, 20.0)],
+        &[(3000, 3.0)],
+    ] {
+        for (ts, value) in rows {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), *ts, Some(*value)))
+                .await
+                .unwrap();
+        }
+        flush(&engine, region_id).await;
+    }
+
+    let version = engine.get_region(region_id).unwrap().version();
+    let shared = (
+        Timestamp::new_millisecond(2000),
+        Timestamp::new_millisecond(2000),
+    );
+    let (unselected, inputs): (Vec<_>, Vec<_>) = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values().cloned())
+        .partition(|file| file.time_range() == shared);
+    assert_eq!((1, 2), (unselected.len(), inputs.len()));
+    let picked = (&crate::compaction::picker::PickerOutput {
+        outputs: vec![crate::compaction::CompactionOutput {
+            output_level: 1,
+            inputs,
+            filter_deleted: false,
+            flushed_sequence: version.flushed_sequence,
+            output_time_range: None,
+            unselected_ranges: known_ranges.then(|| vec![shared]),
+        }],
+        time_window_size: 3600,
+        ..Default::default()
+    })
+        .into();
+    compact_remotely(&env, &engine, region_id, &create, picked).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let merged = version.ssts.levels()[1].files.values().next().unwrap();
+    let last = merged.meta_ref().sequence.unwrap().get();
+    let sequences = narthex_row_sequences(&region, merged).await;
+    assert_eq!(last, sequences[&3000]);
+    assert!(sequences[&2000] < unselected[0].meta_ref().sequence.unwrap().get());
+    assert_eq!(known_ranges, sequences[&1000] == last);
+
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 3.0, 20.0], values);
+    engine.stop().await.unwrap();
 }
 
 /// An imported SST gets a higher sequence than the last flush and than rows still in the memtable.

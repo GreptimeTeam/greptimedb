@@ -34,6 +34,7 @@ use common_catalog::consts::{FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE, MITO2_ENGI
 use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::frame_schema_with;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::TableSource;
@@ -60,14 +61,14 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, RegionalPlacement, SelectorRoute, canonical_boundary_stages,
-    canonical_local_prefix, contains_canonical_merge, contains_global_consumer,
-    evaluated_frame_stages, region_local_segment, regional_placement, segment_tree,
-    with_row_name_column,
+    self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
+    build_regional_binary_pair, canonical_boundary_stages, canonical_local_prefix,
+    contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
+    region_local_segment, regional_placement, segment_tree, with_row_name_column,
 };
 // Re-exported for the dist planner's commutativity check, `crate::planner` and tests.
 pub(crate) use promql::native::segment::{
-    independent_scan_pair, is_sourced_plan, is_typed_empty_input, pointwise_operand,
+    is_sourced_plan, is_typed_empty_input, pointwise_operand,
 };
 use promql::raw_time::RawTimeUnit;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher, Matchers};
@@ -81,7 +82,9 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
 };
+use table::metadata::TableInfo;
 
+use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
     DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
@@ -299,6 +302,140 @@ pub(super) fn declined_statement(reason: &'static str) -> crate::promql::error::
 #[cfg(test)]
 pub(crate) fn take_native_attempts() -> usize {
     NATIVE_ATTEMPTS.with(|attempts| attempts.replace(0))
+}
+
+/// The labels each source occurrence of `fused` carries, including `__name__` when the node binds
+/// a metric name.
+pub(crate) fn fused_source_tags(fused: &FusedSeries) -> Vec<Vec<String>> {
+    let binding = fused.binding();
+    let mut tags = binding.tags.clone();
+    if binding.metric_name.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+        tags.push(METRIC_NAME.to_string());
+    }
+    let source_count = fused
+        .tree()
+        .root()
+        .inputs()
+        .into_iter()
+        .map(|input| input.source_index + 1)
+        .max()
+        .unwrap_or_default();
+    vec![tags; source_count]
+}
+
+/// The regional match over `fused`, when it pairs two same-table scans. The result names the
+/// labels its matching determines and both operands and result keep unchanged.
+pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinaryPair> {
+    if fused.format() != FusedOutputFormat::PlainRows
+        || fused.is_canonical_producer()
+        || fused.reads_aggregate_state()
+    {
+        return None;
+    }
+    let children = fused.children();
+    if children.len() != 2 || !same_table_scans(children) {
+        return None;
+    }
+    let source_tags = fused_source_tags(fused);
+    build_regional_binary_pair(fused.tree().root(), &source_tags)
+}
+
+/// What the native region-local nodes of a plan require of the physical route.
+#[derive(Default)]
+pub(crate) struct RegionalRoute {
+    pair: Option<RegionalBinaryPair>,
+    single_region: bool,
+    whole_series: bool,
+}
+
+impl RegionalRoute {
+    /// The admitted regional binary pair, if the plan holds one.
+    pub(crate) fn pair(&self) -> Option<&RegionalBinaryPair> {
+        self.pair.as_ref()
+    }
+
+    /// Whether a bare multi-scan node that no matching key routes together
+    /// requires the complete physical route to have one region.
+    pub(crate) fn requires_single_region(&self) -> bool {
+        self.single_region
+    }
+
+    /// Whether a native node over bare scans requires routes that keep every series in one region.
+    pub(crate) fn requires_whole_series_routes(&self) -> bool {
+        self.whole_series
+    }
+}
+
+/// Whether `fused` reads bare table scans and so needs every series to stay in one region.
+pub(crate) fn requires_whole_series_route(fused: &FusedSeries) -> bool {
+    !fused.is_canonical_producer()
+        && !fused.children().is_empty()
+        && fused
+            .children()
+            .iter()
+            .all(|child| matches!(child, LogicalPlan::TableScan(_)))
+}
+
+/// The regional and whole-series route requirements anywhere in `plan`.
+///
+/// The first admitted pair ends the walk.
+pub(crate) fn regional_route_on_plan(
+    plan: &LogicalPlan,
+) -> datafusion::common::Result<RegionalRoute> {
+    let mut route = RegionalRoute::default();
+    plan.apply(|plan| {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+        {
+            let pair = regional_binary_pair(fused);
+            if pair.is_none() && requires_single_region_route(fused) {
+                route.single_region = true;
+            }
+            route.whole_series |= requires_whole_series_route(fused);
+            if let Some(pair) = pair {
+                route.pair = Some(pair);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(route)
+}
+
+/// The physical partition keys of a plain table layout that a match can carry unchanged: each
+/// must be a non-null string tag column and not a reserved `__` label.
+fn regional_routing_keys(table_info: &TableInfo) -> Option<Vec<String>> {
+    let meta = &table_info.meta;
+    let columns = meta.schema.column_schemas();
+    let partition_keys = &meta.partition_key_indices;
+    if partition_keys.is_empty() {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(partition_keys.len());
+    for &index in partition_keys {
+        let column = columns.get(index)?;
+        if column.is_time_index()
+            || column.is_nullable()
+            || !column.data_type.is_string()
+            || column.name.is_empty()
+            || column.name.starts_with("__")
+            || keys.iter().any(|key| key == &column.name)
+        {
+            return None;
+        }
+        keys.push(column.name.clone());
+    }
+    Some(keys)
+}
+
+/// The physical partition keys when the resolved table is a plain layout and an admitted pair
+/// determines and keeps every one of them unchanged.
+pub(crate) fn regional_binary_pair_table_matches(
+    table_info: &TableInfo,
+    pair: &RegionalBinaryPair,
+) -> Option<Vec<String>> {
+    let keys = regional_routing_keys(table_info)?;
+    keys.iter().all(|key| pair.preserves(key)).then_some(keys)
 }
 
 impl PromPlanner {
@@ -1046,23 +1183,51 @@ impl PromPlanner {
         ))
     }
 
-    async fn routes_keep_series_in_one_region(
+    /// Whether every series of `scan` stays in one region, and the route it proves: its table
+    /// identity and physical partition keys, which are empty when the complete route is one region.
+    async fn table_route_facts(
         &self,
         scan: &LogicalPlan,
         query_engine_state: &QueryEngineState,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<ColocationRoute>)> {
         let (LogicalPlan::TableScan(scan), Some(partition_rule_manager)) =
             (scan, query_engine_state.partition_rule_manager())
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let table = self.table_from_source(&scan.source)?;
-        Ok(crate::dist_plan::table_series_disjoint(
-            query_engine_state.catalog_manager(),
-            partition_rule_manager,
-            &table.table_info(),
-        )
-        .await)
+        let info = table.table_info();
+        let Some((physical_table_id, physical_table_route)) =
+            crate::dist_plan::table_series_disjoint(
+                query_engine_state.catalog_manager(),
+                partition_rule_manager,
+                &info,
+            )
+            .await
+        else {
+            return Ok((false, None));
+        };
+        if physical_table_id != info.ident.table_id {
+            return Ok((true, None));
+        }
+        let partition_keys = if crate::dist_plan::physical_route_single_region(
+            physical_table_id,
+            &physical_table_route.region_routes,
+        ) {
+            Vec::new()
+        } else {
+            let Some(partition_keys) = regional_routing_keys(info.as_ref()) else {
+                return Ok((true, None));
+            };
+            partition_keys
+        };
+        Ok((
+            true,
+            Some(ColocationRoute {
+                table_id: info.ident.table_id,
+                partition_keys: partition_keys.into(),
+            }),
+        ))
     }
 
     /// The unit of the time index `scan` reads.
@@ -2585,8 +2750,9 @@ impl PromPlanner {
                 && split_candidate;
             let partial_input = discovered.unwrap_or(&bare_scans[0]);
             let partial_on_regions = if partial_candidate {
-                self.routes_keep_series_in_one_region(partial_input, query_engine_state)
+                self.table_route_facts(partial_input, query_engine_state)
                     .await?
+                    .0
             } else {
                 false
             };
@@ -2600,7 +2766,7 @@ impl PromPlanner {
             && statement_kind == Some(FieldKind::Float)
         {
             let mut routes = vec![SelectorRoute::default(); prepared.len()];
-            let mut tables = HashMap::new();
+            let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
             for (input, (scan, _, metric, _, tags, _, split)) in
                 compiled.inputs.iter().zip(prepared.iter())
             {
@@ -2615,14 +2781,14 @@ impl PromPlanner {
                         (&table.table_name, bare)
                     }
                 };
-                let proved = if let Some(proved) = tables.get(table_name) {
-                    *proved
+                let (proved, colocation) = if let Some(cached) = tables.get(table_name).cloned() {
+                    cached
                 } else {
-                    let proved = self
-                        .routes_keep_series_in_one_region(bare_scan, query_engine_state)
+                    let facts = self
+                        .table_route_facts(bare_scan, query_engine_state)
                         .await?;
-                    tables.insert(table_name.clone(), proved);
-                    proved
+                    tables.insert(table_name.clone(), facts.clone());
+                    facts
                 };
                 if !*split || proved {
                     routes[input.source_index] = SelectorRoute {
@@ -2634,6 +2800,11 @@ impl PromPlanner {
                                 .map(String::as_str)
                                 .filter(|tag| *tag != METRIC_NAME),
                         ),
+                        colocation: if !cross_table && format == FusedOutputFormat::PlainRows {
+                            colocation
+                        } else {
+                            None
+                        },
                     };
                 }
             }
@@ -2691,17 +2862,24 @@ impl PromPlanner {
                 Union::try_new_with_loose_types(plans).context(DataFusionPlanningSnafu)?,
             );
         }
-        let window_on_regions = single_bare_scan
-            && !required_placement
-            && placement.as_ref().is_some_and(RegionalPlacement::at_root);
-        let regional_scan = partial_on_regions || window_on_regions;
-        let per_source_inputs = cross_table
-            || (spans_regions && !regional_scan)
-            || (any_partitioned && canonical_merge)
-            || (multi_input
-                && (any_partitioned
-                    || required_placement
-                    || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan))));
+        let regional_pair_placed = placement
+            .as_ref()
+            .is_some_and(RegionalPlacement::is_regional_pair);
+        let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
+            && (regional_pair_placed || !required_placement);
+        let window_on_regions = single_bare_scan && placed_root;
+        // A regional pair is a root placement too: the regions evaluate the match, so its scans
+        // stay bare.
+        let regional_scan = partial_on_regions || window_on_regions || regional_pair_placed;
+        let per_source_inputs = !placed_root
+            && (cross_table
+                || (spans_regions && !regional_scan)
+                || (any_partitioned && canonical_merge)
+                || (multi_input
+                    && (any_partitioned
+                        || required_placement
+                        || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan)))));
+
         let any_split_series = !regional_scan && has_split_series;
         let per_source = prepared
             .iter()
@@ -2916,6 +3094,7 @@ impl PromPlanner {
             )));
         }
         if !mixed_rows
+            && !regional_pair_placed
             && (required_placement
                 || matches!(locality, InputLocality::SinglePartition)
                 || placed_operands)
@@ -3339,7 +3518,7 @@ fn bind_row_source_filters(
     inclusive: bool,
     time: &str,
 ) -> std::result::Result<(LogicalPlan, ArrowTimeUnit), DataFusionError> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::common::tree_node::Transformed;
 
     let unit = match source
         .input()
@@ -4284,14 +4463,14 @@ mod tests {
     use promql::native::plan::{
         NativeExpr, NativeNode, NativeTree, fused_output_tags, reads_across_series,
     };
-    use promql::native::segment::{cut_segments, region_local_segment};
+    use promql::native::segment::{cut_segments, independent_scan_pair, region_local_segment};
     use session::context::QueryContextBuilder;
 
     use super::{
         ArrowDataType, FieldKind, METRIC_NAME, NATIVE_PROMQL_EXTENSION_KEY, NativeType,
         PromPlanner, collect_selectors_with_set_operations, fused_output_schema,
-        independent_scan_pair, native_promql_requested, native_promql_resolved,
-        native_raw_plan_bounds_region_reads, scan_time_filter, subtree_aggregate_operands,
+        native_promql_requested, native_promql_resolved, native_raw_plan_bounds_region_reads,
+        scan_time_filter, subtree_aggregate_operands,
     };
 
     /// Scalar-sided wrappers recurse to a pair of folding vectors and nothing else.
@@ -4841,6 +5020,7 @@ mod tests {
             let routes = [SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                ..Default::default()
             }];
             let placement = regional_placement(&tree, &routes, &[], true)
                 .unwrap()
