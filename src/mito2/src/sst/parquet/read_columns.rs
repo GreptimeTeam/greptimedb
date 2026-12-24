@@ -245,6 +245,39 @@ pub(crate) fn build_projection_plan(
     })
 }
 
+/// Resolves the leaf column that stores the exact object path `path` (root column name
+/// first) as a plain 64-bit integer.
+///
+/// Returns `None` unless this file materializes the whole path as a single required-shape
+/// leaf: exactly one leaf has the path, a path inside a group only, no repeated ancestor (so
+/// leaf rows are row-group rows), no logical/converted type (so the value is not a date, time
+/// or decimal), and the plain `INT64` physical type. That is the layout a JSON2 `BIGINT`
+/// type hint writes.
+pub(crate) fn find_int64_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut leaves = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.path().parts() == path);
+    let (leaf, column) = leaves.next()?;
+    // A duplicate path is ambiguous, so it cannot be resolved to one leaf.
+    if leaves.next().is_some() {
+        return None;
+    }
+    // A repeated ancestor would make the leaf array a list whose entries are not rows.
+    if column.max_rep_level() != 0
+        || column.physical_type() != PhysicalType::INT64
+        || column.converted_type() != ConvertedType::NONE
+        || column.logical_type_ref().is_some()
+    {
+        return None;
+    }
+    Some(leaf)
+}
+
 /// Builds parquet leaf-column indices for reading a parquet file.
 ///
 /// Returns `(matched_leaves, matched_roots)`:
@@ -698,6 +731,50 @@ mod tests {
         col.merge_nested_paths(vec![]);
 
         assert!(col.nested_paths().is_empty());
+    }
+
+    #[test]
+    fn test_find_int64_leaf_index_rejects_duplicate_paths() {
+        let leaf_a = Arc::new(
+            Type::primitive_type_builder("a", parquet::basic::Type::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let duplicate_a = Arc::new(
+            Type::primitive_type_builder("a", parquet::basic::Type::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let leaf_k = Arc::new(
+            Type::primitive_type_builder("k", parquet::basic::Type::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let root_j = Arc::new(
+            Type::group_type_builder("j")
+                .with_repetition(Repetition::REQUIRED)
+                .with_fields(vec![leaf_a, duplicate_a, leaf_k])
+                .build()
+                .unwrap(),
+        );
+        let schema = SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![root_j])
+                .build()
+                .unwrap(),
+        ));
+
+        assert_eq!(
+            None,
+            find_int64_leaf_index(&schema, &["j".to_string(), "a".to_string()])
+        );
+        assert_eq!(
+            Some(2),
+            find_int64_leaf_index(&schema, &["j".to_string(), "k".to_string()])
+        );
     }
 
     // Test schema:

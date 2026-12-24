@@ -28,7 +28,9 @@ use common_telemetry::debug;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::ScalarValue;
-use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, BooleanBufferBuilder};
+use datatypes::arrow::array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array, StructArray,
+};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::arrow::record_batch::RecordBatch;
@@ -55,8 +57,8 @@ use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::reader::{
-    DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
-    RowGroupReaderBuilder, SimpleFilterContext,
+    DynamicFilterSnapshot, JsonLeafFilterContext, MaybeFilter, PhysicalFilterContext,
+    RowGroupBuildContext, RowGroupReaderBuilder, SimpleFilterContext,
 };
 
 pub(crate) fn matching_row_ranges_by_primary_key(
@@ -359,12 +361,18 @@ pub(crate) fn build_bulk_filter_plan(
 /// expression instead of a logical [`Expr`]: see [`PhysicalFilterContext::new_dynamic`].
 /// Their masks are never cached, because the producer may republish the expression
 /// between row groups.
+///
+/// A JSON2 object equality is admitted as [`JsonLeafFilterContext`] when
+/// `enable_json_leaf_prefilter` is set: the pass then reads the one leaf the comparison needs
+/// instead of the whole JSON2 root. A read that rewrites its JSON2 columns, or a compaction that
+/// must keep every row it reads, clears that flag and keeps its other prefilters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reader_filter_plan(
     predicate: Option<&Predicate>,
     expected_metadata: Option<&RegionMetadata>,
     pre_filter_mode: PreFilterMode,
     enable_predicate_prefilter: bool,
+    enable_json_leaf_prefilter: bool,
     postpone_time_index_filter: bool,
     read_format: &FlatReadFormat,
     codec: &Arc<dyn PrimaryKeyCodec>,
@@ -381,6 +389,7 @@ pub(crate) fn build_reader_filter_plan(
     let mut prefilter_simple_filters = Vec::new();
     let mut remaining_simple_filters = Vec::new();
     let mut prefilter_physical_filters = Vec::new();
+    let mut prefilter_json_leaf_filters = Vec::new();
     let mut primary_key_filters = Vec::new();
     let mut pk_filter_contexts = Vec::new();
 
@@ -466,6 +475,24 @@ pub(crate) fn build_reader_filter_plan(
         {
             prefilter_physical_filters.push(filter);
         }
+
+        // A JSON2 leaf equality reads one leaf of the root column. It stays on the normal
+        // path whenever field predicates do: pruning a field value is only safe when the
+        // scan keeps no delete markers or older row versions to merge. It also stays off for a
+        // read whose JSON2 values a rewrite re-encodes, which `enable_json_leaf_prefilter`
+        // reports; the prefilters above are unaffected.
+        if field_prefilter_enabled
+            && enable_json_leaf_prefilter
+            && let Some(filter) = JsonLeafFilterContext::new_opt(
+                metadata,
+                expected_metadata,
+                read_format,
+                parquet_metadata.file_metadata().schema_descr(),
+                expr,
+            )
+        {
+            prefilter_json_leaf_filters.push(filter);
+        }
     }
 
     if !enable_predicate_prefilter {
@@ -509,6 +536,7 @@ pub(crate) fn build_reader_filter_plan(
         pk_filter_expr_strs,
         prefilter_simple_filters.clone(),
         prefilter_physical_filters,
+        prefilter_json_leaf_filters,
         schema_version,
         parquet_metadata,
     );
@@ -539,6 +567,8 @@ pub(crate) struct PrefilterContext {
     /// Physical filters that can be evaluated directly from the prefilter batch.
     /// Physical expressions are only applied in the prefilter phase.
     physical_filters: Vec<PhysicalFilterContext>,
+    /// JSON2 object equalities evaluated on the leaf they compare, not on the whole root.
+    json_leaf_filters: Vec<JsonLeafFilterContext>,
     /// Producer-owned dynamic filter snapshots, aligned with `physical_filters`.
     ///
     /// Captured when this row group's prefilter starts and evaluated for the whole pass.
@@ -600,6 +630,7 @@ pub(crate) struct PrefilterContextBuilder {
     pk_filter_expr_strs: Option<SmallVec<[String; 1]>>,
     filters: Vec<SimpleFilterContext>,
     physical_filters: Vec<PhysicalFilterContext>,
+    json_leaf_filters: Vec<JsonLeafFilterContext>,
     codec: Arc<dyn PrimaryKeyCodec>,
     metadata: RegionMetadataRef,
     schema_version: u64,
@@ -623,6 +654,7 @@ impl PrefilterContextBuilder {
         primary_key_filter_expr_strs: Option<SmallVec<[String; 1]>>,
         filters: Vec<SimpleFilterContext>,
         physical_filters: Vec<PhysicalFilterContext>,
+        mut json_leaf_filters: Vec<JsonLeafFilterContext>,
         schema_version: u64,
         parquet_metadata: &ParquetMetaData,
     ) -> Option<Self> {
@@ -652,8 +684,21 @@ impl PrefilterContextBuilder {
             prefilter_column_names.insert(filter_ctx.column_name().to_string());
         }
 
-        let prefilter_count =
+        // A JSON2 leaf filter reads part of its root, so it counts as reading that root.
+        let base_prefilter_count =
             compute_projection_count(&prefilter_column_names, read_format.arrow_schema());
+        // Without a leaf filter the counted set is the base one, so it is not cloned.
+        let prefilter_count = if json_leaf_filters.is_empty() {
+            base_prefilter_count
+        } else {
+            let mut counted_column_names = prefilter_column_names.clone();
+            counted_column_names.extend(
+                json_leaf_filters
+                    .iter()
+                    .map(|filter| filter.column_name().to_string()),
+            );
+            compute_projection_count(&counted_column_names, read_format.arrow_schema())
+        };
 
         if prefilter_count == 0 {
             return None;
@@ -669,15 +714,18 @@ impl PrefilterContextBuilder {
         };
         let total_count =
             read_format.parquet_read_columns().root_indices().len() + skipped_fixed_columns;
-        let remaining_count = total_count.saturating_sub(prefilter_count);
-        if pk_filters.is_none() && prefilter_count >= total_count {
-            return None;
-        }
 
-        if pk_filters.is_none()
-            && !should_use_prefilter(prefilter_count, remaining_count, total_count)
-        {
-            return None;
+        if !within_prefilter_budget(prefilter_count, total_count, pk_filters.is_some()) {
+            if json_leaf_filters.is_empty()
+                || base_prefilter_count == 0
+                || !within_prefilter_budget(base_prefilter_count, total_count, pk_filters.is_some())
+            {
+                return None;
+            }
+            // The leaf filters are the part of this plan added on top of the PK and column
+            // filters that already justify the pass, so they are the part it gives up when
+            // they push it over the budget those filters meet on their own.
+            json_leaf_filters.clear();
         }
 
         let proven_simple_filters =
@@ -688,6 +736,7 @@ impl PrefilterContextBuilder {
             pk_filter_expr_strs,
             filters,
             physical_filters,
+            json_leaf_filters,
             codec: Arc::clone(codec),
             metadata: metadata.clone(),
             schema_version,
@@ -709,6 +758,7 @@ impl PrefilterContextBuilder {
             pk_filter,
             filters: self.filters.clone(),
             physical_filters: self.physical_filters.clone(),
+            json_leaf_filters: self.json_leaf_filters.clone(),
             dynamic_snapshots: self
                 .physical_filters
                 .iter()
@@ -865,23 +915,42 @@ pub(crate) fn prefilter_read_projection(
     if entries.is_empty() {
         return None;
     }
-    let column_names = prefilter_column_names_for_entries(prefilter_ctx, &entries);
-    Some(compute_projection_mask(
-        &column_names,
-        &prefilter_ctx.arrow_schema,
+    Some(prefilter_projection(
+        prefilter_ctx,
+        &entries,
         parquet_schema,
     ))
 }
 
-fn compute_projection_mask(
-    column_names: &HashSet<String>,
-    arrow_schema: &datatypes::arrow::datatypes::SchemaRef,
+/// Returns the columns the prefilter pass reads for `entries`.
+///
+/// Whole roots are read for every filter that evaluates on a root column. A JSON2 leaf
+/// filter reads only the leaf it compares, never the remainder of its root. Every leaf of
+/// the pass shares one mask, so all of them cost a single union with the roots.
+fn prefilter_projection(
+    prefilter_ctx: &PrefilterContext,
+    entries: &[PrefilterEntry],
     parquet_schema: &SchemaDescriptor,
 ) -> ProjectionMask {
-    ProjectionMask::roots(
+    let column_names = prefilter_column_names_for_entries(prefilter_ctx, entries);
+    let mut mask = ProjectionMask::roots(
         parquet_schema,
-        projection_indices(column_names, arrow_schema),
-    )
+        projection_indices(&column_names, &prefilter_ctx.arrow_schema),
+    );
+    let leaf_indices: SmallVec<[usize; 2]> = entries
+        .iter()
+        .filter_map(|entry| match entry.kind {
+            PrefilterEntryKind::JsonLeaf(idx) => prefilter_ctx
+                .json_leaf_filters
+                .get(idx)
+                .map(|filter| filter.leaf_index()),
+            _ => None,
+        })
+        .collect();
+    if !leaf_indices.is_empty() {
+        mask.union(&ProjectionMask::leaves(parquet_schema, leaf_indices));
+    }
+    mask
 }
 
 fn compute_projection_count(
@@ -919,6 +988,22 @@ fn should_use_prefilter(
 
     let ratio = prefilter_count as f64 / total_count as f64;
     ratio <= PREFILTER_COLUMN_RATIO_THRESHOLD
+}
+
+/// Returns whether a prefilter pass that reads `prefilter_count` of the `total_count`
+/// columns a flat plan counts pays off. A PK filter decodes the primary key of every row
+/// anyway, so a plan that has one keeps the pass regardless of the ratio.
+fn within_prefilter_budget(
+    prefilter_count: usize,
+    total_count: usize,
+    has_pk_filter: bool,
+) -> bool {
+    if has_pk_filter {
+        return true;
+    }
+
+    let remaining_count = total_count.saturating_sub(prefilter_count);
+    should_use_prefilter(prefilter_count, remaining_count, total_count)
 }
 
 /// Returns whether a prefilter result of the row group is cached, in which case the
@@ -984,7 +1069,10 @@ async fn execute_prefilter_with_result_cache(
         }
     }
 
-    if misses.is_empty() && non_cacheable_physical.is_empty() {
+    if misses.is_empty()
+        && non_cacheable_physical.is_empty()
+        && prefilter_ctx.json_leaf_filters.is_empty()
+    {
         let combined_mask = hit_mask.unwrap_or_else(|| BooleanBuffer::new_set(0));
         let refined_selection =
             refined_selection_from_mask(&combined_mask, &build_ctx.row_selection);
@@ -1002,6 +1090,10 @@ async fn execute_prefilter_with_result_cache(
             .iter()
             .copied()
             .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
+    );
+    uncached_entries.extend(
+        (0..prefilter_ctx.json_leaf_filters.len())
+            .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::JsonLeaf(idx))),
     );
     let masks =
         build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &uncached_entries).await?;
@@ -1114,16 +1206,11 @@ async fn build_prefilter_masks(
     build_ctx: &RowGroupBuildContext<'_>,
     entries: &[PrefilterEntry],
 ) -> Result<PrefilterMasks> {
-    let prefilter_column_names = prefilter_column_names_for_entries(prefilter_ctx, entries);
     let parquet_schema = reader_builder
         .parquet_metadata()
         .file_metadata()
         .schema_descr();
-    let projection = compute_projection_mask(
-        &prefilter_column_names,
-        &prefilter_ctx.arrow_schema,
-        parquet_schema,
-    );
+    let projection = prefilter_projection(prefilter_ctx, entries, parquet_schema);
 
     let mut stream = reader_builder
         .build_with_projection(
@@ -1169,7 +1256,9 @@ async fn build_prefilter_masks(
                 PrefilterEntryKind::Physical(physical_idx) => dynamic_builders
                     .get_mut(physical_idx)
                     .and_then(Option::as_mut),
-                PrefilterEntryKind::Simple(_) | PrefilterEntryKind::PkGroup => None,
+                PrefilterEntryKind::Simple(_)
+                | PrefilterEntryKind::JsonLeaf(_)
+                | PrefilterEntryKind::PkGroup => None,
             };
             match dynamic_builder {
                 Some(builder) => builder.append_buffer(&mask),
@@ -1223,6 +1312,8 @@ fn prefilter_column_names_for_entries(
                         .to_string(),
                 );
             }
+            // A JSON2 leaf filter reads its leaf directly, not the whole root.
+            PrefilterEntryKind::JsonLeaf(_) => {}
             PrefilterEntryKind::PkGroup => {
                 prefilter_column_names.insert(PRIMARY_KEY_COLUMN_NAME.to_string());
             }
@@ -1282,6 +1373,10 @@ fn all_prefilter_entries(prefilter_ctx: &PrefilterContext) -> Vec<PrefilterEntry
             .filter(|(idx, _)| !prefilter_ctx.dynamic_filter_is_noop(*idx))
             .map(|(idx, _)| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
     );
+    entries.extend(
+        (0..prefilter_ctx.json_leaf_filters.len())
+            .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::JsonLeaf(idx))),
+    );
     entries
 }
 
@@ -1289,6 +1384,7 @@ fn all_prefilter_entries(prefilter_ctx: &PrefilterContext) -> Vec<PrefilterEntry
 enum PrefilterEntryKind {
     Simple(usize),
     Physical(usize),
+    JsonLeaf(usize),
     PkGroup,
 }
 
@@ -1459,6 +1555,9 @@ fn eval_entry_mask(
                 }
             }
         }
+        PrefilterEntryKind::JsonLeaf(idx) => {
+            json_leaf_filter_mask(batch, &prefilter_ctx.json_leaf_filters[idx], file_path)
+        }
         PrefilterEntryKind::PkGroup => {
             let pk_filter = prefilter_ctx.pk_filter.as_mut().context(UnexpectedSnafu {
                 reason: "Missing primary key filter for prefilter cache entry",
@@ -1564,37 +1663,110 @@ pub(crate) fn evaluate_physical_mask(
     Ok(result)
 }
 
+/// Evaluates a JSON2 leaf equality against the leaf this pass read.
+///
+/// A row matches when the leaf is non-null and equals the literal: `json_get` returns the
+/// stored leaf value for such a file, and `NULL = literal` is not true, so keeping only
+/// these rows can never drop a row the predicate keeps. A batch that does not carry the
+/// leaf where expected keeps every row.
+pub(crate) fn json_leaf_filter_mask(
+    batch: &RecordBatch,
+    filter_ctx: &JsonLeafFilterContext,
+    file_path: &str,
+) -> Result<BooleanBuffer> {
+    let num_rows = batch.num_rows();
+    let Some((root_idx, _)) = batch.schema().column_with_name(filter_ctx.column_name()) else {
+        debug!(
+            "Kept all rows: prefilter batch of file {} has no column {}",
+            file_path,
+            filter_ctx.column_name()
+        );
+        return Ok(BooleanBuffer::new_set(num_rows));
+    };
+    let Some(array) = json_leaf_array(batch, root_idx, filter_ctx.path()) else {
+        debug!(
+            "Kept all rows: {} has no leaf {:?} in the prefilter batch of file {}",
+            filter_ctx.column_name(),
+            filter_ctx.path(),
+            file_path
+        );
+        return Ok(BooleanBuffer::new_set(num_rows));
+    };
+    let Some(leaf) = array.as_any().downcast_ref::<Int64Array>() else {
+        debug!(
+            "Kept all rows: leaf {:?} of column {} (id {}) is not an int64 array in file {}",
+            filter_ctx.path(),
+            filter_ctx.column_name(),
+            filter_ctx.column_id(),
+            file_path
+        );
+        return Ok(BooleanBuffer::new_set(num_rows));
+    };
+    if leaf.len() != num_rows {
+        return Ok(BooleanBuffer::new_set(num_rows));
+    }
+
+    let mut builder = BooleanBufferBuilder::new(num_rows);
+    for row in 0..num_rows {
+        builder.append(leaf.is_valid(row) && leaf.value(row) == filter_ctx.value());
+    }
+    Ok(builder.finish())
+}
+
+/// Returns the leaf array at `path` under the root column at `root_idx`.
+///
+/// JSON2 stores each materialized path as a struct child, and `json_get` reads that child
+/// directly, so the array is what the predicate reads once the path materializes. Returns
+/// `None` unless every path segment is a struct child of the array above it.
+fn json_leaf_array(batch: &RecordBatch, root_idx: usize, path: &[String]) -> Option<ArrayRef> {
+    let mut array = batch.column(root_idx).clone();
+    for segment in path {
+        let structs = array.as_any().downcast_ref::<StructArray>()?;
+        array = structs.column_by_name(segment)?.clone();
+    }
+    Some(array)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use api::v1::SemanticType;
     use bytes::Bytes;
+    use common_function::scalars::json::json_get::JsonGetWithType;
     use common_recordbatch::filter::{SimpleFilterEvaluator, batch_filter};
     use datafusion::physical_plan::expressions::{
         Column, DynamicFilterPhysicalExpr, lit as physical_lit,
     };
     use datafusion_common::ScalarValue;
+    use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{Expr, col, lit};
     use datatypes::arrow::array::{
-        ArrayRef, DictionaryArray, Float64Array, Int32Array, TimestampMillisecondArray, UInt8Array,
-        UInt32Array, UInt64Array,
+        ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int32Array, Int64Array, StructArray,
+        TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
     };
-    use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
+    use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
+    use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType};
     use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::JsonNativeType;
     use datatypes::value::Value;
     use mito_codec::row_converter::{PrimaryKeyFilter, build_primary_key_codec};
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelector};
+    use parquet::schema::types::SchemaDescriptor;
     use store_api::codec::PrimaryKeyEncoding;
-    use store_api::metadata::RegionMetadataBuilder;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::region_request::{AlterKind, ModifyColumnType};
+    use store_api::storage::RegionId;
 
     use super::*;
     use crate::read::read_columns::ReadColumns;
     use crate::sst::internal_fields;
     use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
+    use crate::sst::parquet::reader::JsonLeafFilterContext;
     use crate::test_util::sst_util::{
         new_primary_key, new_record_batch_with_custom_sequence, sst_region_metadata,
         sst_region_metadata_with_encoding,
@@ -1959,6 +2131,7 @@ mod tests {
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             metadata.schema_version,
             &stats_metadata(&[vec![1]], None),
         );
@@ -2084,6 +2257,7 @@ mod tests {
             None,
             None,
             new_simple_filter_contexts(&metadata, &[col("field_0").gt(lit(1_u64))]),
+            Vec::new(),
             Vec::new(),
             metadata.schema_version,
             &stats_metadata(&[vec![2], vec![1]], None),
@@ -2213,6 +2387,7 @@ mod tests {
             pk_filter: None,
             filters,
             physical_filters: Vec::new(),
+            json_leaf_filters: Vec::new(),
             dynamic_snapshots: Vec::new(),
             schema_version: metadata.schema_version,
             pk_filter_expr_strs: None,
@@ -2276,6 +2451,7 @@ mod tests {
                 pk_filter: None,
                 filters: Vec::new(),
                 physical_filters: vec![filter],
+                json_leaf_filters: Vec::new(),
                 dynamic_snapshots: vec![snapshot],
                 schema_version: metadata.schema_version,
                 pk_filter_expr_strs: None,
@@ -2350,6 +2526,261 @@ mod tests {
         assert!(!should_use_prefilter(1, 1, 2));
         assert!(!should_use_prefilter(4, 3, 7));
         assert!(should_use_prefilter(3, 3, 6));
+    }
+
+    /// Builds `json_get(column, 'path', NULL::BIGINT) = value`.
+    fn json_leaf_eq_expr(column: &str, path: &str, value: i64) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            JsonGetWithType::udf(),
+            vec![col(column), lit(path), lit(ScalarValue::Int64(None))],
+        ))
+        .eq(lit(value))
+    }
+
+    /// A flat SST of four `UInt64` field columns, one JSON2 root `j` that materializes
+    /// `status` and `code` as `BIGINT` leaves, and the time index.
+    struct Json2LeafFixture {
+        metadata: RegionMetadataRef,
+        parquet_metadata: Arc<ParquetMetaData>,
+        read_format: FlatReadFormat,
+    }
+
+    impl Json2LeafFixture {
+        fn new() -> Self {
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+            for (column_id, name) in ["field_0", "field_1", "field_2", "field_3"]
+                .into_iter()
+                .enumerate()
+            {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        ConcreteDataType::uint64_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: column_id as u32,
+                });
+            }
+            builder
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "j",
+                        ConcreteDataType::json2(JsonNativeType::object()),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 4,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "ts",
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    ),
+                    semantic_type: SemanticType::Timestamp,
+                    column_id: 5,
+                });
+            let metadata = Arc::new(builder.build().unwrap());
+
+            let json_fields = Fields::from(vec![
+                Arc::new(Field::new("status", DataType::Int64, true)),
+                Arc::new(Field::new("code", DataType::Int64, true)),
+                Arc::new(Field::new(
+                    JSON2_REMAINDER_FIELD_NAME,
+                    DataType::Binary,
+                    true,
+                )),
+            ]);
+            let mut fields = vec![
+                Arc::new(Field::new("field_0", DataType::UInt64, true)),
+                Arc::new(Field::new("field_1", DataType::UInt64, true)),
+                Arc::new(Field::new("field_2", DataType::UInt64, true)),
+                Arc::new(Field::new("field_3", DataType::UInt64, true)),
+                Arc::new(
+                    Field::new("j", DataType::Struct(json_fields.clone()), true)
+                        .with_extension_type(Json2ExtensionType::default()),
+                ),
+                Arc::new(Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    false,
+                )),
+            ];
+            fields.extend(internal_fields());
+            let json = StructArray::new(
+                json_fields,
+                vec![
+                    Arc::new(Int64Array::from(vec![500, 501])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![Some(200), None])) as ArrayRef,
+                    Arc::new(BinaryArray::from_iter_values([b"{}", b"{}"])) as ArrayRef,
+                ],
+                None,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(fields)),
+                vec![
+                    Arc::new(UInt64Array::from_iter_values([1, 2])) as ArrayRef,
+                    Arc::new(UInt64Array::from_iter_values([1, 2])) as ArrayRef,
+                    Arc::new(UInt64Array::from_iter_values([1, 2])) as ArrayRef,
+                    Arc::new(UInt64Array::from_iter_values([1, 2])) as ArrayRef,
+                    Arc::new(json) as ArrayRef,
+                    Arc::new(TimestampMillisecondArray::from_iter_values([0, 1])) as ArrayRef,
+                    Arc::new(DictionaryArray::<UInt32Type>::new(
+                        UInt32Array::from(vec![0_u32, 0]),
+                        Arc::new(BinaryArray::from_iter_values([b"a"])),
+                    )) as ArrayRef,
+                    Arc::new(UInt64Array::from_iter_values([1, 1])) as ArrayRef,
+                    Arc::new(UInt8Array::from_iter_values([1, 1])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let parquet_metadata = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+                .unwrap()
+                .metadata()
+                .clone();
+            let read_format = FlatReadFormat::new(
+                metadata.clone(),
+                ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+                Some(batch.schema()),
+                "json2_leaf",
+                false,
+            )
+            .unwrap();
+
+            Self {
+                metadata,
+                parquet_metadata,
+                read_format,
+            }
+        }
+
+        fn parquet_schema(&self) -> &SchemaDescriptor {
+            self.parquet_metadata.file_metadata().schema_descr()
+        }
+
+        fn leaf_filter(&self, path: &str, value: i64) -> JsonLeafFilterContext {
+            JsonLeafFilterContext::new_opt(
+                &self.metadata,
+                None,
+                &self.read_format,
+                self.parquet_schema(),
+                &json_leaf_eq_expr("j", path, value),
+            )
+            .unwrap()
+        }
+    }
+
+    /// Four filtered columns of the nine a flat prefilter plan counts (six columns plus the
+    /// time index and the three internal ones) prefilter, and the two leaves of one more
+    /// root make it five, which does not. The plan keeps the four columns and drops the
+    /// leaves.
+    #[test]
+    fn test_json_leaf_filters_are_dropped_when_they_exceed_the_prefilter_budget() {
+        let fixture = Json2LeafFixture::new();
+        let metadata = fixture.metadata.clone();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let ordinary_exprs = [
+            col("field_0").gt(lit(1_u64)),
+            col("field_1").gt(lit(1_u64)),
+            col("field_2").gt(lit(1_u64)),
+            col("field_3").gt(lit(1_u64)),
+        ];
+        let new_builder = |exprs: &[Expr], leaves: Vec<JsonLeafFilterContext>| {
+            PrefilterContextBuilder::new(
+                &fixture.read_format,
+                &codec,
+                None,
+                None,
+                new_simple_filter_contexts(&metadata, exprs),
+                Vec::new(),
+                leaves,
+                metadata.schema_version,
+                &fixture.parquet_metadata,
+            )
+        };
+
+        // The four column filters prefilter on their own.
+        let without_leaves = new_builder(&ordinary_exprs, Vec::new()).unwrap();
+        assert!(without_leaves.build(0).json_leaf_filters.is_empty());
+
+        // Both leaves read the one root `j`, and five of nine is over the budget.
+        assert!(should_use_prefilter(4, 5, 9));
+        assert!(!should_use_prefilter(5, 4, 9));
+        let with_leaves = new_builder(
+            &ordinary_exprs,
+            vec![
+                fixture.leaf_filter("status", 500),
+                fixture.leaf_filter("code", 200),
+            ],
+        )
+        .unwrap();
+        assert!(with_leaves.build(0).json_leaf_filters.is_empty());
+
+        // Two column filters plus the same leaves stay inside the budget: three of nine.
+        let two_roots = new_builder(
+            &ordinary_exprs[..2],
+            vec![
+                fixture.leaf_filter("status", 500),
+                fixture.leaf_filter("code", 200),
+            ],
+        )
+        .unwrap();
+        assert_eq!(two_roots.build(0).json_leaf_filters.len(), 2);
+    }
+
+    /// An entry reading the whole root `j` keeps every leaf of `j` projected, and the leaf
+    /// entries of the same root only add to the mask the ordinary `field_1` filter reads.
+    #[test]
+    fn test_json_leaf_projection_keeps_the_whole_root_an_entry_reads() {
+        let fixture = Json2LeafFixture::new();
+        let metadata = fixture.metadata.clone();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let json_filters = new_physical_filter_contexts(
+            &metadata,
+            &fixture.read_format,
+            &[col("j").is_not_null()],
+        );
+        assert_eq!(json_filters.len(), 1);
+        let builder = PrefilterContextBuilder::new(
+            &fixture.read_format,
+            &codec,
+            None,
+            None,
+            new_simple_filter_contexts(&metadata, &[col("field_1").gt(lit(1_u64))]),
+            json_filters,
+            vec![
+                fixture.leaf_filter("status", 500),
+                fixture.leaf_filter("code", 200),
+            ],
+            metadata.schema_version,
+            &fixture.parquet_metadata,
+        )
+        .unwrap();
+        let context = builder.build(0);
+        let entries = [
+            PrefilterEntry::without_cache(PrefilterEntryKind::Simple(0)),
+            PrefilterEntry::without_cache(PrefilterEntryKind::Physical(0)),
+            PrefilterEntry::without_cache(PrefilterEntryKind::JsonLeaf(0)),
+            PrefilterEntry::without_cache(PrefilterEntryKind::JsonLeaf(1)),
+        ];
+        let parquet_schema = fixture.parquet_schema();
+        let mask = prefilter_projection(&context, &entries, parquet_schema);
+
+        for leaf in 0..parquet_schema.num_columns() {
+            let root = parquet_schema.get_column_root_idx(leaf);
+            // `field_1` is root 1 and the JSON2 root `j` is root 4.
+            assert_eq!(
+                mask.leaf_included(leaf),
+                root == 1 || root == 4,
+                "leaf {leaf}"
+            );
+        }
     }
 
     #[test]
@@ -2435,6 +2866,7 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
+            true,
             false,
             &read_format,
             &build_primary_key_codec(metadata.as_ref()),
@@ -2464,6 +2896,7 @@ mod tests {
             None,
             PreFilterMode::SkipFields,
             true,
+            true,
             false,
             &full_read_format,
             &codec,
@@ -2485,6 +2918,7 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             true,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
@@ -2501,6 +2935,7 @@ mod tests {
             ))])),
             None,
             PreFilterMode::All,
+            true,
             true,
             true,
             &full_read_format,
@@ -2532,6 +2967,7 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
+            true,
             false,
             &projected_read_format,
             &metric_codec,
@@ -2557,6 +2993,7 @@ mod tests {
             None,
             PreFilterMode::All,
             false,
+            true,
             true,
             &projected_read_format,
             &metric_codec,
@@ -2623,6 +3060,7 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
+            true,
             false,
             &read_format,
             &codec,
@@ -2638,6 +3076,7 @@ mod tests {
             Some(&predicate()),
             None,
             PreFilterMode::SkipFields,
+            true,
             true,
             false,
             &read_format,
@@ -2655,6 +3094,7 @@ mod tests {
             None,
             PreFilterMode::SkipFields,
             true,
+            true,
             false,
             &read_format,
             &codec,
@@ -2671,6 +3111,7 @@ mod tests {
             None,
             PreFilterMode::All,
             false,
+            true,
             false,
             &read_format,
             &codec,
@@ -2701,6 +3142,7 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
+            true,
             false,
             &read_format,
             &codec,
@@ -2710,6 +3152,7 @@ mod tests {
             Some(&Predicate::new(vec![expr_b, expr_a])),
             None,
             PreFilterMode::All,
+            true,
             true,
             false,
             &read_format,
