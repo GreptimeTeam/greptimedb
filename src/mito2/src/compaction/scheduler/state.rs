@@ -998,7 +998,9 @@ mod tests {
             output_level: 1,
             inputs,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: Some(plan_time_range(start, end)),
+            unselected_ranges: None,
         };
         let outputs = [
             output(

@@ -610,7 +610,7 @@ impl CompactionScheduler {
             return Ok(false);
         }
         let current_state = manifest_ctx.current_state();
-        if current_state.in_staging_session() {
+        if current_state.is_staging_or_ending() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",
                 region_id, compact_options
