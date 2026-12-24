@@ -1258,6 +1258,20 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
     ) -> Result<Option<LogicalPlan>> {
+        if self.table_provider.query_ctx().promql_series_frame() {
+            if !self.native_fused || prom_expr.value_type() != ValueType::Vector {
+                return Err(declined_statement(
+                    "series frame output requires a vector expression evaluated by Native PromQL",
+                ));
+            }
+            return self
+                .plan_native_root(
+                    prom_expr,
+                    query_engine_state,
+                    FusedOutputFormat::SeriesFrame,
+                )
+                .await;
+        }
         let PromExpr::Extension(extension) = prom_expr else {
             return self
                 .try_plan_native_fused(prom_expr, query_engine_state)
@@ -1328,14 +1342,26 @@ impl PromPlanner {
         if !self.native_fused {
             return Ok(None);
         }
+        self.plan_native_root(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
+            .await
+    }
+
+    async fn plan_native_root(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+        format: FusedOutputFormat,
+    ) -> Result<Option<LogicalPlan>> {
         // A cause recorded before this offer cannot describe it.
         let _ = take_native_decline();
         let planned = self
-            .try_plan_native(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
+            .try_plan_native(prom_expr, query_engine_state, format)
             .await?;
-        match planned {
-            // A statement root is planned as rows; frames are only composition operands.
-            Some(NativePlanned::Rows(plan)) => Ok(Some(plan)),
+        match (format, planned) {
+            (FusedOutputFormat::PlainRows, Some(NativePlanned::Rows(plan))) => Ok(Some(plan)),
+            (FusedOutputFormat::SeriesFrame, Some(NativePlanned::Frame(frame))) => {
+                Ok(Some(frame.plan))
+            }
             _ => Err(declined_statement(
                 take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED),
             )),

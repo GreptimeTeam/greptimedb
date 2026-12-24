@@ -409,7 +409,11 @@ fn memory_block_keeps_one_large_label_and_materializes_a_raw_dictionary_on_deman
     let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
     let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
     let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
-    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
+    let mut writer = writer::SamplesWriter::memory(metadata, format).unwrap();
     writer.push_memory(&half).unwrap();
     writer.push_memory(&half).unwrap();
     let part = writer.finish_memory().unwrap();
@@ -1438,6 +1442,45 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].column(0).null_count(), 1);
+}
+
+/// A long series spans several blocks, so a short range reads only the blocks it overlaps.
+#[tokio::test]
+async fn short_range_reads_part_of_a_long_series() {
+    let m = metadata();
+    let rows: Vec<_> = (0..2 * WRITE_BLOCK_ROWS as i64 + 1)
+        .map(|i| {
+            let value = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (7, 42, i, 1, 0, Some(value))
+        })
+        .collect();
+    let format = ColumnarSamplesFormat::default();
+    let (store, reads) = record_reads(store());
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+
+    let mut read_bytes = Vec::new();
+    for (range, blocks) in [
+        (0..rows.len(), 3),
+        (WRITE_BLOCK_ROWS..2 * WRITE_BLOCK_ROWS, 1),
+        (WRITE_BLOCK_ROWS - 1..WRITE_BLOCK_ROWS + 1, 2),
+    ] {
+        let mut req = full_request();
+        req.start = Some(range.start as i64);
+        req.end = Some(range.end as i64);
+        reads.take();
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(blocks, batches.len());
+        assert_eq!(rows[range], collect_rows(&batches));
+        let bytes: u64 = reads.take().iter().filter_map(|(_, r)| r.size()).sum();
+        read_bytes.push(bytes);
+    }
+    assert!(read_bytes[1] < read_bytes[0] * 2 / 3, "{read_bytes:?}");
 }
 /// Wraps one encoded primary key in the canonical exact identity.
 fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -> ExactSeriesKey {
@@ -3092,15 +3135,38 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .unwrap();
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
-    let reads = reads.take();
-    // Both boundary blocks read timestamps before fetching remaining columns.
-    assert_eq!(10, reads.len());
-    assert_eq!(
-        Some(&timestamp_read),
-        reads
-            .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
-    );
+    let partial_reads = reads.take();
+    // Both blocks are fetched whole.
+    assert_eq!(8, partial_reads.len());
+    let payload = partial_reads
+        .iter()
+        .find(|(_, range)| range.offset() == HEADER_SIZE)
+        .unwrap();
+    assert!(payload.1.size() > timestamp_read.1.size());
+
+    // Pools that admit the prefetch but not the decoded block fall back to reading it again.
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let mut refetched = false;
+    for capacity in (256..16 * 1024).step_by(64) {
+        reads.clear();
+        let pool = Arc::new(GreedyMemoryPool::new(capacity));
+        let mut request = full_request();
+        request.start = Some(5);
+        request.end = Some(45);
+        request.memory_pool = Some(pool.clone());
+        let result = reader.read(request).unwrap().try_collect::<Vec<_>>().await;
+        assert_eq!(0, pool.reserved());
+        if let Ok(batches) = result {
+            assert_eq!(input[1..5], collect_rows(&batches));
+            let mut payloads = HashSet::new();
+            refetched |= reads
+                .take()
+                .iter()
+                .filter(|(_, range)| range.offset() == HEADER_SIZE)
+                .any(|(path, _)| !payloads.insert(path.clone()));
+        }
+    }
+    assert!(refetched);
 }
 
 #[tokio::test]
@@ -3167,6 +3233,68 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     ] {
         let size = first_read_size(req, series, points).await;
         assert_eq!(size > selective_size, coalesced);
+    }
+}
+
+#[tokio::test]
+async fn blocks_cut_by_the_window_share_reads_unless_it_may_miss_their_samples() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let regular = (0..100)
+        .flat_map(|id| (0..20).map(move |i| (1, id, i * 10, 1, 1, Some(id))))
+        .collect::<Vec<_>>();
+    // Each series has dense samples, a long gap and a last sample. The values compress poorly,
+    // so they keep the timestamps of adjacent blocks too far apart to share a read.
+    let gapped = |in_gap: Option<i64>| {
+        (0..20)
+            .flat_map(|id| {
+                (0..1000).chain(in_gap).chain([1_000_000]).map(move |ts| {
+                    let noise =
+                        (id * 1_000_003 + ts as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    (1, id, ts, 1, 1, Some(1.0f64.to_bits() | noise >> 12))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let value_bytes = 20 * 1000 * 8;
+    for (input, start, end, max_reads, max_bytes) in [
+        (regular, 50, 100, 4, u64::MAX),
+        (gapped(None), 500_000, 500_100, usize::MAX, value_bytes / 4),
+        (
+            gapped(Some(500_050)),
+            500_000,
+            500_100,
+            usize::MAX,
+            u64::MAX,
+        ),
+        // Reaches the first or the last sample, so no block needs a second read.
+        (gapped(None), -10, 1, 24, u64::MAX),
+        (gapped(None), 999_999, 1_000_100, 24, u64::MAX),
+    ] {
+        let handle = build(&format, &store, m.clone(), &[batch(&m, &input, true)]).await;
+        let (recorded, reads, _) = record_sample_io(store.clone());
+        let reader = format.reader(recorded, handle).await.unwrap();
+        reads.clear();
+        let mut window = full_request();
+        window.start = Some(start);
+        window.end = Some(end);
+        let output = reader
+            .read(window)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let expected = input
+            .iter()
+            .filter(|row| (start..end).contains(&row.2))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(expected, collect_rows(&output));
+        let reads = reads.take();
+        let bytes = reads.iter().map(|(_, r)| r.size().unwrap()).sum::<u64>();
+        assert!(reads.len() <= max_reads, "{} reads", reads.len());
+        assert!(bytes <= max_bytes, "{bytes} bytes");
     }
 }
 
@@ -3425,7 +3553,10 @@ async fn exact_key_is_emitted_once_per_batch() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); 8192];
     let times = (0..8192_i64).collect::<Vec<_>>();
@@ -3468,7 +3599,10 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let rows = 2135;
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); rows];

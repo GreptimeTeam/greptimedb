@@ -278,6 +278,9 @@ pub struct TwcsPicker {
     /// Max allowed compaction output file size. The picker also uses it to predict
     /// output splits when scoring candidates.
     pub max_output_file_size: Option<u64>,
+    /// Whether the SST writer splits outputs at `max_output_file_size`. Narthex
+    /// always writes one file per merge.
+    pub(crate) splits_output: bool,
     /// Whether the target region is in append mode.
     pub append_mode: bool,
     /// LastNonNull picks expand to an overlap closure, so cannot use partial
@@ -463,8 +466,9 @@ impl TwcsPicker {
         let quiet = is_quiet_window(&files, region_sequence);
 
         // Filter out large files in append mode - they won't benefit from compaction
+        // when the output is split back into files of the same size.
         if self.append_mode
-            && let Some(max_size) = self.max_output_file_size
+            && let Some(max_size) = self.split_size()
         {
             let (kept_files, ignored_files) = files
                 .into_iter()
@@ -570,12 +574,8 @@ impl TwcsPicker {
     ) -> Vec<WindowPick> {
         let mut picks = Vec::new();
         if l0_files.len() >= self.trigger_file_num {
-            let (inputs, found_runs) = pick_candidate_files(
-                l0_files,
-                self.max_output_file_size,
-                pick_count_first,
-                mapper,
-            );
+            let (inputs, found_runs) =
+                pick_candidate_files(l0_files, self.split_size(), pick_count_first, mapper);
             if !inputs.is_empty() {
                 picks.push(WindowPick {
                     class: PickClass::L0Merge,
@@ -607,7 +607,9 @@ impl TwcsPicker {
     /// 1. Absorb L0 files (late data), see [`pick_inactive_l0`].
     /// 2. Otherwise, merge a closed group of files that resolves overlaps or
     ///    removes files, see [`units::pick_closed_merge`]. Pure file reduction
-    ///    waits for the L1 trigger; overlap resolution does not.
+    ///    waits for the L1 trigger; overlap resolution does not. Without output
+    ///    splits, only a settling window waits: merging balanced files makes
+    ///    every series contiguous over a longer range at a bounded cost.
     ///
     /// Fair discovery keeps the L0 candidate and both closed-merge classes as
     /// alternatives; stateless/manual discovery retains the fallback order.
@@ -643,6 +645,7 @@ impl TwcsPicker {
             && let Some((inputs, found_runs, branch)) = pick_inactive_l0(
                 l0_files.clone(),
                 (!settling).then_some(l1_files.as_slice()),
+                self.split_size(),
                 self.max_output_file_size,
                 mapper,
             )
@@ -660,7 +663,8 @@ impl TwcsPicker {
 
         let options = ClosedMergeOptions {
             limits: self.closed_merge_limits(),
-            allow_file_reduction: num_l1_files >= self.inactive_window_l1_merge_trigger,
+            allow_file_reduction: num_l1_files >= self.inactive_window_l1_merge_trigger
+                || (!self.splits_output && !settling),
             allow_conflicts: !settling,
             allow_unbalanced: (quiet || self.all_windows_inactive) && !settling,
         };
@@ -691,16 +695,19 @@ impl TwcsPicker {
         picks
     }
 
+    /// Size at which the writer splits outputs, `None` if it writes one file.
+    fn split_size(&self) -> Option<u64> {
+        self.max_output_file_size.filter(|_| self.splits_output)
+    }
+
     fn fits_append_size_limit(&self, file: &FileHandle) -> bool {
-        !self.append_mode
-            || self
-                .max_output_file_size
-                .is_none_or(|max| file.size() <= max)
+        !self.append_mode || self.split_size().is_none_or(|max| file.size() <= max)
     }
 
     fn pick_limits(&self) -> PickLimits {
         PickLimits {
             max_output_file_size: self.max_output_file_size,
+            splits_output: self.splits_output,
             max_input_files: *MAX_INPUT_FILES,
         }
     }
@@ -726,15 +733,12 @@ impl TwcsPicker {
 fn pick_inactive_l0(
     l0_files: Vec<FileHandle>,
     l1_files: Option<&[FileHandle]>,
-    max_output_file_size: Option<u64>,
+    split_size: Option<u64>,
+    rewrite_budget: Option<u64>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Option<(Vec<FileHandle>, usize, &'static str)> {
-    let (inputs, found_runs) = pick_candidate_files(
-        l0_files.clone(),
-        max_output_file_size,
-        pick_count_first,
-        mapper,
-    );
+    let (inputs, found_runs) =
+        pick_candidate_files(l0_files.clone(), split_size, pick_count_first, mapper);
     if !inputs.is_empty() {
         return Some((inputs, found_runs, "inactive:pick_count_first"));
     }
@@ -743,7 +747,8 @@ fn pick_inactive_l0(
         all_files.extend_from_slice(l1_files);
         let (inputs, found_runs) = pick_candidate_files(
             all_files,
-            max_output_file_size,
+            // Fitting the budget implies a single output for every format.
+            rewrite_budget,
             pick_mixed_within_budget,
             mapper,
         );
@@ -751,12 +756,8 @@ fn pick_inactive_l0(
             return Some((inputs, found_runs, "inactive:pick_mixed_within_budget"));
         }
     }
-    let (inputs, found_runs) = pick_candidate_files(
-        l0_files,
-        max_output_file_size,
-        pick_unbalanced_count_first,
-        mapper,
-    );
+    let (inputs, found_runs) =
+        pick_candidate_files(l0_files, split_size, pick_unbalanced_count_first, mapper);
     (!inputs.is_empty()).then_some((inputs, found_runs, "inactive:pick_unbalanced_count_first"))
 }
 
@@ -1360,7 +1361,7 @@ impl TwcsPicker {
             score_intervals_at(
                 &files,
                 left,
-                self.max_output_file_size,
+                self.split_size(),
                 is_balanced_candidate,
                 &mut best,
             );
@@ -1748,6 +1749,7 @@ mod tests {
     };
     use crate::config::MitoConfig;
     use crate::region::options::RegionOptions;
+    use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, Level};
     use crate::sst::version::SstVersion;
     use crate::test_util::memtable_util::metadata_for_test;
@@ -1982,6 +1984,7 @@ mod tests {
                 inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(3),
                 max_output_file_size,
+                splits_output: true,
                 append_mode: false,
                 merge_mode: MergeMode::LastRow,
                 max_background_tasks: None,
@@ -2008,6 +2011,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -2067,6 +2071,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -2226,6 +2231,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(60),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -2324,6 +2330,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -2895,6 +2902,7 @@ mod tests {
                 inactive_window_l1_merge_trigger: 2,
                 time_window_seconds: None,
                 max_output_file_size: None,
+                splits_output: true,
                 append_mode: false,
                 merge_mode: MergeMode::LastRow,
                 max_background_tasks: None,
@@ -3049,6 +3057,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: None,
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3123,6 +3132,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3174,6 +3184,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: Some(1000),
+            splits_output: true,
             append_mode: true,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3211,6 +3222,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(1_000),
+            splits_output: true,
             append_mode: true,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3259,6 +3271,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(max_background_tasks),
@@ -3289,6 +3302,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3339,6 +3353,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(max_background_tasks),
@@ -3394,6 +3409,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3444,6 +3460,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3496,6 +3513,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3548,6 +3566,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
             max_output_file_size: Some(1024 * 1024 * 1024),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3585,6 +3604,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
@@ -3685,6 +3705,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
@@ -3726,6 +3747,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3757,6 +3779,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3789,6 +3812,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3821,6 +3845,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3852,6 +3877,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -3898,6 +3924,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1000),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -4699,6 +4726,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 4,
             time_window_seconds: Some(1),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -4753,6 +4781,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -4793,6 +4822,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -4846,6 +4876,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(512),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -4896,6 +4927,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(1),
             max_output_file_size: Some(100),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(max_background_tasks),
@@ -5257,6 +5289,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(2_000),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -5274,8 +5307,11 @@ mod tests {
         assert_eq!(2, output[0].inputs.len());
     }
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_inactive_window_over_budget_merges_l0_only() {
+    async fn test_inactive_window_over_budget_merges_l0_only(
+        #[values(true, false)] splits_output: bool,
+    ) {
         // L0 files are unbalanced among themselves, and merging in the huge L1 file
         // would exceed the rewrite budget: only the L0 files are compacted.
         let files = [
@@ -5291,6 +5327,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
+            splits_output,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -5325,6 +5362,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -5359,6 +5397,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000_000),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -5501,6 +5540,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(60),
             max_output_file_size: Some(512 * 1024 * 1024),
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
@@ -5754,6 +5794,7 @@ mod tests {
                 inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(max_output_size),
+                splits_output: true,
                 append_mode: false,
                 merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
@@ -5850,6 +5891,7 @@ mod tests {
                 inactive_window_l1_merge_trigger: 16,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(file_size),
+                splits_output: true,
                 append_mode: false,
                 merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
@@ -5885,6 +5927,24 @@ mod tests {
             } else {
                 assert!(actual.is_empty(), "{case}: {actual:?}");
             }
+        }
+
+        // A Narthex merge has one output, so this also holds for a single dominant file.
+        for (newer_sequence, expected) in [(101, 0), (102, 2)] {
+            let files = [
+                l1_file(0, 10_000, 100, 20 * file_size, pk_range(b"a", b"z"), 1),
+                l1_file(1_000, 1_999, 100, file_size / 512, pk_range(b"a", b"z"), 1),
+                l1_file(
+                    7_200_000,
+                    7_200_999,
+                    newer_sequence,
+                    file_size,
+                    pk_range(b"a", b"z"),
+                    1,
+                ),
+            ];
+            let picked = pick_with_default_options(FormatType::Narthex, false, 7200, &files).await;
+            assert_eq!(expected, picked, "sequence {newer_sequence}");
         }
     }
 
@@ -5997,6 +6057,7 @@ mod tests {
             inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: None,
+            splits_output: true,
             append_mode: false,
             merge_mode: MergeMode::LastRow,
             max_background_tasks: None,
@@ -6013,5 +6074,88 @@ mod tests {
         assert_eq!(1, output.len());
         // All five SSTs of the window are merged in one compaction.
         assert_eq!(5, output[0].inputs.len());
+    }
+
+    /// Picks from files of the window `[0, 1h)` with the default options, while
+    /// the region writes to `active_window`.
+    async fn pick_with_default_options(
+        sst_format: FormatType,
+        append_mode: bool,
+        active_window: i64,
+        files: &[FileHandle],
+    ) -> usize {
+        let options = RegionOptions {
+            sst_format: Some(sst_format),
+            append_mode,
+            ..Default::default()
+        };
+        let outputs = new_twcs_picker(&options, Some(1), None, false)
+            .build_output_with_time_range(
+                RegionId::from_u64(0),
+                assign_to_windows(files.iter(), 3600),
+                Some(active_window),
+                Some(3600),
+            )
+            .await
+            .unwrap();
+        outputs.iter().map(|output| output.inputs.len()).sum()
+    }
+
+    #[tokio::test]
+    async fn test_narthex_merges_files_above_max_output_size() {
+        const GB: u64 = 1 << 30;
+        const MINUTE: i64 = 60_000;
+        let new_file = |level, start, end, size| {
+            new_file_handle_with_size_sequence_and_primary_key_range(
+                FileId::random(),
+                start,
+                end,
+                level,
+                1,
+                size,
+                pk_range(b"a", b"z"),
+            )
+        };
+        let l1_file = |start, end, size| new_file(1, start, end, size);
+        let l0_files: Vec<_> = (0..4)
+            .map(|i| new_file(0, 15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, GB))
+            .collect();
+        let active_l1_files: Vec<_> = (0..16)
+            .map(|i| l1_file(3 * i * MINUTE, 3 * (i + 1) * MINUTE - 1, GB))
+            .collect();
+        let quarters: Vec<_> = (0..4)
+            .map(|i| l1_file(15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, 3 * GB / 2))
+            .collect();
+        // Sparse late data from the preceding days, overlapping every file.
+        let mut with_late_file = quarters.clone();
+        with_late_file.push(l1_file(-2 * 1440 * MINUTE, 60 * MINUTE - 1, GB / 64));
+        let dominated = vec![l1_file(0, 15 * MINUTE - 1, 10 * GB), quarters[1].clone()];
+        let dominated_overlap = vec![
+            l1_file(0, 60 * MINUTE - 1, 10 * GB),
+            l1_file(0, 60 * MINUTE - 1, GB),
+        ];
+
+        let (active, settling, inactive) = (0, 3600, 7200);
+        for (case, files, append_mode, active_window, expected) in [
+            ("active L0", &l0_files, false, active, 4),
+            ("active L1", &active_l1_files, false, active, 16),
+            ("inactive L0", &l0_files, false, inactive, 4),
+            ("disjoint files", &quarters, false, inactive, 4),
+            ("append mode", &quarters, true, inactive, 4),
+            ("spanning late file", &with_late_file, false, inactive, 5),
+            ("settling window", &quarters, false, settling, 0),
+            ("dominant file", &dominated, false, inactive, 0),
+            ("dominant overlap", &dominated_overlap, false, inactive, 0),
+        ] {
+            let narthex =
+                pick_with_default_options(FormatType::Narthex, append_mode, active_window, files)
+                    .await;
+            assert_eq!(expected, narthex, "{case}");
+            // Parquet would split the output back into as many files.
+            let parquet =
+                pick_with_default_options(FormatType::Flat, append_mode, active_window, files)
+                    .await;
+            assert_eq!(0, parquet, "{case}");
+        }
     }
 }
