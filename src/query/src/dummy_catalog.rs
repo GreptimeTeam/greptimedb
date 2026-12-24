@@ -21,14 +21,18 @@ use std::sync::{Arc, Mutex};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
-use catalog::error::Result as CatalogResult;
-use catalog::{CatalogManager, CatalogManagerRef};
+use catalog_api::error::Result as CatalogResult;
+use catalog_api::{CatalogManager, CatalogManagerRef};
 use common_catalog::consts::FILE_ENGINE;
+use common_catalog::consts::RELATIONAL_ENGINE;
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
 use datafusion::datasource::TableProvider;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datatypes::arrow::datatypes::SchemaRef;
@@ -36,17 +40,30 @@ use datatypes::data_type::DataType;
 use datatypes::types::json_type::JsonNativeType;
 use futures::stream::BoxStream;
 use session::context::{QueryContext, QueryContextRef};
+use session::hints::{PROMETHEUS_METADATA_LABEL_QUERY, PROMETHEUS_METADATA_LABEL_QUERY_VALUE};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
-use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
+    TimeSeriesRowSelector,
+};
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
 use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
 use table::table::scan::RegionScanExec;
 
 use crate::error::{GetRegionMetadataSnafu, Result};
-use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
+use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
+use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
+
+fn prometheus_metadata_refusal(reason: &'static str) -> DataFusionError {
+    DataFusionError::Plan(format!(
+        "Refusing {PROMETHEUS_METADATA_LABEL_QUERY}={PROMETHEUS_METADATA_LABEL_QUERY_VALUE} \
+         scan without a metadata-only answer: {reason}"
+    ))
+}
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
 #[derive(Clone, Debug)]
@@ -148,6 +165,51 @@ impl fmt::Debug for DummyTableProvider {
     }
 }
 
+impl DummyTableProvider {
+    /// Adds the time index to a scan that the slice aggregate cache may rewrite but whose
+    /// projection drops it, since the cache groups rows by time slice. Returns the original
+    /// projection, which the caller restores on top of the scan.
+    fn carry_time_index_for_slicing(
+        &self,
+        state: &dyn Session,
+        request: &mut ScanRequest,
+    ) -> Option<Vec<usize>> {
+        if !slice_agg_cache_enabled(state.config_options()) {
+            return None;
+        }
+        let projection = request.projection.as_mut()?;
+        let ts_index = self.metadata.time_index_column_pos();
+        if projection.contains(&ts_index) {
+            return None;
+        }
+        let ts = self.metadata.time_index_column();
+        let unit = ts.column_schema.data_type.as_timestamp()?.unit();
+        slicing_range(&request.filters, &ts.column_schema.name, unit)?;
+        let original = projection.clone();
+        projection.push(ts_index);
+        Some(original)
+    }
+
+    fn has_prometheus_metadata_label_query_marker(&self) -> bool {
+        self.query_ctx.as_ref().is_some_and(|query_ctx| {
+            query_ctx.extension(PROMETHEUS_METADATA_LABEL_QUERY)
+                == Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE)
+        })
+    }
+
+    fn prometheus_metadata_tag_scan(&self) -> datafusion::error::Result<Option<MetadataTagScan>> {
+        if !self.has_prometheus_metadata_label_query_marker() {
+            return Ok(None);
+        }
+        if !is_metric_engine(self.engine.name()) {
+            return Err(prometheus_metadata_refusal(
+                "the region engine does not expose metric metadata",
+            ));
+        }
+        Ok(Some(MetadataTagScan::Physical))
+    }
+}
+
 #[async_trait]
 impl TableProvider for DummyTableProvider {
     fn schema(&self) -> SchemaRef {
@@ -166,7 +228,7 @@ impl TableProvider for DummyTableProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -175,10 +237,18 @@ impl TableProvider for DummyTableProvider {
         request.projection = projection.cloned();
         request.filters = filters.to_vec();
         request.limit = limit;
+        let sliced_projection = if self.has_prometheus_metadata_label_query_marker() {
+            None
+        } else {
+            self.carry_time_index_for_slicing(state, &mut request)
+        };
         if let Some(query_ctx) = &self.query_ctx {
             let is_sink_scan = is_sink_scan(query_ctx, self.region_id)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             apply_cached_snapshot_to_request(query_ctx, self.region_id, is_sink_scan, &mut request);
+        }
+        if let Some(metadata_tag_scan) = self.prometheus_metadata_tag_scan()? {
+            request.metadata_tag_scan = Some(metadata_tag_scan);
         }
 
         let scanner = self
@@ -200,7 +270,23 @@ impl TableProvider for DummyTableProvider {
         if let Some(query_ctx) = &self.query_ctx {
             scan_exec.set_explain_verbose(query_ctx.explain_verbose());
         }
-        Ok(Arc::new(scan_exec))
+        let scan_exec: Arc<dyn ExecutionPlan> = Arc::new(scan_exec);
+        let Some(projection) = sliced_projection else {
+            return Ok(scan_exec);
+        };
+        let scan_schema = scan_exec.schema();
+        let exprs = projection
+            .iter()
+            .map(|&index| {
+                let name = &self.metadata.column_metadatas[index].column_schema.name;
+                let position = scan_schema.index_of(name)?;
+                Ok((
+                    Arc::new(Column::new(name, position)) as Arc<dyn PhysicalExpr>,
+                    name.clone(),
+                ))
+            })
+            .collect::<datafusion::error::Result<Vec<_>>>()?;
+        Ok(Arc::new(ProjectionExec::try_new(exprs, scan_exec)?))
     }
 
     fn supports_filters_pushdown(
@@ -209,6 +295,15 @@ impl TableProvider for DummyTableProvider {
     ) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
         // File readers may use predicates for pruning without filtering individual rows.
         if self.is_file_engine() {
+            return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
+        }
+
+        // The relational engine never evaluates filters (zero pushdown): its
+        // synthetic `greptime_timestamp` time index is always `Timestamp(0)`, so
+        // a `Tag`/`Timestamp` simple predicate must not be declared `Exact` —
+        // that would let DataFusion drop the residual filter while the engine
+        // returns unfiltered rows.
+        if self.is_relational_engine() {
             return Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()]);
         }
 
@@ -271,6 +366,11 @@ impl DummyTableProvider {
         self.engine.name() == FILE_ENGINE
     }
 
+    /// Whether this provider backs a relational (external table) region.
+    pub(crate) fn is_relational_engine(&self) -> bool {
+        self.engine.name() == RELATIONAL_ENGINE
+    }
+
     /// Sets the ordering hint of the query to the provider.
     pub fn with_ordering_hint(&self, order_opts: &[OrderOption]) {
         self.scan_request.lock().unwrap().output_ordering = Some(order_opts.to_vec());
@@ -305,17 +405,37 @@ impl DummyTableProvider {
         self.scan_request.lock().unwrap().json_type_hint = hint;
     }
 
-    /// Whether this Mito scan still needs a count hint. Optimizer passes may
-    /// revisit the same aggregate; an already hinted provider is left alone.
+    /// Whether this Mito-backed scan still needs a metadata-aggregation hint.
+    /// Optimizer passes may revisit the same aggregate; an already hinted
+    /// provider is left alone.
     pub(crate) fn needs_metadata_aggr_hint(&self) -> bool {
-        self.engine.name() == "mito" && !self.scan_request.lock().unwrap().metadata_aggr_hint
+        self.metadata_aggr_hint_allowed()
+            && self
+                .scan_request
+                .lock()
+                .unwrap()
+                .metadata_aggr_hint
+                .is_none()
     }
 
-    /// Requests exact-count preparation from Mito.
-    pub(crate) fn with_metadata_aggr_hint(&self) {
-        if self.engine.name() == "mito" {
-            self.scan_request.lock().unwrap().metadata_aggr_hint = true;
+    /// Requests metadata-statistics preparation from engines that scan through
+    /// Mito. The metric engine forwards the request to its data region, whose
+    /// statistics must absorb the added table-id filter before publication.
+    pub(crate) fn with_metadata_aggr_hint(&self, hint: MetadataAggrHint) {
+        if self.metadata_aggr_hint_allowed() && !hint.is_empty() {
+            self.scan_request.lock().unwrap().metadata_aggr_hint = Some(hint);
         }
+    }
+
+    fn metadata_aggr_hint_allowed(&self) -> bool {
+        !self.has_prometheus_metadata_label_query_marker()
+            && matches!(self.engine.name(), "mito" | "metric")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_query_context(mut self, query_ctx: QueryContextRef) -> Self {
+        self.query_ctx = Some(query_ctx);
+        self
     }
 
     /// Gets the scan request of the provider.
@@ -479,6 +599,7 @@ fn build_scan_request(
         exact_sequence_range: decision.exact_sequence_range,
         memtable_min_sequence: decision.memtable_min_sequence,
         memtable_max_sequence: decision.memtable_max_sequence,
+        read_policy: scan_read_policy(query_ctx),
         ..Default::default()
     }
 }
@@ -558,7 +679,7 @@ pub type TableProviderFactoryRef = Arc<dyn TableProviderFactory>;
 
 /// A dummy catalog manager that always returns empty results.
 ///
-/// Used to fill the arg of `QueryEngineFactory::new_with_plugins` in datanode.
+/// Used to fill the arg of `QueryEngineFactory::try_new_with_plugins` in datanode.
 pub struct DummyCatalogManager;
 
 impl DummyCatalogManager {
@@ -666,16 +787,47 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, RwLock};
 
-    use common_error::ext::ErrorExt;
+    use api::region::RegionResponse;
+    use async_trait::async_trait;
+    use common_error::ext::{BoxedError, ErrorExt};
     use common_error::status_code::StatusCode;
+    use common_recordbatch::RecordBatches;
     use session::context::QueryContextBuilder;
+    use store_api::region_engine::{
+        RegionEngine, RegionRole, RegionScannerRef, RegionStatistic, RemapManifestsRequest,
+        RemapManifestsResponse, SetRegionRoleStateResponse, SettableRegionRoleState,
+        SinglePartitionScanner, SyncRegionFromRequest, SyncRegionFromResponse,
+    };
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::{ScanReadPolicy, SequenceNumber};
 
     use super::*;
     use crate::error::Error;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, SliceAggCacheExtension, with_bulk_once_scans,
     };
+
+    #[test]
+    fn test_relational_engine_filters_never_exact() {
+        use datafusion_expr::{col, lit};
+
+        let provider =
+            crate::optimizer::test_util::mock_relational_table_provider(RegionId::new(1, 1));
+        // `k0` (Tag) and `ts` (Timestamp) predicates would be declared `Exact`
+        // for a regular engine. The relational engine must never declare
+        // `Exact`: its synthetic time index is always `Timestamp(0)`, so
+        // dropping the residual filter would silently return unfiltered rows.
+        let filters = [
+            col("k0").eq(lit("tag")),
+            col("ts").gt(lit(1_i64)),
+            col("v0").gt(lit(1.0_f64)),
+        ];
+        let result = provider
+            .supports_filters_pushdown(&filters.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(result, vec![TableProviderFilterPushDown::Inexact; 3]);
+    }
 
     #[test]
     fn test_nullable_label_filter_pushdown() {
@@ -702,7 +854,7 @@ mod tests {
                 TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
-                TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
             ]
         );
@@ -710,6 +862,359 @@ mod tests {
 
     fn test_region_id() -> RegionId {
         RegionId::new(1024, 1)
+    }
+
+    fn marked_logical_metric_provider(
+        region_id: RegionId,
+        marker: Option<&str>,
+    ) -> DummyTableProvider {
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(region_id).region_metadata();
+        let engine = Arc::new(
+            crate::optimizer::test_util::MetaRegionEngine::with_metadata(metadata.clone())
+                .with_engine_name("metric"),
+        );
+        provider_with_marker(DummyTableProvider::new(region_id, engine, metadata), marker)
+    }
+
+    fn provider_with_marker(
+        provider: DummyTableProvider,
+        marker: Option<&str>,
+    ) -> DummyTableProvider {
+        let Some(marker) = marker else {
+            return provider;
+        };
+        let query_ctx = QueryContextBuilder::default()
+            .set_extension(
+                PROMETHEUS_METADATA_LABEL_QUERY.to_string(),
+                marker.to_string(),
+            )
+            .build();
+        provider.with_query_context(Arc::new(query_ctx))
+    }
+
+    struct RecordingEngine {
+        metadata: RegionMetadataRef,
+        request: Mutex<Option<ScanRequest>>,
+    }
+
+    #[async_trait]
+    impl RegionEngine for RecordingEngine {
+        fn name(&self) -> &str {
+            "metric"
+        }
+
+        async fn handle_request(
+            &self,
+            _region_id: RegionId,
+            _request: RegionRequest,
+        ) -> std::result::Result<RegionResponse, BoxedError> {
+            unimplemented!()
+        }
+
+        async fn get_committed_sequence(
+            &self,
+            _region_id: RegionId,
+        ) -> std::result::Result<SequenceNumber, BoxedError> {
+            unimplemented!()
+        }
+
+        async fn handle_query(
+            &self,
+            _region_id: RegionId,
+            request: ScanRequest,
+        ) -> std::result::Result<RegionScannerRef, BoxedError> {
+            *self.request.lock().unwrap() = Some(request);
+            let batches = RecordBatches::try_new(self.metadata.schema.clone(), vec![]).unwrap();
+            Ok(Box::new(SinglePartitionScanner::new(
+                batches.as_stream(),
+                false,
+                self.metadata.clone(),
+                None,
+            )))
+        }
+
+        async fn get_metadata(
+            &self,
+            _region_id: RegionId,
+        ) -> std::result::Result<RegionMetadataRef, BoxedError> {
+            Ok(self.metadata.clone())
+        }
+
+        fn region_statistic(&self, _region_id: RegionId) -> Option<RegionStatistic> {
+            None
+        }
+
+        async fn stop(&self) -> std::result::Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn set_region_role(
+            &self,
+            _region_id: RegionId,
+            _role: RegionRole,
+        ) -> std::result::Result<(), BoxedError> {
+            unimplemented!()
+        }
+
+        fn set_region_role_with_lease(
+            &self,
+            _region_id: RegionId,
+            _role: RegionRole,
+            _sent_at: std::time::Instant,
+            _deadline: std::time::Instant,
+            _candidate_lease_id: Option<u64>,
+        ) -> std::result::Result<bool, BoxedError> {
+            unimplemented!()
+        }
+
+        async fn sync_region(
+            &self,
+            _region_id: RegionId,
+            _request: SyncRegionFromRequest,
+        ) -> std::result::Result<SyncRegionFromResponse, BoxedError> {
+            unimplemented!()
+        }
+
+        async fn remap_manifests(
+            &self,
+            _request: RemapManifestsRequest,
+        ) -> std::result::Result<RemapManifestsResponse, BoxedError> {
+            unimplemented!()
+        }
+
+        async fn set_region_role_state_gracefully(
+            &self,
+            _region_id: RegionId,
+            _region_role_state: SettableRegionRoleState,
+        ) -> std::result::Result<SetRegionRoleStateResponse, BoxedError> {
+            unimplemented!()
+        }
+
+        fn role(&self, _region_id: RegionId) -> Option<RegionRole> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn test_marked_metadata_tag_scan_gates_and_skips_metadata_aggr_hint() {
+        let region_id = test_region_id();
+        let unmarked = marked_logical_metric_provider(region_id, None);
+        assert_eq!(
+            unmarked.prometheus_metadata_tag_scan().unwrap(),
+            None,
+            "an unmarked scan keeps the ordinary scan path"
+        );
+        assert!(unmarked.needs_metadata_aggr_hint());
+
+        let provider =
+            marked_logical_metric_provider(region_id, Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE));
+        assert_eq!(
+            provider.prometheus_metadata_tag_scan().unwrap(),
+            Some(MetadataTagScan::Physical)
+        );
+        assert!(!provider.needs_metadata_aggr_hint());
+        provider.with_metadata_aggr_hint(MetadataAggrHint::row_count());
+        assert!(provider.scan_request().metadata_aggr_hint.is_none());
+
+        let non_metric = provider_with_marker(
+            crate::optimizer::test_util::mock_table_provider(region_id),
+            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
+        );
+        assert!(non_metric.prometheus_metadata_tag_scan().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_marked_scan_sets_local_hint_for_normal_region_scan_exec() {
+        let region_id = test_region_id();
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(region_id).region_metadata();
+        let state = datafusion::prelude::SessionContext::new().state();
+        let projection = vec![0];
+        for (marker, expected) in [
+            (None, None),
+            (
+                Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
+                Some(MetadataTagScan::Physical),
+            ),
+        ] {
+            let engine = Arc::new(RecordingEngine {
+                metadata: metadata.clone(),
+                request: Mutex::new(None),
+            });
+            let provider = provider_with_marker(
+                DummyTableProvider::new(region_id, engine.clone(), metadata.clone()),
+                marker,
+            );
+            let plan = provider
+                .scan(&state, Some(&projection), &[], None)
+                .await
+                .unwrap();
+            let scan = plan
+                .downcast_ref::<RegionScanExec>()
+                .expect("marked and unmarked scans keep the normal RegionScanExec");
+            assert_eq!(scan.request().metadata_tag_scan, expected);
+            assert_eq!(
+                engine
+                    .request
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .metadata_tag_scan,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_marked_metadata_scan_ignores_slice_agg_cache() {
+        use datafusion_common::ScalarValue;
+        use datafusion_expr::{col, lit};
+
+        let region_id = test_region_id();
+        let metadata =
+            crate::optimizer::test_util::mock_table_provider(region_id).region_metadata();
+        let mut state = datafusion::prelude::SessionContext::new().state();
+        state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(SliceAggCacheExtension { enabled: true });
+        let projection = vec![0];
+        let filters = [
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(1_000), None))),
+            col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(2_000), None))),
+        ];
+
+        let marked_engine = Arc::new(RecordingEngine {
+            metadata: metadata.clone(),
+            request: Mutex::new(None),
+        });
+        let marked = provider_with_marker(
+            DummyTableProvider::new(region_id, marked_engine.clone(), metadata.clone()),
+            Some(PROMETHEUS_METADATA_LABEL_QUERY_VALUE),
+        );
+        let plan = marked
+            .scan(&state, Some(&projection), &filters, None)
+            .await
+            .expect("a marked metadata scan is not rejected when slice caching is enabled");
+        let scan = plan
+            .downcast_ref::<RegionScanExec>()
+            .expect("a marked metadata scan is not sliced");
+        assert_eq!(
+            scan.request().metadata_tag_scan,
+            Some(MetadataTagScan::Physical)
+        );
+        assert_eq!(scan.request().projection, Some(projection.clone()));
+        let recorded = marked_engine.request.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.projection, Some(projection.clone()));
+        assert_eq!(recorded.metadata_tag_scan, Some(MetadataTagScan::Physical));
+
+        let unmarked_engine = Arc::new(RecordingEngine {
+            metadata: metadata.clone(),
+            request: Mutex::new(None),
+        });
+        let unmarked = DummyTableProvider::new(region_id, unmarked_engine.clone(), metadata);
+        let plan = unmarked
+            .scan(&state, Some(&projection), &filters, None)
+            .await
+            .unwrap();
+        let outer = plan
+            .downcast_ref::<ProjectionExec>()
+            .expect("an ordinary scan with finite time bounds still slices");
+        let scan = outer.input().downcast_ref::<RegionScanExec>().unwrap();
+        assert_eq!(scan.request().projection, Some(vec![0, 1]));
+        assert_eq!(scan.request().metadata_tag_scan, None);
+        let recorded = unmarked_engine.request.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.projection, Some(vec![0, 1]));
+        assert_eq!(recorded.metadata_tag_scan, None);
+    }
+
+    /// Returns the read policy of the region scan for a query context received by a datanode.
+    fn read_policy_from_wire(wire: api::v1::QueryContext) -> ScanReadPolicy {
+        let query_ctx = QueryContext::try_from(wire).unwrap();
+        query_ctx.effective_query_options().unwrap();
+        let request = scan_request_from_query_context(test_region_id(), &query_ctx);
+        request.unwrap().read_policy
+    }
+
+    #[test]
+    fn test_scan_read_policy_wire_roundtrip() {
+        let query_ctx = QueryContext::with("greptime", "public");
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        assert_eq!(
+            ScanReadPolicy::BulkOnce,
+            read_policy_from_wire(bulk_once.as_ref().into())
+        );
+        assert_eq!(
+            ScanReadPolicy::Default,
+            read_policy_from_wire((&query_ctx).into())
+        );
+
+        // Standalone scans read the context in process.
+        let request = scan_request_from_query_context(test_region_id(), &bulk_once).unwrap();
+        assert_eq!(ScanReadPolicy::BulkOnce, request.read_policy);
+    }
+
+    #[test]
+    fn test_scan_read_policy_ignores_client_extension_from_old_frontend() {
+        use session::hints::{REMOTE_QUERY_ID_EXTENSION_KEY, SCAN_READ_POLICY_EXTENSION_KEY};
+
+        let other_query = with_bulk_once_scans(&QueryContext::with("greptime", "public"));
+        let replayed = other_query
+            .extension(SCAN_READ_POLICY_EXTENSION_KEY)
+            .unwrap();
+        for client_value in ["bulk_once", "bulk_once:", replayed] {
+            // An old frontend assigns the query ID and forwards the unknown extension as is.
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                client_value.to_string(),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "{client_value}"
+            );
+
+            wire.extensions.remove(REMOTE_QUERY_ID_EXTENSION_KEY);
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire),
+                "{client_value} without a query ID"
+            );
+        }
+
+        // Empty or non-UUID remote query IDs must never enable BulkOnce even when
+        // the policy extension matches the raw string.
+        for invalid_id in ["", "not-a-uuid"] {
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                REMOTE_QUERY_ID_EXTENSION_KEY.to_string(),
+                invalid_id.to_string(),
+            );
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                format!("bulk_once:{invalid_id}"),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "invalid remote_query_id={invalid_id:?}"
+            );
+
+            let invalid_ctx = QueryContext::try_from(wire).unwrap();
+            assert_eq!(
+                ScanReadPolicy::Default,
+                scan_read_policy(&with_bulk_once_scans(&invalid_ctx)),
+                "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
+            );
+        }
     }
 
     #[test]

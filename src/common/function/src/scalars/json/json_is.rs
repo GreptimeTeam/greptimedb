@@ -39,7 +39,6 @@ macro_rules! json_is {
             impl Default for $name {
                 fn default() -> Self {
                     Self {
-                        // TODO(LFC): Use a more clear type here instead of "Binary" for Json input, once we have a "Json" type.
                         signature: Signature::uniform(
                             1,
                             vec![DataType::Binary, DataType::BinaryView],

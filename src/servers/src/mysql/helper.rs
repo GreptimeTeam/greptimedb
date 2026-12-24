@@ -13,23 +13,21 @@
 // limitations under the License.
 
 use std::ops::ControlFlow;
-use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use common_query::prelude::ScalarValue;
 use common_sql::convert::sql_value_to_value;
-use common_time::timestamp::TimeUnit;
 use common_time::{Date, Timestamp, Timezone};
 use datatypes::prelude::{ConcreteDataType, DataType};
 use datatypes::schema::ColumnSchema;
 use datatypes::types::TimestampType;
 use datatypes::value::{self, Value};
-use opensrv_mysql::{ParamValue, ValueInner, to_naive_datetime};
+use opensrv_mysql::{ColumnType, ParamValue, ValueInner, to_naive_datetime};
+use rust_decimal::prelude::ToPrimitive;
+use servers_api::error::{self, Result};
 use snafu::ResultExt;
 use sql::ast::{Expr, Value as ValueExpr, ValueWithSpan, VisitMut, visit_expressions_mut};
 use sql::statements::statement::Statement;
-
-use crate::error::{self, Result};
 
 /// Location of a prepared-statement placeholder in the original SQL text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,24 +170,7 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Double(f) => match t {
-            ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(f as i8))),
-            ConcreteDataType::Int16(_) => Ok(ScalarValue::Int16(Some(f as i16))),
-            ConcreteDataType::Int32(_) => Ok(ScalarValue::Int32(Some(f as i32))),
-            ConcreteDataType::Int64(_) => Ok(ScalarValue::Int64(Some(f as i64))),
-            ConcreteDataType::UInt8(_) => Ok(ScalarValue::UInt8(Some(f as u8))),
-            ConcreteDataType::UInt16(_) => Ok(ScalarValue::UInt16(Some(f as u16))),
-            ConcreteDataType::UInt32(_) => Ok(ScalarValue::UInt32(Some(f as u32))),
-            ConcreteDataType::UInt64(_) => Ok(ScalarValue::UInt64(Some(f as u64))),
-            ConcreteDataType::Float32(_) => Ok(ScalarValue::Float32(Some(f as f32))),
-            ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(f))),
-
-            _ => error::PreparedStmtTypeMismatchSnafu {
-                expected: t,
-                actual: param.coltype,
-            }
-            .fail(),
-        },
+        ValueInner::Double(f) => double_to_scalar_value(f, t, param.coltype),
         ValueInner::NULL => value::to_null_scalar_value(t).context(error::ConvertScalarValueSnafu),
         ValueInner::Bytes(b) => match t {
             ConcreteDataType::String(t) => {
@@ -211,23 +192,19 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Date(_) => {
-            let date: common_time::Date = NaiveDate::from(param.value).into();
+        ValueInner::Date(b) => {
+            let date: common_time::Date = date_param(b)?.into();
             Ok(ScalarValue::Date32(Some(date.val())))
         }
         ValueInner::Datetime(_) => match t {
-            ConcreteDataType::Timestamp(_) => {
+            ConcreteDataType::Timestamp(ts_type) => {
                 let datetime = to_naive_datetime(param.value).map_err(|e| {
                     error::MysqlValueConversionSnafu {
                         err_msg: e.to_string(),
                     }
                     .build()
                 })?;
-                let timestamp_millis = datetime_to_timestamp_millis(datetime, timezone)?;
-                Ok(ScalarValue::TimestampMillisecond(
-                    Some(timestamp_millis),
-                    None,
-                ))
+                datetime_to_timestamp(datetime, ts_type, timezone)
             }
             _ => error::PreparedStmtTypeMismatchSnafu {
                 expected: t,
@@ -235,11 +212,93 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Time(_) => Ok(ScalarValue::Time64Nanosecond(Some(narrow_int(
-            Duration::from(param.value).as_nanos(),
-            t,
-        )?))),
+        ValueInner::Time(b) => time_to_scalar_value(b, t),
     }
+}
+
+fn time_to_scalar_value(bytes: &[u8], t: &ConcreteDataType) -> Result<ScalarValue> {
+    if !matches!(t, ConcreteDataType::Time(_)) {
+        return error::PreparedStmtTypeMismatchSnafu {
+            expected: t,
+            actual: ColumnType::MYSQL_TYPE_TIME,
+        }
+        .fail();
+    }
+    let micros = time_param_micros(bytes)?;
+    // A typed TIME value is a time of day, the range the binary result writer accepts.
+    let nanos = micros
+        .checked_mul(1_000)
+        .filter(|&nanos| {
+            common_time::time::Time::new_nanosecond(nanos)
+                .to_chrono_time()
+                .is_some()
+        })
+        .ok_or_else(|| {
+            error::InvalidParameterSnafu {
+                reason: format!(
+                    "TIME parameter of {micros} microseconds is out of range for {}",
+                    t.name()
+                ),
+            }
+            .build()
+        })?;
+    Ok(ScalarValue::Time64Nanosecond(Some(nanos)))
+}
+
+/// Decodes a binary-protocol DATE parameter.
+///
+/// opensrv's `NaiveDate::from(Value)` is not used: it panics on the zero date, which has no
+/// payload, on any other length but 4, and on an invalid date.
+pub(crate) fn date_param(bytes: &[u8]) -> Result<NaiveDate> {
+    let date = match *bytes {
+        [y0, y1, month, day] => NaiveDate::from_ymd_opt(
+            i32::from(u16::from_le_bytes([y0, y1])),
+            u32::from(month),
+            u32::from(day),
+        ),
+        _ => None,
+    };
+    date.ok_or_else(|| {
+        error::MysqlValueConversionSnafu {
+            err_msg: format!("invalid DATE parameter {bytes:?}"),
+        }
+        .build()
+    })
+}
+
+/// Decodes a binary-protocol TIME parameter into signed microseconds.
+///
+/// opensrv's `Duration::from(Value)` is not used: it panics on negative values and on
+/// malformed lengths.
+pub(crate) fn time_param_micros(bytes: &[u8]) -> Result<i64> {
+    let (negative, days, hms, micros) = match *bytes {
+        [] => return Ok(0),
+        [neg, d0, d1, d2, d3, h, m, s] => (neg != 0, [d0, d1, d2, d3], [h, m, s], 0),
+        [neg, d0, d1, d2, d3, h, m, s, u0, u1, u2, u3] => (
+            neg != 0,
+            [d0, d1, d2, d3],
+            [h, m, s],
+            u32::from_le_bytes([u0, u1, u2, u3]),
+        ),
+        _ => {
+            return error::MysqlValueConversionSnafu {
+                err_msg: format!("invalid TIME parameter length {}", bytes.len()),
+            }
+            .fail();
+        }
+    };
+    let [h, m, s] = hms.map(i64::from);
+    let seconds = i64::from(u32::from_le_bytes(days)) * 86_400 + h * 3_600 + m * 60 + s;
+    let micros = seconds
+        .checked_mul(1_000_000)
+        .and_then(|v| v.checked_add(i64::from(micros)))
+        .ok_or_else(|| {
+            error::MysqlValueConversionSnafu {
+                err_msg: format!("TIME parameter {bytes:?} is out of range"),
+            }
+            .build()
+        })?;
+    Ok(if negative { -micros } else { micros })
 }
 
 fn narrow_int<S, T>(value: S, t: &ConcreteDataType) -> Result<T>
@@ -253,6 +312,68 @@ where
         }
         .build()
     })
+}
+
+fn double_to_scalar_value(
+    f: f64,
+    t: &ConcreteDataType,
+    coltype: ColumnType,
+) -> Result<ScalarValue> {
+    match t {
+        ConcreteDataType::Int8(_) => Ok(ScalarValue::Int8(Some(double_to_int(f, t, f64::to_i8)?))),
+        ConcreteDataType::Int16(_) => {
+            Ok(ScalarValue::Int16(Some(double_to_int(f, t, f64::to_i16)?)))
+        }
+        ConcreteDataType::Int32(_) => {
+            Ok(ScalarValue::Int32(Some(double_to_int(f, t, f64::to_i32)?)))
+        }
+        ConcreteDataType::Int64(_) => {
+            Ok(ScalarValue::Int64(Some(double_to_int(f, t, f64::to_i64)?)))
+        }
+        ConcreteDataType::UInt8(_) => {
+            Ok(ScalarValue::UInt8(Some(double_to_int(f, t, f64::to_u8)?)))
+        }
+        ConcreteDataType::UInt16(_) => {
+            Ok(ScalarValue::UInt16(Some(double_to_int(f, t, f64::to_u16)?)))
+        }
+        ConcreteDataType::UInt32(_) => {
+            Ok(ScalarValue::UInt32(Some(double_to_int(f, t, f64::to_u32)?)))
+        }
+        ConcreteDataType::UInt64(_) => {
+            Ok(ScalarValue::UInt64(Some(double_to_int(f, t, f64::to_u64)?)))
+        }
+        ConcreteDataType::Float32(_) => {
+            let narrowed = f as f32;
+            if narrowed.is_infinite() && f.is_finite() {
+                return error::InvalidParameterSnafu {
+                    reason: format!("parameter value {f} cannot be represented as {}", t.name()),
+                }
+                .fail();
+            }
+            Ok(ScalarValue::Float32(Some(narrowed)))
+        }
+        ConcreteDataType::Float64(_) => Ok(ScalarValue::Float64(Some(f))),
+
+        _ => error::PreparedStmtTypeMismatchSnafu {
+            expected: t,
+            actual: coltype,
+        }
+        .fail(),
+    }
+}
+
+/// Converts a double to an integer, rejecting a fractional or non-finite value like an SQL
+/// number literal does.
+fn double_to_int<T>(f: f64, t: &ConcreteDataType, convert: fn(&f64) -> Option<T>) -> Result<T> {
+    if f.fract() == 0.0
+        && let Some(n) = convert(&f)
+    {
+        return Ok(n);
+    }
+    error::InvalidParameterSnafu {
+        reason: format!("parameter value {f} cannot be represented as {}", t.name()),
+    }
+    .fail()
 }
 
 /// Convert an MySQL expression to a scalar value.
@@ -306,24 +427,20 @@ pub fn convert_expr_to_scalar_value(
     }
 }
 
-/// Interprets a timezone-less datetime in the given timezone and returns the
-/// corresponding epoch timestamp in milliseconds.
-fn datetime_to_timestamp_millis(datetime: NaiveDateTime, timezone: &Timezone) -> Result<i64> {
-    let ts = Timestamp::from_naive_datetime(datetime, timezone)
-        .map_err(|e| {
-            error::MysqlValueConversionSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        })?
-        .convert_to(TimeUnit::Millisecond)
-        .ok_or_else(|| {
-            error::MysqlValueConversionSnafu {
-                err_msg: "Overflow when converting datetime to milliseconds".to_string(),
-            }
-            .build()
-        })?;
-    Ok(ts.value())
+/// Interprets a timezone-less datetime in the given timezone and returns it as a
+/// timestamp in the unit of `ts_type`.
+fn datetime_to_timestamp(
+    datetime: NaiveDateTime,
+    ts_type: &TimestampType,
+    timezone: &Timezone,
+) -> Result<ScalarValue> {
+    let ts = Timestamp::from_naive_datetime(datetime, timezone).map_err(|e| {
+        error::MysqlValueConversionSnafu {
+            err_msg: e.to_string(),
+        }
+        .build()
+    })?;
+    timestamp_to_scalar(ts, ts_type)
 }
 
 fn convert_bytes_to_timestamp(
@@ -331,20 +448,23 @@ fn convert_bytes_to_timestamp(
     ts_type: &TimestampType,
     timezone: &Timezone,
 ) -> Result<ScalarValue> {
-    let ts = Timestamp::from_str(&String::from_utf8_lossy(bytes), Some(timezone))
-        .map_err(|e| {
-            error::MysqlValueConversionSnafu {
-                err_msg: e.to_string(),
-            }
-            .build()
-        })?
-        .convert_to(ts_type.unit())
-        .ok_or_else(|| {
-            error::MysqlValueConversionSnafu {
-                err_msg: "Overflow when converting timestamp to target unit".to_string(),
-            }
-            .build()
-        })?;
+    let ts = Timestamp::from_str(&String::from_utf8_lossy(bytes), Some(timezone)).map_err(|e| {
+        error::MysqlValueConversionSnafu {
+            err_msg: e.to_string(),
+        }
+        .build()
+    })?;
+    timestamp_to_scalar(ts, ts_type)
+}
+
+/// Converts the timestamp to the unit of `ts_type`, failing on overflow.
+fn timestamp_to_scalar(ts: Timestamp, ts_type: &TimestampType) -> Result<ScalarValue> {
+    let ts = ts.convert_to(ts_type.unit()).ok_or_else(|| {
+        error::MysqlValueConversionSnafu {
+            err_msg: "Overflow when converting timestamp to target unit".to_string(),
+        }
+        .build()
+    })?;
     match ts_type {
         TimestampType::Nanosecond(_) => {
             Ok(ScalarValue::TimestampNanosecond(Some(ts.value()), None))
@@ -380,6 +500,67 @@ mod tests {
     use sql::parser::{ParseOptions, ParserContext};
 
     use super::*;
+
+    #[test]
+    fn test_double_param_rejects_lossy_values() {
+        let coltype = ColumnType::MYSQL_TYPE_DOUBLE;
+        assert_eq!(
+            ScalarValue::Int32(Some(-42)),
+            double_to_scalar_value(-42.0, &ConcreteDataType::int32_datatype(), coltype).unwrap()
+        );
+        let cases = [
+            (3.7, ConcreteDataType::int32_datatype()),
+            (-0.5, ConcreteDataType::int64_datatype()),
+            (1e20, ConcreteDataType::int64_datatype()),
+            (256.0, ConcreteDataType::uint8_datatype()),
+            (-1.0, ConcreteDataType::uint64_datatype()),
+            (f64::NAN, ConcreteDataType::int32_datatype()),
+            (f64::INFINITY, ConcreteDataType::uint64_datatype()),
+            (1e300, ConcreteDataType::float32_datatype()),
+            (-1e300, ConcreteDataType::float32_datatype()),
+        ];
+        for (f, t) in cases {
+            assert!(
+                double_to_scalar_value(f, &t, coltype).is_err(),
+                "{f} -> {t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_time_param_to_time64() {
+        let t = ConcreteDataType::time_nanosecond_datatype();
+        // 23:59:59.500000 is the time of day; 1 day 00:00:00 and a negative value are not.
+        let in_range = [0, 0, 0, 0, 0, 23, 59, 59, 0x20, 0xa1, 0x07, 0];
+        let one_day = [0, 1, 0, 0, 0, 0, 0, 0];
+        let negative = [1, 0, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0];
+        let micros = (23 * 3600 + 59 * 60 + 59) * 1_000_000 + 500_000;
+        assert_eq!(
+            ScalarValue::Time64Nanosecond(Some(micros * 1000)),
+            time_to_scalar_value(&in_range, &t).unwrap()
+        );
+        assert!(time_to_scalar_value(&one_day, &t).is_err());
+        assert!(time_to_scalar_value(&negative, &t).is_err());
+        assert!(time_to_scalar_value(&[0; 5], &t).is_err());
+        let timestamp = ConcreteDataType::timestamp_millisecond_datatype();
+        assert!(time_to_scalar_value(&in_range, &timestamp).is_err());
+    }
+
+    #[test]
+    fn test_date_param() {
+        assert_eq!(
+            NaiveDate::from_ymd_opt(2026, 12, 24),
+            date_param(&[0xea, 0x07, 12, 24]).ok()
+        );
+        // The zero date, a datetime-length payload, and February 30.
+        for bytes in [
+            &[][..],
+            &[0xea, 0x07, 12, 24, 1, 2, 3],
+            &[0xea, 0x07, 2, 30],
+        ] {
+            assert!(date_param(bytes).is_err(), "{bytes:?}");
+        }
+    }
 
     #[test]
     fn test_format_placeholder() {
@@ -593,6 +774,48 @@ mod tests {
             .unwrap()
             .and_utc()
             .timestamp_millis()
+    }
+
+    fn datetime_to_timestamp_millis(datetime: NaiveDateTime, timezone: &Timezone) -> Result<i64> {
+        let millis = TimestampType::Millisecond(TimestampMillisecondType);
+        match datetime_to_timestamp(datetime, &millis, timezone)? {
+            ScalarValue::TimestampMillisecond(Some(value), None) => Ok(value),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_datetime_to_timestamp_keeps_unit() {
+        let datetime = NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_nano_opt(3, 4, 5, 123_456_789)
+            .unwrap();
+        let utc = Timezone::from_tz_string("UTC").unwrap();
+        let seconds = utc_millis(2024, 1, 2, 3, 4, 5) / 1000;
+        let cases = [
+            (
+                TimestampType::Second(TimestampSecondType),
+                ScalarValue::TimestampSecond(Some(seconds), None),
+            ),
+            (
+                TimestampType::Millisecond(TimestampMillisecondType),
+                ScalarValue::TimestampMillisecond(Some(seconds * 1_000 + 123), None),
+            ),
+            (
+                TimestampType::Microsecond(TimestampMicrosecondType),
+                ScalarValue::TimestampMicrosecond(Some(seconds * 1_000_000 + 123_456), None),
+            ),
+            (
+                TimestampType::Nanosecond(TimestampNanosecondType),
+                ScalarValue::TimestampNanosecond(Some(seconds * 1_000_000_000 + 123_456_789), None),
+            ),
+        ];
+        for (ts_type, expected) in cases {
+            assert_eq!(
+                datetime_to_timestamp(datetime, &ts_type, &utc).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

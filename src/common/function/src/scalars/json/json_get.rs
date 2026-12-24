@@ -12,52 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{ArrayRef, BinaryViewArray, new_null_array};
 use arrow::compute;
 use arrow_schema::Field;
+pub use common_query::json_get::{json_object_path, parse_json_get_path};
 use datafusion_common::arrow::array::{
     Array, AsArray, BinaryViewBuilder, BooleanBuilder, Float64Builder, StringViewBuilder,
 };
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
+use datafusion_expr::{
+    ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, Signature, Volatility,
+};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::vectors::json::array::JsonArray;
 use derive_more::Display;
-use jsonb::jsonpath::{JsonPath, Path, parse_json_path};
 
 use crate::function::{Function, extract_args};
 use crate::helper;
-
-/// Parses the JSONPath expression accepted by `json_get`.
-/// Keeps the legacy empty path as access to the root value.
-pub fn parse_json_get_path(path: &str) -> std::result::Result<JsonPath<'_>, jsonb::Error> {
-    if path.is_empty() {
-        return Ok(JsonPath {
-            paths: vec![Path::Root],
-        });
-    }
-    parse_json_path(path.as_bytes())
-}
-
-/// Returns object keys for an exact JSON path (e.g., `$.a.b` → `["a", "b"]`),
-/// or `None` for paths containing array access or other selectors.
-pub fn json_object_path(path: &str) -> Result<Option<Vec<String>>> {
-    Ok(parse_json_get_path(path)
-        .map_err(|e| exec_datafusion_err!("Invalid JSONPath {path:?}: {e}"))?
-        .paths
-        .into_iter()
-        .filter_map(|segment| match segment {
-            Path::Root => None,
-            Path::DotField(name) | Path::ColonField(name) | Path::ObjectField(name) => {
-                Some(Some(name.into_owned()))
-            }
-            _ => Some(None),
-        })
-        .collect())
-}
+use crate::scalars::udf::{create_udf, create_udf_with_placement};
 
 trait JsonGetResultBuilder {
     fn append_value(&mut self, value: &[u8]) -> Result<()>;
@@ -346,7 +321,24 @@ pub struct JsonGetWithType {
 }
 
 impl JsonGetWithType {
-    pub const NAME: &'static str = "json_get";
+    pub const NAME: &'static str = common_query::json_get::NAME;
+
+    pub fn udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> =
+            LazyLock::new(|| Arc::new(create_udf(Arc::new(JsonGetWithType::default()))));
+        Arc::clone(&UDF)
+    }
+
+    /// Used after the optimizer has checked that this extraction can move to its input.
+    pub fn pushdown_udf() -> Arc<ScalarUDF> {
+        static UDF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+            Arc::new(create_udf_with_placement(
+                Arc::new(JsonGetWithType::default()),
+                ExpressionPlacement::MoveTowardsLeafNodes,
+            ))
+        });
+        Arc::clone(&UDF)
+    }
 }
 
 impl Default for JsonGetWithType {
@@ -585,93 +577,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn test_parse_json_get_path_expression() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
-        for expression in [
-            "$.l[0]",
-            "$.l[*]",
-            "$.o.*",
-            "$.l[0 to 2]",
-            "$.l ? (@.a == 1)",
-        ] {
-            let parsed = parse_json_get_path(expression).map_err(|e| e.to_string())?;
-            assert_eq!(
-                parsed,
-                parse_json_path(expression.as_bytes()).map_err(|e| e.to_string())?
-            );
-            assert_eq!(json_object_path(expression)?, None);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_json_object_path() -> Result<()> {
-        for path in ["a.b", "$.a.b", r#"$ ."a"."b""#, r#"["a"]["b"]"#] {
-            assert_eq!(json_object_path(path)?, Some(vec!["a".into(), "b".into()]));
-        }
-        for (path, field) in [
-            (r#"$."a.b""#, "a.b"),
-            (r#"$."a\"b""#, "a\"b"),
-            (r#"$."a\\b""#, "a\\b"),
-            (r#"["a.b"]"#, "a.b"),
-            (r#"["a\"b"]"#, "a\"b"),
-            (r#"["a\\b"]"#, "a\\b"),
-            (r#"["a[0]"]"#, "a[0]"),
-        ] {
-            assert_eq!(json_object_path(path)?, Some(vec![field.into()]), "{path}");
-        }
-        for path in ["a[0]", "a[*]", "a.*", "$ ? (@.a == 1)"] {
-            assert_eq!(json_object_path(path)?, None, "{path}");
-        }
-        assert!(json_object_path("a[").is_err());
-        assert_eq!(json_object_path("$")?, Some(vec![]));
-        Ok(())
-    }
-
-    #[test]
-    fn test_parse_json_get_path_unterminated_quotes() {
-        for path in [
-            r#"$."a"#,
-            r#""a"#,
-            r#"$["a"#,
-            r#"$."a\""#,
-            r#"$."a\\"#,
-            r#"$."\u0061"#,
-            r#"$."中文"#,
-            r#"$.a ? (@ == "value"#,
-        ] {
-            assert!(
-                matches!(
-                    parse_json_get_path(path),
-                    Err(jsonb::Error::InvalidJsonPath)
-                ),
-                "{path}",
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_json_get_path_quoted_keys() {
-        for path in [
-            r#"$."a.b""#,
-            r#""a.b""#,
-            r#""a\"b""#,
-            r#""a\\b""#,
-            r#"$["a\"b"]"#,
-            r#"["a\\b"]"#,
-            r#"$.a."""#,
-            r#"$."""#,
-            r#"$[""]"#,
-        ] {
-            assert_eq!(
-                parse_json_get_path(path),
-                parse_json_path(path.as_bytes()),
-                "{path}",
-            );
-        }
     }
 
     #[test]

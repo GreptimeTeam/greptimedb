@@ -14,6 +14,8 @@
 
 //! Utilities for testing.
 
+use std::sync::Arc;
+
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema as PbColumnSchema, Row, SemanticType, Value};
 use common_meta::ddl::utils::parse_column_metadatas;
@@ -26,6 +28,7 @@ use mito2::engine::MitoEngine;
 use mito2::test_util::TestEnv as MitoTestEnv;
 use object_store::ObjectStore;
 use object_store::util::join_dir;
+use store_api::logstore::LogStore;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
     ALTER_PHYSICAL_EXTENSION_KEY, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
@@ -143,6 +146,16 @@ impl TestEnv {
         self.metric = MetricEngine::try_new(self.mito.clone(), config).unwrap();
     }
 
+    /// Replaces both engines with ones running over `log_store`, keeping the data home.
+    pub async fn reopen_engine_on_log_store<S: LogStore>(&mut self, log_store: Arc<S>) {
+        let mito_config = self.mito.mito_config().clone();
+        self.mito = self
+            .mito_env
+            .create_engine_with_log_store(mito_config, log_store)
+            .await;
+        self.metric = MetricEngine::try_new(self.mito.clone(), EngineConfig::default()).unwrap();
+    }
+
     /// Creates a new follower engine with the same config as the leader engine.
     pub async fn create_follower_engine(&mut self) -> (MitoEngine, MetricEngine) {
         let mito = self
@@ -199,6 +212,43 @@ impl TestEnv {
         options: Vec<(String, String)>,
         ts_type: ConcreteDataType,
     ) {
+        self.create_physical_region_with_value(
+            physical_region_id,
+            table_dir,
+            options,
+            ts_type,
+            false,
+        )
+        .await
+    }
+
+    /// Creates a physical region Narthex can store, whose value column is nullable.
+    ///
+    /// Narthex samples require nullable value fields.
+    pub async fn create_narthex_physical_region(
+        &self,
+        physical_region_id: RegionId,
+        table_dir: &str,
+        options: Vec<(String, String)>,
+    ) {
+        self.create_physical_region_with_value(
+            physical_region_id,
+            table_dir,
+            options,
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            true,
+        )
+        .await
+    }
+
+    async fn create_physical_region_with_value(
+        &self,
+        physical_region_id: RegionId,
+        table_dir: &str,
+        options: Vec<(String, String)>,
+        ts_type: ConcreteDataType,
+        value_nullable: bool,
+    ) {
         let region_create_request = RegionCreateRequest {
             engine: METRIC_ENGINE_NAME.to_string(),
             column_metadatas: vec![
@@ -213,7 +263,7 @@ impl TestEnv {
                     column_schema: ColumnSchema::new(
                         greptime_value(),
                         ConcreteDataType::float64_datatype(),
-                        false,
+                        value_nullable,
                     ),
                 },
             ],
@@ -357,6 +407,22 @@ pub fn alter_logical_region_add_tag_columns(
         kind: AlterKind::AddColumns {
             columns: new_columns,
         },
+    }
+}
+
+/// Returns a [RegionOpenRequest] that opens the physical region with
+/// [`TestEnv::default_table_dir`] as its table directory.
+pub fn open_default_physical_region_request() -> RegionOpenRequest {
+    RegionOpenRequest {
+        engine: METRIC_ENGINE_NAME.to_string(),
+        table_dir: TestEnv::default_table_dir(),
+        path_type: PathType::Bare,
+        options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
+            .into_iter()
+            .collect(),
+        skip_wal_replay: false,
+        checkpoint: None,
+        requirements: Default::default(),
     }
 }
 

@@ -734,7 +734,7 @@ mod tests {
         let changed = VersionBuilder::from_version(Arc::new(changed))
             .apply_edit(
                 RegionEdit {
-                    files_to_add: vec![added_meta],
+                    files_to_add: vec![added_meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,
@@ -826,10 +826,12 @@ mod tests {
         let metadata = metadata(&[Value::from(""), Value::Int64(42)]);
         let raw = file_meta(&metadata, &[Value::from("a")]);
         let picked = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![FileHandle::new(raw.clone(), new_noop_file_purger())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             ..Default::default()

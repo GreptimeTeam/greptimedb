@@ -58,6 +58,7 @@ snafu = { workspace = true }
 sql = { workspace = true }
 sqlparser.workspace = true
 sqlx = { workspace = true, features = [
+    "macros",
     "mysql",
     "mysql-rsa",
     "chrono",
@@ -87,6 +88,13 @@ doc = false
 [[bin]]
 name = "fuzz_insert"
 path = "targets/fuzz_insert.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "fuzz_delete"
+path = "targets/fuzz_delete.rs"
 test = false
 bench = false
 doc = false

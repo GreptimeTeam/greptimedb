@@ -124,6 +124,7 @@ impl DistributedInformationExtension {
                         plan,
                         region_id: RegionId::default(),
                         header: None,
+                        prepared_plan: None,
                     })
                     .await
                     .context(crate::error::HandleQuerySnafu {
@@ -162,10 +163,14 @@ enum InspectPlan {
     Query(LogicalPlan),
 }
 
-/// Prunes reporting nodes only for live compaction inspection. Region routes cannot
-/// locate tasks left on a former owner, so only known node IDs can exclude nodes.
+/// Prunes reporting nodes for inspection kinds whose rows carry a reporting node ID.
+/// Region routes cannot locate work left on a former owner, so only known node IDs
+/// can exclude nodes.
 fn prune_compaction_nodes(request: &DatanodeInspectRequest, nodes: Vec<NodeInfo>) -> Vec<NodeInfo> {
-    if request.kind != DatanodeInspectKind::CompactionTasks {
+    if !matches!(
+        request.kind,
+        DatanodeInspectKind::CompactionTasks | DatanodeInspectKind::CompactionProgress
+    ) {
         return nodes;
     }
     let filter = MetadataFilter::new(&request.scan.filters);

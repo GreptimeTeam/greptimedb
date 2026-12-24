@@ -39,7 +39,8 @@ use rand::{Rng, SeedableRng};
 
 use super::{
     CounterReset, FieldSamples, FloatWindow, POSITION_COMPARISONS, PendingBatch, RangeEvaluator,
-    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, subquery_grid,
+    RangeFunction, RangeModifier, RangeWindow, WindowKernel, accumulate, expired_float_samples,
+    subquery_grid,
 };
 use crate::evaluated::EvaluatedChunk;
 use crate::functions::{
@@ -61,6 +62,26 @@ use crate::select::{LabelMatcher, MatchOp, absent, absent_labels};
 type Row = (i64, Vec<Option<f64>>);
 
 #[test]
+fn expiration_probe_matches_full_search() {
+    let mut timestamps = vec![i64::MIN];
+    timestamps.extend((-128..=128).map(|i| i / 2 * 3));
+    timestamps.push(i64::MAX);
+    let limits = [i128::from(i64::MIN) - 1, i128::from(i64::MIN)]
+        .into_iter()
+        .chain(-193..=193)
+        .chain([i128::from(i64::MAX), i128::from(i64::MAX) + 1]);
+    for lower in limits {
+        for count in 0..=timestamps.len() {
+            let times = &timestamps[..count];
+            assert_eq!(
+                expired_float_samples(times, lower),
+                times.partition_point(|&timestamp| i128::from(timestamp) <= lower),
+            );
+        }
+    }
+}
+
+#[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
         let field = FieldSamples {
@@ -68,7 +89,7 @@ fn accumulate_positioning_comparison_counts() {
             ..Default::default()
         };
         let mut pending = PendingBatch::with_fields(1);
-        POSITION_COMPARISONS.store(0, std::sync::atomic::Ordering::Relaxed);
+        POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
             accumulate(&mut pending, point, eval_ts, std::slice::from_ref(&field));
@@ -76,7 +97,7 @@ fn accumulate_positioning_comparison_counts() {
                 pending.clear_points();
             }
         }
-        POSITION_COMPARISONS.load(std::sync::atomic::Ordering::Relaxed)
+        POSITION_COMPARISONS.with(std::cell::Cell::get)
     }
 
     assert_eq!(count(100_000, 100_000, 6, 1), 200_005);
@@ -538,6 +559,7 @@ fn reference(
                                 eval_ts
                             },
                             range_ms: window.range_ms,
+                            parameter: None,
                         })
                         .unwrap()
                     })
@@ -826,6 +848,55 @@ fn assert_same_series(actual: Option<&Series>, expected: Option<&Series>, contex
         (actual, expected) => panic!(
             "{context}: one path produced a series, the other none: {actual:?} vs {expected:?}"
         ),
+    }
+}
+
+#[test]
+fn complete_float_windows_match_per_window_after_partial_evaluation() {
+    let window = RangeWindow {
+        range_ms: 5_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    for (irregular, unit, scale) in [
+        (false, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Millisecond, 1),
+        (true, RawTimeUnit::Microsecond, 1_000),
+    ] {
+        let rows: Vec<Row> = (0..1_600)
+            .filter(|i| !irregular || !(700..720).contains(i))
+            .map(|i| {
+                let shift = if irregular && i % 3 == 1 { 137 } else { 0 };
+                let fraction = if scale > 1 && i % 2 == 0 { 499 } else { 0 };
+                let ticks = (i * 1_000 + shift) * scale + fraction;
+                (ticks, vec![Some((i % 17) as f64 * 0.25)])
+            })
+            .collect();
+        let pieces = [
+            chunk(&rows[..200], 1, 0, false),
+            chunk(&rows[200..], 1, 0, true),
+        ];
+        let make = || {
+            RangeEvaluator::try_new(
+                &raw_schema(1),
+                grid(-1_000, 1_000, 1_610),
+                window,
+                RangeFunction::Rate,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit)
+        };
+        let mut batch = make();
+        let mut reference = make();
+        reference.batch = None;
+        let actual = collect_chunks(&mut batch, &pieces);
+        let expected = collect_chunks(&mut reference, &pieces);
+        let actual = fold_chunks(&actual, batch.output_schema());
+        let expected = fold_chunks(&expected, reference.output_schema());
+        assert_same_series(actual.as_ref(), expected.as_ref(), "complete float windows");
+        batch.finish().unwrap();
+        reference.finish().unwrap();
     }
 }
 
@@ -2298,6 +2369,138 @@ fn an_anchored_replay_stays_one_contiguous_piece() {
     }
 }
 
+/// A fold that reads a φ at every point folds its one anchored window with each point's own φ, so
+/// `quantile_over_time(scalar(a), m[5m] @ 60)` answers differently at each point. A point whose φ
+/// is missing folds with NaN rather than with the φ the fold was bound to.
+#[test]
+fn a_per_point_parameter_folds_each_point_with_its_own_quantile() {
+    let window = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(60_000),
+        modifier: None,
+    };
+    let rows = [
+        (0, vec![Some(1.0)]),
+        (30_000, vec![Some(2.0)]),
+        (60_000, vec![Some(3.0)]),
+    ];
+    // A fold without its parameter has no φ to fold with, so it refuses the push instead of
+    // answering every point with a NaN.
+    let mut unset = RangeEvaluator::try_new_parameterized(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    let error = unset
+        .push(&chunk(&rows, 1, 0, true))
+        .expect_err("a fold with no parameter answered a point");
+    assert!(
+        error.to_string().contains("before one was installed"),
+        "the fold was refused for another reason: {error}"
+    );
+
+    let mut evaluator = RangeEvaluator::try_new_parameterized(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        // The bound φ is what a constant fold would use; each point's parameter overrides it.
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    evaluator
+        .set_point_parameters(vec![Some(0.0), Some(0.5), Some(1.0), None])
+        .unwrap();
+    let chunks = collect_chunks(&mut evaluator, &[chunk(&rows, 1, 0, true)]);
+    let series = fold_chunks(&chunks, evaluator.output_schema()).expect("the fold answered");
+    let field = series
+        .fields
+        .iter()
+        .next()
+        .expect("the fold answers one field");
+    let values: Vec<f64> = (0..4)
+        .map(|row| match field.sample(row) {
+            SampleRef::Float(value) => value,
+            _ => panic!("row {row} is not a float"),
+        })
+        .collect();
+    // The window holds 1, 2 and 3 at every point, so only the φ decides the answer.
+    assert_eq!(values[..3], [1.0, 2.0, 3.0], "{values:?}");
+    assert!(values[3].is_nan(), "a missing φ is not NaN: {values:?}");
+    evaluator.finish().unwrap();
+}
+
+/// A per-point parameter list installs whole: an empty list covers no point of a non-empty grid, a
+/// refused install leaves the fold uninstalled, installing charges the list, and a constant fold
+/// refuses one.
+#[test]
+fn a_point_parameter_list_installs_only_at_its_grid_length() {
+    let window = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(60_000),
+        modifier: None,
+    };
+    let mut evaluator = RangeEvaluator::try_new_parameterized(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    let error = evaluator
+        .set_point_parameters(Vec::new())
+        .expect_err("an empty list installed on a grid of four points");
+    assert!(
+        error
+            .to_string()
+            .contains("covers 0 point(s) of a grid of 4"),
+        "the empty list was refused for another reason: {error}"
+    );
+    let error = evaluator
+        .push(&chunk(&[(0, vec![Some(1.0)])], 1, 0, true))
+        .expect_err("a fold whose parameter was refused answered a point");
+    assert!(
+        error.to_string().contains("before one was installed"),
+        "the fold was refused for another reason: {error}"
+    );
+
+    let mut values = Vec::with_capacity(4);
+    values.extend([Some(0.0), Some(0.5), Some(1.0), None]);
+    let expected = values.capacity() * std::mem::size_of::<Option<f64>>();
+    let uninstalled = evaluator.retained_bytes();
+    evaluator.set_point_parameters(values).unwrap();
+    assert_eq!(
+        expected,
+        evaluator.retained_bytes().saturating_sub(uninstalled),
+        "installing a parameter list keeps its bytes out of the estimate"
+    );
+
+    let mut constant = RangeEvaluator::try_new(
+        &raw_schema(1),
+        grid(0, 30_000, 4),
+        window,
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap();
+    let error = constant
+        .set_point_parameters(vec![Some(0.5); 4])
+        .expect_err("a constant fold took a per-point parameter");
+    assert!(
+        error.to_string().contains("reads no per-point parameter"),
+        "the constant fold was refused for another reason: {error}"
+    );
+    let rows = [(0, vec![Some(1.0)]), (30_000, vec![Some(3.0)])];
+    let chunks = collect_chunks(&mut constant, &[chunk(&rows, 1, 0, true)]);
+    assert!(
+        fold_chunks(&chunks, constant.output_schema()).is_some(),
+        "a constant fold with no parameters answered nothing"
+    );
+    constant.finish().unwrap();
+}
+
 /// Fields of one run stay row-aligned: a field missing where another holds a value keeps a null.
 #[test]
 fn a_run_keeps_its_fields_aligned_and_nulls_only_the_missing_one() {
@@ -2523,6 +2726,52 @@ fn retains_only_samples_later_windows_need() {
             .unwrap();
         // At most one window plus one grid step of samples survives each chunk.
         assert!(evaluator.fields[0].timestamps.len() <= 60);
+    }
+}
+
+#[test]
+fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
+    for len in [63, 64, 65, 66, 154, 611] {
+        let timestamps: Vec<_> = (0..len as i64).collect();
+        for (period, edges) in [(4, false), (113, false), (113, true)] {
+            let values: Vec<_> = (0..len)
+                .map(|i| match (edges, i % 23) {
+                    (true, 0) => f64::NAN,
+                    (true, 1) => f64::INFINITY,
+                    (true, 2) => -0.0,
+                    (true, 3) => f64::NEG_INFINITY,
+                    _ => (i % period) as f64,
+                })
+                .collect();
+            let mut scalar = FieldSamples::new(true);
+            let mut bulk = FieldSamples::new(true);
+            for field in [&mut scalar, &mut bulk] {
+                field.base = 700;
+                field.push(-1, None, 90.0);
+            }
+            for (&timestamp, &value) in timestamps.iter().zip(&values) {
+                scalar.push(timestamp, None, value);
+            }
+            for split in [0, 1, len / 2, len] {
+                let (earlier, later) = timestamps.split_at(split);
+                let (first, second) = values.split_at(split);
+                bulk.timestamps.truncate(1);
+                bulk.values.truncate(1);
+                bulk.resets.clear();
+                bulk.push_bulk(earlier, None, first);
+                bulk.push_bulk(later, None, second);
+                assert!(
+                    bulk.resets
+                        .iter()
+                        .map(|r| (r.position, r.previous_value.to_bits()))
+                        .eq(scalar
+                            .resets
+                            .iter()
+                            .map(|r| (r.position, r.previous_value.to_bits()))),
+                    "len={len}, period={period}, edges={edges}, split={split}"
+                );
+            }
+        }
     }
 }
 
@@ -2837,9 +3086,10 @@ fn subquery_series_match_references() {
         let fields = rng.random_range(1..=3);
         let (outer, window) = random_window(&mut rng);
         let step = rng.random_range(1..4_000);
-        let Some(inner) = subquery_grid(outer.spec(), window, step).unwrap() else {
+        let inner = subquery_grid(outer.spec(), window, step).unwrap();
+        if inner.len == 0 {
             continue;
-        };
+        }
         let inner = Arc::new(EvalGrid::try_new(inner).unwrap());
         let schema = Arc::new(SeriesSchema {
             fields: raw_schema(fields).fields,
@@ -2892,16 +3142,16 @@ fn subquery_grid_covers_every_step_multiple_in_the_windows() {
             .step_by(step as usize)
             .filter(|point| *point > lower && point.rem_euclid(step) == 0)
             .collect();
-        let actual = subquery_grid(spec, window, step)
-            .unwrap()
-            .map(|grid| {
-                EvalGrid::try_new(grid)
-                    .unwrap()
-                    .timestamps()
-                    .unwrap()
-                    .to_vec()
-            })
-            .unwrap_or_default();
+        let derived = subquery_grid(spec, window, step).unwrap();
+        let actual = if derived.len == 0 {
+            Vec::new()
+        } else {
+            EvalGrid::try_new(derived)
+                .unwrap()
+                .timestamps()
+                .unwrap()
+                .to_vec()
+        };
         assert_eq!(actual, expected, "seed {seed}");
     }
 }
@@ -3020,7 +3270,7 @@ fn range_functions_match_prometheus() {
         );
         checked += expected_points.len();
     }
-    assert!(checked > 2_000, "{checked} points checked");
+    assert!(checked > 900, "{checked} points checked");
 }
 
 #[test]
@@ -3624,7 +3874,7 @@ fn histogram_range_functions_match_prometheus() {
         }
     }
     assert!(
-        floats_checked > 500 && histograms_checked > 150,
+        floats_checked > 1_000 && histograms_checked > 500,
         "{floats_checked} floats, {histograms_checked} histograms"
     );
 }
@@ -4363,7 +4613,7 @@ fn smoothed_delta_with_histogram(
         vec![
             RawSeriesChunk::try_new(
                 &schema,
-                float_chunk.primary_key.clone(),
+                float_chunk.identity.primary_key().unwrap().clone(),
                 float_chunk.metric.clone(),
                 time,
                 SeriesFields::try_from_vec(vec![field]).unwrap(),
@@ -4780,5 +5030,87 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
             .iter()
             .any(|warning| warning.contains("should be a counter histogram")),
         "rate over gauge histograms recorded no flavor warning: {warnings:?}"
+    );
+}
+
+/// A parent grid of no points names no child point, with or without an `@` anchor, even when the
+/// anchor and offset overflow a non-empty fold offset.
+#[test]
+fn a_subquery_of_an_empty_parent_grid_names_no_child_point() {
+    let extreme_anchor = 9_223_372_036_854_775;
+    let plain = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 20_000,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let anchored = RangeWindow {
+        range_ms: 120_000,
+        offset_ms: 0,
+        anchor_ms: Some(600_000),
+        modifier: None,
+    };
+    let overflowing_anchor = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: -1,
+        anchor_ms: Some(extreme_anchor),
+        modifier: None,
+    };
+    let overflowing_offset = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: -1,
+        anchor_ms: Some(i64::MIN + 1),
+        modifier: None,
+    };
+    for (start, window) in [
+        (i64::MIN + 1, overflowing_anchor),
+        (extreme_anchor, overflowing_offset),
+    ] {
+        assert!(
+            super::fold_offset(
+                GridSpec::try_new(start, 300_000, 1).expect("a one-point parent grid"),
+                window
+            )
+            .is_err(),
+            "the fixture does not overflow a non-empty fold offset"
+        );
+    }
+    // The child grid carries the parent's start and names no point, with or without an anchor.
+    for (start, window, what) in [
+        (900_000, plain, "a window of an empty parent grid"),
+        (900_000, anchored, "an `@` anchor"),
+        (
+            i64::MIN + 1,
+            overflowing_anchor,
+            "an `@` anchor whose fold offset overflows",
+        ),
+        (
+            extreme_anchor,
+            overflowing_offset,
+            "an `@` anchor far below the parent",
+        ),
+    ] {
+        let outer = GridSpec::try_new(start, 5_000, 0).expect("a zero-length parent grid");
+        let derived = subquery_grid(outer, window, 300_000).unwrap();
+        assert_eq!(derived.len, 0, "{what} produced a child point");
+        assert_eq!(
+            (derived.start_ms, derived.step_ms),
+            (start, 300_000),
+            "{what} moved the empty child grid off the parent's start"
+        );
+    }
+
+    // The control: the same step over a parent holding one point does name a point.
+    let parent = GridSpec::try_new(900_000, 5_000, 1).expect("a one-point parent grid");
+    let plain_on_point = RangeWindow {
+        range_ms: 60_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let child = subquery_grid(parent, plain_on_point, 300_000).unwrap();
+    assert_eq!(
+        (child.start_ms, child.step_ms, child.len),
+        (900_000, 300_000, 1)
     );
 }

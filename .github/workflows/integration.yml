@@ -143,19 +143,11 @@ jobs:
             printf '## Build binaries cache lookup\n\n'
             printf -- '- Dependency cache: `%s`\n' "${{ steps.build-binaries-cache.outputs.cache-hit }}"
           } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Install cargo-gc-bin
-        shell: bash
-        run: |
-          started_epoch="$(date +%s)"
-          cargo install cargo-gc-bin --force
-          elapsed_secs=$(( $(date +%s) - started_epoch ))
-          printf -- '- cargo-gc-bin install: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Build greptime binaries
         shell: bash
-        # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc -- --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
+          cargo build --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binaries
@@ -177,19 +169,27 @@ jobs:
     name: Sqlness Test (${{ matrix.mode.name }})
     needs: [github-script-tests, build]
     runs-on: ${{ matrix.os }}
+    # The `Native PromQL` leg starts standalone and distributed with
+    # `[query] experimental_native_promql = true`, against its own corpus
+    # `tests/narthex-native-results`, whose `.result` files are the native route's own output.
+    # The legacy legs still read `tests/cases`, which stays identical to the mainline.
+    # A matrix leg cannot be gated on its own (`.github/ci/README.md`), so this leg always runs.
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest ]
         mode:
           - name: "Basic"
-            opts: ""
+            opts: "-c ./tests/cases"
             kafka: false
           - name: "Remote WAL"
-            opts: "-w kafka -k 127.0.0.1:9092"
+            opts: "-w kafka -k 127.0.0.1:9092 -c ./tests/cases"
             kafka: true
           - name: "Flat format"
-            opts: "--enable-flat-format"
+            opts: "--enable-flat-format -c ./tests/cases"
+            kafka: false
+          - name: "Native PromQL"
+            opts: "--enable-native-promql -c tests/narthex-native-results"
             kafka: false
     timeout-minutes: 60
     steps:
@@ -209,8 +209,18 @@ jobs:
           path: .
       - name: Unzip binaries
         run: tar -xvf ./bins.tar.gz
-      - name: Run sqlness
-        run: RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} -c ./tests/cases --bins-dir ./bins --preserve-state
+      - if: matrix.mode.name != 'Native PromQL'
+        name: Run sqlness
+        run: RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} --bins-dir ./bins --preserve-state
+      # The native corpus is a partial one, found through symlinks. A case directory that exists
+      # but yields no case still exits 0, so a green run alone does not show that any case ran.
+      - if: matrix.mode.name == 'Native PromQL'
+        name: Run sqlness (native corpus, at least one case)
+        run: |
+          set -o pipefail
+          RUST_BACKTRACE=1 ./bins/sqlness-runner bare ${{ matrix.mode.opts }} --bins-dir ./bins --preserve-state \
+            2>&1 | tee "/tmp/sqlness-native.log"
+          grep -Fq -- "Case tests/narthex-native-results/" "/tmp/sqlness-native.log"
       - if: matrix.mode.name == 'Basic'
         name: Run distributed workload scheduler E2E
         env:
@@ -481,6 +491,7 @@ jobs:
             fuzz_create_table
             fuzz_alter_table
             fuzz_insert
+            fuzz_delete
             fuzz_create_logical_table
             fuzz_alter_logical_table
             fuzz_insert_logical_table
@@ -556,6 +567,7 @@ jobs:
               fuzz_create_table
               fuzz_alter_table
               fuzz_insert
+              fuzz_delete
           - name: "Logical table"
             id: "logical-table"
             targets: |
@@ -714,19 +726,11 @@ jobs:
             printf '## Build profile-CI cache lookup\n\n'
             printf -- '- Dependency cache: `%s`\n' "${{ steps.build-greptime-ci-cache.outputs.cache-hit }}"
           } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Install cargo-gc-bin
-        shell: bash
-        run: |
-          started_epoch="$(date +%s)"
-          cargo install cargo-gc-bin --force
-          elapsed_secs=$(( $(date +%s) - started_epoch ))
-          printf -- '- cargo-gc-bin install: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Build greptime binary
         shell: bash
-        # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc --profile ci -- --bin greptime --features "pg_kvbackend,mysql_kvbackend"
+          cargo build --profile ci --bin greptime --features "pg_kvbackend,mysql_kvbackend"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Profile-CI binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binary
@@ -760,6 +764,7 @@ jobs:
               fuzz_create_table
               fuzz_alter_table
               fuzz_insert
+              fuzz_delete
           - name: "Logical table"
             id: "logical-table"
             targets: |
@@ -773,6 +778,9 @@ jobs:
             kafka: true
             values: "with-remote-wal.yaml"
         include:
+          # The merge guard from #10646 still materialises a refused merge through a strict-window
+          # compaction, so the targets cap how often merges happen (MERGE_PROBABILITY) instead of
+          # cutting the action count; the chaos job below never forces a materialisation.
           - group:
               name: "Repartition"
               id: "repartition"

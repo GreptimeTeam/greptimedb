@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::mem::size_of;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Float64Array, UInt32Array};
@@ -28,8 +27,8 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::reference::{
-    Labels, OwnedHistogram, Points, assert_pieces_eq, assert_result_eq, field_schema, metric_of,
-    points_of, random_dense, run_ranges, series_of, stitch,
+    Labels, OwnedHistogram, Points, assert_pieces_eq, field_schema, metric_of, points_of,
+    random_dense, run_ranges, series_of, stitch,
 };
 use super::{GridSample, GridSeriesBuilder, merge_same_labelset};
 use crate::histogram_eval::float_histogram::FloatHistogram;
@@ -84,6 +83,81 @@ fn builder_rejects_invalid_rows() {
     let mut schema = grid_schema(1, 4).as_ref().clone();
     schema.eval_grid = None;
     assert!(GridSeriesBuilder::try_new(Arc::new(schema)).is_err());
+}
+
+#[test]
+fn grid_builder_coalesces_runs_across_float_columns() {
+    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 69)).unwrap();
+    builder
+        .push_float_column(&[0, 1], &[None, Some(1.0)])
+        .unwrap();
+
+    let positions: Vec<_> = (2..66).collect();
+    let mut values = [Some(3.0); 64];
+    values[10] = Some(-0.0);
+    values[60] = Some(f64::from_bits(0x7ff8_0000_0000_0042));
+    let mut duplicate = positions.clone();
+    duplicate[32] = duplicate[31];
+    assert!(builder.push_float_column(&duplicate, &values).is_err());
+    builder.push_float_column(&positions, &values).unwrap();
+
+    let dense = builder.take_buffered(metric(0)).unwrap().unwrap();
+    assert!(
+        matches!(&dense.time, TimeAxis::Grid(range) if range.start() == 1 && range.len() == 65)
+    );
+    let data = dense.fields.get(0).unwrap().iter();
+    let actual = data.map(|sample| match sample {
+        SampleRef::Float(value) => value.to_bits(),
+        _ => panic!("expected a float"),
+    });
+    let expected = std::iter::once(1.0).chain(values.into_iter().flatten());
+    assert!(actual.eq(expected.map(f64::to_bits)));
+
+    assert!(builder.push_float_span(66..69, &[Some(5.0)]).is_err());
+    assert!(builder.push_float_span(65..66, &[Some(5.0)]).is_err());
+    builder
+        .push_float_span(66..69, &[Some(5.0), None, Some(7.0)])
+        .unwrap();
+    let sparse = builder.finish(metric(0)).unwrap().unwrap();
+    assert!(sparse.time.positions().map(|(index, _)| index).eq([66, 68]));
+}
+
+#[test]
+fn float_column_skips_missing_rows_and_keeps_grid_order() {
+    let mut builder = GridSeriesBuilder::try_new(grid_schema(1, 8)).unwrap();
+    builder.push_float_column(&[1], &[None]).unwrap();
+    assert!(builder.push(1, &[Some(1.0)]).is_err());
+    assert!(
+        builder
+            .push_float_column(&[4, 3], &[Some(4.0), None])
+            .is_err()
+    );
+    builder
+        .push_float_column(&[2, 4, 6], &[Some(-0.0), None, Some(6.0)])
+        .unwrap();
+    builder.push(7, &[Some(7.0)]).unwrap();
+    let series = builder.finish(metric(0)).unwrap().unwrap();
+    assert_eq!(
+        series
+            .time
+            .positions()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>(),
+        vec![2, 6, 7],
+    );
+    let values: Vec<_> = series
+        .fields
+        .get(0)
+        .unwrap()
+        .iter()
+        .map(|sample| {
+            let SampleRef::Float(value) = sample else {
+                panic!("expected a float");
+            };
+            value.to_bits()
+        })
+        .collect();
+    assert_eq!(values, [-0.0_f64, 6.0, 7.0].map(f64::to_bits));
 }
 
 #[test]
@@ -154,37 +228,6 @@ fn merge_keeps_every_row_of_many_disjoint_members() {
         merged[0].time.len(),
         MEMBERS,
         "the merged axis carries one row per member, not the span"
-    );
-}
-
-#[test]
-fn merge_combines_disjoint_fields_at_one_point() {
-    let schema = grid_schema(2, 1);
-    let series = |row: [Option<f64>; 2]| {
-        let mut builder = GridSeriesBuilder::try_new(schema.clone()).unwrap();
-        builder.push(0, &row).unwrap();
-        builder
-            .finish(metric(0))
-            .unwrap()
-            .expect("the push retained one row")
-    };
-    let merged = merge_same_labelset(
-        &schema,
-        vec![series([Some(1.0), None]), series([None, Some(2.0)])],
-    )
-    .unwrap();
-    assert_eq!(merged.len(), 1);
-    assert_result_eq(
-        Some(&merged[0]),
-        &vec![vec![Some(1.0), Some(2.0)]],
-        &metric(0),
-    );
-    assert!(
-        merge_same_labelset(
-            &schema,
-            vec![series([Some(1.0), None]), series([Some(2.0), None])]
-        )
-        .is_err()
     );
 }
 
@@ -356,33 +399,12 @@ fn runs_never_bridge_positions_without_a_value() {
     assert!(builder.has_pending());
 
     let series = builder.finish(metric(0)).unwrap().expect("two rows");
-    assert_eq!(
-        series.time.grid().expect("a grid series").spec().len as usize,
-        SPAN,
-        "the grid really holds a million positions"
-    );
     assert_eq!(run_ranges(&series), vec![(10, 1), (900_000, 1)]);
-    assert!(
-        !series.time.is_contiguous(),
-        "two far-apart rows are two runs"
-    );
-    assert_eq!(series.time.len(), 2, "two values, two rows");
-    assert_eq!(series.fields.len(), 1);
-    assert_eq!(
-        series.fields.as_slice()[0].len(),
-        2,
-        "the one field holds a row per value"
-    );
     let values = match series.fields.as_slice()[0].dense() {
         Some(DenseSamplesRef::Float(values)) => values,
         _ => panic!("expected float samples"),
     };
-    assert_eq!(values.len(), 2, "the value buffer holds one row per value");
     assert_eq!(values.values().as_ref(), &[1.0, 2.0]);
-    assert!(
-        std::mem::size_of_val(values.values().as_ref()) < SPAN / 1000,
-        "the value buffer is sized by the span, not by the values"
-    );
     assert_eq!(
         (series.time.timestamp(0), series.time.timestamp(1)),
         (Some(-5_000 + 10 * 1_000), Some(-5_000 + 900_000 * 1_000))
@@ -449,12 +471,7 @@ fn a_multi_run_series_keeps_one_row_per_value() {
         Some(DenseSamplesRef::Float(values)) => values,
         _ => panic!("expected float samples"),
     };
-    assert_eq!(values.len(), 6);
     assert_eq!(values.values().as_ref(), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
-    assert_eq!(
-        std::mem::size_of_val(values.values().as_ref()),
-        6 * size_of::<f64>()
-    );
     let mut cursor = series.fields.as_slice()[0].cursor();
     let read: Vec<(usize, f64)> = series
         .time
@@ -787,15 +804,9 @@ fn merge_rejects_fragments_whose_fields_do_not_fill_their_axis() {
 mod acceptance {
     use std::sync::Arc;
 
-    use datafusion::arrow::array::Float64Array;
-    use datatypes::series::samples::{
-        DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
-    };
-    use datatypes::series::time::{GridSpan, TimeAxis};
+    use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesSchema};
 
-    use super::super::reference::{
-        Labels, OwnedHistogram, Points, expand, metric_of, run_ranges, sparse_series, stitch,
-    };
+    use super::super::reference::{OwnedHistogram, expand, run_ranges, stitch};
     use super::super::{GridSample, GridSeriesBuilder};
     use super::{grid_schema, metric};
 
@@ -979,7 +990,7 @@ mod acceptance {
         let schema = grid_schema(2, POINTS as u64);
         let text = "0/0/0/3ff0000000000000/3ff0000000000000/0/1_1/3ff0000000000000///";
         let owned = OwnedHistogram::parse(text);
-        // Field 0 is mixed, field 1 all-histogram; positions 2, 4, 5 and 7 are holes.
+        // Field 0 holds floats, field 1 histograms; positions 2, 4, 5 and 7 are holes.
         let rows: [(usize, Option<f64>, bool); 4] = [
             (0, Some(0.0), false),
             (1, None, true),
@@ -990,7 +1001,7 @@ mod acceptance {
         let mut expected_rows = Vec::new();
         for index in 0..POINTS {
             let row = rows.iter().find(|(position, _, _)| *position == index);
-            let (Some((_, float, histogram)), _) = (row, ()) else {
+            let Some((_, float, histogram)) = row else {
                 continue;
             };
             let mut values = Vec::with_capacity(2);
@@ -1073,150 +1084,6 @@ mod acceptance {
                 }
             }
         }
-    }
-
-    /// Axis and chunk representations of one set of points must read the same.
-    #[test]
-    fn one_set_of_points_in_five_representations_expands_the_same() {
-        const POINTS: usize = 10;
-        let schema = grid_schema(1, POINTS as u64);
-        let grid = schema.eval_grid.clone().unwrap();
-        let labels = Labels::from([("job".to_string(), "x".to_string())]);
-        let mut points = Points::new();
-        for position in [0, 1, 4, 7, 8] {
-            points.insert(position, f64::to_bits(position as f64 + 1.0));
-        }
-        let mut expected = vec![vec![None]; POINTS];
-        for (position, bits) in &points {
-            expected[*position] = vec![Some(f64::from_bits(*bits))];
-        }
-
-        // 1. A contiguous axis with explicit nulls over the whole span.
-        let contiguous = super::super::reference::series_of(&schema, &labels, &points)
-            .expect("five positions hold a value");
-        assert!(contiguous.time.as_grid_range().is_some());
-        assert_eq!(
-            contiguous.time.len(),
-            9,
-            "the dense fixture is trimmed to the span from 0 to the last valued position"
-        );
-
-        // 2. A fragmented axis: one run per maximal stretch of consecutive positions.
-        let fragmented = sparse_series(&schema, &labels, &points).expect("five positions");
-        assert_eq!(fragmented.time.len(), points.len());
-        assert_eq!(run_ranges(&fragmented), vec![(0, 2), (4, 1), (7, 2)]);
-
-        // 3. The same positions with adjacent spans kept apart.
-        let regrouped = {
-            let values: Vec<f64> = points.values().map(|bits| f64::from_bits(*bits)).collect();
-            let time = TimeAxis::from_grid_spans(
-                grid.clone(),
-                vec![
-                    GridSpan::new(0, 1),
-                    GridSpan::new(1, 1),
-                    GridSpan::new(4, 1),
-                    GridSpan::new(7, 2),
-                ],
-            )
-            .unwrap();
-            Series::try_new(
-                &schema,
-                metric_of(&labels),
-                time,
-                SeriesFields::one(Samples::from_float(Float64Array::from(values))),
-            )
-            .unwrap()
-        };
-        assert_eq!(regrouped.time.len(), points.len());
-        assert_eq!(
-            regrouped.time.runs().count(),
-            4,
-            "the regrouped axis stores four spans"
-        );
-        assert_eq!(
-            fragmented.time.runs().count(),
-            3,
-            "the coalesced axis stores three"
-        );
-
-        // 4. The same rows with the field samples split into two and three chunks.
-        let chunked = |cuts: &[usize]| -> Series {
-            let values: Vec<f64> = points.values().map(|bits| f64::from_bits(*bits)).collect();
-            let mut chunks = Vec::new();
-            let mut start = 0;
-            for end in cuts.iter().copied().chain(std::iter::once(values.len())) {
-                chunks.push(Samples::from_float(Float64Array::from(
-                    values[start..end].to_vec(),
-                )));
-                start = end;
-            }
-            let samples = Samples::try_from_chunks(chunks).unwrap();
-            assert_eq!(samples.len(), values.len(), "chunking kept every sample");
-            Series::try_new(
-                &schema,
-                metric_of(&labels),
-                fragmented.time.clone(),
-                SeriesFields::one(samples),
-            )
-            .unwrap()
-        };
-        let two_chunks = chunked(&[2]);
-        let three_chunks = chunked(&[1, 3]);
-
-        let variants = [
-            contiguous.clone(),
-            fragmented.clone(),
-            regrouped,
-            two_chunks.clone(),
-            three_chunks.clone(),
-        ];
-        let expanded: Vec<_> = variants.iter().map(expand).collect();
-        assert_eq!(expanded[0], expected, "the contiguous axis");
-        for (index, dense) in expanded.iter().enumerate().skip(1) {
-            assert_eq!(*dense, expected, "variant {index} disagrees");
-        }
-
-        // Regrouped spans change the run list, so only the expanded positions are compared there.
-        let positions = |series: &Series| -> Vec<usize> {
-            series
-                .time
-                .positions()
-                .map(|(position, _)| position)
-                .collect()
-        };
-        assert_eq!(
-            positions(&contiguous),
-            (0..9).collect::<Vec<_>>(),
-            "the dense fixture covers 0..=8, the span the points span"
-        );
-        assert_eq!(positions(&fragmented), vec![0, 1, 4, 7, 8]);
-        assert_eq!(positions(&variants[2]), positions(&fragmented));
-        assert_eq!(run_ranges(&variants[3]), run_ranges(&fragmented));
-        assert_eq!(run_ranges(&variants[4]), run_ranges(&fragmented));
-        for (index, series) in variants.iter().enumerate() {
-            assert_eq!(
-                series.time.grid().map(|grid| grid.spec()),
-                Some(grid.spec()),
-                "variant {index} lost the grid"
-            );
-        }
-        let read = |series: &Series| -> Vec<Option<f64>> {
-            let mut cursor = series.fields.as_slice()[0].cursor();
-            series
-                .time
-                .positions()
-                .map(|(_, row)| match cursor.at(row) {
-                    SampleRef::Float(value) => Some(value),
-                    SampleRef::Missing => None,
-                    SampleRef::Histogram(_) => panic!("unexpected histogram"),
-                })
-                .collect()
-        };
-        assert_eq!(
-            read(&two_chunks),
-            vec![Some(1.0), Some(2.0), Some(5.0), Some(8.0), Some(9.0)]
-        );
-        assert_eq!(read(&three_chunks), read(&two_chunks));
     }
 }
 

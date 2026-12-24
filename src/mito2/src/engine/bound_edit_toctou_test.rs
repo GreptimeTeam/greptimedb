@@ -27,7 +27,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::FileMeta;
 use crate::test_util::{CreateRequestBuilder, TestEnv};
@@ -146,10 +146,7 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
     let region = engine.get_region(region_id).unwrap();
 
     // The region is staging for the expression the edit below binds to.
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     assert_eq!(Some(partition_expr.clone()), staging_expr(&region));
 
     let file = import_file(region_id);
@@ -161,27 +158,21 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
     pause.wait_until_paused().await;
 
     // The bound edit passed the staging identity check while the region was still staging.
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     assert_eq!(Some(partition_expr.clone()), staging_expr(&region));
 
     // Another thread demotes the region and promotes it again while the worker is paused.
     engine
         .set_region_role(region_id, RegionRole::Follower)
         .unwrap();
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     assert_eq!(None, staging_expr(&region));
     assert!(!region.in_staging_session());
 
     engine
         .set_region_role(region_id, RegionRole::Leader)
         .unwrap();
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), region.state());
     assert!(region.is_writable());
     assert!(!region.is_staging());
 
@@ -198,8 +189,8 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
         },
         other => panic!("the bound edit was not rejected: {other:?}"),
     };
-    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Writable), state);
-    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), expect);
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), state);
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), expect);
 
     // The rejected edit entered neither manifest, and the partition expr change of its staging
     // session is still the only staged action.
@@ -230,10 +221,7 @@ async fn test_bound_staging_edit_is_rejected_across_role_cycle() {
             .contains_key(&file_id),
         "the rejected edit was applied to the region version"
     );
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), region.state());
 
     // A bound edit reaching the worker after the staging ended is rejected.
     let stale_file = import_file(region_id);
@@ -276,10 +264,7 @@ async fn test_bound_staging_edit_without_role_cycle_stays_staged() {
         .unwrap();
     assert!(result.is_ok(), "bound edit failed: {:?}", result.err());
 
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     let manager = region.manifest_ctx.manifest_manager.read().await;
     assert!(!manager.manifest().files.contains_key(&file_id));
     assert!(

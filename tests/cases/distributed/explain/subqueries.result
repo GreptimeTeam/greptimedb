@@ -94,16 +94,15 @@ order by t.i desc;
 |_|_Filter: integers.i IS NOT NULL_|
 |_|_TableScan: integers, partial_filters=[integers.i IS NOT NULL, Boolean(true)] |
 |_| ]]_|
-|_|_Projection:_|
 |_|_MergeScan [is_placeholder=false, remote_input=[_|
-|_| TableScan: other_|
+|_| Projection:_|
+|_|_TableScan: other_|
 |_| ]]_|
 | physical_plan | SortPreservingMergeExec: [i@0 DESC]_|
 |_|_SortExec: expr=[i@0 DESC], preserve_partitioning=[true]_|
 |_|_CrossJoinExec_|
 |_|_MergeScanExec: REDACTED
 |_|_RepartitionExec: partitioning=REDACTED
-|_|_ProjectionExec: expr=[]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 +-+-+
@@ -143,7 +142,7 @@ drop table integers;
 
 Affected Rows: 0
 
-CREATE TABLE integers(i INTEGER, j TIMESTAMP TIME INDEX)
+CREATE TABLE integers(i INTEGER, j TIMESTAMP TIME INDEX, PRIMARY KEY(i))
 PARTITION ON COLUMNS (i) (
   i < 1000,
   i >= 1000 AND i < 2000,
@@ -224,7 +223,7 @@ DROP TABLE integers;
 
 Affected Rows: 0
 
-CREATE TABLE t(ts timestamp time index, a INT, b INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t(ts timestamp time index, a INT, b INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
@@ -232,7 +231,7 @@ CREATE TABLE t(ts timestamp time index, a INT, b INT)PARTITION ON COLUMNS (a) (
 
 Affected Rows: 0
 
-CREATE TABLE t1(ts timestamp time index, a INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t1(ts timestamp time index, a INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
@@ -240,7 +239,7 @@ CREATE TABLE t1(ts timestamp time index, a INT)PARTITION ON COLUMNS (a) (
 
 Affected Rows: 0
 
-CREATE TABLE t2(ts timestamp time index, a INT)PARTITION ON COLUMNS (a) (
+CREATE TABLE t2(ts timestamp time index, a INT, PRIMARY KEY(a))PARTITION ON COLUMNS (a) (
   a < 1000,
   a >= 1000 AND a < 2000,
   a >= 2000
@@ -723,7 +722,7 @@ Affected Rows: 0
 -- Same regression as above, but on a range-partitioned table so the inner
 -- aggregate must merge partial results from multiple regions (the global
 -- AVG must be computed across regions before the outer SUM filter runs).
-CREATE TABLE nested_scalar_part (k INT, v BIGINT, ts TIMESTAMP TIME INDEX)
+CREATE TABLE nested_scalar_part (k INT, v BIGINT, ts TIMESTAMP TIME INDEX, PRIMARY KEY (k))
 PARTITION ON COLUMNS (k) (
   k < 20,
   k >= 20 AND k < 40,

@@ -48,7 +48,7 @@ use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
 use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
-use crate::region::RegionLeaderState;
+use crate::region::LeaderState;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, encode_delta, flush_region,
@@ -84,10 +84,9 @@ pub(crate) async fn commit_edit(engine: &MitoEngine, region_id: RegionId, edit: 
     let region = engine.get_region(region_id).unwrap();
     region
         .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
+        .update_committed(
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-            false,
         )
         .await
         .unwrap();
@@ -298,7 +297,7 @@ async fn test_manual_compaction_skips_region_with_pending_tails() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(2, region.version().ssts.owned_num_files(region_id));
+    assert_eq!(2, region.version().ssts.statistics(region_id).num_files);
 }
 
 #[rstest]

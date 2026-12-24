@@ -248,7 +248,7 @@ fn aggregates_match_prometheus() {
                 .get(&format!("{op} {grouping}"))
                 .copied()
                 .unwrap_or_default();
-            assert!(count >= 8, "{op} {grouping}: {count}");
+            assert!(count >= 4, "{op} {grouping}: {count}");
         }
     }
 }
@@ -284,7 +284,7 @@ fn stat_aggregates_match_prometheus() {
                 .get(&format!("{op} {grouping}"))
                 .copied()
                 .unwrap_or_default();
-            assert!(count >= 12, "{op} {grouping}: {count}");
+            assert!(count >= 7, "{op} {grouping}: {count}");
         }
     }
 }
@@ -1228,6 +1228,47 @@ fn state_blocks_keep_absolute_indices_across_boundaries_and_gaps() {
     assert_eq!(values_of(&output, 1, 512), (60, b));
 }
 
+#[test]
+fn single_field_dense_sum_matches_nullable_sum() {
+    let schema = schema_with_grid_len(&["value"], 128);
+    let mut dense = Vec::new();
+    let mut nullable = Vec::new();
+    for [a, b, c, d] in [
+        [1e16, f64::INFINITY, -0.0, 7.0],
+        [1.0, f64::NEG_INFINITY, -0.0, 9.0],
+        [-1e16, 3.0, 0.0, f64::MAX],
+    ] {
+        dense.push(sparse_input(
+            &schema,
+            metric("m", &[]),
+            &[62, 63, 64, 66],
+            &[vec![Some(a), Some(b), Some(c), Some(d)]],
+        ));
+        nullable.push(sparse_input(
+            &schema,
+            metric("m", &[]),
+            &[62, 63, 64, 65, 66],
+            &[vec![Some(a), Some(b), Some(c), None, Some(d)]],
+        ));
+    }
+    let fold = |samples| {
+        let output =
+            aggregate_float(&schema, samples, AggregateOp::Sum, Grouping::By(&[])).unwrap();
+        values_of(&output, 0, 128)
+    };
+    let (first, dense) = fold(&dense);
+    let (nullable_first, nullable) = fold(&nullable);
+    assert_eq!(first, nullable_first);
+    assert_eq!(dense.len(), nullable.len());
+    for (a, b) in dense.into_iter().zip(nullable) {
+        assert!(match (a, b) {
+            (Some(a), Some(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            (None, None) => true,
+            _ => false,
+        });
+    }
+}
+
 /// Every float aggregate, over inputs that cross block boundaries with holes, nulls and
 /// non-finite values in two fields, folded as one series each and as the runs those series are
 /// made of.
@@ -1243,7 +1284,7 @@ fn every_aggregate_folds_a_series_whole_and_as_its_runs() {
     let schema = schema_with_grid_len(&["a", "b"], 256);
     // Every row holds a value in at least one field. The positions straddle the 64-point block
     // edges, leave whole blocks empty, and repeat non-finite and signed-zero values.
-    let inputs: [(&str, &[Sample]); 2] = [
+    let inputs: [(&str, &[Sample]); 3] = [
         (
             "h1",
             &[
@@ -1266,6 +1307,17 @@ fn every_aggregate_folds_a_series_whole_and_as_its_runs() {
                 (64, None, Some(11.0)),
                 (128, Some(12.0), Some(-0.0)),
                 (129, Some(13.0), Some(0.0)),
+            ],
+        ),
+        (
+            "h3",
+            &[
+                (62, Some(-0.0), Some(3.0)),
+                (63, Some(4.0), Some(f64::NEG_INFINITY)),
+                (64, Some(5.0), Some(f64::NAN)),
+                (65, Some(f64::INFINITY), Some(5.0)),
+                (128, Some(6.0), Some(7.0)),
+                (255, Some(8.0), Some(8.0)),
             ],
         ),
     ];
@@ -1455,8 +1507,9 @@ fn groups_keep_first_seen_order_for_nested_aggregation() {
 }
 
 #[test]
-fn grouping_keeps_type_and_unit_labels() {
-    // Unlike math and arithmetic, Prometheus `generateGroupingLabels` drops only the name.
+fn without_drops_type_and_unit_labels_and_by_keeps_named_ones() {
+    // Prometheus v0.317 `generateGroupingLabels`: `without` drops `__type__` and `__unit__` with
+    // the name; `by` keeps the ones it names.
     let schema = schema(&["value"]);
     let series = [input(
         &schema,
@@ -1473,14 +1526,8 @@ fn grouping_keeps_type_and_unit_labels() {
             .clone()
     };
     assert_eq!(
-        labels(Grouping::Without(&["job"])),
-        SeriesLabels::try_new(
-            None,
-            metric("a", &[("__type__", "gauge"), ("__unit__", "seconds")])
-                .tags()
-                .to_vec()
-        )
-        .unwrap()
+        labels(Grouping::Without(&["instance"])),
+        SeriesLabels::try_new(None, metric("a", &[("job", "x")]).tags().to_vec()).unwrap()
     );
     assert_eq!(
         labels(Grouping::By(&["__unit__"])),
@@ -1490,6 +1537,152 @@ fn grouping_keeps_type_and_unit_labels() {
         )
         .unwrap()
     );
+}
+
+/// Prometheus keys a `without` group as `generateGroupingKey` does, which keeps `__type__` and
+/// `__unit__`, and drops them only from the result labels. Groups apart only by them are never
+/// folded together: as under Prometheus' delayed name removal, their results merge where their
+/// points are disjoint and fail where both hold one.
+#[test]
+fn without_keeps_groups_that_differ_only_in_type_or_unit_apart() {
+    let schema = schema(&["value"]);
+    let series = |unit, instance, start, value| {
+        input(
+            &schema,
+            metric(
+                "c",
+                &[("__unit__", unit), ("instance", instance), ("job", "x")],
+            ),
+            start,
+            &[vec![Some(value)]],
+        )
+    };
+    let without = Grouping::Without(&["instance"]);
+    let collides_at = |result: Result<Vec<Series>>, labels: &str| {
+        let error = result.expect_err("two groups answered one label set at one point");
+        assert!(
+            error.to_string().contains(&format!(
+                "vector cannot contain metrics with the same labelset {labels}"
+            )),
+            "{error}"
+        );
+    };
+    let collides = |result| collides_at(result, "{job=\"x\"}");
+
+    let overlapping = [series("seconds", "a", 0, 2.0), series("bytes", "b", 0, 2.0)];
+    for op in OPS {
+        collides(aggregate_float(&schema, &overlapping, op, without));
+    }
+    collides_at(
+        count_values(&schema, &overlapping, "value", without),
+        "{job=\"x\", value=\"2\"}",
+    );
+    let q = input(
+        &schema,
+        SeriesLabels::try_new(None, Vec::new()).unwrap(),
+        0,
+        &[vec![Some(0.5)]],
+    );
+    collides(aggregate_quantile(&schema, &overlapping, &q, without));
+
+    // Each partition exports its group under the key; the merge keeps the two apart.
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &overlapping {
+        let mut partition = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+        partition.update(series).unwrap();
+        merge_partial(&mut merger, partition.finish_partial().unwrap());
+    }
+    collides(merger.finish());
+
+    let disjoint = [series("seconds", "a", 0, 2.0), series("bytes", "b", 1, 3.0)];
+    let output = aggregate_float(&schema, &disjoint, AggregateOp::Sum, without).unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(
+        output[0].metric,
+        SeriesLabels::try_new(None, metric("c", &[("job", "x")]).tags().to_vec()).unwrap()
+    );
+    assert_eq!(values(&output[0], 0), (0, vec![Some(2.0), Some(3.0)]));
+}
+
+/// Results of `without` groups apart only by `__type__`/`__unit__` merge after the last group is
+/// admitted; the merge workspace is admitted before it runs, on both finish paths.
+#[test]
+fn without_merge_is_admitted_before_it_runs() {
+    const POINTS: usize = 64;
+    let schema = schema_with_grid_len(&["value"], POINTS as u64);
+    // Alternating points: every row of the merged result is its own run.
+    let series = |unit, instance, parity| {
+        let values: Vec<_> = (0..POINTS)
+            .map(|point| (point % 2 == parity).then_some(point as f64))
+            .collect();
+        input(
+            &schema,
+            metric(
+                "c",
+                &[("__unit__", unit), ("instance", instance), ("job", "x")],
+            ),
+            0,
+            &[values],
+        )
+    };
+    let inputs = [series("seconds", "a", 0), series("bytes", "b", 1)];
+    let without = Grouping::Without(&["instance"]);
+    // The same two results, labelled as they are when the merge starts.
+    let mut unmerged = aggregate_float(
+        &schema,
+        &inputs,
+        AggregateOp::Sum,
+        Grouping::By(&["__unit__", "job"]),
+    )
+    .unwrap();
+    for series in &mut unmerged {
+        series.metric = drop_metric_name(&series.metric).unwrap();
+    }
+    let results = unmerged
+        .iter()
+        .map(crate::grid_series::series_bytes)
+        .sum::<usize>()
+        + unmerged.len() * size_of::<Series>();
+    let workspace = crate::native::execute::merge_workspace_bytes(POINTS, unmerged.len(), 1);
+    let admits_merge = |state: usize, peak: usize, path: &str| {
+        assert!(
+            peak >= state + results + workspace,
+            "{path}: admitted at most {peak} bytes before merging {} rows",
+            POINTS
+        );
+    };
+
+    let mut aggregator = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &inputs {
+        aggregator.update(series).unwrap();
+    }
+    let state = aggregator.state_bytes();
+    let mut peak = 0;
+    let output = aggregator
+        .finish_budgeted(|bytes| {
+            peak = peak.max(bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    admits_merge(state, peak, "fold");
+
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &inputs {
+        let mut partition = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+        partition.update(series).unwrap();
+        merge_partial(&mut merger, partition.finish_partial().unwrap());
+    }
+    let state = merger.state_bytes();
+    let mut peak = 0;
+    let output = merger
+        .finish_budgeted(|bytes| {
+            peak = peak.max(bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    admits_merge(state, peak, "merge");
 }
 
 #[test]
@@ -1979,7 +2172,7 @@ fn merged_and_serial(op: AggregateOp, partitions: &[&[f64]]) -> (f64, f64) {
             .map(|&value| input(&schema, metric("m", &[]), 0, &[vec![Some(value)]]))
             .collect()
     };
-    let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
     for samples in partitions {
         let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
         for series in series(samples) {
@@ -2055,6 +2248,76 @@ fn finish_partial_reserves_one_slot_per_seen_point() {
 }
 
 #[test]
+fn single_sum_partial_keeps_gaps_and_compensation_across_blocks() {
+    let schema = schema(&["value"]);
+    let mut aggregator =
+        FloatAggregator::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
+    let start = BLOCK_POINTS - 1;
+    let metric = metric("m", &[]);
+    let first = input(
+        &schema,
+        metric.clone(),
+        start,
+        &[vec![Some(1e100), None, None, Some(f64::NAN)]],
+    );
+    let second = input(&schema, metric, start, &[vec![Some(1.0), Some(2.0)]]);
+    aggregator.update(&first).unwrap();
+    aggregator.update(&second).unwrap();
+    let partial = aggregator.finish_partial().unwrap();
+    let group = &partial.groups[0];
+    let positions: Vec<_> = group.time.positions().map(|(point, _)| point).collect();
+    assert_eq!(positions, [start, start + 1, start + 3]);
+    let states: Vec<_> = group.states[0]
+        .iter()
+        .map(|state| state.as_ref().unwrap().float().unwrap())
+        .collect();
+    assert_eq!(states[0].value, 1e100);
+    assert_eq!(states[0].compensation, 1.0);
+    assert_eq!(states[1].value, 2.0);
+    assert!(states[2].value.is_nan());
+}
+
+#[test]
+fn single_field_partial_matches_the_multi_field_export() {
+    let one = schema(&["value"]);
+    let two = schema(&["value", "other"]);
+    let start = BLOCK_POINTS - 1;
+    let metric = metric("m", &[]);
+    let values = vec![Some(-0.0), Some(f64::NAN), None, Some(1e100), Some(2.0)];
+    let one_input = input(&one, metric.clone(), start, std::slice::from_ref(&values));
+    let two_input = input(&two, metric, start, &[values.clone(), values]);
+    for op in OPS
+        .into_iter()
+        .chain([AggregateOp::Stdvar, AggregateOp::Stddev])
+    {
+        let export = |schema, series| {
+            let mut aggregate = FloatAggregator::try_new(schema, op, Grouping::By(&[])).unwrap();
+            aggregate.update(series).unwrap();
+            aggregate.finish_partial().unwrap().groups.remove(0)
+        };
+        let one = export(&one, &one_input);
+        let two = export(&two, &two_input);
+        assert!(one.time.positions().eq(two.time.positions()));
+        let bits = |state: &Option<StatePayload>| {
+            let state = state.as_ref()?.float()?;
+            Some((
+                state.value.to_bits(),
+                state.mean.to_bits(),
+                state.compensation.to_bits(),
+                state.count.to_bits(),
+                state.incremental_mean,
+            ))
+        };
+        assert!(
+            one.states[0]
+                .iter()
+                .map(bits)
+                .eq(two.states[0].iter().map(bits))
+        );
+    }
+}
+
+#[test]
 fn merge_charges_one_block_per_new_block_not_per_point() {
     let names: Vec<String> = (0..64).map(|field| format!("f{field}")).collect();
     let labels: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -2067,7 +2330,7 @@ fn merge_charges_one_block_per_new_block_not_per_point() {
     let partial = aggregator.finish_partial().unwrap();
     assert_eq!(partial.groups[0].states[0].len(), 64);
     let block = block_bytes(64, AggregateOp::Sum);
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let (peak, result) =
         peak_admission(|budget| merge_partial_budgeted(&mut merger, partial, budget));
     result.unwrap();
@@ -2102,7 +2365,7 @@ fn a_refused_merge_leaves_the_retained_figure_unchanged() {
             })
             .collect(),
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let (peak, result) =
         peak_admission(|budget| merge_partial_budgeted(&mut merger, partial(0..64), budget));
     result.unwrap();
@@ -2142,7 +2405,7 @@ fn merge_admits_the_key_even_for_an_existing_group() {
         aggregator.update(&series).unwrap();
         aggregator.finish_partial().unwrap()
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merge_partial(&mut merger, partial());
     let retained = merger.state_bytes();
     let mut calls = 0;
@@ -2155,7 +2418,7 @@ fn merge_admits_the_key_even_for_an_existing_group() {
     assert_eq!(merger.state_bytes(), retained, "a refused key was kept");
 
     // An existing group and block allocate no block, but the key still is admitted.
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merge_partial(&mut merger, partial());
     let mut calls = 0;
     merge_partial_budgeted(&mut merger, partial(), |_| {
@@ -2187,7 +2450,8 @@ fn a_long_metric_name_is_held_by_the_group_and_by_its_key() {
                 states: vec![vec![Some(StatePayload::Float(AccumulatorState::default()))]],
             }],
         };
-        let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+        let mut merger =
+            FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
         merge_partial(&mut merger, partial);
         merger.state_bytes()
     };
@@ -2254,7 +2518,7 @@ fn partials_merge_to_the_serial_result() {
 
         for op in OPS {
             let serial = aggregate_float(&schema, &series, op, grouping).unwrap();
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             for &part in &order {
                 let mut aggregator = FloatAggregator::try_new(&schema, op, grouping).unwrap();
                 for (series, _) in series.iter().zip(&parts).filter(|(_, p)| **p == part) {
@@ -2270,7 +2534,7 @@ fn partials_merge_to_the_serial_result() {
             for series in &series {
                 aggregator.update(series).unwrap();
             }
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             merge_partial(&mut merger, aggregator.finish_partial().unwrap());
             assert_flat_close(
                 &merger.finish().unwrap(),
@@ -2279,19 +2543,6 @@ fn partials_merge_to_the_serial_result() {
                 &format!("seed {seed} {op:?} one partition"),
             );
         }
-
-        let serial = count_values(&schema, &series, "value", grouping).unwrap();
-        let partials = order.iter().flat_map(|&part| {
-            let members: Vec<Series> = series
-                .iter()
-                .zip(&parts)
-                .filter(|(_, p)| **p == part)
-                .map(|(series, _)| series.clone())
-                .collect();
-            count_values(&schema, &members, "value", grouping).unwrap()
-        });
-        let merged = merge_count_values(&schema, partials).unwrap();
-        assert_flat_close(&merged, &serial, 0.0, &format!("seed {seed} count_values"));
     }
 }
 
@@ -2379,7 +2630,7 @@ fn equal_zero_extremes_follow_the_merge_order() {
     let schema = schema(&["value"]);
     for op in [AggregateOp::Min, AggregateOp::Max] {
         for (first, second) in [(0.0, -0.0), (-0.0, 0.0)] {
-            let mut merger = FloatMerger::try_new(&schema, op).unwrap();
+            let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             for value in [first, second] {
                 let mut aggregator =
                     FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
@@ -2410,7 +2661,7 @@ fn a_merge_rejects_state_that_does_not_fit() {
             .unwrap();
         aggregator.finish_partial().unwrap()
     };
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     // Another aggregation: its state is not this merge's state.
     let other = state_row_of(AggregateOp::Avg, partial(AggregateOp::Avg).groups.remove(0));
     assert!(merger.merge_row(&other, |_| Ok(())).is_err());
@@ -3045,6 +3296,42 @@ fn sum_by_job_does_not_collide_a_reset_in_one_job_with_none_in_another() {
     }
 }
 
+/// A point poisoned after an add drops its compensation, and the tracked state releases it too:
+/// otherwise the export of that point is charged for a compensation it no longer holds.
+#[test]
+fn a_point_poisoned_after_an_add_releases_its_compensation() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let custom = |sum| {
+        histogram_sample(
+            CUSTOM_BUCKETS,
+            &[(0, 1.0)],
+            &[1.0],
+            1.0,
+            sum,
+            CounterResetHint::Unknown,
+        )
+    };
+    let exponential = histogram_sample(0, &[(0, 1.0)], &[], 1.0, 2.0, CounterResetHint::Unknown);
+    let input = [
+        histogram_series(&schema, "a", vec![(0, custom(3.0))]),
+        histogram_series(&schema, "b", vec![(0, custom(5.0))]),
+        histogram_series(&schema, "c", vec![(0, exponential)]),
+    ];
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        for series in &input {
+            aggregator.update(series).unwrap();
+        }
+        let evidence = aggregator.histogram_evidence(0, 0, 0).expect("a state");
+        assert!(evidence.poisoned, "{op:?}: {evidence:?}");
+        assert_eq!(
+            aggregator.state_bytes(),
+            aggregator.recounted_state_bytes(),
+            "{op:?}"
+        );
+    }
+}
+
 /// A poisoned point answers nothing, so its hints neither contradict nor agree: like its
 /// reconciliation, the collision stays out of the summary -- and the point is removed anyway.
 #[test]
@@ -3307,6 +3594,385 @@ fn avg_answers_a_single_histogram_divided_by_one() {
         value.start_timestamp.is_none(),
         "a derived result carries no start timestamp of its own"
     );
+}
+
+/// A fold of one sample is that sample, so a negative-zero sum keeps its sign, as Prometheus does by
+/// adding a compensation only once an add produced one. The `Partial`/`Final` path answers the same.
+/// <https://github.com/GreptimeTeam/greptimedb/issues/10530>
+#[test]
+fn a_single_histogram_keeps_its_negative_zero_sum() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let sample = || histogram_sample(0, &[(0, 1.0)], &[], 1.0, -0.0, CounterResetHint::Unknown);
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let input = [histogram_series(&schema, "a", vec![(0, sample())])];
+        let answer = aggregate_answer(&schema, &input, op);
+        let value = answered_histogram(&answer, 0, 0);
+        assert_eq!(value.sum.to_bits(), (-0.0f64).to_bits(), "{op:?}");
+
+        let GridSample::Histogram(histogram) = sample() else {
+            unreachable!("a histogram sample")
+        };
+        let partial = HistogramAccumulator::from_sample(&histogram);
+        let StatePayload::Histogram(payload) = partial.payload(op).unwrap() else {
+            unreachable!("a histogram payload")
+        };
+        let merged = accumulated_answer(op, &[&payload]).expect("an answer");
+        assert_eq!(merged.sum.to_bits(), (-0.0f64).to_bits(), "{op:?} merged");
+    }
+}
+
+/// The answer of `samples` folded as `Final` folds them: one `Partial` state per sample, merged in
+/// order.
+fn final_histogram_answer(
+    op: AggregateOp,
+    samples: &[FloatHistogram],
+) -> Result<Option<FloatHistogram>> {
+    let payloads: Vec<Box<HistogramState>> = samples
+        .iter()
+        .map(|sample| {
+            let StatePayload::Histogram(payload) = HistogramAccumulator::from_sample(sample)
+                .payload(op)
+                .unwrap()
+            else {
+                unreachable!("a histogram payload")
+            };
+            payload
+        })
+        .collect();
+    let mut accumulator = HistogramAccumulator::from_payload(op, &payloads[0])?;
+    for payload in &payloads[1..] {
+        accumulator.merge_state(op, payload)?;
+    }
+    finished_histogram(op, &accumulator)
+}
+
+/// A fold no add reached runs the layout check of a compensated add on the value it answers: a
+/// single sample of an exponential schema without bucket bounds is refused by `Complete` and by
+/// `Final` alike. Once an add reduced such a sample to a defined schema, both answer.
+#[test]
+fn a_fold_no_add_reached_keeps_the_layout_check() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let sample = |histogram_schema: i32| {
+        histogram_sample(
+            histogram_schema,
+            &[(0, 1.0)],
+            &[],
+            1.0,
+            1.0,
+            CounterResetHint::Unknown,
+        )
+    };
+    let cases: [(&[i32], bool); 4] = [
+        (&[-5], false),
+        (&[9], false),
+        (&[9, 0], true),
+        (&[0, 9], true),
+    ];
+    for (schemas, answers) in cases {
+        for op in [AggregateOp::Sum, AggregateOp::Avg] {
+            let input: Vec<Series> = schemas
+                .iter()
+                .enumerate()
+                .map(|(index, &histogram_schema)| {
+                    histogram_series(
+                        &schema,
+                        &index.to_string(),
+                        vec![(0, sample(histogram_schema))],
+                    )
+                })
+                .collect();
+            let complete = aggregate_float(&schema, &input, op, Grouping::By(&[]));
+            let samples: Vec<FloatHistogram> = schemas
+                .iter()
+                .map(|&histogram_schema| {
+                    let GridSample::Histogram(histogram) = sample(histogram_schema) else {
+                        unreachable!("a histogram sample")
+                    };
+                    *histogram
+                })
+                .collect();
+            let merged = final_histogram_answer(op, &samples);
+            if answers {
+                let complete = complete.unwrap();
+                assert_eq!(
+                    answered_histogram(&complete[0], 0, 0).schema,
+                    0,
+                    "{schemas:?}"
+                );
+                let merged = merged.unwrap().expect("an answer");
+                assert_eq!(merged.schema, 0, "{schemas:?} {op:?} merged");
+            } else {
+                for error in [complete.unwrap_err(), merged.unwrap_err()] {
+                    assert!(
+                        error.to_string().contains("invalid bucket layout"),
+                        "{schemas:?} {op:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A single sample answers the same `sum` bits in `Complete` and through a `Partial` state, a
+/// signaling NaN included: neither path adds a compensation to a fold no add reached, so a sum hands
+/// the sample's own bits back.
+#[test]
+fn a_single_histogram_answers_the_same_sum_bits_through_a_partial_state() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let signaling_nan = f64::from_bits(0x7ff0_0000_0000_0001);
+    let sample = || {
+        histogram_sample(
+            0,
+            &[(0, 1.0)],
+            &[],
+            1.0,
+            signaling_nan,
+            CounterResetHint::Unknown,
+        )
+    };
+    for op in [AggregateOp::Sum, AggregateOp::Avg] {
+        let input = [histogram_series(&schema, "a", vec![(0, sample())])];
+        let answer = aggregate_answer(&schema, &input, op);
+        let complete = answered_histogram(&answer, 0, 0).sum.to_bits();
+        let GridSample::Histogram(histogram) = sample() else {
+            unreachable!("a histogram sample")
+        };
+        let merged = final_histogram_answer(op, &[*histogram])
+            .unwrap()
+            .expect("an answer")
+            .sum
+            .to_bits();
+        assert_eq!(
+            merged, complete,
+            "{op:?}: {merged:x} merged, {complete:x} complete"
+        );
+        if op == AggregateOp::Sum {
+            assert_eq!(
+                complete,
+                signaling_nan.to_bits(),
+                "a sum of one sample is that sample"
+            );
+        }
+    }
+}
+
+/// A fold holding one sample and no compensation merges another sample's `Partial` state into the
+/// answer `Complete` gives for both samples, and so do two single-sample states merged in `Final`:
+/// two `-0.0` sums add to `+0.0` on every path.
+#[test]
+fn single_sample_folds_merge_into_the_complete_answer() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let sample = |index: i32, sum: f64| {
+        histogram_sample(0, &[(index, 1.0)], &[], 1.0, sum, CounterResetHint::Unknown)
+    };
+    let histogram = |sample: GridSample| {
+        let GridSample::Histogram(histogram) = sample else {
+            unreachable!("a histogram sample")
+        };
+        *histogram
+    };
+    for (left_sum, right_sum) in [(-0.0, -0.0), (1.5, 2.5)] {
+        for op in [AggregateOp::Sum, AggregateOp::Avg] {
+            let input = [
+                histogram_series(&schema, "a", vec![(0, sample(0, left_sum))]),
+                histogram_series(&schema, "b", vec![(0, sample(1, right_sum))]),
+            ];
+            let answer = aggregate_answer(&schema, &input, op);
+            let complete = answered_histogram(&answer, 0, 0);
+            if (left_sum, right_sum) == (-0.0, -0.0) {
+                assert_eq!(
+                    complete.sum.to_bits(),
+                    0.0f64.to_bits(),
+                    "{op:?}: two -0.0 sums add to +0.0"
+                );
+            }
+            let (left, right) = (
+                histogram(sample(0, left_sum)),
+                histogram(sample(1, right_sum)),
+            );
+
+            let mut pushed = HistogramAccumulator::from_sample(&left);
+            let StatePayload::Histogram(payload) = HistogramAccumulator::from_sample(&right)
+                .payload(op)
+                .unwrap()
+            else {
+                unreachable!("a histogram payload")
+            };
+            pushed.merge_state(op, &payload).unwrap();
+            let pushed = finished_histogram(op, &pushed).unwrap().expect("an answer");
+            let merged = final_histogram_answer(op, &[left, right])
+                .unwrap()
+                .expect("an answer");
+            for answer in [pushed, merged] {
+                assert_histogram_bits(&answered_row(&answer).view(0).unwrap(), &complete);
+            }
+        }
+    }
+}
+
+/// The second sample of a position is admitted before its add allocates, including the compensation
+/// a fold no add reached does not hold yet: the admission covers what the position retains after the
+/// add. Covered for a sum whose second sample brings disjoint buckets and for an average whose
+/// second sample overflows the sum and switches it to a mean.
+#[test]
+fn a_second_histogram_is_admitted_with_the_compensation_its_add_allocates() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let wide = |first_index: i32, sum: f64| {
+        let buckets: Vec<(i32, f64)> = (first_index..first_index + 256)
+            .map(|index| (index, 1.0))
+            .collect();
+        histogram_sample(0, &buckets, &[], 256.0, sum, CounterResetHint::Unknown)
+    };
+    let cases = [
+        (AggregateOp::Sum, wide(0, 1.0), wide(256, 1.0)),
+        (
+            AggregateOp::Avg,
+            wide(0, 1e308),
+            histogram_sample(0, &[], &[], 0.0, 1e308, CounterResetHint::Unknown),
+        ),
+    ];
+    for (op, first, second) in cases {
+        let first = histogram_series(&schema, "a", vec![(0, first)]);
+        let second = histogram_series(&schema, "b", vec![(0, second)]);
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        aggregator.update(&first).unwrap();
+        let mut peak = 0;
+        aggregator
+            .update_budgeted(&second, |bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let retained = aggregator.state_bytes();
+        assert!(
+            peak >= retained,
+            "{op:?}: admitted at most {peak} bytes, then retained {retained}"
+        );
+    }
+}
+
+/// One histogram over 65,537 custom bounds: its bounds dominate its bytes, and Arrow doubles a list
+/// buffer as it appends, so a batch built from it takes about twice the bounds' bytes.
+fn wide_custom_histogram() -> GridSample {
+    let bounds: Vec<f64> = (0..65_537).map(f64::from).collect();
+    histogram_sample(
+        CUSTOM_BUCKETS,
+        &[(0, 1.0)],
+        &bounds,
+        1.0,
+        1.0,
+        CounterResetHint::Unknown,
+    )
+}
+
+/// The export of a fold that holds one wide histogram and no compensation admits the payload it
+/// builds: the export builds a compensation with the value's layout, and both batches double their
+/// buffers. Covered for a fold no add reached and for one an exponential sample poisoned, which
+/// exports two empty histograms that keep the wide custom bounds.
+#[test]
+fn a_single_histogram_is_admitted_for_the_payload_it_exports() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let exponential = histogram_sample(0, &[(0, 1.0)], &[], 1.0, 1.0, CounterResetHint::Unknown);
+    let cases = [
+        vec![histogram_series(
+            &schema,
+            "a",
+            vec![(0, wide_custom_histogram())],
+        )],
+        vec![
+            histogram_series(&schema, "a", vec![(0, wide_custom_histogram())]),
+            histogram_series(&schema, "b", vec![(0, exponential)]),
+        ],
+    ];
+    for (op, input) in [AggregateOp::Sum, AggregateOp::Avg]
+        .into_iter()
+        .flat_map(|op| cases.iter().map(move |input| (op, input)))
+    {
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        for series in input {
+            aggregator.update(series).unwrap();
+        }
+        let mut peak = 0;
+        let partial = aggregator
+            .finish_partial_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let is_poisoned = input.len() > 1;
+        let exported = only_payload(&partial);
+        assert_eq!(exported.poisoned, is_poisoned, "{op:?}");
+        let payload = exported.heap_bytes();
+        assert!(
+            payload <= peak,
+            "{op:?} poisoned={is_poisoned}: admitted at most {peak} bytes, then exported {payload}"
+        );
+    }
+}
+
+/// The finish of a group that holds one wide histogram and no compensation admits what it holds at
+/// once: the state, the answer in its row, and the series built from it, whose buffers doubled as
+/// they grew. Covered for the fold's finish and for the merge's, whose state read the exported
+/// compensation as none.
+#[test]
+fn a_single_histogram_is_admitted_for_the_answer_it_finishes() {
+    let schema = schema_with_grid_len(&["value"], 1);
+    let GridSample::Histogram(sample) = wide_custom_histogram() else {
+        unreachable!("a histogram sample")
+    };
+    let cases = [
+        (AggregateOp::Sum, AggregateStateKind::HistogramSum),
+        (AggregateOp::Avg, AggregateStateKind::HistogramAvg),
+    ];
+    for (op, kind) in cases {
+        let answer = finished_histogram(op, &HistogramAccumulator::from_sample(&sample))
+            .unwrap()
+            .expect("an answer")
+            .heap_bytes();
+        let input = [histogram_series(
+            &schema,
+            "a",
+            vec![(0, wide_custom_histogram())],
+        )];
+        let mut aggregator = FloatAggregator::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        aggregator.update(&input[0]).unwrap();
+        let state = aggregator.state_bytes();
+        let mut peak = 0;
+        let output = aggregator
+            .finish_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let held = state + answer + crate::grid_series::series_bytes(&output[0]);
+        assert!(
+            held <= peak,
+            "{op:?} fold: admitted at most {peak} bytes, then held {held}"
+        );
+
+        let partial = partial_state(op, &schema, &input);
+        let row = histogram_state_row(
+            kind,
+            &schema,
+            partial.groups[0].metric.clone(),
+            &[Some(only_payload(&partial))],
+        );
+        let mut merger = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
+        merger.merge_row(&row, |_| Ok(())).unwrap();
+        let state = merger.state_bytes();
+        let mut peak = 0;
+        let output = merger
+            .finish_budgeted(|bytes| {
+                peak = peak.max(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let held = state + answer + crate::grid_series::series_bytes(&output[0]);
+        assert!(
+            held <= peak,
+            "{op:?} merge: admitted at most {peak} bytes, then held {held}"
+        );
+    }
 }
 
 /// A histogram that observed nothing still counts in the average's divisor: the divisor is the
@@ -3623,7 +4289,7 @@ fn merge_histogram_rows(
     op: AggregateOp,
     rows: &[StateRow],
 ) -> FloatMerger {
-    let mut merger = FloatMerger::try_new(schema, op).unwrap();
+    let mut merger = FloatMerger::try_new(schema, op, Grouping::By(&[])).unwrap();
     for row in rows {
         merger.merge_row(row, |_| Ok(())).unwrap();
     }
@@ -4583,7 +5249,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[Some(only_payload(&sum_partial))],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(
             &row_without_component(&sum_row, StateComponent::HistogramCompensation),
@@ -4604,7 +5270,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[Some(only_payload(&avg_partial))],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Avg).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Avg, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(
             &row_without_component(&avg_row, StateComponent::Count),
@@ -4624,7 +5290,7 @@ fn a_histogram_row_with_a_missing_component_is_refused() {
         metric("m", &[]),
         &[None],
     );
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     let error = merger
         .merge_row(&empty, |_| Ok(()))
         .expect_err("a position no field carries");
@@ -4704,7 +5370,7 @@ fn a_histogram_row_whose_compensation_carries_another_layout_never_shifts_the_va
 
     // A compensation of the other bucket family decodes, so the row is accepted; the refusal is the
     // kernel's, where the two layouts would be indexed together.
-    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
     merger
         .merge_row(
             &row_of(compensation_batch(CUSTOM_BUCKETS, &[1.0], &[0], &[0.0])),

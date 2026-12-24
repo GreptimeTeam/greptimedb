@@ -343,6 +343,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Type {data_type} at {path} can't be held by a native JSON type"))]
+    UnsupportedJsonNativeType {
+        data_type: ConcreteDataType,
+        path: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Invalid series: {reason}"))]
     InvalidSeries {
         reason: String,
@@ -379,6 +387,7 @@ impl ErrorExt for Error {
             | InvalidJson { .. }
             | InvalidJson2Layout { .. }
             | InvalidJson2Settings { .. }
+            | UnsupportedJsonNativeType { .. }
             | InvalidJsonb { .. }
             | InvalidVector { .. }
             | InvalidFulltextOption { .. }

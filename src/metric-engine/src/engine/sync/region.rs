@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use common_error::ext::BoxedError;
 use common_telemetry::{info, warn};
+use futures_util::TryFutureExt;
 use mito2::manifest::action::RegionEdit;
 use mito2::region::MitoRegion;
 use snafu::{OptionExt, ResultExt};
@@ -101,6 +102,10 @@ impl MetricEngineInner {
                 .await?;
         }
         drop(guard);
+        // Also covers keys that an earlier attempt removed before it failed.
+        self.metadata_region
+            .wait_durable([target_data_region_id])
+            .await?;
         if res.copied_file_ids.is_empty() {
             info!(
                 "No files were copied from source region {} to target region {}, copied file ids are empty",
@@ -165,8 +170,11 @@ impl MetricEngineInner {
             })
             .collect::<Vec<_>>();
         let transform = if missing_file_ids.is_empty() {
+            // The copied SSTs leave the manifest below. On success the metadata rewritten from them
+            // must be durable by then, after an error the next attempt copies them again.
             self.metadata_region
                 .transform_logical_region_metadata(target_data_region_id, source_data_region_id)
+                .and_then(|_| self.metadata_region.wait_durable([target_data_region_id]))
                 .await
         } else {
             MissingFilesSnafu {

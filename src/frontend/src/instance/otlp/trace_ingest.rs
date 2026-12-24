@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
 use std::mem;
 use std::sync::Arc;
 
@@ -34,13 +34,15 @@ use moka::sync::Cache;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use pipeline::PipelineWay;
 use prometheus::IntCounter;
-use servers::error::{self, Result as ServerResult};
-use servers::otlp;
-use servers::otlp::coerce::{coerce_value_data, is_supported_trace_coercion, trace_value_datatype};
-use servers::otlp::trace::span::{TraceSpan, TraceSpanGroup};
-use servers::otlp::trace::v1::{TraceBatchSchema, TraceBinaryType, TraceRetryColumns};
-use servers::otlp::trace::{SERVICE_NAME_COLUMN, TraceAuxData};
-use servers::query_handler::TraceIngestOutcome;
+use servers_api::error::{self, Result as ServerResult};
+use servers_api::otlp;
+use servers_api::otlp::coerce::{
+    coerce_value_data, is_supported_trace_coercion, trace_value_datatype,
+};
+use servers_api::otlp::trace::span::{TraceSpan, TraceSpanGroup};
+use servers_api::otlp::trace::v1::{TraceBatchSchema, TraceBinaryType, TraceRetryColumns};
+use servers_api::otlp::trace::{SERVICE_NAME_COLUMN, TraceAuxData};
+use servers_api::query_handler::TraceIngestOutcome;
 use session::context::QueryContextRef;
 use snafu::{IntoError, ResultExt};
 use table::requests::{
@@ -628,19 +630,20 @@ impl TraceRequestSchema {
         batch_index: usize,
         schema: &[ColumnSchema],
         batch_schema: &TraceBatchSchema,
-    ) {
+    ) -> ServerResult<()> {
         for column in schema {
             if batch_schema.has_incompatible_logical_types_for(&column.column_name) {
                 continue;
             }
             let observed_types = batch_schema.value_types(&column.column_name);
-            self.observe_trace_column(batch_index, column, None);
+            self.observe_trace_column(batch_index, column, None)?;
             if let Some(observed_types) = observed_types {
                 for value_type in observed_types {
-                    self.observe_trace_column(batch_index, column, Some(*value_type));
+                    self.observe_trace_column(batch_index, column, Some(*value_type))?;
                 }
             }
         }
+        Ok(())
     }
 
     fn observe_retry_chunk(
@@ -666,7 +669,7 @@ impl TraceRequestSchema {
                     .value_data
                     .as_ref()
                     .and_then(trace_value_datatype);
-                self.observe_trace_column(batch_index, column, value_type);
+                self.observe_trace_column(batch_index, column, value_type)?;
             }
         }
         Ok(())
@@ -677,23 +680,27 @@ impl TraceRequestSchema {
         batch_index: usize,
         schema: &ColumnSchema,
         value_type: Option<ColumnDataType>,
-    ) {
+    ) -> ServerResult<()> {
         let column_schema = self.observe_column(schema);
         if let Ok(current_type) = ColumnDataType::try_from(schema.datatype) {
-            let observation = column_schema.batches.entry(batch_index).or_insert_with(|| {
-                let wrapper =
-                    ColumnDataTypeWrapper::new(current_type, schema.datatype_extension.clone());
-                TraceBatchColumnObservation {
-                    value_types: Vec::new(),
-                    schema_type: current_type,
-                    concrete_type: ConcreteDataType::from(wrapper),
+            let observation = match column_schema.batches.entry(batch_index) {
+                btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                btree_map::Entry::Vacant(entry) => {
+                    let wrapper =
+                        ColumnDataTypeWrapper::new(current_type, schema.datatype_extension.clone());
+                    entry.insert(TraceBatchColumnObservation {
+                        value_types: Vec::new(),
+                        schema_type: current_type,
+                        concrete_type: ConcreteDataType::try_from(wrapper)?,
+                    })
                 }
-            });
+            };
             push_observed_trace_type(&mut observation.value_types, current_type);
         }
         if let Some(value_type) = value_type {
             column_schema.observe_type(batch_index, value_type);
         }
+        Ok(())
     }
 
     fn incompatible_schema_observations(
@@ -706,11 +713,11 @@ impl TraceRequestSchema {
                 .and_then(|schema| schema.column_schema_by_name(&column.schema.column_name))
                 .and_then(|table_col| {
                     ColumnDataTypeWrapper::try_from(table_col.data_type.clone())
-                        .ok()
-                        .map(|wrapper| {
+                        .and_then(|wrapper| {
                             let datatype = wrapper.datatype();
-                            (datatype, ConcreteDataType::from(wrapper))
+                            Ok((datatype, ConcreteDataType::try_from(wrapper)?))
                         })
+                        .ok()
                 });
             let incompatible_batches = column.incompatible_schema_batches(existing_type);
             if !incompatible_batches.is_empty() {
@@ -1026,10 +1033,12 @@ impl Instance {
         &self,
         pipeline: &PipelineWay,
         table_name: String,
-        groups: Vec<TraceSpanGroup>,
+        mut groups: Vec<TraceSpanGroup>,
         conventions: &str,
         ctx: QueryContextRef,
     ) -> ServerResult<TraceIngestOutcome> {
+        let mut failure_messages = TraceFailureMessages::default();
+        let rejected_spans = Self::reject_unrepresentable_spans(&mut groups, &mut failure_messages);
         let aux_limiter = self
             .trace_aux_limiter
             .as_ref()
@@ -1103,8 +1112,11 @@ impl Instance {
             needs_aux_write: aux_limiter.is_none() || aux_permit.is_some(),
             aux_data: TraceAuxData::default(),
             pending_aux_data: Vec::new(),
-            outcome: TraceIngestOutcome::default(),
-            failure_messages: TraceFailureMessages::default(),
+            outcome: TraceIngestOutcome {
+                rejected_spans,
+                ..Default::default()
+            },
+            failure_messages,
         };
 
         let main_result: ServerResult<()> = async {
@@ -1123,7 +1135,7 @@ impl Instance {
                     let has_incompatible_logical_types =
                         batch_schema.has_incompatible_logical_types();
                     if !has_incompatible_logical_types {
-                        request_schema.observe_batch_schema(batch_index, &schema, &batch_schema);
+                        request_schema.observe_batch_schema(batch_index, &schema, &batch_schema)?;
                     }
                     let retry = TraceChunkRetry::try_new(
                         ingest_ctx.table_name.to_string(),
@@ -1305,6 +1317,36 @@ impl Instance {
         }
 
         Ok(ingest_state.outcome)
+    }
+
+    /// Drops spans whose timestamps do not fit the signed nanoseconds stored in
+    /// trace tables, recording each as rejected, so every data model reports
+    /// them per span instead of failing a chunk after earlier chunks committed.
+    fn reject_unrepresentable_spans(
+        groups: &mut [TraceSpanGroup],
+        failure_messages: &mut TraceFailureMessages,
+    ) -> usize {
+        let mut rejected = 0;
+        for group in groups {
+            group.spans.retain(|span| match span.timestamps_nano() {
+                Ok(_) => true,
+                Err(err) => {
+                    rejected += 1;
+                    let (cause, shown_cause) = Self::trace_failure_cause(&err);
+                    Self::push_trace_failure_message(
+                        failure_messages,
+                        "span_rejected",
+                        &cause,
+                        format!(
+                            "Rejected span {}:{}: {}",
+                            span.trace_id, span.span_id, shown_cause
+                        ),
+                    );
+                    false
+                }
+            });
+        }
+        rejected
     }
 
     fn prepare_trace_aux_write(
@@ -2199,7 +2241,7 @@ impl Instance {
                 .catalog_manager
                 .table(&catalog_name, &schema_name, table_name, None)
                 .await
-                .map_err(servers::error::Error::from)?;
+                .map_err(servers_api::error::Error::from)?;
             let alter_already_applied = table
                 .map(|table| {
                     let table_schema = table.schema();
@@ -2288,16 +2330,15 @@ impl Instance {
                     .and_then(|schema| schema.column_schema_by_name(&col_schema.column_name))
                     .and_then(|table_col| {
                         ColumnDataTypeWrapper::try_from(table_col.data_type.clone())
-                            .ok()
-                            .map(|wrapper| {
+                            .and_then(|wrapper| {
                                 let datatype = wrapper.datatype();
-                                (datatype, ConcreteDataType::from(wrapper))
+                                Ok((datatype, ConcreteDataType::try_from(wrapper)?))
                             })
+                            .ok()
                     });
-                let request_concrete_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(
-                    current_type,
-                    col_schema.datatype_extension.clone(),
-                ));
+                let request_concrete_type = ConcreteDataType::try_from(
+                    ColumnDataTypeWrapper::new(current_type, col_schema.datatype_extension.clone()),
+                )?;
                 if let Some((existing_datatype, existing_concrete_type)) =
                     existing_schema_type.as_ref()
                     && trace_logical_types_incompatible(
@@ -2454,7 +2495,7 @@ fn chunk_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
 }
 
 /// Preserve the original alter failure status so chunk retry behavior stays correct.
-fn wrap_trace_alter_failure<E>(err: E) -> servers::error::Error
+fn wrap_trace_alter_failure<E>(err: E) -> servers_api::error::Error
 where
     E: ErrorExt + Send + Sync + 'static,
 {

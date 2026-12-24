@@ -19,6 +19,7 @@ use common_error::ext::BoxedError;
 use common_meta::kv_backend::KvBackendRef;
 use common_meta::kv_backend::chroot::ChrootKvBackend;
 use common_meta::kv_backend::etcd::EtcdStore;
+use log_store::raft_engine::RaftEngineBackend;
 use meta_srv::metasrv::BackendClientOptions;
 use meta_srv::utils::etcd::create_etcd_client_with_tls;
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::postgres::build_postgres_kv_backend(
                         store_addrs,
                         None,
+                        &meta_srv::metasrv::PostgresPoolOptions::default(),
                         tls_config,
                         self.meta_schema_name.as_deref(),
                         table_name,
@@ -186,6 +188,7 @@ impl StoreConfig {
                     Ok(meta_srv::utils::mysql::build_mysql_kv_backend(
                         store_addrs,
                         tls_config.as_ref(),
+                        &meta_srv::metasrv::MysqlPoolOptions::default(),
                         table_name,
                         max_txn_ops,
                     )
@@ -214,9 +217,8 @@ impl StoreConfig {
                         })
                         .map_err(BoxedError::new)?;
                     let kvbackend =
-                        standalone::build_metadata_kv_from_url(url).map_err(BoxedError::new)?;
-
-                    Ok(kvbackend)
+                        RaftEngineBackend::try_open_from_url(url).map_err(BoxedError::new)?;
+                    Ok(Arc::new(kvbackend))
                 }
             };
             if self.store_key_prefix.is_empty() {

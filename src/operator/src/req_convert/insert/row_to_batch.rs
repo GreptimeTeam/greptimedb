@@ -75,10 +75,11 @@ fn validate_row_input_columns<'a>(
             })?;
         let data_type =
             ColumnDataTypeWrapper::try_new(source.datatype, source.datatype_extension.clone())
+                .and_then(ConcreteDataType::try_from)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         ensure!(
-            ConcreteDataType::from(data_type) == target.data_type,
+            data_type == target.data_type,
             error::InvalidInsertRequestSnafu {
                 reason: format!("Input datatype differs for column {}", source.column_name),
             }
@@ -129,7 +130,7 @@ fn build_column_vector(
     source_index: Option<usize>,
 ) -> Result<VectorRef> {
     if let Some(index) = source_index {
-        let mut builder = column.create_mutable_vector(rows.rows.len());
+        let mut builder = column.create_mutable_vector_for_write(rows.rows.len());
         for row in &rows.rows {
             let value = &row.values[index];
             ensure!(
@@ -148,18 +149,19 @@ fn build_column_vector(
                     reason: format!("Value datatype differs for column {}", column.name),
                 }
             );
+            let value =
+                pb_value_to_value_ref(value, rows.schema[index].datatype_extension.as_ref())
+                    .map_err(BoxedError::new)
+                    .context(error::ExternalSnafu)?;
             builder
-                .try_push_value_ref(&pb_value_to_value_ref(
-                    value,
-                    rows.schema[index].datatype_extension.as_ref(),
-                ))
+                .try_push_value_ref(&value)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
         }
         Ok(builder.to_vector())
     } else {
         column
-            .create_default_vector(rows.rows.len())
+            .create_default_vector_for_write(rows.rows.len())
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?
             .with_context(|| error::InvalidInsertRequestSnafu {
@@ -351,10 +353,11 @@ pub fn sparse_rows_to_record_batch(rows: &Rows, table_info: &TableInfo) -> Resul
                         }
                     );
                     if value.value_data.is_some() {
-                        row_refs.push((
-                            *column_id,
-                            pb_value_to_value_ref(value, source.datatype_extension.as_ref()),
-                        ));
+                        let value =
+                            pb_value_to_value_ref(value, source.datatype_extension.as_ref())
+                                .map_err(BoxedError::new)
+                                .context(error::ExternalSnafu)?;
+                        row_refs.push((*column_id, value));
                     }
                 }
                 PkColumnInput::Default { column_id, value } => {
@@ -497,7 +500,7 @@ pub fn exemplars_to_sparse_record_batch(
     let mut pk_builder = BinaryBuilder::with_capacity(len, len * SPARSE_PK_MIN_ROW_BYTES);
     let mut ts_builder = ts_col.create_mutable_vector(len);
     let mut val_builder = val_col.create_mutable_vector(len);
-    let mut labels_builder = labels_col.create_mutable_vector(len);
+    let mut labels_builder = labels_col.create_mutable_vector_for_write(len);
     let mut pk_buf = Vec::with_capacity(128);
     let mut ordered_tags = Vec::with_capacity(exemplars.distinct_tags().len() + 1);
     let mut prev_series: Option<(&str, &BTreeMap<String, String>)> = None;
@@ -636,13 +639,14 @@ pub(crate) fn value_matches_type(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::sync::Arc;
     use std::thread::yield_now;
 
     use api::helper::to_grpc_value;
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema as ProtoColumnSchema, Row, Value};
-    use arrow::array::{Array, Int32Array, StringArray};
+    use arrow::array::{Array, AsArray, Int32Array, StringArray};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
@@ -914,19 +918,56 @@ mod tests {
     }
 
     #[test]
-    fn test_conversion_estimate_covers_small_json2_view_buffers() {
+    fn test_json2_writes_build_utf8_directly() -> std::result::Result<(), Box<dyn Error>> {
         let settings = JsonSettings::default();
-        let column = json_column(JsonMetadata::new_v1(settings.clone()));
-        let rows = json_rows(
-            &column,
-            [settings
-                .encode(serde_json::json!({"value": "x".repeat(13)}))
-                .unwrap()],
-        );
-        let table = table_info(Schema::new(vec![column]));
-        let estimate = estimated_record_batch_bytes(&rows, &table).unwrap();
-        let batch = rows_to_record_batch(&rows, &table).unwrap();
-        assert!(estimate >= batch.get_array_memory_size());
+        for metadata in [
+            JsonMetadata::new_v1(settings.clone()),
+            JsonMetadata::new(settings.clone()),
+        ] {
+            for len in [13, 64 * 1024] {
+                let text = "x".repeat(len);
+                let value = settings.encode(serde_json::json!({"value": text}))?;
+                let column = json_column(metadata.clone())
+                    .with_default_constraint(Some(ColumnDefaultConstraint::Value(value.clone())))?;
+                let table = table_info(Schema::new(vec![column.clone()]));
+                for rows in [
+                    json_rows(&column, [value]),
+                    Rows {
+                        schema: vec![],
+                        rows: vec![Row { values: vec![] }],
+                    },
+                ] {
+                    let estimate =
+                        estimated_record_batch_bytes(&rows, &table).ok_or("estimate overflow")?;
+                    let batch = rows_to_record_batch(&rows, &table)?;
+                    let message = batch.column(0).as_struct()["value"].as_string::<i32>();
+                    assert_eq!(message.value(0), text);
+                    if len == 13 {
+                        assert!(message.get_buffer_memory_size() < 1024);
+                    }
+                    assert!(estimate >= batch.get_array_memory_size());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_small_batch_string_capacity() -> std::result::Result<(), Box<dyn Error>> {
+        let settings = JsonSettings::default();
+        let column = json_column(JsonMetadata::new(settings.clone()));
+        let table = table_info(Schema::new(vec![column.clone()]));
+        let text = "x".repeat(31);
+        let value = settings.encode(serde_json::json!({
+            "a": text, "b": text, "c": text, "d": text, "e": text, "f": text,
+        }))?;
+        let batch = rows_to_record_batch(&json_rows(&column, [value]), &table)?;
+        for key in ["a", "b", "c", "d", "e", "f"] {
+            let message = batch.column(0).as_struct()[key].as_string::<i32>();
+            assert_eq!(message.value(0), text);
+            assert!(message.get_buffer_memory_size() < 1024);
+        }
+        Ok(())
     }
 
     #[test]
@@ -995,7 +1036,8 @@ mod tests {
                 ValueData::TimestampNanosecondValue(42),
             ),
         ] {
-            let target_type = ConcreteDataType::from(ColumnDataTypeWrapper::new(datatype, None));
+            let target_type =
+                ConcreteDataType::try_from(ColumnDataTypeWrapper::new(datatype, None)).unwrap();
             let schema = Schema::new(vec![
                 ColumnSchema::new("ts", target_type, false).with_time_index(true),
             ]);
@@ -1218,7 +1260,11 @@ mod tests {
         ];
         for (datatype, valid) in types {
             let (kind, extension) = datatype.to_parts();
-            let schema = Schema::new(vec![ColumnSchema::new("nested", datatype.into(), true)]);
+            let schema = Schema::new(vec![ColumnSchema::new(
+                "nested",
+                datatype.try_into().unwrap(),
+                true,
+            )]);
             let mut column = source("nested", kind);
             column.datatype_extension = extension;
             let mut rows = Rows {

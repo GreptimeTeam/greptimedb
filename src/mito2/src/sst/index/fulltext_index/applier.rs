@@ -19,18 +19,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common_base::range_read::RangeReader;
-use common_base::term_token::{extract_like_probes, extract_term_probes};
+use common_base::term_token::{extract_like_probes, extract_regex_probes, extract_term_probes};
 use common_telemetry::{tracing, warn};
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
-use index::fulltext_index::search::{FulltextIndexSearcher, RowId, TantivyFulltextIndexSearcher};
+use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
+use index::fulltext_index::native::{NativeIndexReader, is_indexed_term};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
 use puffin::puffin_manager::file_key::PuffinFileKey;
 use puffin::puffin_manager::{GuardWithMetadata, PuffinManager, PuffinReader};
+use roaring::RoaringBitmap;
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadata;
 use store_api::region_request::PathType;
@@ -38,7 +40,7 @@ use store_api::region_request::PathType;
 use crate::access_layer::{RegionFilePathFactory, WriteCachePathProvider};
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::index::bloom_filter_index::{
-    BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, Tag,
+    BloomFilterIndexCacheRef, CachedBloomFilterIndexBlobReader, CachedFulltextNativeReader, Tag,
 };
 use crate::error::{
     ApplyBloomFilterIndexSnafu, ApplyFulltextIndexSnafu, MetadataSnafu, PuffinBuildReaderSnafu,
@@ -47,10 +49,10 @@ use crate::error::{
 use crate::metrics::INDEX_APPLY_ELAPSED;
 use crate::sst::file::RegionIndexId;
 use crate::sst::index::column::fulltext_target_options;
-use crate::sst::index::fulltext_index::applier::builder::FulltextRequest;
-use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
+use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, OrBranchLeaf};
+use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_NATIVE};
 use crate::sst::index::puffin_manager::{
-    PuffinManagerFactory, SstPuffinBlob, SstPuffinDir, SstPuffinManager, SstPuffinReader,
+    PuffinManagerFactory, SstPuffinBlob, SstPuffinManager, SstPuffinReader,
 };
 use crate::sst::index::{TYPE_FULLTEXT_INDEX, trigger_index_background_download};
 
@@ -63,12 +65,6 @@ pub struct FulltextIndexApplyMetrics {
     pub apply_elapsed: std::time::Duration,
     /// Number of blob cache misses.
     pub blob_cache_miss: usize,
-    /// Number of directory cache hits.
-    pub dir_cache_hit: usize,
-    /// Number of directory cache misses.
-    pub dir_cache_miss: usize,
-    /// Elapsed time to initialize directory data.
-    pub dir_init_elapsed: std::time::Duration,
     /// Metrics for bloom filter reads.
     pub bloom_filter_read_metrics: BloomFilterReadMetrics,
 }
@@ -78,9 +74,6 @@ impl std::fmt::Debug for FulltextIndexApplyMetrics {
         let Self {
             apply_elapsed,
             blob_cache_miss,
-            dir_cache_hit,
-            dir_cache_miss,
-            dir_init_elapsed,
             bloom_filter_read_metrics,
         } = self;
 
@@ -93,15 +86,6 @@ impl std::fmt::Debug for FulltextIndexApplyMetrics {
 
         if *blob_cache_miss > 0 {
             write!(f, ", \"blob_cache_miss\":{}", blob_cache_miss)?;
-        }
-        if *dir_cache_hit > 0 {
-            write!(f, ", \"dir_cache_hit\":{}", dir_cache_hit)?;
-        }
-        if *dir_cache_miss > 0 {
-            write!(f, ", \"dir_cache_miss\":{}", dir_cache_miss)?;
-        }
-        if !dir_init_elapsed.is_zero() {
-            write!(f, ", \"dir_init_elapsed\":\"{:?}\"", dir_init_elapsed)?;
         }
         write!(
             f,
@@ -119,27 +103,10 @@ impl FulltextIndexApplyMetrics {
         self.apply_elapsed.is_zero()
     }
 
-    /// Collects metrics from a directory read operation.
-    pub fn collect_dir_metrics(
-        &mut self,
-        elapsed: std::time::Duration,
-        dir_metrics: puffin::puffin_manager::DirMetrics,
-    ) {
-        self.dir_init_elapsed += elapsed;
-        if dir_metrics.cache_hit {
-            self.dir_cache_hit += 1;
-        } else {
-            self.dir_cache_miss += 1;
-        }
-    }
-
     /// Merges another metrics into this one.
     pub fn merge_from(&mut self, other: &Self) {
         self.apply_elapsed += other.apply_elapsed;
         self.blob_cache_miss += other.blob_cache_miss;
-        self.dir_cache_hit += other.dir_cache_hit;
-        self.dir_cache_miss += other.dir_cache_miss;
-        self.dir_init_elapsed += other.dir_init_elapsed;
         self.bloom_filter_read_metrics
             .merge_from(&other.bloom_filter_read_metrics);
     }
@@ -219,8 +186,13 @@ impl FulltextIndexApplier {
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
-        self.index_source.set_file_cache(file_cache);
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
+        self.index_source
+            .set_file_cache(file_cache, download_on_miss);
         self
     }
 
@@ -261,132 +233,9 @@ impl FulltextIndexApplier {
         else {
             return false;
         };
-        // JSON path hints can change backend, case sensitivity, and analyzer.
-        expected.backend == actual.backend
-            && expected.case_sensitive == actual.case_sensitive
-            && (expected.backend == FulltextBackend::Bloom || expected.analyzer == actual.analyzer)
-    }
-}
-
-impl FulltextIndexApplier {
-    /// Applies fine-grained fulltext index to the specified SST file.
-    /// Returns the row ids that match the queries.
-    ///
-    /// # Arguments
-    /// * `file_id` - The region file ID to apply predicates to
-    /// * `file_size_hint` - Optional hint for file size to avoid extra metadata reads
-    /// * `requests` - Compatible requests for this SST
-    /// * `metrics` - Optional mutable reference to collect metrics on demand
-    #[tracing::instrument(
-        skip_all,
-        fields(file_id = %file_id)
-    )]
-    pub async fn apply_fine(
-        &self,
-        file_id: RegionIndexId,
-        file_size_hint: Option<u64>,
-        requests: &BTreeMap<IndexTarget, FulltextRequest>,
-        mut metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<BTreeSet<RowId>>> {
-        let apply_start = Instant::now();
-
-        let mut row_ids: Option<BTreeSet<RowId>> = None;
-        for (target, request) in requests.iter() {
-            // Tantivy tokens don't follow `matches_term` boundaries, e.g. `SimpleTokenizer`
-            // keeps "错误error日志" as one token, so terms and patterns are left to the
-            // bloom backend.
-            if request.queries.is_empty() {
-                continue;
-            }
-
-            let Some(result) = self
-                .apply_fine_one_column(
-                    file_size_hint,
-                    file_id,
-                    target,
-                    request,
-                    metrics.as_deref_mut(),
-                )
-                .await?
-            else {
-                continue;
-            };
-
-            if let Some(ids) = row_ids.as_mut() {
-                ids.retain(|id| result.contains(id));
-            } else {
-                row_ids = Some(result);
-            }
-
-            if let Some(ids) = row_ids.as_ref()
-                && ids.is_empty()
-            {
-                break;
-            }
-        }
-
-        // Record elapsed time to histogram and collect metrics if requested
-        let elapsed = apply_start.elapsed();
-        INDEX_APPLY_ELAPSED
-            .with_label_values(&[TYPE_FULLTEXT_INDEX])
-            .observe(elapsed.as_secs_f64());
-
-        if let Some(m) = metrics {
-            m.apply_elapsed += elapsed;
-        }
-
-        Ok(row_ids)
-    }
-
-    async fn apply_fine_one_column(
-        &self,
-        file_size_hint: Option<u64>,
-        file_id: RegionIndexId,
-        target: &IndexTarget,
-        request: &FulltextRequest,
-        metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<BTreeSet<RowId>>> {
-        let target_key = target.encode();
-        let blob_key = format!("{INDEX_BLOB_TYPE_TANTIVY}-{target_key}");
-        let dir = self
-            .index_source
-            .dir(file_id, &blob_key, file_size_hint, metrics)
-            .await?;
-
-        let dir = match &dir {
-            Some(dir) => dir,
-            None => {
-                return Ok(None);
-            }
-        };
-
-        let config = Config::from_blob_metadata(dir.metadata()).context(ApplyFulltextIndexSnafu)?;
-        let path = dir.path();
-
-        let searcher =
-            TantivyFulltextIndexSearcher::new(path, config).context(ApplyFulltextIndexSnafu)?;
-        let mut row_ids: Option<BTreeSet<RowId>> = None;
-
-        for query in &request.queries {
-            let result = searcher
-                .search(&query.0)
-                .await
-                .context(ApplyFulltextIndexSnafu)?;
-
-            if let Some(ids) = row_ids.as_mut() {
-                ids.retain(|id| result.contains(id));
-            } else {
-                row_ids = Some(result);
-            }
-
-            if let Some(ids) = row_ids.as_ref()
-                && ids.is_empty()
-            {
-                break;
-            }
-        }
-
-        Ok(row_ids)
+        // JSON path hints can change backend and case sensitivity. Neither index
+        // depends on the analyzer.
+        expected.backend == actual.backend && expected.case_sensitive == actual.case_sensitive
     }
 }
 
@@ -418,16 +267,37 @@ impl FulltextIndexApplier {
     ) -> Result<Option<Vec<(usize, Vec<Range<usize>>)>>> {
         let apply_start = Instant::now();
 
-        let (input, mut output) = Self::init_coarse_output(row_groups);
+        let mut file_rows = 0;
+        let (input, mut output) =
+            Self::init_coarse_output(row_groups.inspect(|(len, _)| file_rows += len));
         let mut applied = false;
 
         for (target, request) in requests.iter() {
-            if request.terms.is_empty() && request.likes.is_empty() {
+            if request.terms.is_empty()
+                && request.likes.is_empty()
+                && request.regexes.is_empty()
+                && request.or_groups.is_empty()
+            {
                 continue;
             }
 
-            applied |= self
-                .apply_coarse_one_column(
+            let native = self
+                .expected_options
+                .get(target)
+                .is_some_and(|options| options.backend == FulltextBackend::Tantivy);
+            applied |= if native {
+                self.apply_native_one_column(
+                    file_id,
+                    file_size_hint,
+                    file_rows,
+                    target,
+                    request,
+                    &mut output,
+                    metrics.as_deref_mut(),
+                )
+                .await?
+            } else {
+                self.apply_coarse_one_column(
                     file_id,
                     file_size_hint,
                     target,
@@ -435,7 +305,8 @@ impl FulltextIndexApplier {
                     &mut output,
                     metrics.as_deref_mut(),
                 )
-                .await?;
+                .await?
+            };
         }
 
         if !applied {
@@ -480,6 +351,7 @@ impl FulltextIndexApplier {
 
         let predicates = Self::request_to_predicates(request, &config);
         if predicates.is_empty() {
+            // Nothing to prune with, so skip the bloom filter read of this column.
             return Ok(false);
         }
 
@@ -517,6 +389,122 @@ impl FulltextIndexApplier {
             .context(ApplyBloomFilterIndexSnafu)?;
 
         Ok(true)
+    }
+
+    /// Narrows `output` to the rows the target's native postings allow. Returns
+    /// `false` without pruning when the SST has no usable native blob for it.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_native_one_column(
+        &self,
+        file_id: RegionIndexId,
+        file_size_hint: Option<u64>,
+        file_rows: usize,
+        target: &IndexTarget,
+        request: &FulltextRequest,
+        output: &mut [(usize, Vec<Range<usize>>)],
+        metrics: Option<&mut FulltextIndexApplyMetrics>,
+    ) -> Result<bool> {
+        let blob_key = format!("{INDEX_BLOB_TYPE_NATIVE}-{}", target.encode());
+        // Files written before the native index, or whose data did not fit it,
+        // have no such blob; they are scanned without pruning.
+        let Some((file_key, blob)) = self
+            .index_source
+            .blob(file_id, &blob_key, file_size_hint, metrics)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let source = blob.reader().await.context(PuffinBuildReaderSnafu)?;
+        let rows = match &self.bloom_filter_index_cache {
+            Some(cache) => {
+                let blob_size = source
+                    .metadata()
+                    .await
+                    .context(MetadataSnafu)?
+                    .content_length;
+                let source = CachedFulltextNativeReader::new(
+                    file_key,
+                    target.clone(),
+                    blob_size,
+                    source,
+                    cache.clone(),
+                );
+                Self::native_rows(&source, file_rows, request).await
+            }
+            None => Self::native_rows(&source, file_rows, request).await,
+        };
+        let rows = match rows {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Ok(false),
+            // One bad frame makes every lookup of the target unreliable, so the
+            // whole target is scanned instead.
+            Err(err) if is_invalid_native_index(&err) => {
+                warn!(err; "Ignore the invalid native fulltext index of {target:?} in {file_id}");
+                return Ok(false);
+            }
+            Err(err) => return Err(err).context(ApplyFulltextIndexSnafu),
+        };
+        intersect_rows(&rows, output);
+        Ok(true)
+    }
+
+    /// Returns the rows that can satisfy `request`, or `None` if no part of it
+    /// can be looked up in the postings.
+    async fn native_rows(
+        source: &impl RangeReader,
+        file_rows: usize,
+        request: &FulltextRequest,
+    ) -> IndexResult<Option<RoaringBitmap>> {
+        let reader = NativeIndexReader::open(source, file_rows).await?;
+        let lowered = !reader.case_sensitive();
+        // A leaf on `lower(col)` needs lowercased tokens. A leaf on `col` needs
+        // original tokens, which a lowercased file also holds, lowercased, when
+        // lowercasing kept every token; its probe then finds a superset.
+        let usable = |col_lowered: bool| {
+            col_lowered == lowered || (!col_lowered && reader.lowercase_keeps_tokens())
+        };
+        let mut request = request.clone();
+        request.terms.retain(|t| usable(t.col_lowered));
+        request.likes.retain(|t| usable(t.col_lowered));
+        request.regexes.retain(|t| usable(t.col_lowered));
+        // A disjunction with an unusable leaf may hold rows no probe finds.
+        request.or_groups.retain(|group| {
+            group
+                .iter()
+                .flat_map(|branch| &branch.leaves)
+                .all(|leaf| match leaf {
+                    OrBranchLeaf::Term(t) => usable(t.col_lowered),
+                    OrBranchLeaf::Like(t) => usable(t.col_lowered),
+                })
+        });
+        let config = Config {
+            case_sensitive: reader.case_sensitive(),
+            ..Default::default()
+        };
+        let predicates = Self::request_to_predicates(&request, &config);
+        if predicates.is_empty() {
+            return Ok(None);
+        }
+        let mut rows: Option<RoaringBitmap> = None;
+        // Each predicate is a disjunction of probes, and predicates are conjoined.
+        for predicate in predicates {
+            // An unindexed probe may still match rows the postings don't hold.
+            if !predicate.list.iter().all(is_indexed_term) {
+                continue;
+            }
+            let mut any = RoaringBitmap::new();
+            for probe in &predicate.list {
+                any |= reader.find(probe).await?;
+            }
+            match &mut rows {
+                Some(rows) => *rows &= any,
+                None => rows = Some(any),
+            }
+            if rows.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                break;
+            }
+        }
+        Ok(rows)
     }
 
     /// Initializes the coarse output. Must call `adjust_coarse_output` after applying bloom filters.
@@ -566,8 +554,14 @@ impl FulltextIndexApplier {
         }
     }
 
-    /// Converts terms and `LIKE` patterns to predicates, one per token that a matching
-    /// row must contain. Multiple predicates are combined with AND semantics.
+    /// Converts terms, `LIKE` patterns, regex patterns and `OR` groups to predicates.
+    ///
+    /// Each term token, `LIKE` token or regex token becomes its own predicate, so
+    /// those are conjoined.
+    ///
+    /// An `OR` group is distributed into CNF. A branch of several probes needs all of
+    /// them, so `(a AND b) OR c` becomes `(a OR c) AND (b OR c)`: each clause holds one
+    /// probe of every branch, which the bloom filter applier reads as a disjunction.
     fn request_to_predicates(request: &FulltextRequest, config: &Config) -> Vec<InListPredicate> {
         // Probes of a lowercased column come from lowercased text and are indexed as is;
         // a case-sensitive index has no tokens of the lowercased text.
@@ -589,15 +583,117 @@ impl FulltextIndexApplier {
             .likes
             .iter()
             .flat_map(|like| probes(like.col_lowered, extract_like_probes(&like.pattern)));
+        let regex_probes = request
+            .regexes
+            .iter()
+            .flat_map(|regex| probes(regex.col_lowered, extract_regex_probes(&regex.pattern)));
 
-        term_probes
-            .chain(like_probes)
-            .collect::<HashSet<_>>()
+        // Predicates are conjoined, so a probe set repeated across them is redundant.
+        let mut lists = HashSet::new();
+        for probe in term_probes.chain(like_probes).chain(regex_probes) {
+            lists.insert(iter::once(probe).collect::<BTreeSet<_>>());
+        }
+        'groups: for group in &request.or_groups {
+            if group.is_empty() {
+                continue;
+            }
+            let mut branches = Vec::with_capacity(group.len());
+            for branch in group {
+                let mut branch_probes = branch
+                    .leaves
+                    .iter()
+                    .flat_map(|leaf| match leaf {
+                        OrBranchLeaf::Term(term) => {
+                            probes(term.col_lowered, extract_term_probes(&term.term))
+                        }
+                        OrBranchLeaf::Like(like) => {
+                            probes(like.col_lowered, extract_like_probes(&like.pattern))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                branch_probes.sort();
+                branch_probes.dedup();
+                // A branch without a probe could still match a row group this
+                // disjunction must keep, so the group prunes nothing instead.
+                if branch_probes.is_empty() {
+                    continue 'groups;
+                }
+                branches.push(branch_probes);
+            }
+
+            let exact_clauses = branches
+                .iter()
+                .try_fold(1usize, |clauses, branch| clauses.checked_mul(branch.len()));
+            if !matches!(exact_clauses, Some(clauses) if clauses <= MAX_OR_GROUP_CLAUSES) {
+                // One clause holding each branch's longest probe is one of the clauses
+                // the exact product holds, so keeping only it prunes a subset of the
+                // row groups the exact form prunes, never more.
+                let mut clause = BTreeSet::new();
+                for branch in &branches {
+                    // Safety: branches hold no empty probe list.
+                    let longest = branch.iter().max_by_key(|probe| probe.len()).unwrap();
+                    clause.insert(longest.clone());
+                }
+                lists.insert(clause);
+                continue;
+            }
+
+            let mut clauses = vec![BTreeSet::new()];
+            for branch in &branches {
+                if let [probe] = branch.as_slice() {
+                    for clause in &mut clauses {
+                        clause.insert(probe.clone());
+                    }
+                    continue;
+                }
+                let mut expanded = Vec::with_capacity(clauses.len() * branch.len());
+                for clause in clauses {
+                    for probe in branch {
+                        let mut next = clause.clone();
+                        next.insert(probe.clone());
+                        expanded.push(next);
+                    }
+                }
+                clauses = expanded;
+            }
+            lists.extend(clauses);
+        }
+
+        lists
             .into_iter()
-            .map(|p| InListPredicate {
-                list: iter::once(p).collect(),
-            })
-            .collect::<Vec<_>>()
+            .map(|list| InListPredicate { list })
+            .collect()
+    }
+}
+
+/// Upper bound on the clauses one `OR` group may contribute to the CNF form.
+///
+/// A group with more combinations falls back to a single clause, which weakens
+/// pruning but stays sound.
+const MAX_OR_GROUP_CLAUSES: usize = 64;
+
+fn is_invalid_native_index(err: &IndexError) -> bool {
+    matches!(
+        err,
+        IndexError::InvalidNativeIndex { .. } | IndexError::DecodeNativeDirectory { .. }
+    )
+}
+
+/// Keeps the parts of each searched row group's ranges that hold a row of
+/// `rows`. Ranges are offsets from the start of the file.
+fn intersect_rows(rows: &RoaringBitmap, output: &mut [(usize, Vec<Range<usize>>)]) {
+    for (_, ranges) in output {
+        let mut kept: Vec<Range<usize>> = Vec::new();
+        for range in ranges.drain(..) {
+            for row in rows.range(range.start as u32..range.end as u32) {
+                let row = row as usize;
+                match kept.last_mut() {
+                    Some(last) if last.end == row => last.end += 1,
+                    _ => kept.push(row..row + 1),
+                }
+            }
+        }
+        *ranges = kept;
     }
 }
 
@@ -622,6 +718,9 @@ struct IndexSource {
     /// Local file cache.
     file_cache: Option<FileCacheRef>,
 
+    /// Whether a read that misses the file cache queues a download into it.
+    download_on_miss: bool,
+
     /// The puffin metadata cache.
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
 }
@@ -645,11 +744,12 @@ impl IndexSource {
             cached_puffin_manager: None,
             remote_store,
             file_cache: None,
+            download_on_miss: false,
             puffin_metadata_cache: None,
         }
     }
 
-    fn set_file_cache(&mut self, file_cache: Option<FileCacheRef>) {
+    fn set_file_cache(&mut self, file_cache: Option<FileCacheRef>, download_on_miss: bool) {
         self.cached_puffin_manager = file_cache.as_ref().map(|cache| {
             self.puffin_manager_factory.build_cached(
                 &self.remote_puffin_manager,
@@ -658,6 +758,7 @@ impl IndexSource {
             )
         });
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
     }
 
     fn set_puffin_metadata_cache(&mut self, puffin_metadata_cache: Option<PuffinMetadataCacheRef>) {
@@ -699,58 +800,6 @@ impl IndexSource {
                     let res = reader.blob(key).await;
                     match res {
                         Ok(blob) => Ok(Some((reader.file_key(), blob))),
-                        Err(err) if err.is_blob_not_found() => Ok(None),
-                        Err(err) => Err(err).context(PuffinReadBlobSnafu),
-                    }
-                }
-            }
-        }
-    }
-
-    /// Returns the directory with the specified key from local cache or remote store.
-    ///
-    /// Returns `None` if the directory is not found.
-    async fn dir(
-        &self,
-        file_id: RegionIndexId,
-        key: &str,
-        file_size_hint: Option<u64>,
-        mut metrics: Option<&mut FulltextIndexApplyMetrics>,
-    ) -> Result<Option<GuardWithMetadata<SstPuffinDir>>> {
-        let (reader, fallbacked) = self.ensure_reader(file_id, file_size_hint).await?;
-
-        // Track cache miss if fallbacked to remote
-        if fallbacked && let Some(m) = &mut metrics {
-            m.blob_cache_miss += 1;
-        }
-
-        let start = metrics.as_ref().map(|_| Instant::now());
-        let res = reader.dir(key).await;
-        match res {
-            Ok((dir, dir_metrics)) => {
-                if let Some(m) = metrics {
-                    // Safety: start is Some when metrics is Some
-                    m.collect_dir_metrics(start.unwrap().elapsed(), dir_metrics);
-                }
-                Ok(Some(dir))
-            }
-            Err(err) if err.is_blob_not_found() => Ok(None),
-            Err(err) => {
-                if fallbacked {
-                    Err(err).context(PuffinReadBlobSnafu)
-                } else {
-                    warn!(err; "An unexpected error occurred while reading the cached index file. Fallback to remote index file.");
-                    let reader = self.build_remote(file_id, file_size_hint).await?;
-                    let start = metrics.as_ref().map(|_| Instant::now());
-                    let res = reader.dir(key).await;
-                    match res {
-                        Ok((dir, dir_metrics)) => {
-                            if let Some(m) = metrics {
-                                // Safety: start is Some when metrics is Some
-                                m.collect_dir_metrics(start.unwrap().elapsed(), dir_metrics);
-                            }
-                            Ok(Some(dir))
-                        }
                         Err(err) if err.is_blob_not_found() => Ok(None),
                         Err(err) => Err(err).context(PuffinReadBlobSnafu),
                     }
@@ -812,7 +861,7 @@ impl IndexSource {
 
         // Trigger background download if file cache and file size are available
         trigger_index_background_download(
-            self.file_cache.as_ref(),
+            self.file_cache.as_ref().filter(|_| self.download_on_miss),
             &file_id,
             file_size_hint,
             &path_factory,
@@ -845,6 +894,7 @@ mod tests {
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnSchema, FulltextAnalyzer};
     use index::fulltext_index::Analyzer;
+    use index::fulltext_index::native::{MAX_TERM_BUDGET, MAX_TERM_BYTES, NativeIndexWriter};
     use index::fulltext_index::tokenizer::{self, ScriptTokenizer};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -853,7 +903,88 @@ mod tests {
 
     use super::*;
     use crate::cache::index::result_cache::PredicateKey;
-    use crate::sst::index::fulltext_index::applier::builder::{FulltextLike, FulltextTerm};
+    use crate::sst::index::fulltext_index::applier::builder::{
+        FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
+    };
+
+    #[tokio::test]
+    async fn test_native_drops_or_groups_with_unusable_leaves() {
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        // `\u{212A}error` holds the word `error` but is stored as `kerror`.
+        for text in ["\u{212A}error", "ok", "warn"] {
+            writer.push(text).unwrap();
+        }
+        let blob = writer.finish().unwrap();
+        let term = |col_lowered, term: &str| FulltextTerm {
+            col_lowered,
+            term: term.to_string(),
+        };
+        let group = vec![
+            OrBranch {
+                leaves: vec![OrBranchLeaf::Term(term(false, "error"))],
+            },
+            OrBranch {
+                leaves: vec![OrBranchLeaf::Term(term(true, "warn"))],
+            },
+        ];
+
+        let request = FulltextRequest {
+            or_groups: vec![group.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            FulltextIndexApplier::native_rows(&blob, 3, &request)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let request = FulltextRequest {
+            terms: vec![term(true, "kerror")],
+            or_groups: vec![group],
+            ..Default::default()
+        };
+        let rows = FulltextIndexApplier::native_rows(&blob, 3, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn test_native_skips_unindexed_terms() {
+        let long = "x".repeat(MAX_TERM_BYTES + 1);
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        for text in [format!("{long} ok"), "ok".to_string(), "warn".to_string()] {
+            writer.push(&text).unwrap();
+        }
+        let blob = writer.finish().unwrap();
+        let term = |term: &str| FulltextTerm {
+            col_lowered: true,
+            term: term.to_string(),
+        };
+
+        let request = FulltextRequest {
+            terms: vec![term(&long)],
+            ..Default::default()
+        };
+        assert_eq!(
+            FulltextIndexApplier::native_rows(&blob, 3, &request)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let request = FulltextRequest {
+            terms: vec![term(&long), term("ok")],
+            ..Default::default()
+        };
+        let rows = FulltextIndexApplier::native_rows(&blob, 3, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 1]);
+    }
 
     #[test]
     fn test_json_fulltext_sst_compatibility() {
@@ -910,8 +1041,7 @@ mod tests {
                     "missing" => {}
                     _ => unreachable!(),
                 }
-                let compatible = matches!(name, "granularity" | "false_positive_rate")
-                    || (name == "analyzer" && backend == FulltextBackend::Bloom);
+                let compatible = matches!(name, "granularity" | "false_positive_rate" | "analyzer");
                 let sst = json_metadata((name != "missing").then_some(changed));
                 let requests = applier.compatible_requests_for_sst(&sst).unwrap();
                 assert!(requests.contains_key(&ordinary));
@@ -989,10 +1119,12 @@ mod tests {
         assert!(applier.compatible_requests_for_sst(&disabled).is_some());
     }
 
-    /// A `matches_term` or `LIKE` predicate on `col`, or on `lower(col)` when `lowered`.
+    /// A `matches_term`, `LIKE` or `~` predicate on `col`, or on `lower(col)` when
+    /// `lowered`.
     enum Predicate<'a> {
         Term(&'a str),
         Like(&'a str),
+        Regex(&'a str),
         LowerTerm(&'a str),
         LowerLike(&'a str),
     }
@@ -1010,6 +1142,7 @@ mod tests {
             match self {
                 Predicate::Term(term) => MatchesTermFinder::new(term).find(text),
                 Predicate::Like(pattern) => like_matches(text, pattern),
+                Predicate::Regex(pattern) => regex::Regex::new(pattern).unwrap().is_match(text),
                 Predicate::LowerTerm(term) => {
                     MatchesTermFinder::new(term).find(&text.to_lowercase())
                 }
@@ -1019,20 +1152,28 @@ mod tests {
 
         fn request(&self) -> FulltextRequest {
             let mut request = FulltextRequest::default();
-            let (term, like, col_lowered) = match *self {
-                Predicate::Term(term) => (Some(term), None, false),
-                Predicate::Like(pattern) => (None, Some(pattern), false),
-                Predicate::LowerTerm(term) => (Some(term), None, true),
-                Predicate::LowerLike(pattern) => (None, Some(pattern), true),
-            };
-            request.terms.extend(term.map(|term| FulltextTerm {
-                col_lowered,
-                term: term.to_string(),
-            }));
-            request.likes.extend(like.map(|pattern| FulltextLike {
-                col_lowered,
-                pattern: pattern.to_string(),
-            }));
+            let col_lowered = !matches!(
+                self,
+                Predicate::Term(_) | Predicate::Like(_) | Predicate::Regex(_)
+            );
+            match *self {
+                Predicate::Term(term) | Predicate::LowerTerm(term) => {
+                    request.terms.push(FulltextTerm {
+                        col_lowered,
+                        term: term.to_string(),
+                    })
+                }
+                Predicate::Like(pattern) | Predicate::LowerLike(pattern) => {
+                    request.likes.push(FulltextLike {
+                        col_lowered,
+                        pattern: pattern.to_string(),
+                    })
+                }
+                Predicate::Regex(pattern) => request.regexes.push(FulltextRegex {
+                    col_lowered,
+                    pattern: pattern.to_string(),
+                }),
+            }
             request
         }
 
@@ -1217,6 +1358,478 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_regex_probes_keep_matching_rows() {
+        // (text, regex, whether the regex yields probes)
+        let cases = [
+            ("code=alpha status", "code=alpha status", true),
+            ("timeout while connecting", "timeout while connecting", true),
+            ("code=alpha status", "code=alpha status$", true),
+            ("code=alpha status", "^code=alpha status$", true),
+            // `~` matches anywhere, so a literal's edge is no proof of a token.
+            ("connection refused", "connection refused", false),
+            ("refused", "refuse", false),
+            ("code=alpha status", "alpha", false),
+            ("code=alpha status", "code=[a-z]+ status", false),
+            ("code=alpha status", "code=.* status", false),
+            ("code=alpha status", r"\bcode\b", false),
+            // Alternations keep only what every branch requires.
+            ("x alpha y", "x alpha y|z beta w", false),
+            ("x alpha y", "x alpha y|z alpha w", true),
+            // A repetition merges the body with the next copy, so `code (?:alpha)+
+            // status` prunes nothing: `alphaalpha` is one token.
+            ("code alphaalpha status", "code (?:alpha)+ status", false),
+            // A repetition with a minimum of zero can skip its body.
+            ("code alpha status", "code (?:alpha){1,3} status", false),
+            ("codealpha status", "code(?:alpha)* status", false),
+            // Case-insensitive patterns match text without their own characters.
+            ("code=alpha status", "(?i)code=alpha status", false),
+            ("错误error日志", "错误error日志", true),
+        ];
+        for (text, pattern, has_probes) in cases {
+            let predicate = Predicate::Regex(pattern);
+            assert!(predicate.eval(text), "case doesn't match: {text:?}");
+            assert_eq!(
+                predicate.assert_probes_indexed(text) > 0,
+                has_probes,
+                "text: {text:?}, pattern: {pattern:?}"
+            );
+        }
+    }
+
+    /// A small regex tree, rendered both to a pattern and to texts that match it.
+    ///
+    /// [`Self::expand`] only builds texts the pattern matches by construction, which
+    /// lets one pattern be checked against several matching texts: repeats expand to
+    /// one, two or three copies, a class to one of its characters and an alternation
+    /// to one branch.
+    enum RegexNode {
+        Literal(String),
+        Class(Vec<char>),
+        Any,
+        Concat(Vec<RegexNode>),
+        Alt(Vec<RegexNode>),
+        Repeat {
+            body: Box<RegexNode>,
+            min: u32,
+            max: Option<u32>,
+        },
+    }
+
+    impl RegexNode {
+        fn render(&self) -> String {
+            match self {
+                RegexNode::Literal(text) => regex::escape(text),
+                RegexNode::Class(chars) => format!(
+                    "[{}]",
+                    chars
+                        .iter()
+                        .map(|c| regex::escape(&c.to_string()))
+                        .collect::<String>()
+                ),
+                RegexNode::Any => ".".to_string(),
+                RegexNode::Concat(children) => children.iter().map(RegexNode::render).collect(),
+                RegexNode::Alt(branches) => format!(
+                    "(?:{})",
+                    branches
+                        .iter()
+                        .map(RegexNode::render)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ),
+                RegexNode::Repeat { body, min, max } => match max {
+                    None => format!("(?:{}){{{},}}", body.render(), min),
+                    Some(max) => format!("(?:{}){{{},{}}}", body.render(), min, max),
+                },
+            }
+        }
+
+        fn expand(&self, variant: usize) -> String {
+            match self {
+                RegexNode::Literal(text) => text.clone(),
+                RegexNode::Class(chars) => chars[variant % chars.len()].to_string(),
+                RegexNode::Any => "x".to_string(),
+                RegexNode::Concat(children) => children.iter().map(|c| c.expand(variant)).collect(),
+                RegexNode::Alt(branches) => branches[variant % branches.len()].expand(variant),
+                RegexNode::Repeat { body, min, max } => {
+                    let upper = max.unwrap_or(min + 2).min(min + 2);
+                    let count = min + variant as u32 % (upper - min + 1);
+                    (0..count).map(|_| body.expand(variant)).collect()
+                }
+            }
+        }
+    }
+
+    /// Word characters of every class and the separators between them.
+    const REGEX_WORD_CHARS: &[char] = &['a', 'b', 'A', '1', 'é', 'Д', 'Σ', '错', '误'];
+    const REGEX_SEPARATOR_CHARS: &[char] = &[
+        ' ', '.', '-', '=', ':', '_', '|', '(', ')', '*', '\\', '^', '$', '[', ']',
+    ];
+
+    fn pick(rng: &mut StdRng, alphabet: &[char]) -> char {
+        alphabet[rng.random_range(0..alphabet.len())]
+    }
+
+    fn random_word(rng: &mut StdRng) -> String {
+        (0..rng.random_range(1..=3))
+            .map(|_| pick(rng, REGEX_WORD_CHARS))
+            .collect()
+    }
+
+    fn random_repeat_range(rng: &mut StdRng, min: u32) -> Option<u32> {
+        match rng.random_range(0..3) {
+            0 => None,
+            1 => Some(min + 1),
+            _ => Some(min + 2),
+        }
+    }
+
+    fn random_regex_node(rng: &mut StdRng, depth: usize) -> RegexNode {
+        let separator_run = |rng: &mut StdRng| {
+            (0..rng.random_range(0..=2))
+                .map(|_| pick(rng, REGEX_SEPARATOR_CHARS))
+                .collect::<String>()
+        };
+        if depth == 0 {
+            return RegexNode::Literal(random_word(rng));
+        }
+        match rng.random_range(0..12) {
+            0..=2 => RegexNode::Literal(random_word(rng)),
+            3 => RegexNode::Literal(separator_run(rng)),
+            4 => RegexNode::Class(
+                (0..rng.random_range(1..=3))
+                    .map(|_| pick(rng, REGEX_WORD_CHARS))
+                    .collect(),
+            ),
+            5 => RegexNode::Any,
+            6 => RegexNode::Concat(
+                (0..rng.random_range(2..=3))
+                    .map(|_| random_regex_node(rng, depth - 1))
+                    .collect(),
+            ),
+            7 => RegexNode::Alt(vec![
+                random_regex_node(rng, depth - 1),
+                random_regex_node(rng, depth - 1),
+            ]),
+            _ => {
+                let min = [0, 1, 2][rng.random_range(0..3)];
+                let body = if rng.random_bool(0.7) {
+                    RegexNode::Literal(random_word(rng))
+                } else {
+                    random_regex_node(rng, depth - 1)
+                };
+                RegexNode::Repeat {
+                    body: Box::new(body),
+                    min,
+                    max: random_repeat_range(rng, min),
+                }
+            }
+        }
+    }
+
+    /// Every probe of a generated pattern must be a token of every text the pattern
+    /// matches.
+    ///
+    /// The pattern is generated first and expanded into several matching texts, so a
+    /// quantifier over a multi-character word is checked against both `word` and
+    /// `wordword`, where the body's edge run is not a token. A corpus cut from a single
+    /// text cannot reach that.
+    #[test]
+    fn test_regex_probes_hold_for_every_matching_text() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut texts_matched = 0;
+        let mut probed = 0;
+        for _ in 0..4000 {
+            // Half of the patterns are shaped like `X (?:word)+ Y`: a multi-character
+            // body repeated right next to the separators that would otherwise make its
+            // edge run look like a whole token.
+            let node = if rng.random_bool(0.5) {
+                let min = [1, 1, 2, 2][rng.random_range(0..4)];
+                let separator_run = |rng: &mut StdRng| {
+                    (1..=rng.random_range(1..=2))
+                        .map(|_| pick(rng, REGEX_SEPARATOR_CHARS))
+                        .collect::<String>()
+                };
+                RegexNode::Concat(vec![
+                    RegexNode::Literal(separator_run(&mut rng)),
+                    RegexNode::Repeat {
+                        body: Box::new(RegexNode::Literal(random_word(&mut rng))),
+                        min,
+                        max: random_repeat_range(&mut rng, min),
+                    },
+                    RegexNode::Literal(separator_run(&mut rng)),
+                ])
+            } else {
+                random_regex_node(&mut rng, 3)
+            };
+            let body = node.render();
+            for variant in 0..3 {
+                let text = node.expand(variant);
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                let first_is_word = text.chars().next().is_some_and(is_word);
+                let last_is_word = text.chars().next_back().is_some_and(is_word);
+                // `^`, `$` and `\b` hold at the edges of the expansion, so adding them
+                // keeps the match while covering anchors and word boundaries.
+                let mut patterns = vec![body.clone()];
+                if first_is_word {
+                    patterns.push(format!("^{body}"));
+                    patterns.push(format!(r"\b{body}"));
+                }
+                if last_is_word {
+                    patterns.push(format!("{body}$"));
+                    patterns.push(format!(r"{body}\b"));
+                }
+                if first_is_word && last_is_word {
+                    patterns.push(format!(r"^\b{body}\b$"));
+                }
+                for pattern in patterns {
+                    let regex = regex::Regex::new(&pattern).unwrap();
+                    assert!(
+                        regex.is_match(&text),
+                        "the expansion must match: {pattern:?} vs {text:?}"
+                    );
+                    texts_matched += 1;
+                    let predicate = Predicate::Regex(&pattern);
+                    probed += usize::from(predicate.assert_probes_indexed(&text) > 0);
+                }
+            }
+        }
+        // A generator that stops producing matches or probes would check nothing.
+        assert!(texts_matched > 4000, "texts: {texts_matched}");
+        assert!(probed > 100, "probes: {probed}");
+    }
+
+    fn test_config(case_sensitive: bool) -> Config {
+        Config {
+            analyzer: Analyzer::English,
+            case_sensitive,
+        }
+    }
+
+    fn term_branch(term: &str, col_lowered: bool) -> OrBranch {
+        OrBranch {
+            leaves: vec![OrBranchLeaf::Term(FulltextTerm {
+                col_lowered,
+                term: term.into(),
+            })],
+        }
+    }
+
+    /// Returns the probe lists of the predicates for `request`, sorted.
+    fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
+        let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
+            .into_iter()
+            .map(|predicate| predicate.list)
+            .collect::<Vec<_>>();
+        lists.sort();
+        lists
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_distributes_branches() {
+        // `matches_term(col, 'connection refused') OR matches_term(col, 'timeout')`
+        // needs both tokens of the phrase, so it keeps the row groups of exactly
+        // `(connection OR timeout) AND (refused OR timeout)`.
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("connection refused", false),
+                term_branch("timeout", false),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"connection".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"refused".to_vec(), b"timeout".to_vec()]),
+            ]
+        );
+
+        // A branch that is a conjunction of leaves needs every leaf's probes, so
+        // `matches_term(col, 'timeout') OR (matches_term(col, 'disk') AND
+        // col LIKE '% gamma theta')` keeps the row groups of exactly
+        // `(timeout OR disk) AND (timeout OR gamma) AND (timeout OR theta)`.
+        let conjunctive = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("timeout", false),
+                OrBranch {
+                    leaves: vec![
+                        OrBranchLeaf::Term(FulltextTerm {
+                            col_lowered: false,
+                            term: "disk".into(),
+                        }),
+                        OrBranchLeaf::Like(FulltextLike {
+                            col_lowered: false,
+                            pattern: "% gamma theta".into(),
+                        }),
+                    ],
+                },
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&conjunctive, &test_config(false)),
+            vec![
+                BTreeSet::from([b"disk".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"gamma".to_vec(), b"timeout".to_vec()]),
+                BTreeSet::from([b"theta".to_vec(), b"timeout".to_vec()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_clause_cap() {
+        // Nine probes times eight probes exceeds the cap, so the group contributes one
+        // clause holding each branch's longest probe.
+        let long = "a1 a2 a3 a4 a5 a6 a7 a8 alongside";
+        let other = "b1 b2 b3 b4 b5 b6 b7 blongest";
+        let combinations = extract_term_probes(long).len() * extract_term_probes(other).len();
+        assert!(combinations > MAX_OR_GROUP_CLAUSES, "{combinations}");
+        let request = FulltextRequest {
+            or_groups: vec![vec![term_branch(long, false), term_branch(other, false)]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(
+            lists,
+            vec![BTreeSet::from([
+                b"alongside".to_vec(),
+                b"blongest".to_vec()
+            ])],
+            "the exact path would keep 72 clauses"
+        );
+
+        let eight = "c1 c2 c3 c4 c5 c6 c7 c8";
+        let eight_other = "d1 d2 d3 d4 d5 d6 d7 d8";
+        let combinations =
+            extract_term_probes(eight).len() * extract_term_probes(eight_other).len();
+        assert_eq!(combinations, MAX_OR_GROUP_CLAUSES);
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch(eight, false),
+                term_branch(eight_other, false),
+            ]],
+            ..Default::default()
+        };
+        let lists = predicate_lists(&request, &test_config(false));
+        assert_eq!(lists.len(), MAX_OR_GROUP_CLAUSES);
+        assert!(lists.iter().all(|list| list.len() == 2));
+        assert!(lists.contains(&BTreeSet::from([b"c3".to_vec(), b"d7".to_vec()])));
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group() {
+        // `matches_term(col, 'gamma') AND (matches_term(col, 'alpha') OR matches_term(col, 'beta'))`
+        let request = FulltextRequest {
+            terms: vec![FulltextTerm {
+                col_lowered: false,
+                term: "gamma".into(),
+            }],
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        // The group is one predicate holding one probe per branch, which the bloom
+        // filter applier reads as a disjunction; terms stay as separate conjuncts.
+        assert_eq!(
+            predicate_lists(&request, &test_config(false)),
+            vec![
+                BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()]),
+                BTreeSet::from([b"gamma".to_vec()]),
+            ]
+        );
+
+        // The same probes under `AND` must stay two conjuncts instead of one disjunction.
+        let and_request = FulltextRequest {
+            terms: vec![
+                FulltextTerm {
+                    col_lowered: false,
+                    term: "alpha".into(),
+                },
+                FulltextTerm {
+                    col_lowered: false,
+                    term: "beta".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let and_predicates =
+            FulltextIndexApplier::request_to_predicates(&and_request, &test_config(false));
+        let mut and_lists = and_predicates
+            .iter()
+            .map(|p| p.list.clone())
+            .collect::<Vec<_>>();
+        and_lists.sort();
+        assert_eq!(
+            and_lists,
+            vec![
+                BTreeSet::from([b"alpha".to_vec()]),
+                BTreeSet::from([b"beta".to_vec()])
+            ]
+        );
+    }
+
+    #[test]
+    fn test_request_to_predicates_or_group_fails_open() {
+        // A `lower(col)` branch has no probes against a case-sensitive index, so the
+        // whole group is dropped instead of shrinking to its other branches.
+        let lowered_chain = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                term_branch("beta", true),
+                term_branch("gamma", false),
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(true))
+                .is_empty()
+        );
+        let case_insensitive =
+            FulltextIndexApplier::request_to_predicates(&lowered_chain, &test_config(false));
+        assert_eq!(case_insensitive.len(), 1);
+        assert_eq!(
+            case_insensitive[0].list,
+            BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()])
+        );
+
+        // A branch left without a leaf has no probe either, so the group is dropped
+        // rather than pruned on the branches that do have one.
+        let empty_branch = FulltextRequest {
+            or_groups: vec![vec![
+                term_branch("alpha", false),
+                OrBranch { leaves: vec![] },
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&empty_branch, &test_config(false))
+                .is_empty()
+        );
+
+        // A group whose branches all have probes keeps one probe per branch.
+        let usable = FulltextRequest {
+            or_groups: vec![vec![
+                OrBranch {
+                    leaves: vec![OrBranchLeaf::Like(FulltextLike {
+                        col_lowered: false,
+                        pattern: "flow %error".into(),
+                    })],
+                },
+                term_branch("disk", false),
+            ]],
+            ..Default::default()
+        };
+        let predicates = FulltextIndexApplier::request_to_predicates(&usable, &test_config(false));
+        assert_eq!(predicates.len(), 1);
+        assert_eq!(
+            predicates[0].list,
+            BTreeSet::from([b"flow".to_vec(), b"disk".to_vec()])
+        );
     }
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(

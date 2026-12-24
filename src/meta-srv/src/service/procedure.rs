@@ -580,14 +580,42 @@ fn gc_response_to_table_pb(resp: GcResponse) -> GcTableResponse {
 mod tests {
     use std::time::Duration;
 
-    use api::v1::meta::Role;
+    use api::v1::meta::procedure_service_server::ProcedureService;
+    use api::v1::meta::{ProcedureId, QueryProcedureRequest, Role};
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_meta::rpc::ddl::{
         CREATE_DATABASE_CREATOR_EXTENSION_KEY, CREATE_DATABASE_CREATOR_METADATA_KEY,
         CreatorGrantIntent, DdlTask, QueryContext,
     };
     use tonic::metadata::{MetadataMap, MetadataValue};
+    use tonic::{Code, Request};
 
     use super::{Metasrv, restore_create_database_creator};
+    use crate::metasrv::builder::MetasrvBuilder;
+
+    #[tokio::test]
+    async fn test_query_procedure_errors() {
+        let metasrv = MetasrvBuilder::new().build().await.unwrap();
+        for (pid, expected, code) in [
+            ("bad", Code::InvalidArgument, "1004"),
+            (
+                "00000000-0000-0000-0000-000000000001",
+                Code::NotFound,
+                "1013",
+            ),
+        ] {
+            let err = metasrv
+                .query(Request::new(QueryProcedureRequest {
+                    header: Some(Default::default()),
+                    pid: Some(ProcedureId { key: pid.into() }),
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(expected, err.code());
+            let metadata_code = err.metadata().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap();
+            assert_eq!(code, metadata_code.to_str().unwrap());
+        }
+    }
 
     fn create_database_task() -> DdlTask {
         DdlTask::new_create_database(

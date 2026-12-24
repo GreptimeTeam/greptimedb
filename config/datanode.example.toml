@@ -38,6 +38,18 @@ timeout = "0s"
 ## Set to 0 to disable limit.
 body_limit = "64MB"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.
@@ -110,8 +122,6 @@ watch = false
 #+ query_weight = 2
 ## Relative write share while both query and write workloads are backlogged.
 #+ write_weight = 8
-## Number of polls between scheduler fairness samples. Must be greater than zero.
-#+ sample_every_polls = 16
 
 ## The metasrv client options.
 [meta_client]
@@ -241,7 +251,7 @@ overwrite_entry_start_id = false
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
-## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog.
+## - `enqueued`: an append returns once its entries are admitted and their ids are assigned, and the object is created in the background. A crash loses the unpersisted backlog. `CREATE`, `ALTER` and `DROP` of a metric engine logical table wait until the metadata they write to the WAL is durable.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 
@@ -335,9 +345,6 @@ overwrite_entry_start_id = false
 
 ## The query engine options.
 [query]
-## Experimental opt-in for shape-based AVG/SUM join aggregation; default false.
-experimental_enable_factorized_join_agg = false
-
 ## Parallelism of the query engine.
 ## Default to 0, which means the number of CPU cores.
 parallelism = 0
@@ -374,6 +381,22 @@ memory_pool_size = "50%"
 ## Ignored unless mode is "custom".
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
+
+# --- Experimental: slice aggregate cache ---
+## Cache partial aggregation states per time slice, so aggregations repeated
+## over sliding time windows, such as dashboards, scan only changed slices.
+## A per-request query.experimental_slice_agg_cache option overrides it.
+#+ experimental_slice_agg_cache = false
+## Memory capacity of the slice aggregate cache.
+## If not set, it's default to 1/16 of OS memory with a max limitation of 512MB.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_size = "512MB"
+## Slice width for every cached aggregation.
+## If not set, the width follows the window span: 5 minutes from 1 hour, 15 minutes from
+## 6 hours and 30 minutes from 3 days; windows shorter than 1 hour are not cached.
+## @toml2docs:none-default="Auto"
+#+ experimental_slice_agg_cache_slice_width = "15m"
+# --- End slice aggregate cache ---
 
 ## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
 ## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
@@ -559,34 +582,22 @@ worker_request_batch_size = 64
 ## Number of meta action updated to trigger a new checkpoint for the manifest.
 manifest_checkpoint_distance = 10
 
-
-## Number of removed files to keep in manifest's `removed_files` field before also
-## remove them from `removed_files`. Mostly for debugging purpose.
-## If set to 0, it will only use `keep_removed_file_ttl` to decide when to remove files
-## from `removed_files` field.
-experimental_manifest_keep_removed_file_count = 256
-
-## How long to keep removed files in the `removed_files` field of manifest
-## after they are removed from manifest.
-## files will only be removed from `removed_files` field
-## if both `keep_removed_file_count` and `keep_removed_file_ttl` is reached.
-experimental_manifest_keep_removed_file_ttl = "1h"
-
 ## Whether to compress manifest and checkpoint file by gzip (default false).
 compress_manifest = false
 
-## Build certified series indexes for Narthex regions.
-#+ experimental_enable_series_index = false
+## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
+## Set `GREPTIMEDB_SERIES_INDEX_MERGE_FAN_IN` before startup to choose how many files
+## each regular Narthex series-index merge combines (3–64, default 4). Invalid values
+## use the default. Upgrade remote executors before changing the fan-in from 4.
+#+ experimental_series_index_maintenance_interval = "30m"
 
-## Interval between series-index maintenance runs. Zero uses the default of 5 min.
-#+ experimental_series_index_maintenance_interval = "5m"
+## Memory budget of the exact cache that omits a series index row a published index
+## already covers. Zero disables the cache, which is the default.
+#+ experimental_series_index_cache_size = "0B"
 
-## Series-index window width (default: 5 days). Native series indexes persist the
-## width on first build.
-#+ experimental_series_index_bucket_width = "5days"
-
-## Minimum uncovered live sample SSTs per native series index window. Zero uses the default of 4.
-#+ experimental_series_index_min_files = 4
+## Time window one cached series index row stands for. Must be a multiple of 60 seconds
+## that divides the 5-day series-index merge window.
+#+ experimental_series_index_coverage_bucket = "6h"
 
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
@@ -615,13 +626,6 @@ compress_manifest = false
 ## Options: "wait" (default, 10s), "wait(<duration>)", "fail"
 ## @toml2docs:none-default="wait"
 #+ experimental_compaction_on_exhausted = "wait"
-
-## Default per-output parallelism for input decoding and SST column encoding.
-## Each stage is bounded independently; this is not a global thread limit.
-## Values below 2 disable parallel decoding/encoding, but not the merge pipeline.
-## Tables can override it with 'compaction.experimental_output_parallelism' (positive integer).
-## @toml2docs:none-default="1"
-#+ experimental_compaction_output_parallelism = 1
 
 ## Interval to auto flush a region if it has not flushed yet.
 auto_flush_interval = "10m"
@@ -673,10 +677,12 @@ enable_write_cache = false
 ## File system path for write cache, defaults to `{data_home}`.
 write_cache_path = ""
 
-## Capacity for write cache. If your disk space is sufficient, it is recommended to set it larger.
+## Capacity for the local write cache. Parquet files and index files share it according to
+## index_cache_percent; least-recently-used entries are evicted when it is full, including files
+## preloaded for ingested edits. Setting it to 0 disables caching.
 write_cache_size = "5GiB"
 
-## TTL for write cache.
+## Idle time to live for write cache entries. None disables expiry.
 ## @toml2docs:none-default
 write_cache_ttl = "8h"
 
@@ -695,6 +701,20 @@ index_cache_percent = 20
 ## When disabled, cache refilling on read won't happen.
 enable_refill_cache_on_read = true
 
+## Max number of ingested files a region edit preloads into the write cache at the same time
+## (default: 16). Each added logical SST file (a Parquet file with its index, or one Narthex file
+## with all its parts) is queued after the manifest edit succeeds; this bounds how many download
+## at once. The queue holds up to eight times this many files; when it is full, the least recent
+## data is evicted from the region with the most queued files, or the new file is dropped.
+## Setting it to 0 disables the preload of ingested files.
+ingested_file_preload_concurrency = 16
+
+## Max network bandwidth the preload of ingested files may use per second (default: unlimited).
+## Setting it to 0 disables the limit. Accepts a size, e.g. "100MiB".
+## The limit accounts for the bytes each preload read requests from the object store; bytes an
+## object store client retries after a failed request are not counted separately.
+ingested_file_preload_max_bandwidth = "0B"
+
 ## Capacity for manifest cache (default: 256MB).
 manifest_cache_size = "256MB"
 
@@ -709,10 +729,11 @@ max_concurrent_scan_files = 384
 allow_stale_entries = false
 
 ## Memory limit for table scans across all queries and regions.
-## Defaults to 25% of cgroup memory, or host memory when no cgroup limit is available.
+## Defaults to 30% of cgroup memory, or host memory when no cgroup limit is available.
+## 15% of the limit is set aside for reading row groups ahead of scans.
 ## Supports absolute size (e.g., "2GB") or percentage of system memory (e.g., "20%").
 ## Setting it to 0 or "unlimited" disables the limit and restores file-count checks.
-scan_memory_limit = "25%"
+scan_memory_limit = "30%"
 
 ## Memory accounting mode: "basic" (default) counts projected Parquet columns'
 ## uncompressed row-group sizes while decoding, including files from older versions.
@@ -744,13 +765,16 @@ schedule_compaction_after_edit = true
 ## Whether to enable flat format as the default SST format.
 default_flat_format = true
 
-## Answers eligible scalar COUNT queries from manifest row counts instead of scanning SST rows.
-## May read Parquet footers to prove uniqueness and the absence of deletes.
+## Uses SST metadata by default for eligible ungrouped `COUNT`, `MIN(ts)`, and `MAX(ts)`
+## queries, where `ts` is the time index. Parquet footers can verify file bounds
+## and manifest row counts. Non-append files also require proof of uniqueness
+## and the absence of deletes.
+## During planning, each region scan can fetch up to 128 footers missing from both in-memory metadata caches.
 ## The SST metadata cache (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
 ## `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
-## Partial counts use captured source containers without a single-instant snapshot across partitions.
-## Append-mode scans only use full metadata counts.
-experimental_metadata_aggr = false
+## Partial aggregates use captured source containers without a single-instant snapshot across partitions.
+## Only sequential scans can combine metadata and scanned rows.
+experimental_metadata_aggr = true
 
 ## The options for index in Mito engine.
 [region_engine.mito.index]

@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use datatypes::schema::{FulltextAnalyzer, FulltextOptions};
+use index::fulltext_index::{Analyzer, Config};
+
 pub(crate) mod applier;
 pub(crate) mod creator;
+mod native;
 
 pub(crate) const INDEX_BLOB_TYPE_TANTIVY: &str = "greptime-fulltext-index-v1";
+/// Term postings written for `backend = 'tantivy'` columns in place of Tantivy
+/// blobs; see `index::fulltext_index::native` for the layout.
+pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v1";
 /// Bloom blobs tokenized by `ScriptTokenizer`. A new key instead of a config field so that
 /// older versions, which would probe these tokens with their own rules and drop rows,
 /// don't find the blob and scan without pruning.
@@ -26,3 +33,13 @@ pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 2;
 /// Bloom blobs from older versions. Their tokens don't follow `matches_term` boundaries,
 /// so queries never probe them; they are kept only for index metadata listing.
 pub(crate) const INDEX_BLOB_TYPE_BLOOM_V1: &str = "greptime-fulltext-index-bloom";
+
+fn fulltext_config(options: &FulltextOptions) -> Config {
+    Config {
+        analyzer: match options.analyzer {
+            FulltextAnalyzer::English => Analyzer::English,
+            FulltextAnalyzer::Chinese => Analyzer::Chinese,
+        },
+        case_sensitive: options.case_sensitive,
+    }
+}

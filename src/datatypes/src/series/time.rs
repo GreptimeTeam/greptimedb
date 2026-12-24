@@ -25,7 +25,7 @@ use crate::error::{InvalidSeriesSnafu, Result};
 #[cfg(test)]
 mod tests;
 
-/// Value description of a non-empty, fixed-step evaluation grid.
+/// Value description of a fixed-step evaluation grid of `len` points.
 ///
 /// The serde form is the wire form a series frame writes under `greptime.series.grid`: field names
 /// in declaration order, no optional members. Two nodes compare that text byte for byte, so the
@@ -43,9 +43,18 @@ pub struct GridSpec {
 
 impl GridSpec {
     /// Creates a validated grid specification.
+    ///
+    /// A grid of no points is valid: it names no evaluation instant, so no timestamp is bounded.
     pub fn try_new(start_ms: i64, step_ms: i64, len: u64) -> Result<Self> {
-        if step_ms <= 0 || len == 0 {
-            return invalid("grid step must be positive and grid length nonzero");
+        if step_ms <= 0 {
+            return invalid("grid step must be positive");
+        }
+        if len == 0 {
+            return Ok(Self {
+                start_ms,
+                step_ms,
+                len,
+            });
         }
         let Some(last) = ((len - 1) as i128)
             .checked_mul(step_ms as i128)

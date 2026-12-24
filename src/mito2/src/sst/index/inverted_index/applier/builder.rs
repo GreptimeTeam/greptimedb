@@ -59,6 +59,7 @@ pub(crate) struct InvertedIndexApplierBuilder<'a> {
 
     /// File cache, required argument for constructing [`InvertedIndexApplier`].
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
 
     /// Metadata of the region, used to get metadata like column type.
     metadata: &'a RegionMetadata,
@@ -98,14 +99,20 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
             output: BTreeMap::default(),
             puffin_manager_factory,
             file_cache: None,
+            download_on_miss: false,
             inverted_index_cache: None,
             puffin_metadata_cache: None,
         }
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -149,7 +156,7 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
                 self.output,
                 expected_predicate_target_types,
             )?
-            .with_file_cache(self.file_cache)
+            .with_file_cache(self.file_cache, self.download_on_miss)
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_index_cache(self.inverted_index_cache),
         ))
@@ -624,16 +631,12 @@ mod tests {
     }
 
     fn json_expr(path: &str, ty: Option<ScalarValue>) -> Expr {
-        use common_function::scalars::udf::create_udf;
         use datafusion_expr::expr::ScalarFunction;
         let mut args = vec![datafusion_expr::col("attrs"), string_lit(path)];
         if let Some(ty) = ty {
             args.push(Expr::Literal(ty, None));
         }
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
-            args,
-        ))
+        Expr::ScalarFunction(ScalarFunction::new_udf(JsonGetWithType::udf(), args))
     }
 
     fn json_metadata() -> RegionMetadata {

@@ -31,7 +31,7 @@ use tokio::time::sleep;
 use crate::cache::CacheManagerRef;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error::{OpenDalSnafu, Result};
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef};
+use crate::region::{MitoRegionRef, RegionMapRef};
 use crate::request::{DdlRequest, OptionOutputTx};
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
@@ -83,14 +83,7 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let is_staging = region.is_staging();
-        let expect_state = if is_staging {
-            RegionLeaderState::Staging
-        } else {
-            RegionLeaderState::Writable
-        };
-        // Marks the region as dropping.
-        region.set_dropping(expect_state)?;
+        let dropping = region.begin_drop()?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -106,17 +99,25 @@ where
             .inspect_err(|e| {
                 error!(e; "Failed to write the drop marker file for region {}", region_id);
 
-                // Sets the state back to writable. It's possible that the marker file has been written.
-                // We set the state back to writable so we can retry the drop operation.
-                region.switch_state_to_writable(RegionLeaderState::Dropping);
+                // Returns to the state the drop started from, so a retry can drop it again and a
+                // failed drop inside a staging session keeps the session. The marker file may
+                // have been written.
+                region.finish_operation(dropping);
             })?;
 
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        // A dropped region takes its index files with it, so no window of it may admit a skip,
+        // and the owner must not stay in the registry until the capacity runs out.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
+        self.series_index_task_state.cancel_instance(&region);
+        self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
-        region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_metrics();
         self.cancel_tail_replay(region_id);
         self.dropping_regions.insert_region(region.clone());
         // The region is no longer served once it leaves the map, so unregister its
@@ -332,7 +333,7 @@ async fn remove_region_with_retry(
                 info!("Region {} is dropped, force: {}", region_path, force);
                 // The region directory has been physically deleted; fire the
                 // terminal file-lifecycle event. The partial-drop/global-GC path
-                // never reaches here (it does not delete the directory itself).
+                // never reaches here.
                 if let Some(hook_payload) = hook_payload {
                     hook_payload
                         .hook
@@ -383,7 +384,12 @@ async fn later_drop_task_with_global_gc(
         )
         .await
     } else {
-        // left for global gc
+        // Global GC may have reclaimed the region on another datanode before this drop wrote the
+        // marker, and it won't find the region again. Remove the directory if no SST is left;
+        // otherwise leave it for global GC.
+        if let Err(err) = remove_region_dir_once(&region_path, &object_store, false).await {
+            warn!(err; "Failed to remove the directory of dropped region {}", region_id);
+        }
         dropping_regions.remove_region(region_id);
         true
     }
@@ -457,11 +463,14 @@ mod tests {
         let marker = format!("{region}{DROPPING_MARKER_FILE}");
         let samples = format!(
             "{}part-0.samples",
-            crate::sst::location::narthex_file_dir(region, id)
+            crate::sst::location::narthex_samples_dir(region, id)
         );
         let series = format!(
             "{}part-0.series",
-            crate::sst::location::narthex_file_dir(region, id)
+            crate::sst::location::narthex_series_index_dir(
+                region,
+                store_api::storage::FileId::random()
+            )
         );
         store.write(&marker, Bytes::new()).await.unwrap();
         for path in [&samples, &series] {

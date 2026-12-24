@@ -25,13 +25,14 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, col as col_fn};
+use datafusion_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Subquery, ident};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 use datafusion_optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
 use datafusion_optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion_optimizer::eliminate_filter::EliminateFilter;
 use datafusion_optimizer::extract_equijoin_predicate::ExtractEquijoinPredicate;
 use datafusion_optimizer::filter_null_join_keys::FilterNullJoinKeys;
+use datafusion_optimizer::optimize_projections::is_projection_unnecessary;
 use datafusion_optimizer::optimizer::Optimizer;
 use datafusion_optimizer::propagate_empty_relation::PropagateEmptyRelation;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
@@ -39,23 +40,19 @@ use datafusion_optimizer::rewrite_set_comparison::RewriteSetComparison;
 use datafusion_optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
 use promql::extension_plan::{FusedSeries, SeriesDivide};
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
-    PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
-    rewrite_merge_sort_exprs,
+    PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
-use crate::dist_plan::commutativity::{Categorizer, Commutativity};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
+use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
-use crate::plan::ExtractExpr;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -148,17 +145,22 @@ impl AnalyzerRule for DistPlannerAnalyzer {
             .get::<ScheduledTimeExtension>()
             .and_then(|ext| ext.scheduled_time);
 
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
+        // The session `ConfigOptions` must reach UDFs that `SimplifyExpressions` evaluates early,
+        // such as `database()`.
+        let optimizer_context = || {
+            let context =
+                datafusion_optimizer::OptimizerContext::new_with_config_options(config.clone());
+            match scheduled_time {
+                Some(time) => context.with_query_execution_start_time(time),
+                None => context,
+            }
         };
 
         let plan = plan
-            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context))?
+            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context()))?
             .data;
         expr_depth::validate_plan(&plan)?;
-        let fallback_plan = plan.clone();
+        let fallback_plan = allow_fallback.then(|| plan.clone());
 
         // Run a filter-focused optimizer subset before MergeScan wraps remote
         // inputs. MergeScan intentionally hides its remote_input from later
@@ -166,42 +168,33 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         // DataFusion's PushDownFilter to put side-local predicates into scans.
         // Keep this narrow: rules like PushDownLimit, OptimizeProjections, and
         // DISTINCT rewrites can change global distributed-planning boundaries.
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
-        };
-        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context, |_, _| {}) {
+        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context(), |_, _| {})
+        {
             Ok(plan) => plan,
             Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    return self.use_fallback(fallback_plan);
-                } else {
+                let Some(fallback_plan) = fallback_plan else {
                     return Err(err);
-                }
+                };
+                common_telemetry::warn!(err; "Failed to pre-optimize plan, using fallback plan rewriter for plan: {fallback_plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                return self.use_fallback(fallback_plan);
             }
         };
         let plan = plan
             .transform_down_with_subqueries(&unwrap_dictionary_literals)?
             .data;
 
-        let result = match self.try_push_down(plan.clone()) {
-            Ok(plan) => plan,
-            Err(err) => {
-                if allow_fallback {
-                    common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
-                    // if push down failed, use fallback plan rewriter
-                    PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
-                    self.use_fallback(fallback_plan)?
-                } else {
-                    return Err(err);
-                }
-            }
+        let Some(fallback_plan) = fallback_plan else {
+            return self.try_push_down(plan);
         };
-
-        Ok(result)
+        match self.try_push_down(plan.clone()) {
+            Ok(plan) => Ok(plan),
+            Err(err) => {
+                common_telemetry::warn!(err; "Failed to push down plan, using fallback plan rewriter for plan: {plan}");
+                PUSH_DOWN_FALLBACK_ERRORS_TOTAL.inc();
+                self.use_fallback(fallback_plan)
+            }
+        }
     }
 }
 
@@ -279,7 +272,7 @@ impl DistPlannerAnalyzer {
     /// Use fallback plan rewriter to rewrite the plan and only push down table scan nodes
     fn use_fallback(&self, plan: LogicalPlan) -> DfResult<LogicalPlan> {
         let mut rewriter = fallback::FallbackPlanRewriter;
-        let result = plan.rewrite(&mut rewriter)?.data;
+        let result = plan.rewrite_with_subqueries(&mut rewriter)?.data;
         Self::assign_merge_scan_remote_dyn_filter_producer_ids(result)
     }
 
@@ -291,7 +284,7 @@ impl DistPlannerAnalyzer {
         }
 
         let exprs = plan
-            .expressions_consider_join()
+            .expressions()
             .into_iter()
             .map(|e| e.transform(Self::transform_subquery).map(|x| x.data))
             .collect::<DfResult<Vec<_>>>()?;
@@ -338,7 +331,7 @@ impl DistPlannerAnalyzer {
             let project_exprs = output_schema
                 .fields()
                 .iter()
-                .map(|f| col_fn(f.name()))
+                .map(|f| ident(f.name()))
                 .collect::<Vec<_>>();
             rewrote_subquery = LogicalPlanBuilder::from(rewrote_subquery)
                 .project(project_exprs)?
@@ -529,9 +522,7 @@ impl PlanRewriter {
     /// `plan` must be the root of the tree that is about to be rewritten, otherwise
     /// [`PlanRewriter::should_expand`] may skip a check it has to perform.
     fn new(plan: &LogicalPlan) -> Self {
-        let whole_plan_encodable = DFLogicalSubstraitConvertor
-            .encode(plan, DefaultSerializer)
-            .is_ok();
+        let whole_plan_encodable = DefaultSerializer::encoder().check_encodable(plan).is_ok();
         Self {
             whole_plan_encodable,
             ..Default::default()
@@ -545,6 +536,35 @@ impl PlanRewriter {
             .rev()
             .find(|(_, level)| *level == self.level - 1)
             .map(|(node, _)| node)
+    }
+
+    /// Whether `plan` is an isolated candidate directly paired with its global ranking in the
+    /// ancestor path.
+    fn paired_candidate_parent(&self, plan: &LogicalPlan) -> bool {
+        if !is_fused_series_plan(plan) {
+            return false;
+        }
+        let Some(level) = self.level.checked_sub(2) else {
+            return false;
+        };
+        let Some((parent, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, ancestor_level)| *ancestor_level == level)
+        else {
+            return false;
+        };
+        paired_isolated_candidate(plan, parent)
+    }
+
+    /// The commutativity of `plan` at this analyzer boundary, including the structural proof of an
+    /// isolated candidate paired with its global ranking.
+    fn plan_commutativity(&self, plan: &LogicalPlan) -> DfResult<Commutativity> {
+        if self.paired_candidate_parent(plan) {
+            return Ok(Commutativity::Commutative);
+        }
+        Categorizer::check_plan(plan, self.partition_cols.clone())
     }
 
     /// Return true if should stop and expand. The input plan is the parent node of current node
@@ -561,13 +581,11 @@ impl PlanRewriter {
         // Substrait encoding recurses from the root to the leaves, so a root that encodes
         // proves that every node below it encodes as well. `plan` here always comes from
         // `self.stack`, which holds untouched sub-trees of that root, so one check on the
-        // root covers the whole descent. Each check builds a fresh `SessionState`, which
-        // is the dominant cost on deep PromQL plans.
+        // root covers the whole descent.
         // When the root does not encode, the plan holds at least one node that has to stay
         // on the frontend and only the per-node check locates it.
-        //
         if !self.whole_plan_encodable
-            && let Err(e) = DFLogicalSubstraitConvertor.encode(plan, DefaultSerializer)
+            && let Err(e) = DefaultSerializer::encoder().check_encodable(plan)
         {
             debug!(
                 "PlanRewriter: plan cannot be converted to substrait with error={e:?}, expanding now: {plan}"
@@ -582,7 +600,17 @@ impl PlanRewriter {
         }
 
         if self.expand_on_next_part_cond_trans_commutative {
-            let comm = Categorizer::check_plan(plan, self.partition_cols.clone())?;
+            // Distinct::All has no explicit key expressions. A non-identity projection
+            // can collapse different input rows before the global DISTINCT sees them.
+            if let LogicalPlan::Projection(projection) = plan
+                && let Some(LogicalPlan::Distinct(Distinct::All(_))) = self.stage.last()
+                && !is_projection_unnecessary(&projection.input, &projection.expr)?
+            {
+                self.expand_on_next_part_cond_trans_commutative = false;
+                return Ok(true);
+            }
+
+            let comm = self.plan_commutativity(plan)?;
             match comm {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
@@ -607,7 +635,7 @@ impl PlanRewriter {
             }
         }
 
-        match Categorizer::check_plan(plan, self.partition_cols.clone())? {
+        match self.plan_commutativity(plan)? {
             Commutativity::Commutative => {
                 // PATCH: we should reconsider SORT's commutativity instead of doing this trick.
                 // explain: for a fully commutative SeriesDivide, its child Sort plan only serves it. I.e., that
@@ -748,7 +776,7 @@ impl PlanRewriter {
                 .downcast_ref::<DfTableProviderAdapter>()
         {
             let table = provider.table();
-            if table.table_type() == TableType::Base {
+            if table.table_type() == TableType::Base && !table.requires_frontend_scan() {
                 let info = table.table_info();
                 let partition_key_indices = info.meta.partition_key_indices.clone();
                 let schema = info.meta.schema.clone();
@@ -857,8 +885,7 @@ impl PlanRewriter {
             } else {
                 new_stage
             };
-            node = new_stage
-                .with_new_exprs(new_stage.expressions_consider_join(), vec![node.clone()])?;
+            node = new_stage.with_new_exprs(new_stage.expressions(), vec![node.clone()])?;
         }
         self.set_expanded();
 
@@ -1186,8 +1213,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1234,4 +1260,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }

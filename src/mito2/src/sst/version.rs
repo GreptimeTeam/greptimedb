@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! SST version.
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -22,31 +21,67 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 /// A version of all SSTs in a region.
 #[derive(Debug, Clone)]
 pub(crate) struct SstVersion {
+    /// Region whose manifest references this version.
+    region_id: RegionId,
     /// SST metadata organized by levels.
     levels: Arc<LevelMetaArray>,
-    series_indexes: Arc<HashMap<FileId, FileHandle>>,
+    series_indexes: Arc<FileMap<FileHandle>>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
 }
 
 pub(crate) type SstVersionRef = Arc<SstVersion>;
 
+/// Statistics for files visible in an SST version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SstStatistics {
+    pub(crate) num_rows: u64,
+    pub(crate) num_files: u64,
+    pub(crate) sst_size: u64,
+    pub(crate) index_size: u64,
+    pub(crate) time_range: Option<FileTimeRange>,
+}
+
+impl SstStatistics {
+    pub(crate) fn add_file(&mut self, region_id: RegionId, meta: &FileMeta) {
+        let (start, end) = meta.time_range;
+        self.time_range = Some(match self.time_range {
+            Some((min, max)) => (min.min(start), max.max(end)),
+            None => (start, end),
+        });
+        if meta.region_id == region_id {
+            self.num_files += 1;
+            self.num_rows += meta.num_rows;
+            self.sst_size += meta.file_size;
+            self.index_size += meta.index_file_size;
+        }
+    }
+
+    pub(crate) fn add_series_index(&mut self, region_id: RegionId, meta: &FileMeta) {
+        if meta.region_id == region_id {
+            self.index_size += meta.file_size;
+        }
+    }
+}
+
 impl SstVersion {
     /// Returns a new [SstVersion].
     pub(crate) fn new(metadata: RegionMetadataRef) -> SstVersion {
         SstVersion {
+            region_id: metadata.region_id,
             levels: Arc::new(new_level_meta_vec()),
-            series_indexes: Arc::new(HashMap::new()),
+            series_indexes: Arc::new(FileMap::default()),
             primary_key_mapper: Arc::new(PrimaryKeyRangeMapper::new(metadata)),
         }
     }
 
-    pub(crate) fn series_indexes(&self) -> &HashMap<FileId, FileHandle> {
+    pub(crate) fn series_indexes(&self) -> &FileMap<FileHandle> {
         &self.series_indexes
     }
 
@@ -60,6 +95,15 @@ impl SstVersion {
             let file = file.into();
             indexes
                 .entry(file.file_id)
+                .and_modify(|current| {
+                    if current.file_id() != file.file_id() {
+                        // Reimport can move the UUID to another physical owner. Existing
+                        // readers keep their old handle and its lifetime.
+                        *current = FileHandle::new(file.clone(), purger.clone());
+                    } else if current.meta_ref() != file.as_ref() {
+                        *current = current.with_updated_index(file.clone());
+                    }
+                })
                 .or_insert_with(|| FileHandle::new(file, purger.clone()));
         }
     }
@@ -71,6 +115,7 @@ impl SstVersion {
                 .get(&id.file_id())
                 .is_some_and(|file| file.file_id() == id)
                 && let Some(file) = indexes.remove(&id.file_id())
+                && id.region_id() == self.region_id
             {
                 file.mark_deleted();
             }
@@ -106,7 +151,7 @@ impl SstVersion {
     /// it will be overwritten with the new file.
     ///
     /// # Panics
-    /// Panics if the level of [FileMeta] has no storage slot.
+    /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn add_files(
         &mut self,
         file_purger: FilePurgerRef,
@@ -127,20 +172,18 @@ impl SstVersion {
                     .get(&file.file_id)
                     .is_some_and(|visible| visible.file_id() != file.file_id())
                 {
-                    level_meta.files.remove(&file.file_id);
+                    level_meta.remove_file(&file.file_id);
                 }
             }
             // A trusted L0 adoption changes classification, not the physical object.
             // Detach the old handle without marking it deleted (old readers may hold it).
-            // Admission rejects an existing L1 reference; see `prepare_region_edit`.
-            if level == file::LEVEL_SHARED {
-                levels[0].files.remove(&file.file_id);
-            }
-            // Shared references use a sentinel wire level and live in their own slot.
-            let Some(slot) = file::level_slot(level) else {
-                panic!("Unsupported SST level {level}");
-            };
-            levels[slot]
+            let slot = level as usize;
+            let level_meta = &mut levels[slot];
+            let previous_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta
                 .files
                 .entry(file.file_id)
                 .and_modify(|f| {
@@ -164,6 +207,7 @@ impl SstVersion {
                             let meta = FileMeta {
                                 available_indexes: current.available_indexes.clone(),
                                 indexes: current.indexes.clone(),
+                                json_path_index_skips: current.json_path_index_skips.clone(),
                                 index_file_size: current.index_file_size,
                                 index_version: current.index_version,
                                 ..file.as_ref().clone()
@@ -177,20 +221,24 @@ impl SstVersion {
                 .or_insert_with(|| {
                     FileHandle::new(file.clone(), file_purger.clone())
                 });
+            let current_bytes = level_meta
+                .files
+                .get(&file.file_id)
+                .map_or(0, FileHandle::size);
+            level_meta.note_size_change(previous_bytes, current_bytes);
         }
     }
 
     /// Remove files from the version.
     ///
     /// # Panics
-    /// Panics if the level of [FileMeta] has no storage slot.
+    /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn remove_files(&mut self, files_to_remove: impl Iterator<Item = FileMeta>) {
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
-            let Some(slot) = file::level_slot(file.level) else {
-                panic!("Unsupported SST level {}", file.level);
-            };
-            if let Some(handle) = levels[slot].files.remove(&file.file_id) {
+            let slot = file.level as usize;
+            if let Some(handle) = levels[slot].remove_file(&file.file_id) {
+                handle.advance_cleanup_metadata(&file);
                 handle.mark_deleted();
             }
         }
@@ -208,90 +256,25 @@ impl SstVersion {
         }
     }
 
-    /// Returns the number of rows in SST files owned by `region_id`.
-    ///
-    /// Rows from SST files referenced from other regions, for example after
-    /// repartition, are not counted.
-    /// For historical reasons, the result is not precise for old SST files.
-    pub(crate) fn owned_num_rows(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .map(|file_handle| {
-                        let meta = file_handle.meta_ref();
-                        meta.num_rows
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-
-    /// Returns the number of SST files owned by `region_id`.
-    pub(crate) fn owned_num_files(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .count() as u64
-            })
-            .sum()
-    }
-
-    /// Returns the time range covered by every file in this version, including
-    /// files referenced from other regions after a repartition.
-    pub(crate) fn time_range(&self) -> Option<FileTimeRange> {
-        self.levels
-            .iter()
-            .flat_map(|level_meta| level_meta.files.values())
-            .map(|file_handle| file_handle.time_range())
-            .reduce(|(min_a, max_a), (min_b, max_b)| (min_a.min(min_b), max_a.max(max_b)))
-    }
-
-    /// Returns the space occupied by SST data files owned by `region_id`.
-    pub(crate) fn owned_sst_usage(&self, region_id: RegionId) -> u64 {
-        self.levels
-            .iter()
-            .map(|level_meta| {
-                level_meta
-                    .files
-                    .values()
-                    .filter(|file_handle| file_handle.region_id() == region_id)
-                    .map(|file_handle| {
-                        let meta = file_handle.meta_ref();
-                        meta.file_size
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-
-    /// Returns the space occupied by SST index files owned by `region_id`.
-    pub(crate) fn owned_index_usage(&self, region_id: RegionId) -> u64 {
-        let parquet = self
-            .levels
-            .iter()
-            .flat_map(|level| level.files.values())
-            .filter(|handle| handle.region_id() == region_id)
-            .map(|handle| handle.meta_ref().index_file_size);
-        let series = self
-            .series_indexes()
-            .values()
-            .filter(|handle| handle.region_id() == region_id)
-            .map(|handle| handle.meta_ref().file_size);
-        parquet.chain(series).sum()
+    /// Counts rows, files and bytes owned by the region. The time range also
+    /// includes SSTs referenced from other regions after repartition.
+    pub(crate) fn statistics(&self, region_id: RegionId) -> SstStatistics {
+        let mut stats = SstStatistics::default();
+        for handle in self.levels.iter().flat_map(LevelMeta::files) {
+            let meta = handle.meta_ref();
+            stats.add_file(region_id, meta);
+        }
+        for handle in self.series_indexes.values() {
+            let meta = handle.meta_ref();
+            stats.add_series_index(region_id, meta);
+        }
+        stats
     }
 }
 
 // We only has fixed number of level, so we use array to hold elements. This implementation
 // detail of LevelMetaArray should not be exposed to users of [LevelMetas].
-type LevelMetaArray = [LevelMeta; file::LEVEL_SLOT_COUNT];
+type LevelMetaArray = [LevelMeta; file::MAX_LEVEL as usize];
 
 /// Metadata of files in the same SST level.
 #[derive(Clone)]
@@ -299,7 +282,10 @@ pub struct LevelMeta {
     /// Level number.
     pub level: Level,
     /// Handles of SSTs in this level.
-    pub files: HashMap<FileId, FileHandle>,
+    pub files: FileMap<FileHandle>,
+    /// Total size of the visible files, kept in step with `files` so a layout
+    /// sample does not walk the level.
+    total_bytes: u64,
 }
 
 impl LevelMeta {
@@ -307,25 +293,41 @@ impl LevelMeta {
     pub(crate) fn new(level: Level) -> LevelMeta {
         LevelMeta {
             level,
-            files: HashMap::new(),
+            files: FileMap::default(),
+            total_bytes: 0,
         }
+    }
+
+    /// Returns the number of visible files in this level.
+    pub fn file_count(&self) -> u64 {
+        self.files.len() as u64
+    }
+
+    /// Returns the total size of the visible files in this level.
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Removes a file and keeps [Self::total_bytes] in step.
+    fn remove_file(&mut self, id: &FileId) -> Option<FileHandle> {
+        let handle = self.files.remove(id)?;
+        self.total_bytes = self.total_bytes.saturating_sub(handle.size());
+        Some(handle)
+    }
+
+    /// Applies the size of a handle an edit replaced.
+    fn note_size_change(&mut self, previous_bytes: u64, current_bytes: u64) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(previous_bytes)
+            .saturating_add(current_bytes);
     }
 
     /// Returns expired SSTs from current level.
     pub fn get_expired_files(&self, now: &Timestamp, ttl: &TimeToLive) -> Vec<FileHandle> {
         self.files
             .values()
-            .filter(|v| {
-                let (_, end) = v.time_range();
-
-                match ttl.is_expired(&end, now) {
-                    Ok(expired) => expired,
-                    Err(e) => {
-                        common_telemetry::error!(e; "Failed to calculate region TTL expire time");
-                        false
-                    }
-                }
-            })
+            .filter(|file| file.is_expired(now, ttl))
             .cloned()
             .collect()
     }
@@ -339,24 +341,87 @@ impl fmt::Debug for LevelMeta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LevelMeta")
             .field("level", &self.level)
-            .field("files", &self.files.keys())
+            .field(
+                "files",
+                &fmt::from_fn(|f| f.debug_list().entries(self.files.keys()).finish()),
+            )
+            .field("total_bytes", &self.total_bytes)
             .finish()
     }
 }
 
 fn new_level_meta_vec() -> LevelMetaArray {
-    // Slot 2 keeps the sentinel wire level so level-based filters still see shared files.
-    [
-        LevelMeta::new(0),
-        LevelMeta::new(1),
-        LevelMeta::new(file::LEVEL_SHARED),
-    ]
+    [LevelMeta::new(0), LevelMeta::new(1)]
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::sst::file_purger::FilePurger;
     use crate::test_util::new_noop_file_purger;
+
+    #[derive(Debug, Default)]
+    struct RecordingPurger(Mutex<Vec<FileMeta>>);
+
+    impl FilePurger for RecordingPurger {
+        fn purge_file(&self, meta: FileMeta) {
+            self.0.lock().unwrap().push(meta);
+        }
+    }
+
+    #[test]
+    fn test_snapshot_pins_removed_files_and_series_indexes() {
+        let purger = Arc::new(RecordingPurger::default());
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        let file = FileMeta {
+            region_id: version.region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let index = FileMeta {
+            file_id: FileId::random(),
+            ..file.clone()
+        };
+        version.add_files(purger.clone(), [file.clone()].into_iter());
+        version.add_series_indexes(purger.clone(), [index.clone()].into_iter());
+        let snapshot = version.clone();
+
+        version.remove_files([file.clone()].into_iter());
+        version.remove_series_indexes([index.file_id()].into_iter());
+        assert!(version.levels()[0].files.is_empty());
+        assert!(version.series_indexes().is_empty());
+        assert_eq!(&file, snapshot.levels()[0].files[&file.file_id].meta_ref());
+        assert_eq!(&index, snapshot.series_indexes()[&index.file_id].meta_ref());
+        assert!(purger.0.lock().unwrap().is_empty());
+
+        drop(snapshot);
+        let purged = purger.0.lock().unwrap();
+        assert_eq!(2, purged.len());
+        assert!(purged.contains(&file));
+        assert!(purged.contains(&index));
+    }
+
+    #[test]
+    fn remove_file_advances_cleanup_metadata() {
+        let purger = Arc::new(RecordingPurger::default());
+        let meta = FileMeta {
+            region_id: RegionId::new(1, 1),
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [meta.clone()].into_iter());
+        let mut updated = meta;
+        updated.index_version = 1;
+        version.remove_files([updated].into_iter());
+
+        let purged = purger.0.lock().unwrap();
+        assert_eq!(1, purged.len());
+        assert_eq!(1, purged[0].index_version);
+    }
 
     #[test]
     fn time_range_spans_files_referenced_from_other_regions() {
@@ -384,7 +449,7 @@ mod tests {
         version.add_files(purger, [owned, referenced].into_iter());
 
         assert_eq!(
-            version.time_range(),
+            version.statistics(RegionId::new(1, 1)).time_range,
             Some((
                 Timestamp::new_millisecond(50),
                 Timestamp::new_millisecond(300)
@@ -413,7 +478,7 @@ mod tests {
         version.add_files(purger, [seconds, millis].into_iter());
 
         assert_eq!(
-            version.time_range(),
+            version.statistics(RegionId::new(1, 1)).time_range,
             Some((
                 Timestamp::new_millisecond(500),
                 Timestamp::new_millisecond(2500)
@@ -424,7 +489,7 @@ mod tests {
     #[test]
     fn time_range_is_none_without_files() {
         let version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
-        assert_eq!(version.time_range(), None);
+        assert_eq!(version.statistics(RegionId::new(1, 1)).time_range, None);
     }
 
     #[rstest::rstest]
@@ -631,15 +696,38 @@ mod tests {
         ];
 
         let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
-        version.add_files(purger, files.iter().cloned());
+        version.add_files(purger.clone(), files.iter().cloned());
+        version.add_series_indexes(
+            purger,
+            [FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                file_size: 45,
+                ..Default::default()
+            }]
+            .into_iter(),
+        );
 
-        assert_eq!(3, version.owned_num_rows(region_id));
-        assert_eq!(2, version.owned_num_files(region_id));
-        assert_eq!(300, version.owned_sst_usage(region_id));
-        assert_eq!(30, version.owned_index_usage(region_id));
-        assert_eq!(3, version.owned_num_rows(other_region_id));
-        assert_eq!(1, version.owned_num_files(other_region_id));
-        assert_eq!(300, version.owned_sst_usage(other_region_id));
-        assert_eq!(30, version.owned_index_usage(other_region_id));
+        let time_range = Some(files[0].time_range);
+        assert_eq!(
+            version.statistics(region_id),
+            SstStatistics {
+                num_rows: 3,
+                num_files: 2,
+                sst_size: 300,
+                index_size: 75,
+                time_range,
+            }
+        );
+        assert_eq!(
+            version.statistics(other_region_id),
+            SstStatistics {
+                num_rows: 3,
+                num_files: 1,
+                sst_size: 300,
+                index_size: 30,
+                time_range,
+            }
+        );
     }
 }

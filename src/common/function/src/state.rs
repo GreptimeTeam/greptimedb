@@ -55,7 +55,6 @@ impl FunctionState {
 
         use api::v1::meta::{ProcedureStatus, ReconcileRequest};
         use async_trait::async_trait;
-        use catalog::CatalogManagerRef;
         use common_base::AffectedRows;
         use common_meta::rpc::procedure::{
             GcRegionsRequest, GcResponse, GcTableRequest, ManageRegionFollowerRequest,
@@ -64,6 +63,7 @@ impl FunctionState {
         use common_query::Output;
         use common_query::error::Result;
         use session::context::QueryContextRef;
+        use store_api::region_request::RegionCompactRequest;
         use store_api::storage::RegionId;
         use table::requests::{
             BuildIndexTableRequest, CompactTableRequest, DeleteRequest, FlushTableRequest,
@@ -71,6 +71,7 @@ impl FunctionState {
         };
         use table::table_name::TableName;
 
+        use crate::flow_admin_args::AdminArg;
         use crate::handlers::{FlowServiceHandler, ProcedureServiceHandler, TableMutationHandler};
         struct MockProcedureServiceHandler {
             calls: Arc<AtomicUsize>,
@@ -144,10 +145,6 @@ impl FunctionState {
                     deleted_indexes: 0,
                 })
             }
-
-            fn catalog_manager(&self) -> &CatalogManagerRef {
-                unimplemented!()
-            }
         }
 
         #[async_trait]
@@ -203,6 +200,7 @@ impl FunctionState {
             async fn compact_region(
                 &self,
                 _region_id: RegionId,
+                _request: RegionCompactRequest,
                 _ctx: QueryContextRef,
             ) -> Result<AffectedRows> {
                 Ok(ROWS)
@@ -262,6 +260,17 @@ impl FunctionState {
                 _ctx: QueryContextRef,
             ) -> Result<api::v1::flow::FlowResponse> {
                 todo!()
+            }
+
+            async fn admin(
+                &self,
+                _catalog: &str,
+                _flow: &str,
+                _function: &str,
+                _args: Vec<AdminArg>,
+                _ctx: QueryContextRef,
+            ) -> Result<api::v1::flow::FlowResponse> {
+                Ok(api::v1::flow::FlowResponse::default())
             }
         }
 

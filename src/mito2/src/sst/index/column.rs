@@ -14,7 +14,7 @@
 
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
-use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
+use common_query::json_get;
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, ArrayRef, StructArray};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -38,7 +38,7 @@ use crate::sst::parquet::format::PrimaryKeyArray;
 ///
 /// # Details
 ///
-/// The caller guarantees that the materialized leaf type matches the type hint.
+/// The returned vector retains the SST's physical leaf type, including when a hint has changed.
 ///
 /// JSON2 builders propagate ancestor nulls to child arrays. SST reads and schema
 /// adaptation preserve this invariant, so no ancestor null bitmap merging is needed.
@@ -102,7 +102,7 @@ pub(crate) fn json_index_target(
         return Ok(None);
     };
 
-    if func.func.name() != JsonGetWithType::NAME || !(2..=3).contains(&func.args.len()) {
+    if func.func.name() != json_get::NAME || !(2..=3).contains(&func.args.len()) {
         return Ok(None);
     }
 
@@ -126,7 +126,7 @@ pub(crate) fn json_index_target(
         return Ok(None);
     };
 
-    let Some(path) = json_object_path(path_literal).ok().flatten() else {
+    let Some(path) = json_get::json_object_path(path_literal).ok().flatten() else {
         return Ok(None);
     };
 

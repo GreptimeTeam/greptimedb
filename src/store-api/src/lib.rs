@@ -15,8 +15,10 @@
 //! Storage related APIs
 
 pub mod codec;
+pub mod compaction_progress;
 pub mod compaction_task;
 pub mod data_source;
+pub mod index_snapshot;
 mod inspect;
 pub mod logstore;
 pub mod metadata;
@@ -27,6 +29,7 @@ pub mod path_utils;
 pub mod region_engine;
 pub mod region_info;
 pub mod region_request;
+pub mod sketch;
 pub mod sst_entry;
 pub mod storage;
 
