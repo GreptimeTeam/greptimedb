@@ -67,10 +67,6 @@ impl<'a> TopicNameKey<'a> {
         Self { topic }
     }
 
-    pub fn gen_with_id_and_prefix(id: usize, prefix: &'a str) -> String {
-        format!("{}_{}", prefix, id)
-    }
-
     pub fn range_start_key() -> String {
         KAFKA_TOPIC_KEY_PREFIX.to_string()
     }
