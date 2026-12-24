@@ -542,6 +542,7 @@ mod tests {
                 filter_deleted: false,
                 flushed_sequence: 0,
                 output_time_range: None,
+                unselected_ranges: None,
             }],
             time_window_size: 3600,
             ..Default::default()
