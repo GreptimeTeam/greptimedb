@@ -478,7 +478,8 @@ fn partial_label_projection_support_requires_logical_metric_scan() {
     state.lock().unwrap().identity_encoding = SeriesIdentityEncoding::MetricId;
     assert!(scan.supports_partial_label_projection());
 
-    scan.query_memory_tracker = Some(QueryMemoryTracker::builder(1024 * 1024).build());
+    Arc::get_mut(&mut scan).unwrap().query_memory_tracker =
+        Some(QueryMemoryTracker::builder(1024 * 1024).build());
     assert!(scan.supports_partial_label_projection());
 }
 
