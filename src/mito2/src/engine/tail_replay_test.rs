@@ -1213,7 +1213,7 @@ async fn test_direct_promotion_counts_as_leader_lease() {
     // Setting a leader to Leader promotes nothing, so it is no lease.
     region.promote();
     let mito_region = region.engine.get_region(region.region_id).unwrap();
-    assert!(!mito_region.leadership().leader_lease_received());
+    assert!(mito_region.leadership().has_unconfirmed_promotion());
 
     region
         .engine

@@ -576,11 +576,10 @@ impl RegionLeadership {
         self.current_state() != RegionState::Follower && !self.awaits_leader_lease()
     }
 
-    /// Returns whether a Leader lease (or a StagingLeader lease, on a node whose writes need a
-    /// lease) of a heartbeat sent after the last catchup promotion applied, or no catchup promoted
-    /// the region.
-    pub(crate) fn leader_lease_received(&self) -> bool {
-        self.catchup_promoted_at.load(Ordering::Relaxed) == 0
+    /// Returns whether a catchup promotion still needs confirmation from a later heartbeat.
+    /// Tail replay tracks this even on nodes whose writes do not require a lease.
+    pub(crate) fn has_unconfirmed_promotion(&self) -> bool {
+        self.catchup_promoted_at.load(Ordering::Relaxed) != 0
     }
 
     /// Returns whether the region, on a node whose writes need a lease, still waits for the
@@ -589,7 +588,7 @@ impl RegionLeadership {
     /// points to it, so it commits nothing but replayed tails and what it commits while
     /// downgrading, and starts no work that only such a commit could finish.
     pub(crate) fn awaits_leader_lease(&self) -> bool {
-        self.node_lease.is_enabled() && !self.leader_lease_received()
+        self.node_lease.is_enabled() && self.has_unconfirmed_promotion()
     }
 
     /// Fails a manifest commit of a region that [awaits its Leader lease](Self::awaits_leader_lease),
@@ -693,11 +692,10 @@ impl RegionLeadership {
     /// A grant predating a downgrade or staging entry, or received during catchup,
     /// cannot promote the region or end its wait.
     fn apply_leader_lease(&self, sent_at: Instant) -> LeaseOutcome {
-        // A normal leader that received its Leader lease needs no change and takes no lock. One
-        // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
-        // ended, see `begin_catchup`; a staging leader is promoted below.
+        // Only a normal leader with no outstanding promotion can skip the fence. Otherwise
+        // the grant must serialize with catchup demotion or a staging transition.
         if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
-            && self.leader_lease_received()
+            && !self.has_unconfirmed_promotion()
         {
             return LeaseOutcome {
                 applied: true,
@@ -1063,10 +1061,10 @@ mod tests {
         assert!(region.promote_after_catchup(None));
 
         assert!(region.apply_leader_lease(sent_before).applied);
-        assert!(!region.leader_lease_received());
+        assert!(region.has_unconfirmed_promotion());
         let sent_after = Instant::now();
         assert!(region.apply_leader_lease(sent_after).applied);
-        assert!(region.leader_lease_received());
+        assert!(!region.has_unconfirmed_promotion());
     }
 
     /// Of the leases that apply together, only the one that ends the wait reports it.
