@@ -52,7 +52,7 @@ use datafusion_physical_expr::{
 };
 use datatypes::arrow::array::{
     Array, ArrayBuilder, ArrayRef, AsArray, TimestampMillisecondArray, TimestampMillisecondBuilder,
-    UInt32Array, UInt32Builder, UInt64Builder,
+    UInt32Builder, UInt64Builder,
 };
 use datatypes::arrow::datatypes::{
     ArrowPrimitiveType, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
@@ -942,11 +942,11 @@ fn produce_align_time(
     range: Millisecond,
     align: Millisecond,
     ts_column: &TimestampMillisecondArray,
-    group_rows: impl Iterator<Item = (usize, usize)>,
+    group_ids: &[usize],
     modify_map: &mut HashMap<(usize, Millisecond), Vec<u32>>,
 ) {
     modify_map.clear();
-    for (row, group_id) in group_rows {
+    for (row, &group_id) in group_ids.iter().enumerate() {
         let ts = ts_column.value(row);
         let diff = ts - align_to;
         // `div_euclid` equals `div_floor` for positive divisors (`align`).
@@ -986,23 +986,6 @@ impl RangeSelectStream {
             .collect::<DfResult<Vec<_>>>()
     }
 
-    /// Only intern keys that contribute to a window. All expressions share the
-    /// same alignment, so the widest range covers every contributing row.
-    fn rows_in_windows(&self, timestamps: &TimestampMillisecondArray) -> Option<UInt32Array> {
-        let widest = self.range_exec.iter().map(|r| r.range).max()?;
-        if widest >= self.align {
-            return None;
-        }
-
-        let mut rows = UInt32Builder::new();
-        for (row, &ts) in timestamps.values().iter().enumerate() {
-            if (ts - self.align_to).rem_euclid(self.align) < widest {
-                rows.append_value(row as u32);
-            }
-        }
-        (rows.len() != timestamps.len()).then(|| rows.finish())
-    }
-
     fn update_range_context(&mut self, batch: RecordBatch) -> DfResult<()> {
         let _timer = self.metric.elapsed_compute().timer();
         let ts_column = batch.column(self.time_index);
@@ -1034,14 +1017,7 @@ impl RangeSelectStream {
                     "Time index Column downcast to TimestampMillisecondArray failed".into(),
                 )
             })?;
-        let selected = self.rows_in_windows(ts_column_ref);
-        let mut by_arrays = self.evaluate_many(&batch, &self.by)?;
-        if let Some(rows) = &selected {
-            if rows.is_empty() {
-                return Ok(());
-            }
-            by_arrays = take_arrays(&by_arrays, rows, None)?;
-        }
+        let by_arrays = self.evaluate_many(&batch, &self.by)?;
         let mut group_ids = Vec::new();
         self.group_values.intern(&by_arrays, &mut group_ids)?;
         self.series
@@ -1049,18 +1025,12 @@ impl RangeSelectStream {
 
         for (i, range) in self.range_exec.iter().enumerate() {
             let args = self.evaluate_many(&batch, &range.expressions())?;
-            let group_rows = group_ids.iter().enumerate().map(|(i, &id)| {
-                (
-                    selected.as_ref().map_or(i, |rows| rows.value(i) as usize),
-                    id,
-                )
-            });
             produce_align_time(
                 self.align_to,
                 range.range,
                 self.align,
                 ts_column_ref,
-                group_rows,
+                &group_ids,
                 &mut self.modify_map,
             );
             let mut modify_rows = UInt32Builder::new();
@@ -1538,9 +1508,48 @@ mod test {
         assert_eq!(result_literal, expected);
     }
 
+    async fn collect_ten_second_range(
+        batches: Vec<RecordBatch>,
+        aggregate: Expr,
+        by: Vec<Expr>,
+        projection: &[Expr],
+    ) -> DfResult<Vec<RecordBatch>> {
+        use datafusion::execution::config::SessionConfig;
+        use datafusion_expr::col;
+
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        let input = ctx.read_batches(batches).unwrap();
+        let logical = Arc::new(input.logical_plan().clone());
+        let range = RangeSelect::try_new(
+            logical.clone(),
+            vec![RangeFn {
+                name: "total".to_string(),
+                data_type: DataType::Int64,
+                expr: aggregate,
+                range: Duration::from_secs(10),
+                fill: None,
+                need_cast: false,
+            }],
+            Duration::from_secs(60),
+            0,
+            col("ts"),
+            by,
+            projection,
+        )
+        .unwrap();
+        let plan = range
+            .to_execution_plan(
+                &logical,
+                input.create_physical_plan().await.unwrap(),
+                &ctx.state(),
+                &PhysicalPlanningContext::default(),
+            )
+            .unwrap();
+        datafusion::physical_plan::collect(plan, ctx.task_ctx()).await
+    }
+
     #[tokio::test]
     async fn range_keeps_swapped_tags_separate_across_batches() {
-        use datafusion::execution::config::SessionConfig;
         use datafusion::functions_aggregate::expr_fn::sum;
         use datafusion_expr::col;
 
@@ -1558,44 +1567,19 @@ mod test {
             ])
             .unwrap()
         };
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        let input = ctx
-            .read_batches([
+        let result = collect_ten_second_range(
+            vec![
                 batch([1000; 2], "us", "eu", [10, 90]),
                 batch([2000; 2], "eu", "us", [3, 7]),
                 // Only the second row falls in the first ten seconds of the minute.
                 batch([30_000, 3000], "eu", "us", [100, 1]),
-            ])
-            .unwrap();
-        let logical = Arc::new(input.logical_plan().clone());
-        let range = RangeSelect::try_new(
-            logical.clone(),
-            vec![RangeFn {
-                name: "total".to_string(),
-                data_type: DataType::Int64,
-                expr: sum(col("v")),
-                range: Duration::from_secs(10),
-                fill: None,
-                need_cast: false,
-            }],
-            Duration::from_secs(60),
-            0,
-            col("ts"),
+            ],
+            sum(col("v")),
             vec![col("host"), col("src"), col("dst")],
             &[col("src"), col("dst"), col("total")],
         )
+        .await
         .unwrap();
-        let plan = range
-            .to_execution_plan(
-                &logical,
-                input.create_physical_plan().await.unwrap(),
-                &ctx.state(),
-                &PhysicalPlanningContext::default(),
-            )
-            .unwrap();
-        let result = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
-            .unwrap();
         datafusion::assert_batches_sorted_eq!(
             [
                 "+-----+-----+-------+",
@@ -1607,6 +1591,42 @@ mod test {
             ],
             &result
         );
+    }
+
+    #[tokio::test]
+    async fn range_evaluates_arguments_outside_windows_across_batch_boundaries() {
+        use datafusion::functions_aggregate::expr_fn::sum;
+        use datafusion_expr::{cast, col};
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(vec![1_000, 30_000])) as ArrayRef,
+            ),
+            ("host", Arc::new(StringArray::from(vec!["a", "a"])) as _),
+            ("v", Arc::new(StringArray::from(vec!["1", "bad"])) as _),
+        ])
+        .unwrap();
+
+        // The second row is outside the window. Its cast must still fail, even
+        // when the first row is returned by the source in a separate batch.
+        for batches in [
+            vec![batch.clone()],
+            vec![batch.slice(0, 1), batch.slice(1, 1)],
+        ] {
+            let err = collect_ten_second_range(
+                batches,
+                sum(cast(col("v"), DataType::Int64)),
+                vec![col("host")],
+                &[col("total")],
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("Cannot cast string 'bad'"),
+                "{err}"
+            );
+        }
     }
 
     #[tokio::test]
