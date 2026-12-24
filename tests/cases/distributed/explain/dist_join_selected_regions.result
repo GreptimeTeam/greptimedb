@@ -147,6 +147,53 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 1
 | 128      | 12745775985    |
 +----------+----------------+
 
+-- Selecting a cold pruned region reverses the broadcast orientation and
+-- materializes the filtered fact region as the build side.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 1;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(f.v + d.w)@1 as sum(f.v + d.w)] REDACTED
+|_|_|_AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(f.v + d.w)] REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_ProjectionExec: expr=[v@1 as v, w@3 as w] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)] REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+| 1_| 0_|_CooperativeExec REDACTED
+|_|_|_UnorderedScan
+|_|_|_|
+|_|_| Total rows: 1_|
++-+-+-+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 1;
+
++----------+----------------+
+| count(*) | sum(f.v + d.w) |
++----------+----------------+
+| 1        | 1              |
++----------+----------------+
+
 -- SQLNESS PROTOCOL MYSQL
 SET experimental_dist_join = false;
 

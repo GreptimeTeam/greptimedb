@@ -35,8 +35,8 @@ pub(crate) use commutativity::{Categorizer, Commutativity};
 #[cfg(test)]
 pub(crate) use dist_join_planner::DistJoinTableStats;
 pub(crate) use dist_join_planner::{
-    DistJoinStats, MAX_BROADCAST_BUILD_BYTES, aggregate_region_stats, candidate_joins,
-    expected_region_ids, restore_join_schema, side_base_table_id,
+    DistJoinStats, MAX_BROADCAST_BUILD_BYTES, PricedJoinRegions, aggregate_region_stats,
+    candidate_joins, expected_region_ids, restore_join_schema, side_base_table_id,
 };
 #[cfg(test)]
 pub(crate) use filter_id::FilterFingerprint;
@@ -44,6 +44,7 @@ pub(crate) use filter_id::FilterId;
 pub(crate) use materialize_broadcast_join::MaterializeBroadcastJoin;
 pub(crate) use materialize_exec::{BroadcastMaterializeError, MaterializeExec};
 pub use merge_scan::MergeScanExec;
+pub(crate) use merge_scan::RouteLayout;
 pub(crate) use merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 pub(crate) use planner::table_series_disjoint;
 pub use planner::{DistExtensionPlanner, MergeSortExtensionPlanner};

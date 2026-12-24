@@ -65,6 +65,23 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0;
 SELECT count(*), sum(f.v + d.w)
 FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0 AND f.ts < 128;
 
+-- Selecting a cold pruned region reverses the broadcast orientation and
+-- materializes the filtered fact region as the build side.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash\(.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (UnorderedScan:.*) UnorderedScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 1;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT count(*), sum(f.v + d.w)
+FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 1;
+
 -- SQLNESS PROTOCOL MYSQL
 SET experimental_dist_join = false;
 

@@ -124,14 +124,14 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
 /// leader placement and the route version: a leader failover leaves it
 /// unchanged, while a repartition that reuses a region number for another
 /// partition changes it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RouteLayout {
     table_id: TableId,
     physical_table_id: TableId,
     regions: Vec<RegionPartitionLayout>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RegionPartitionLayout {
     region_number: RegionNumber,
     partition_expr: String,
@@ -788,6 +788,14 @@ impl MergeScanExec {
     pub(crate) fn with_route_layout(mut self, layout: RouteLayout) -> Self {
         self.route_layout = Some(layout);
         self
+    }
+
+    pub(crate) fn is_broadcast(&self) -> bool {
+        self.broadcast.is_some()
+    }
+
+    pub(crate) fn route_layout(&self) -> Option<&RouteLayout> {
+        self.route_layout.as_ref()
     }
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
