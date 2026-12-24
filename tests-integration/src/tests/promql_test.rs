@@ -22241,7 +22241,7 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
             .to_string();
         let (_, rows) = native_labelled_rows(output).await;
         let expected_labels = BTreeMap::from([
-            ("__name__".to_string(), name.to_string()),
+            ("__name__".to_string(), name.clone()),
             ("host".to_string(), "shared".to_string()),
         ]);
         assert_eq!(
