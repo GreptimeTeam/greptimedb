@@ -68,9 +68,20 @@ struct DirectoryFiles {
     all: RoaringBitmap,
 }
 
+/// Returns whether the last dense ordinal of `file_count` files fits in `u32`.
+///
+/// An empty file set has no ordinal to overflow, and `u32::MAX + 1` files end at `u32::MAX`.
+fn last_ordinal_fits(file_count: usize) -> bool {
+    file_count
+        .checked_sub(1)
+        .is_none_or(|last| u32::try_from(last).is_ok())
+}
+
 impl DirectoryFiles {
-    fn new(files: impl IntoIterator<Item = (RegionFileId, Level)>) -> Self {
-        let files = files.into_iter().collect::<Vec<_>>();
+    fn new(files: Vec<(RegionFileId, Level)>) -> Option<Self> {
+        if !last_ordinal_fits(files.len()) {
+            return None;
+        }
         let mut slots = Vec::with_capacity(files.len());
         let mut by_key = HashMap::with_capacity(files.len());
         let mut all = RoaringBitmap::new();
@@ -83,7 +94,7 @@ impl DirectoryFiles {
             by_key.insert((level, region_file_id), ordinal);
             all.insert(ordinal);
         }
-        Self { slots, by_key, all }
+        Some(Self { slots, by_key, all })
     }
 
     fn ordinal(&self, level: Level, file_id: RegionFileId) -> Option<u32> {
@@ -143,7 +154,7 @@ struct LearnedColumn {
 
 /// File-level inverted directory of JSON2 remainder paths for one pinned SST version.
 pub(crate) struct JsonPathDirectory {
-    files: OnceLock<DirectoryFiles>,
+    files: OnceLock<Option<DirectoryFiles>>,
     columns: Mutex<HashMap<Json2ColumnIdentity, ColumnPostings>>,
 }
 
@@ -159,7 +170,10 @@ impl Default for JsonPathDirectory {
 impl fmt::Debug for JsonPathDirectory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JsonPathDirectory")
-            .field("files", &self.files.get().map(|files| files.slots.len()))
+            .field(
+                "files",
+                &self.initialized_files().map(|files| files.slots.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -169,27 +183,34 @@ impl JsonPathDirectory {
         self.columns.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn initialized_files(&self) -> Option<&DirectoryFiles> {
+        self.files.get()?.as_ref()
+    }
+
     /// Assigns dense ordinals to the files of the pinned version on first use.
+    ///
+    /// A file set whose dense ordinals do not fit in `u32` is remembered as unavailable.
     pub(crate) fn init_files(&self, files: impl FnOnce() -> Vec<(RegionFileId, Level)>) {
         self.files.get_or_init(|| DirectoryFiles::new(files()));
     }
 
     /// Returns the physical handle slot of `ordinal` in the pinned version.
     pub(crate) fn file_slot(&self, ordinal: u32) -> Option<JsonPathFileSlot> {
-        self.files.get()?.slot(ordinal)
+        self.initialized_files()?.slot(ordinal)
     }
 
     /// Returns the ordinals of files that may hold every query path.
     ///
-    /// Returns `None` before the file ordinals were assigned or when there is no path to
-    /// decide. Every returned file must be read; a file omitted from the result is proven to
-    /// miss at least one required path.
+    /// Returns `None` before the file ordinals were assigned, when the pinned file set has
+    /// no dense ordinal representation, or when there is no path to decide. Every returned
+    /// file must be read; a file omitted from the result is proven to miss at least one
+    /// required path.
     pub(crate) fn candidate_ordinals(
         &self,
         metadata: &RegionMetadata,
         targets: &[(String, Vec<JsonPathSegment>)],
     ) -> Option<RoaringBitmap> {
-        let files = self.files.get()?;
+        let files = self.initialized_files()?;
         if targets.is_empty() {
             return None;
         }
@@ -244,7 +265,7 @@ impl JsonPathDirectory {
         schema: &SchemaDescriptor,
         stats: &PathStats,
     ) {
-        let Some(files) = self.files.get() else {
+        let Some(files) = self.initialized_files() else {
             return;
         };
         let Some(ordinal) = files.ordinal(level, file_id) else {
@@ -1136,5 +1157,55 @@ mod tests {
         assert!(candidates("j1", "b").is_empty());
         assert_eq!(RoaringBitmap::from_iter([0]), candidates("j2", "b"));
         assert!(candidates("j2", "a").is_empty());
+    }
+
+    #[test]
+    fn test_json_path_directory_ordinal_boundary() {
+        let ids = file_ids(1);
+        assert!(last_ordinal_fits(0));
+        assert!(last_ordinal_fits(1));
+
+        let empty = DirectoryFiles::new(Vec::new()).unwrap();
+        assert!(empty.slots.is_empty());
+        assert_eq!(None, empty.ordinal(0, ids[0]));
+        assert_eq!(None, empty.slot(0));
+
+        let single = DirectoryFiles::new(vec![(ids[0], 0)]).unwrap();
+        assert_eq!(Some(0), single.ordinal(0, ids[0]));
+        assert_eq!(
+            JsonPathFileSlot {
+                region_file_id: ids[0],
+                level: 0,
+            },
+            single.slot(0).unwrap()
+        );
+
+        let max_ordinal = u32::MAX as usize;
+        assert!(last_ordinal_fits(max_ordinal));
+        if let Some(exact) = max_ordinal.checked_add(1) {
+            assert!(last_ordinal_fits(exact));
+            assert!(!last_ordinal_fits(exact + 1));
+        }
+    }
+
+    #[test]
+    fn test_json_path_directory_unavailable_falls_back() {
+        let schema = remainder_schema();
+        let metadata = json2_metadata("data");
+        let file = file_stats(&[Some(r#"{"a":1}"#)], 1);
+        let ids = file_ids(1);
+        let directory = JsonPathDirectory::default();
+        assert!(directory.files.set(None).is_ok());
+
+        // Re-initialization cannot replace a snapshot whose ordinals were unrepresentable.
+        directory.init_files(|| ids.iter().map(|id| (*id, 0)).collect());
+        let targets = [("data".to_string(), key_path(&["a"]))];
+        assert!(directory.candidate_ordinals(&metadata, &targets).is_none());
+        assert!(directory.file_slot(0).is_none());
+
+        directory.learn(ids[0], 0, &metadata, &schema, &file.stats);
+        let column = metadata.column_by_name("data").unwrap();
+        assert_eq!(0, directory.covered_count_for_test(column));
+        assert!(directory.candidate_ordinals(&metadata, &targets).is_none());
     }
 }
