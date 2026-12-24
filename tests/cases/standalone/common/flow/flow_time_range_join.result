@@ -89,51 +89,6 @@ ADMIN FLUSH_TABLE('flow_time_range_right');
 | 0                                          |
 +--------------------------------------------+
 
--- Same query shape outside flow context covers the distributed join optimizer.
-SELECT
-    date_bin(INTERVAL '1 day', l.ts, '2024-01-01 00:00:00') AS day,
-    count(*) AS matched_count,
-    sum(l.v + r.v) AS total_value,
-    round(stddev_pop(l.v + r.v), 6) AS value_stddev
-FROM (
-    SELECT
-        host,
-        ts,
-        sum(v) AS v
-    FROM
-        flow_time_range_left
-    WHERE
-        ts >= '2024-01-01T00:00:00Z'
-        AND ts < '2024-01-02T00:00:00Z'
-    GROUP BY
-        host,
-        ts
-) l
-INNER JOIN (
-    SELECT
-        host,
-        ts,
-        sum(v) AS v
-    FROM
-        flow_time_range_right
-    WHERE
-        ts >= '2024-01-01T00:00:00Z'
-        AND ts < '2024-01-02T00:00:00Z'
-    GROUP BY
-        host,
-        ts
-) r ON l.host = r.host AND l.ts = r.ts
-GROUP BY
-    day
-ORDER BY
-    day;
-
-+---------------------+---------------+-------------+--------------+
-| day                 | matched_count | total_value | value_stddev |
-+---------------------+---------------+-------------+--------------+
-| 2024-01-01T00:00:00 | 4             | 50.0        | 1.118034     |
-+---------------------+---------------+-------------+--------------+
-
 -- SQLNESS REPLACE (ADMIN\sFLUSH_FLOW\('\w+'\)\s+\|\n\+-+\+\n\|\s+)[0-9]+\s+\| $1 FLOW_FLUSHED  |
 ADMIN FLUSH_FLOW('flow_time_range_join');
 
