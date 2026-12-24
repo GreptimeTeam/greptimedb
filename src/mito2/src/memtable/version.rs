@@ -25,6 +25,7 @@ use store_api::storage::SequenceNumber;
 
 use crate::error::Result;
 use crate::memtable::bulk::part::BulkPart;
+use crate::memtable::bulk::tracked::MemoryUsage;
 use crate::memtable::time_partition::{PartTimeRange, TimePartitions};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 
@@ -180,10 +181,11 @@ impl MemtableVersion {
 
     /// Returns the memory usage of the immutable memtables.
     pub(crate) fn immutables_usage(&self) -> usize {
-        self.immutables
-            .iter()
-            .map(|(mem, _)| mem.stats().estimated_bytes)
-            .sum()
+        let mut usage = MemoryUsage::default();
+        for (mem, _) in &self.immutables {
+            mem.accumulate_memory(&mut usage);
+        }
+        usage.bytes
     }
 
     /// Returns the estimated bytes of the rows in all memtables once decoded. It sizes data
@@ -193,7 +195,7 @@ impl MemtableVersion {
             + self
                 .immutables
                 .iter()
-                .map(|(mem, _)| mem.stats().decoded_bytes())
+                .map(|(mem, _)| mem.decoded_bytes())
                 .sum::<usize>()
     }
 
