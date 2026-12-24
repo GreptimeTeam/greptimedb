@@ -1,0 +1,121 @@
+-- Both old SSTs were written with every dynamic path in the JSON2 remainder and
+-- without per-row-group path statistics in the file footer.
+SELECT ts, host, j
+FROM t_json2_remainder_path_stats
+ORDER BY ts;
+
++---------------------+--------+--------------------------------------------------------+
+| ts                  | host   | j                                                      |
++---------------------+--------+--------------------------------------------------------+
+| 2026-08-17T00:00:00 | host_a | {"level":10,"profile":{"city":"Paris"},"region":"eu"}  |
+| 2026-08-17T00:01:00 | host_b | {"level":20,"profile":{"city":"Berlin"},"region":"us"} |
+| 2026-08-17T00:02:00 | host_c | {"level":30,"region":"eu"}                             |
+| 2026-08-17T00:03:00 | host_d | {"level":40,"profile":{"city":"Tokyo"},"region":"us"}  |
+| 2026-08-17T00:04:00 | host_e | {"level":50}                                           |
++---------------------+--------+--------------------------------------------------------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.region = 'eu'
+ORDER BY ts;
+
++---------------------+--------+
+| ts                  | host   |
++---------------------+--------+
+| 2026-08-17T00:00:00 | host_a |
+| 2026-08-17T00:02:00 | host_c |
++---------------------+--------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.profile.city = 'Berlin'
+ORDER BY ts;
+
++---------------------+--------+
+| ts                  | host   |
++---------------------+--------+
+| 2026-08-17T00:01:00 | host_b |
++---------------------+--------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.level::BIGINT = 20
+ORDER BY ts;
+
++---------------------+--------+
+| ts                  | host   |
++---------------------+--------+
+| 2026-08-17T00:01:00 | host_b |
++---------------------+--------+
+
+-- Missing paths read as NULL without dropping rows; absent values match nothing.
+SELECT ts, host, j.profile.city AS city, j.profile.country AS country
+FROM t_json2_remainder_path_stats
+ORDER BY ts;
+
++---------------------+--------+--------+---------+
+| ts                  | host   | city   | country |
++---------------------+--------+--------+---------+
+| 2026-08-17T00:00:00 | host_a | Paris  |         |
+| 2026-08-17T00:01:00 | host_b | Berlin |         |
+| 2026-08-17T00:02:00 | host_c |        |         |
+| 2026-08-17T00:03:00 | host_d | Tokyo  |         |
+| 2026-08-17T00:04:00 | host_e |        |         |
++---------------------+--------+--------+---------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.profile.city = 'Atlantis'
+ORDER BY ts;
+
++----+------+
+| ts | host |
++----+------+
++----+------+
+
+-- Scan SSTs that carry path statistics together with the old ones.
+INSERT INTO t_json2_remainder_path_stats VALUES
+    ('2026-08-17 00:05:00+0000', 'host_f', '{"region": "eu", "level": 60, "profile": {"city": "Oslo"}}'),
+    ('2026-08-17 00:06:00+0000', 'host_g', '{"level": 70}');
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('t_json2_remainder_path_stats');
+
++---------------------------------------------------+
+| ADMIN FLUSH_TABLE('t_json2_remainder_path_stats') |
++---------------------------------------------------+
+| 0                                                 |
++---------------------------------------------------+
+
+SELECT count(*) AS total FROM t_json2_remainder_path_stats;
+
++-------+
+| total |
++-------+
+| 7     |
++-------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.region = 'eu'
+ORDER BY ts;
+
++---------------------+--------+
+| ts                  | host   |
++---------------------+--------+
+| 2026-08-17T00:00:00 | host_a |
+| 2026-08-17T00:02:00 | host_c |
+| 2026-08-17T00:05:00 | host_f |
++---------------------+--------+
+
+SELECT ts, host
+FROM t_json2_remainder_path_stats
+WHERE j.profile.city = 'Berlin'
+ORDER BY ts;
+
++---------------------+--------+
+| ts                  | host   |
++---------------------+--------+
+| 2026-08-17T00:01:00 | host_b |
++---------------------+--------+
