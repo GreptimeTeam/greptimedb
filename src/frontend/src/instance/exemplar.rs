@@ -404,8 +404,6 @@ fn exemplar_projection<'a>(
         greptime_timestamp(),
         greptime_value(),
         greptime_exemplar_labels(),
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-        DATA_SCHEMA_TSID_COLUMN_NAME,
     ]
     .into_iter()
     .chain(tags.iter().copied())
@@ -435,12 +433,6 @@ fn collect(
     let value = Helper::try_into_vector(batch.column(index(greptime_value())?))
         .map_err(BoxedError::new)
         .context(error::ExecuteQuerySnafu)?;
-    let table_id = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
-    let tsid = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TSID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
     let value_type = |vector: &VectorRef| {
         let mut data_type = vector.data_type();
         // Storage may dictionary-encode tags; Vector::get returns their decoded values.
@@ -452,9 +444,7 @@ fn collect(
     ensure!(
         value_type(&metric).is_string()
             && value_type(&time).is_timestamp()
-            && value_type(&value) == ConcreteDataType::float64_datatype()
-            && value_type(&table_id) == ConcreteDataType::uint32_datatype()
-            && value_type(&tsid) == ConcreteDataType::uint64_datatype(),
+            && value_type(&value) == ConcreteDataType::float64_datatype(),
         error::UnexpectedResultSnafu {
             reason: "exemplar scan returned incompatible column types",
         }
@@ -643,8 +633,6 @@ mod tests {
                 greptime_timestamp(),
                 greptime_value(),
                 greptime_exemplar_labels(),
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                DATA_SCHEMA_TSID_COLUMN_NAME,
                 "job",
             ]
             .map(column)
@@ -655,9 +643,9 @@ mod tests {
         assert_eq!(full_projection, expected_full);
         assert_eq!(full_tags, ["job", "unrelated_tag"]);
         let (no_tag_projection, no_tags) = exemplar_projection(&info, Some(&BTreeSet::new()));
-        assert_eq!(no_tag_projection, projection[..6]);
+        assert_eq!(no_tag_projection, projection[..4]);
         assert!(no_tags.is_empty());
-        let projected = batch.try_project(&[2, 4, 5, 6, 0, 1, 3]).unwrap();
+        let projected = batch.try_project(&[2, 4, 5, 6, 3]).unwrap();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let mut reservation = MemoryConsumer::new("projection test").register(&pool);
         let mut full = Observations::new();

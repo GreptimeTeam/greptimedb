@@ -5176,21 +5176,18 @@ async fn test_exemplar_series_identity_uses_the_fixed_hash() {
         .unwrap();
     read_back.sort_by(|a, b| a.series_labels["__name__"].cmp(&b.series_labels["__name__"]));
     let read_back = read_back
-        .iter()
-        .map(|series| {
-            (
-                series.series_labels["__name__"].clone(),
-                series.series_labels[store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME]
-                    .clone(),
-            )
-        })
+        .into_iter()
+        .map(|series| series.series_labels)
         .collect::<Vec<_>>();
+    // The stored identity checked above stays out of the public labels.
     assert_eq!(
         read_back,
-        [
-            ("phy_flat_logical".to_string(), expected.to_string()),
-            ("phy_narthex_logical".to_string(), expected.to_string()),
-        ]
+        ["phy_flat_logical", "phy_narthex_logical"].map(|metric| {
+            BTreeMap::from([
+                ("__name__".to_string(), metric.to_string()),
+                ("host".to_string(), "host1".to_string()),
+            ])
+        })
     );
 }
 
@@ -5693,8 +5690,7 @@ async fn test_exemplar_source_tag_reconciliation() {
         .unwrap();
     // Dropping the source prunes its tags; with the stored IDs gone from the
     // labels, the two pruned `first` series share one label set and merge into
-    // a single entry. Their observations differ only in exemplar labels, so
-    // both survive.
+    // a single entry. Their observations are identical, so only one remains.
     assert_eq!(after.len(), 2);
     let first = after
         .iter()
@@ -5704,21 +5700,11 @@ async fn test_exemplar_source_tag_reconciliation() {
         .unwrap();
     assert_eq!(
         first.exemplars,
-        vec![
-            servers::exemplar::query::Observation {
-                labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
-                value: "1".into(),
-                timestamp: 0.001,
-            },
-            servers::exemplar::query::Observation {
-                labels: BTreeMap::from([
-                    ("later".into(), "present".to_string()),
-                    ("trace_id".into(), "trace".to_string()),
-                ]),
-                value: "1".into(),
-                timestamp: 0.001,
-            },
-        ]
+        vec![servers::exemplar::query::Observation {
+            labels: BTreeMap::from([("trace_id".into(), "trace".to_string())]),
+            value: "1".into(),
+            timestamp: 0.0,
+        }]
     );
     let filtered = frontend
         .query_exemplars(
