@@ -28,6 +28,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::ExecutionPlan;
 use datatypes::schema::SchemaRef;
+use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_info::RegionInfoEntry;
 use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
@@ -102,6 +103,8 @@ pub struct DatanodeInspectRequest {
 pub enum DatanodeInspectKind {
     /// Live compaction cycles.
     CompactionTasks,
+    /// Layout progress of the compaction time windows.
+    CompactionProgress,
     /// List SST entries recorded in manifest
     SstManifest,
     /// List SST entries discovered in storage layer
@@ -117,6 +120,9 @@ impl DatanodeInspectRequest {
     pub fn build_plan(self) -> std::result::Result<LogicalPlan, DataFusionError> {
         match self.kind {
             DatanodeInspectKind::CompactionTasks => CompactionTaskEntry::build_plan(self.scan),
+            DatanodeInspectKind::CompactionProgress => {
+                CompactionProgressEntry::build_plan(self.scan)
+            }
             DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),

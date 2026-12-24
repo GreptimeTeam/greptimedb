@@ -128,6 +128,7 @@ fn picker_output_with_files(
             output_level: 1,
             inputs: output_files,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
         }],
         expired_ssts,
@@ -4122,6 +4123,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
         output_level: 1,
         inputs,
         filter_deleted: false,
+        flushed_sequence: 0,
         output_time_range: Some(TimestampRange::from((
             std::ops::Bound::Included(Timestamp::new_millisecond(start)),
             std::ops::Bound::Excluded(Timestamp::new_millisecond(end)),

@@ -25,17 +25,16 @@
 use std::sync::Arc;
 
 use common_query::native_histogram::native_histogram_value_type;
-use common_query::series_frame::raw_series_frame_schema_with_ordering;
+use common_query::series_frame::frame_schema_with;
 use common_telemetry::warn;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{Extension, LogicalPlan, Union};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::series::time::EvalGrid;
-use store_api::region_engine::RawLabelSource;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
@@ -1040,15 +1039,65 @@ fn is_row_series_source(plan: &LogicalPlan) -> bool {
     }
 }
 
+/// One input of a split native aggregate or one metric's raw source behind a discovered selector:
+/// the plan it reads and the metric and tag binding it is read under.
+pub struct DiscoveredRawSource {
+    /// The bare scan, or the plan a split folds when the routes did not prove the series whole.
+    pub input: LogicalPlan,
+    /// The bound metric; `None` for a split that folds an unnamed discovered union.
+    pub metric: Option<Arc<str>>,
+    pub tags: Vec<String>,
+}
+
+impl From<&RawSeriesSource> for DiscoveredRawSource {
+    fn from(source: &RawSeriesSource) -> Self {
+        Self {
+            input: source.input().clone(),
+            metric: Some(Arc::from(source.metric_name())),
+            tags: source.tags().to_vec(),
+        }
+    }
+}
+
+/// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
+/// reading one physical table without merging label sets or restoring names. A frame
+/// redeclaration is not accepted as a raw source. Layouts are not compared here.
+pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
+    let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
+        LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
+        single => (&[], Some(single)),
+    };
+    let mut table: Option<&TableReference> = None;
+    let mut scans = Vec::with_capacity(sources.len() + usize::from(single.is_some()));
+    for source in sources.iter().map(Arc::as_ref).chain(single) {
+        let LogicalPlan::Extension(extension) = source else {
+            return None;
+        };
+        let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
+        if source.merges_label_sets() || source.restores_bound_names() {
+            return None;
+        }
+        let LogicalPlan::TableScan(table_scan) = source.input() else {
+            return None;
+        };
+        if *table.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
+            return None;
+        }
+        scans.push(source);
+    }
+    Some(scans)
+}
+
 fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput> {
     node.inputs()
         .into_iter()
         .find(|input| input.source_index == source_index)
 }
 
-/// Whether `plan` is the typed empty input of a discovered selector that matched no table: an
-/// `EmptyRelation` declaring the raw explicit-label frame.
-pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
+/// Whether `plan` is a typed empty input: an `EmptyRelation` declaring an explicit-label series
+/// frame, raw for a discovered selector that matched no table or evaluated for a subquery body
+/// whose grid names no point.
+pub fn is_typed_empty_input(plan: &LogicalPlan) -> bool {
     let LogicalPlan::EmptyRelation(relation) = plan else {
         return false;
     };
@@ -1058,14 +1107,13 @@ pub fn is_empty_discovered_input(plan: &LogicalPlan) -> bool {
     let Ok(declaration) = SeriesFrameDeclaration::parse(relation.schema.as_arrow()) else {
         return false;
     };
-    if declaration.content() != FrameContent::Raw
-        || declaration.labels() != FrameLabelMode::Explicit
-    {
+    if declaration.labels() != FrameLabelMode::Explicit {
         return false;
     }
-    let Ok(frame) = raw_series_frame_schema_with_ordering(
+    let Ok(frame) = frame_schema_with(
         declaration.series(),
-        &RawLabelSource::Explicit,
+        FrameLabelMode::Explicit,
+        None,
         NATIVE_ORDERING,
     ) else {
         return false;
@@ -1104,7 +1152,7 @@ fn build_evaluated_segment(
             .samples()
             .is_some_and(|schema| schema.eval_grid.is_some())
             || is_sourced_plan(&child)
-            || is_empty_discovered_input(&child)
+            || is_typed_empty_input(&child)
         {
             inputs.push(child);
             local_tags.push(source_tags.get(index)?.clone());
@@ -1197,6 +1245,11 @@ impl RegionalPlacement {
         self.frontend.is_none()
     }
 
+    /// Whether the frontend consumes a regional producer for this source.
+    pub fn cuts_source(&self, index: usize) -> bool {
+        self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
+    }
+
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
     /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
     /// inputs; construction failures are errors.
@@ -1228,20 +1281,9 @@ impl RegionalPlacement {
                     children.len()
                 )));
             };
-            let LogicalPlan::Extension(extension) = child else {
+            let Some(sources) = discovered_raw_sources(child) else {
                 return Ok(None);
             };
-            let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>() else {
-                return Ok(None);
-            };
-            let inputs = source.inputs();
-            let [scan] = inputs.as_slice() else {
-                return Ok(None);
-            };
-            if source.merges_label_sets() || !matches!(scan, LogicalPlan::TableScan(_)) {
-                return Ok(None);
-            }
-            let scan = (*scan).clone();
             let Some(tags) = output_tags_of(&node, source_tags) else {
                 return Ok(None);
             };
@@ -1256,26 +1298,45 @@ impl RegionalPlacement {
                     Box::new(error),
                 )
             })?;
-            let Some((metric, time_index, scan_tags)) = per_source.get(index) else {
+            let Some((_, time_index, _)) = per_source.get(index) else {
                 return Err(DataFusionError::Internal(format!(
                     "regional cut source {index} is out of range for {} prepared sources",
                     per_source.len()
                 )));
             };
-            let binding = FusedSeriesBinding {
-                grid: fused_publish_grid(local.root(), grid),
-                time_index: time_index.clone(),
-                tags: scan_tags.clone(),
-                metric_name: metric.clone(),
-            };
-            let Some(plan) = frame_segment(local, binding, vec![scan]).map_err(|error| {
-                DataFusionError::Context(
-                    format!("cannot build regional segment over source {index}"),
-                    Box::new(error),
-                )
-            })?
-            else {
-                return Ok(None);
+            let publish_grid = fused_publish_grid(local.root(), grid);
+            let mut plans = Vec::with_capacity(sources.len());
+            for source in sources {
+                let source = DiscoveredRawSource::from(source);
+                let binding = FusedSeriesBinding {
+                    grid: Arc::clone(&publish_grid),
+                    time_index: time_index.clone(),
+                    tags: source.tags,
+                    metric_name: source.metric,
+                };
+                let Some(plan) = frame_segment(local.clone(), binding, vec![source.input])
+                    .map_err(|error| {
+                        DataFusionError::Context(
+                            format!("cannot build regional segment over source {index}"),
+                            Box::new(error),
+                        )
+                    })?
+                else {
+                    return Ok(None);
+                };
+                plans.push(plan);
+            }
+            let plan = match plans.len() {
+                1 => plans.pop().expect("one regional producer"),
+                _ => LogicalPlan::Union(
+                    Union::try_new_with_loose_types(plans.into_iter().map(Arc::new).collect())
+                        .map_err(|error| {
+                            DataFusionError::Context(
+                                format!("cannot union regional segments over source {index}"),
+                                Box::new(error),
+                            )
+                        })?,
+                ),
             };
             producers.push((index, plan, tags));
         }
@@ -1317,13 +1378,13 @@ fn build_inner_segment(
         let (metric, time_index, tags) = per_source.get(*index)?;
         (scans, metric.clone(), time_index.clone(), tags.clone())
     } else {
-        // One binding cannot describe several sources, so each child gets its own
-        // explicit-label source.
+        // One binding cannot describe several sources, so each child that does not already answer
+        // the frame gets its own explicit-label source.
         let source_fields = tree_source_fields(&tree).ok()?;
         let mut children = Vec::with_capacity(sources.len());
         for (local_index, &source_index) in sources.iter().enumerate() {
             let scan = scans.get(local_index)?;
-            if is_sourced_plan(scan) {
+            if is_sourced_plan(scan) || is_typed_empty_input(scan) {
                 children.push(scan.clone());
                 continue;
             }
@@ -1956,6 +2017,34 @@ mod tests {
         assert_eq!(segment_child_of(row.clone(), &grid), row);
         assert_eq!(segment_child_of(raw.clone(), &grid), raw);
         assert_eq!(segment_child_of(union.clone(), &grid), union);
+    }
+
+    #[test]
+    fn discovered_raw_sources_rejects_a_union_over_two_tables() {
+        let same_table = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("a")),
+            ])
+            .unwrap(),
+        );
+        assert_eq!(
+            2,
+            discovered_raw_sources(&same_table)
+                .expect("a union over one physical table yields one input per source")
+                .len()
+        );
+        let two_tables = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(table_raw_source("a")),
+                Arc::new(table_raw_source("b")),
+            ])
+            .unwrap(),
+        );
+        assert!(
+            discovered_raw_sources(&two_tables).is_none(),
+            "a union over two physical tables is not one discovered selector's source"
+        );
     }
 
     fn raw_input_node(source_index: usize) -> NativeNode {

@@ -2403,10 +2403,11 @@ impl mock::Write for FaultyWriter {
 
 /// The samples have already finished when the series writer closes.
 #[rstest::rstest]
-#[case::success(false)]
-#[case::series_close_error(true)]
+#[case::success(false, true)]
+#[case::series_close_error(true, true)]
+#[case::row_sequences(false, false)]
 #[tokio::test]
-async fn external_narthex_pair(#[case] fail_series: bool) {
+async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_sequence: bool) {
     use crate::access_layer;
     use crate::test_util::sst_util::new_flat_source_from_record_batches;
 
@@ -2433,7 +2434,8 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         false,
     )]);
     let result =
-        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, false).await;
+        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, use_file_sequence)
+            .await;
     let objects: Vec<_> = store
         .list_with(REGION_DIR)
         .recursive(true)
@@ -2442,11 +2444,8 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         .into_iter()
         .filter(|e| e.metadata().is_file())
         .collect();
-    if fail_series {
-        assert!(
-            result.is_err(),
-            "a failed series close must reject the whole pair"
-        );
+    if fail_series || !use_file_sequence {
+        assert!(result.is_err());
         assert!(
             objects.is_empty(),
             "unpublished parts left behind: {objects:?}"
@@ -2593,6 +2592,162 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[c
     crate::engine::compaction_test::compact(&engine, id).await;
     assert_eq!(region.version().ssts.levels()[1].files.len(), 1);
     assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    engine.stop().await.unwrap();
+}
+
+/// Compaction gives the old row the file's largest sequence, above the one stored in the
+/// imported update. Only the import's admission sequence orders the two.
+#[rstest::rstest]
+#[case::local_import(false)]
+#[case::foreign_file(true)]
+#[tokio::test]
+async fn narthex_copy_keeps_imported_rows_above_compacted_ones(#[case] foreign: bool) {
+    use common_recordbatch::RecordBatches;
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::Float64Type;
+    use store_api::region_engine::{MitoCopyRegionFromRequest, RegionEngine};
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::ScanRequest;
+
+    use crate::access_layer;
+    use crate::config::MitoConfig;
+    use crate::engine::compaction_test::compact;
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+    use crate::test_util::{
+        TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: std::time::Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let [source, copy, second_copy, other] = [0, 1, 2, 3].map(|n| RegionId::new(1024, n));
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    for id in [source, copy, second_copy, other] {
+        engine
+            .handle_request(id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.find_region(source).unwrap();
+    let metadata = region.metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    let put = async |id, ts, value| {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for ts in [1000, 2000, 3000, 4000] {
+        put(source, ts, 1.0).await;
+        flush_region(&engine, source, None).await;
+    }
+    compact(&engine, source).await;
+
+    // The update of ts 2000 is stored with sequence 3.
+    if foreign {
+        for (ts, value) in [(1000, 1.0), (3000, 1.0), (2000, 20.0)] {
+            put(other, ts, value).await;
+        }
+        flush_region(&engine, other, None).await;
+        let manifest = engine
+            .find_region(other)
+            .unwrap()
+            .manifest_ctx
+            .manifest()
+            .await;
+        let edit = RegionEdit {
+            files_to_add: manifest.files.values().cloned().collect(),
+            series_indexes_to_add: manifest.series_indexes.values().cloned().collect(),
+            ..Default::default()
+        };
+        engine.edit_region(source, edit).await.unwrap();
+    } else {
+        let batch = sample_batch(
+            &metadata,
+            std::slice::from_ref(&key),
+            vec![2000],
+            vec![3],
+            vec![api::v1::OpType::Put as u8],
+            vec![Some(20.0)],
+            false,
+        );
+        let version = metadata.partition_expr_version;
+        let layer = &region.access_layer;
+        let (samples, index) = access_layer::write_narthex_pair(
+            layer.object_store(),
+            &layer.build_region_dir(source),
+            metadata.clone(),
+            new_flat_source_from_record_batches(vec![batch]),
+            true,
+        )
+        .await
+        .unwrap();
+        let samples = FileMeta {
+            region_id: source,
+            file_id: samples.file_id,
+            file_size: samples.file_size,
+            num_rows: samples.num_rows as u64,
+            num_series: samples.num_series,
+            format: samples.format,
+            time_range: samples.time_range,
+            ..Default::default()
+        };
+        engine
+            .ingest_samples_with_series_index(source, samples, index, version)
+            .await
+            .unwrap();
+    }
+
+    let values = async |id| {
+        let stream = engine
+            .scan_to_stream(id, ScanRequest::default())
+            .await
+            .unwrap();
+        let mut values = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .df_record_batch()
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    let expected = vec![1.0, 1.0, 1.0, 20.0];
+    assert_eq!(expected, values(source).await);
+    for (from, to) in [(source, copy), (copy, second_copy)] {
+        engine
+            .copy_region_from(
+                to,
+                MitoCopyRegionFromRequest {
+                    source_region_id: from,
+                    parallelism: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expected, values(to).await, "copy of {from}");
+    }
+    compact(&engine, second_copy).await;
+    assert_eq!(expected, values(second_copy).await);
     engine.stop().await.unwrap();
 }
 
@@ -4538,7 +4693,7 @@ async fn collision_filter_applies_before_pair_statistics() {
         keyed_batch(&meta, &[other.clone(), other], &[10, 200], true),
     ]);
     let (samples, index) =
-        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, false)
+        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, true)
             .await
             .unwrap();
     assert_eq!((samples.num_rows, samples.num_series), (2, 1));

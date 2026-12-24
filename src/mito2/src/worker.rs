@@ -1406,6 +1406,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
             }
             old.deactivate_region_manifest_size_metric();
+            old.deactivate_sst_layout_metrics();
             self.cancel_tail_replay(region.region_id);
         }
 
@@ -1416,6 +1417,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         );
         self.regions.insert_region(region.clone());
         region.activate_region_manifest_size_metric();
+        region.activate_sst_layout_metrics();
         // A create can open an existing region as a writable leader.
         self.maybe_replay_tails(region.region_id);
     }

@@ -837,7 +837,7 @@ impl LeafRead {
 
     fn covers_all_rows(&self) -> bool {
         match self {
-            Self::Query(request) => request.ids.is_none() && request.table_id.is_none(),
+            Self::Query(request) => request.ids.is_none() && request.table_ids.is_unrestricted(),
             Self::Merge => true,
         }
     }
@@ -935,7 +935,7 @@ async fn fetch_leaf_pages(
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
     let (mut first, mut last) = (first, last);
-    if let Some(table) = request.table_id {
+    if let Some(table) = request.table_ids.as_singleton() {
         first = first.max(MetricSeriesId {
             table_id: table,
             tsid: 0,
@@ -947,6 +947,9 @@ fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesRe
         if first > last {
             return false;
         }
+    }
+    if !request.table_ids.intersects(first.table_id, last.table_id) {
+        return false;
     }
     request
         .ids
@@ -1051,12 +1054,22 @@ impl Decoded {
         size_of::<Self>() + data
     }
 
-    fn value_bytes(&self, index: usize) -> usize {
+    fn max_value_bytes(&self) -> usize {
         match self {
             Self::Integers(_) => 8,
             Self::Table(_) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => dict.value_len(dict.codes[index]).unwrap_or(0) + 5,
+            Self::Strings(dict) => dict.max_value_len().saturating_add(5),
+        }
+    }
+
+    fn value_bytes(&self, index: usize) -> usize {
+        match self {
+            Self::Strings(dict) => dict
+                .value_len(dict.codes[index])
+                .unwrap_or(0)
+                .saturating_add(5),
+            _ => self.max_value_bytes(),
         }
     }
 
@@ -1673,17 +1686,24 @@ impl ProjectedBlock {
             return Ok(None);
         }
         let start = self.position;
-        let mut bytes = 0usize;
-        while self.position < self.selected.len() {
-            let index = self.selected[self.position];
-            let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
-                sum.saturating_add(column.value_bytes(index))
-            });
-            if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
-                break;
+        let max_row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+            sum.saturating_add(column.max_value_bytes())
+        });
+        if (self.selected.len() - start).saturating_mul(max_row_bytes) <= TARGET_BYTES {
+            self.position = self.selected.len();
+        } else {
+            let mut bytes = 0usize;
+            while self.position < self.selected.len() {
+                let index = self.selected[self.position];
+                let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+                    sum.saturating_add(column.value_bytes(index))
+                });
+                if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                self.position += 1;
             }
-            bytes = bytes.saturating_add(row_bytes);
-            self.position += 1;
         }
         let selected = &self.selected[start..self.position];
         let arrays = self

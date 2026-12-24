@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use common_base::hash::partition_expr_version;
+use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
@@ -41,6 +42,7 @@ pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metrics::{
@@ -59,10 +61,11 @@ pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
+use crate::compaction::progress;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
-    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
     PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
     RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu, RegionTruncatedSnafu, Result,
     SeriesIndexMergeExpiredSnafu, SeriesIndexPublicationRejectedSnafu, UnexpectedSnafu,
@@ -80,6 +83,7 @@ use crate::metrics::manifest_size::RegionManifestSizeMetric;
 pub(crate) use crate::region::leadership::{
     AwaitedPromotion, RegionLeadership, StagingCommitOutcome,
 };
+use crate::region::options::RegionOptions;
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
@@ -341,10 +345,106 @@ impl MitoRegion {
         }
     }
 
+    /// Grants gauge publication when this instance enters the live map.
+    pub(crate) fn activate_sst_layout_metrics(&self) {
+        if self.compaction_progress_enabled() {
+            self.version_control.activate_sst_layout_metrics();
+        }
+    }
+
+    /// Revokes gauge publication before removal or replacement of this instance.
+    pub(crate) fn deactivate_sst_layout_metrics(&self) {
+        self.version_control.deactivate_sst_layout_metrics();
+    }
+
+    /// Whether this region takes part in the progress views.
+    ///
+    /// Metric engine metadata regions store region bookkeeping rows rather than
+    /// samples and inherit different options from their data region, so they
+    /// stay out of every observation path.
+    fn compaction_progress_enabled(&self) -> bool {
+        self.path_type() != PathType::Metadata
+    }
+
+    /// Returns the layout progress of every sample window for inspection.
+    ///
+    /// The scan reads the installed version only, so it changes neither the
+    /// heartbeat value nor the gauge. The window width follows the picker: the
+    /// installed width, the effective options, the inferred level-0 span. Only
+    /// a region whose installed version carries no usable width asks the
+    /// metadata for the options it inherits from its database.
+    pub(crate) async fn compaction_progress_entries(
+        self: &Arc<Self>,
+        node_id: Option<u64>,
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Vec<CompactionProgressEntry>> {
+        if !self.compaction_progress_enabled() {
+            return Ok(Vec::new());
+        }
+        // Sample the installed version and the role next to each other.
+        let region_role: Arc<str> = self.region_role().to_string().into();
+        let version = self.version();
+        let ssts = version.ssts.clone();
+        let options = version.options.clone();
+        let persisted_window = version.compaction_time_window;
+        drop(version);
+        if ssts.levels().iter().all(|level| level.files.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let window_seconds = match progress::window_seconds(persisted_window) {
+            Some(window_seconds) => window_seconds,
+            None => {
+                let configured = self
+                    .effective_window_seconds(&options, schema_metadata_manager)
+                    .await?;
+                configured.unwrap_or_else(|| progress::inferred_window_seconds(&ssts))
+            }
+        };
+
+        let region_id = self.region_id;
+        common_runtime::spawn_blocking_compact(move || {
+            progress::window_entries(region_id, &ssts, node_id, window_seconds, &region_role)
+        })
+        .await
+        .context(JoinSnafu)
+    }
+
+    /// Returns the window width of the effective compaction options.
+    ///
+    /// A region that inherits its compaction options from its database resolves
+    /// them as the compaction scheduler does. A table the metadata does not
+    /// know keeps its own options; any other failure is reported.
+    async fn effective_window_seconds(
+        &self,
+        options: &RegionOptions,
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Option<i64>> {
+        let local = progress::window_seconds(options.compaction.time_window());
+        if options.compaction_override {
+            return Ok(local);
+        }
+        match crate::compaction::find_dynamic_options(
+            self.region_id,
+            options,
+            schema_metadata_manager,
+        )
+        .await
+        {
+            Ok((compaction, _)) => Ok(progress::window_seconds(compaction.time_window())),
+            Err(Error::GetSchemaMetadata {
+                source: common_meta::error::Error::TableInfoNotFound { .. },
+                ..
+            }) => Ok(local),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Remove metrics when the worker stops serving this region ID. An old
     /// instance may outlive a reopen and must not clear the new counters on drop.
     pub(crate) fn deactivate_region_metrics(&self) {
         self.deactivate_region_manifest_size_metric();
+        self.deactivate_sst_layout_metrics();
 
         let region_id = region_query_load_label(self.region_id);
         let labels = &[region_id.as_str()];
@@ -1030,7 +1130,17 @@ impl MitoRegion {
             min_timestamp: stats.time_range.map(|(min, _)| min),
             max_timestamp: stats.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
+            compaction_progress: self.compaction_progress_value(version),
         }
+    }
+
+    /// Share of the region's visible sample bytes already at level 1.
+    ///
+    /// The value comes from the installed version, so it follows a version
+    /// install. Metadata regions of the metric engine report nothing.
+    fn compaction_progress_value(&self, version: &VersionRef) -> Option<f64> {
+        self.compaction_progress_enabled()
+            .then(|| progress::region_progress(&version.ssts))
     }
 
     pub fn access_layer(&self) -> AccessLayerRef {
