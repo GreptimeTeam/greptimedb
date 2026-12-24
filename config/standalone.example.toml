@@ -605,16 +605,11 @@ max_running_procedures = 128
 ## engine default routes every compatible query natively unless the query option
 ## states `false`.
 ##
-## On the Prometheus HTTP instant and range endpoints, a non-bare expression
-## with one discovery selector expands into one query per matched metric when
-## the query option is explicitly `false`, or when it is unset with this default
-## `false` and every static and discovered target is Flat-backed. On that unset
-## route, an expression with several discovery selectors, a non-bare expression
-## with a Narthex-backed target, or an empty match is evaluated natively as one
-## query instead. A bare selector always expands into one query per matched
-## metric, even when Native PromQL is enabled. On those endpoints, each
-## expansion accepts at most 1024 metric names and rejects a larger match
-## instead of truncating it.
+## On the Prometheus HTTP instant and range endpoints, automatic and explicit
+## Native routing evaluate discovery as one query, including bare selectors.
+## The limit is 1024 independent scans per discovered selector; compatible
+## metrics can share a scan. Explicit Legacy routing expands one discovery
+## selector and rejects more than 1024 names instead of truncating.
 ## Default: `false`
 #+ experimental_native_promql = false
 

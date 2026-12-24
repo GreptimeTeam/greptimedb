@@ -3119,6 +3119,36 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         "instant bare selector did not execute the native route"
     );
 
+    let matrix_query = r#"{__name__=~"bare_a|bare_b"}[5m]"#;
+    let res = client
+        .get(&format!(
+            "/v1/prometheus/api/v1/query?query={}&time=2",
+            encode(matrix_query)
+        ))
+        .header("x-greptime-hints", "query.experimental_native_promql=true")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK, "instant matrix selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "instant matrix: {:?}", body.error);
+    assert_eq!(
+        serde_json::to_value(&body.data).unwrap(),
+        json!({
+            "resultType": "matrix",
+            "result": [
+                {
+                    "metric": {"__name__": "bare_a", "host": "a"},
+                    "values": [[1.0, "2.0"]]
+                },
+                {
+                    "metric": {"__name__": "bare_b", "host": "b"},
+                    "values": [[1.001999, "20.0"]]
+                }
+            ]
+        }),
+        "instant matrix selector"
+    );
+
     let res = client
         .get(&format!(
             "/v1/prometheus/api/v1/query_range?query={}&start=2&end=2&step=1s",
@@ -3139,6 +3169,155 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         executes_fused_series(&observer.take_plan()),
         "range bare selector did not execute the native route"
     );
+
+    instance.guard.remove_all().await;
+}
+
+/// Native bare selectors answer every compatible logical metric on one physical table past the
+/// expansion limit as one shared scan; a default-route Flat aggregate is one query, while explicit
+/// Legacy still expands per matched metric.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_native_bare_selector_over_discovery_limit() {
+    common_telemetry::init_default_ut_logging();
+    const METRIC_COUNT: usize = 1025;
+    const VECTOR_TIMES: &[f64] = &[1.0];
+    const RANGE_TIMES: &[f64] = &[1.0, 2.0];
+    const NATIVE: &str = "query.experimental_native_promql=true";
+    const LEGACY: &str = "query.experimental_native_promql=false";
+
+    let route = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_native_bare_over_limit",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    let metric_name = |index: usize| format!("many_metric_{index:04}");
+    let host_name = |index: usize| format!("host_{index:04}");
+    let value_for = |index: usize| index as f64 + 0.5;
+    let series = (0..METRIC_COUNT)
+        .map(|index| {
+            let host = host_name(index);
+            prom_series(
+                &metric_name(index),
+                &[("host", host.as_str())],
+                value_for(index),
+                1000,
+            )
+        })
+        .collect::<Vec<_>>();
+    let write_path = "/v1/prometheus/write?physical_table=many_phy";
+    prom_write(&client, write_path, series).await;
+
+    let endpoints: [(&str, &str, &str, &str, &[f64]); 2] = [
+        ("query", "time=1", "vector", "value", VECTOR_TIMES),
+        (
+            "query_range",
+            "start=1&end=2&step=1s",
+            "matrix",
+            "values",
+            RANGE_TIMES,
+        ),
+    ];
+    async fn query_json(client: &TestClient, path: &str, hint: Option<&str>) -> Value {
+        let mut request = client.get(path);
+        if let Some(hint) = hint {
+            request = request.header("x-greptime-hints", hint);
+        }
+        let res = request.send().await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let body: Value = serde_json::from_str(&res.text().await).unwrap();
+        assert_eq!(body["status"], "success", "{path}: {body}");
+        body["data"].clone()
+    }
+    let all = (0..METRIC_COUNT).collect::<Vec<_>>();
+    let total = all.iter().map(|&index| value_for(index)).sum::<f64>();
+    let check = |data: &Value,
+                 result_type: &str,
+                 value_key: &str,
+                 timestamps: &[f64],
+                 indices: &[usize]| {
+        assert_eq!(data["resultType"], result_type, "{data}");
+        let results = data["result"].as_array().unwrap();
+        let aggregate = indices.is_empty();
+        let expected_len = if aggregate { 1 } else { indices.len() };
+        assert_eq!(expected_len, results.len(), "{data}");
+        let mut seen = BTreeMap::new();
+        for series in results {
+            let metric = &series["metric"];
+            let name = metric["__name__"].as_str().unwrap_or_default();
+            let expected_value = if aggregate {
+                assert_eq!(metric, &json!({}), "{series}");
+                total
+            } else {
+                let index = name
+                    .strip_prefix("many_metric_")
+                    .and_then(|suffix| suffix.parse::<usize>().ok())
+                    .unwrap_or_else(|| panic!("unexpected series {name}: {series}"));
+                assert_eq!(metric_name(index), name, "{series}");
+                assert!(indices.contains(&index), "{series}");
+                assert_eq!(metric, &json!({"__name__": name, "host": host_name(index)}));
+                value_for(index)
+            };
+            assert!(seen.insert(name, ()).is_none(), "duplicate series {name}");
+            let samples = match value_key {
+                "value" => vec![series["value"].clone()],
+                "values" => series["values"].as_array().unwrap().clone(),
+                other => panic!("unexpected value key {other}"),
+            };
+            assert_eq!(samples.len(), timestamps.len(), "{series}");
+            for (sample, &timestamp) in samples.iter().zip(timestamps) {
+                assert_eq!(sample[0].as_f64(), Some(timestamp), "{series}");
+                let value = sample[1].as_str().unwrap().parse::<f64>().unwrap();
+                assert_eq!(value, expected_value, "{series}");
+            }
+        }
+        assert_eq!(expected_len, seen.len(), "missing series: {data}");
+    };
+    let assert_one_native_scan = |context: &str| {
+        let plan = route.take_plan();
+        let scans = plan_nodes_named(&plan, "SeriesScanExec").len();
+        assert!(executes_fused_series(&plan), "{context}: not native");
+        assert_eq!(scans, 1, "{context}: shared scan: {plan:?}");
+        assert_eq!(route.take_promql_executions(), 1, "{context}: expanded");
+    };
+
+    let bare = r#"{__name__=~"^many_metric_[0-9]{4}$"}"#;
+    let sum_query = format!("sum({bare})");
+    let legacy = r#"{__name__=~"many_metric_(0000|0001)"}"#;
+    let cases: [(&str, &str, Option<&str>, &[usize], bool); 3] = [
+        ("native bare", bare, Some(NATIVE), &all, false),
+        (
+            "default Flat aggregate",
+            sum_query.as_str(),
+            None,
+            &[],
+            false,
+        ),
+        ("legacy bare", legacy, Some(LEGACY), &[0, 1], true),
+    ];
+    for (label, query, hint, indices, legacy) in cases {
+        for (endpoint, bounds, result_type, value_key, timestamps) in endpoints {
+            let path = format!(
+                "/v1/prometheus/api/v1/{endpoint}?query={}&{bounds}",
+                encode(query)
+            );
+            let data = query_json(&client, &path, hint).await;
+            check(&data, result_type, value_key, timestamps, indices);
+            if legacy {
+                let plan = route.take_plan();
+                assert!(!executes_fused_series(&plan), "{label} {endpoint}");
+                assert_eq!(2, route.take_promql_executions(), "{label} {endpoint}");
+            } else {
+                assert_one_native_scan(&format!("{label} {endpoint}"));
+            }
+        }
+    }
 
     instance.guard.remove_all().await;
 }
@@ -3280,8 +3459,30 @@ async fn test_prometheus_native_multi_discovery_permissions() {
             .await
     }
 
+    async fn query_range_unset(client: &TestClient, query: &str) -> TestResponse {
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=0&end=0&step=1s",
+                encode(query)
+            ))
+            .send()
+            .await
+    }
+
     async fn assert_denied(client: &TestClient, query: &str, native: bool, context: &str) {
         let res = query_range(client, query, native).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        assert_eq!(body.status, "error", "{context}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}"
+        );
+    }
+
+    async fn assert_denied_unset(client: &TestClient, query: &str, context: &str) {
+        let res = query_range_unset(client, query).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
         let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
         assert_eq!(body.status, "error", "{context}");
@@ -3299,12 +3500,16 @@ async fn test_prometheus_native_multi_discovery_permissions() {
     let plugins = Plugins::default();
     plugins.insert::<auth::PermissionCheckerRef>(checker.clone());
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
-    let mut instance = native_promql_standalone(
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
         "prom_native_multi_discovery_permissions",
-        StorageType::File,
-        0,
-        plugins,
     )
+    .with_default_store_type(StorageType::File)
+    .with_query_options(QueryOptions {
+        experimental_native_promql: false,
+        ..Default::default()
+    })
+    .with_plugin(plugins)
+    .build()
     .await;
     let client = prom_client(&instance).await;
 
@@ -3368,9 +3573,40 @@ async fn test_prometheus_native_multi_discovery_permissions() {
     assert_denied(&client, unresolvable, true, unresolvable).await;
 
     assert_denied(&client, dual_regex, false, "legacy dual regex").await;
+    assert_denied_unset(&client, dual_regex, "default-off dual regex").await;
+    assert_denied_unset(&client, restricted, "default-off mixed regex aggregate").await;
 
     let bare = r#"{__name__=~"allow_left_.*|deny_secret"}"#;
-    assert_denied(&client, bare, true, "native bare selector").await;
+    assert_denied_unset(&client, bare, "default-off mixed regex bare selector").await;
+    let res = query_range(&client, bare, true).await;
+    assert_eq!(res.status(), StatusCode::OK, "native bare selector");
+    let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+    assert_eq!(body.status, "success", "native bare selector");
+    let mut results = serde_json::to_value(&body.data).unwrap()["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            (
+                result["metric"]["__name__"].as_str().unwrap().to_string(),
+                result["values"][0][1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    results.sort_unstable();
+    assert_eq!(
+        vec![
+            ("allow_left_1".to_string(), "1.0".to_string()),
+            ("allow_left_2".to_string(), "2.0".to_string()),
+        ],
+        results,
+        "native bare selector returns only readable matching identities and values"
+    );
+    assert!(
+        executes_fused_series(&observer.take_plan()),
+        "native bare selector did not execute the native route"
+    );
+    assert_denied(&client, bare, false, "legacy bare selector").await;
 
     instance.guard.remove_all().await;
 }
@@ -10454,8 +10690,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         json_body["data"],
         "{path}: {body}"
     );
-    assert!(route.last_plan.lock().unwrap().is_none(), "{path}: planned");
-    assert_eq!(0, route.take_promql_executions(), "{path}");
+    assert_eq!(1, route.take_promql_executions(), "{path}: evaluated query");
 
     let mixed_query = encode(r#"nx_metric + {__name__=~"no_such_.*"}"#);
     let path = format!(
