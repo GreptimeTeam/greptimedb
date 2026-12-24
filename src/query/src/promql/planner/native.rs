@@ -2251,10 +2251,10 @@ impl PromPlanner {
         // `limitk` or `count_values` groupings; it does not cover data-dependent errors raised while
         // executing the tree. A plan split over regions commits to the fused node without the split
         // or a segment above it, so it checks itself the same way before that choice.
-        if multi_input || per_source_inputs {
-            if let Some(reason) = native_tree_failure(&tree) {
-                return Ok(declined(reason));
-            }
+        if (multi_input || per_source_inputs)
+            && let Some(reason) = native_tree_failure(&tree)
+        {
+            return Ok(declined(reason));
         }
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
