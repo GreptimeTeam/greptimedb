@@ -943,13 +943,6 @@ fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> R
             .get::<crate::options::TimeRangeChunkOptions>()
             .is_some_and(|options| options.join)
             .to_string(),
-        "query.experimental_time_range_aggregate_chunk" => context
-            .state()
-            .config_options()
-            .extensions
-            .get::<crate::options::TimeRangeChunkOptions>()
-            .is_some_and(|options| options.aggregate)
-            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -2100,13 +2093,11 @@ mod test {
         }
     }
 
-    /// `SHOW query.experimental_time_range_{join,aggregate}_chunk` reports each option's session
-    /// value over the engine default, independent of the other option, and a request value over
-    /// the session value.
+    /// `SHOW query.experimental_time_range_join_chunk` reports the session value over the
+    /// engine default and a request value over the session value.
     #[test]
-    fn test_show_experimental_time_range_chunk() {
+    fn test_show_experimental_time_range_join_chunk() {
         const JOIN: &str = "query.experimental_time_range_join_chunk";
-        const AGGREGATE: &str = "query.experimental_time_range_aggregate_chunk";
         for default in [false, true] {
             let engine = QueryEngineFactory::new(
                 catalog::memory::MemoryCatalogManager::with_default_setup(),
@@ -2117,41 +2108,34 @@ mod test {
                 false,
                 crate::options::QueryOptions {
                     experimental_time_range_join_chunk: default,
-                    experimental_time_range_aggregate_chunk: default,
                     ..Default::default()
                 },
             )
             .query_engine();
-            for (option, other) in [(JOIN, AGGREGATE), (AGGREGATE, JOIN)] {
-                let query_ctx = Arc::new(QueryContextBuilder::default().build());
-                assert_eq!(
-                    default.to_string(),
-                    exec_show_option(engine.as_ref(), query_ctx.clone(), option)
-                );
-                query_ctx
-                    .configuration_parameter()
-                    .set_query_option(option, &(!default).to_string())
-                    .unwrap();
-                assert_eq!(
-                    (!default).to_string(),
-                    exec_show_option(engine.as_ref(), query_ctx.clone(), option)
-                );
-                assert_eq!(
-                    default.to_string(),
-                    exec_show_option(engine.as_ref(), query_ctx, other)
-                );
+            let query_ctx = Arc::new(QueryContextBuilder::default().build());
+            assert_eq!(
+                default.to_string(),
+                exec_show_option(engine.as_ref(), query_ctx.clone(), JOIN)
+            );
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(JOIN, &(!default).to_string())
+                .unwrap();
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), query_ctx, JOIN)
+            );
 
-                let mut request = QueryContextBuilder::default().build();
-                request
-                    .configuration_parameter()
-                    .set_query_option(option, &default.to_string())
-                    .unwrap();
-                request.set_extension(option, (!default).to_string());
-                assert_eq!(
-                    (!default).to_string(),
-                    exec_show_option(engine.as_ref(), Arc::new(request), option)
-                );
-            }
+            let mut request = QueryContextBuilder::default().build();
+            request
+                .configuration_parameter()
+                .set_query_option(JOIN, &default.to_string())
+                .unwrap();
+            request.set_extension(JOIN, (!default).to_string());
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), Arc::new(request), JOIN)
+            );
         }
     }
 

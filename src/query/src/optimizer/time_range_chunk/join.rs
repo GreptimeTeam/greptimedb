@@ -24,12 +24,12 @@
 //! segment with fresh dynamic-filter state.
 //!
 //! The join subtree is a bucket source with one partition per segment, drained
-//! through a shared throttle to keep execution sequential. The FE rule is
-//! enabled independently by `query.experimental_time_range_join_chunk` (default
-//! off). Flow queries with incremental bounds or a sink scan keep the original
-//! plan. Those that only request terminal region watermarks are chunked, and
-//! their segment watermarks are reported only after every segment finished and
-//! proved all its regions. Any unsupported shape keeps the original plan.
+//! through a shared throttle to keep execution sequential. The rule is enabled
+//! by `query.experimental_time_range_join_chunk` (default off). Flow queries
+//! with incremental bounds or a sink scan keep the original plan. Those that
+//! only request terminal region watermarks are chunked, and their segment
+//! watermarks are reported only after every segment finished and proved all its
+//! regions. Any unsupported shape keeps the original plan.
 
 use std::sync::{Arc, Mutex};
 
@@ -64,8 +64,7 @@ use crate::optimizer::time_range_chunk::throttle::ThrottleExec;
 use crate::optimizer::time_range_chunk::{JOIN_EXEC_NAME, TimeRangeChunkSourceExec};
 use crate::options::{FlowQueryExtensions, scan_read_policy};
 
-/// Fixed FE join window. The DN chunker independently splits the received
-/// range into fixed one-hour segments.
+/// Fixed FE join window.
 const FE_JOIN_CHUNK_HOURS: i64 = 6;
 
 macro_rules! reject {
@@ -1683,7 +1682,7 @@ mod tests {
         MetricBuilder::new(&source.metrics)
             .global_counter("old_round")
             .add(1);
-        let old = source.join_chunks().unwrap();
+        let old = &source.chunks;
         let old_progress = Arc::clone(&old.progress);
         {
             let mut progress = old_progress.lock().unwrap();
@@ -1714,7 +1713,7 @@ mod tests {
             .input()
             .downcast_ref::<TimeRangeChunkSourceExec>()
             .unwrap();
-        let reset_chunks = reset.join_chunks().unwrap();
+        let reset_chunks = &reset.chunks;
         let reset_progress = Arc::clone(&reset_chunks.progress);
         assert!(!Arc::ptr_eq(&old_progress, &reset_progress));
         {
@@ -1748,7 +1747,7 @@ mod tests {
         let (replacement_left, replacement_right) = join_merge_scans(&replacement).unwrap();
         let replaced = replace_template(&source, replacement).unwrap();
         let replaced = replaced.downcast_ref::<TimeRangeChunkSourceExec>().unwrap();
-        let replaced_chunks = replaced.join_chunks().unwrap();
+        let replaced_chunks = &replaced.chunks;
         assert!(!Arc::ptr_eq(&replacement_left, &replaced_chunks.left_leaf));
         assert!(!Arc::ptr_eq(
             &replacement_right,
@@ -1777,7 +1776,7 @@ mod tests {
 
         let not_hash_join = Arc::new(
             RepartitionExec::try_new(
-                Arc::clone(source.join_chunks().unwrap().template()),
+                Arc::clone(source.chunks.template()),
                 Partitioning::RoundRobinBatch(1),
             )
             .unwrap(),

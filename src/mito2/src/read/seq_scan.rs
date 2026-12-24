@@ -15,7 +15,7 @@
 //! Sequential scan.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_stream::try_stream;
@@ -84,8 +84,8 @@ pub struct SeqScan {
     properties: ScannerProperties,
     /// Context of streams.
     stream_ctx: Arc<StreamContext>,
-    /// Weak handle to the pruner shared by the scanner's partition streams.
-    pruner: Mutex<Weak<Pruner>>,
+    /// Shared pruner for file range building.
+    pruner: Arc<Pruner>,
     /// Metrics for each partition.
     /// The scanner only sets in query and keeps it empty during compaction.
     metrics_list: PartitionMetricsList,
@@ -115,6 +115,10 @@ impl SeqScan {
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
+        // Create the shared pruner with number of workers equal to CPU cores.
+        let num_workers = common_stat::get_total_cpu_cores().max(1);
+        let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
+
         Self {
             narthex_preparation: stream_ctx
                 .input
@@ -124,21 +128,8 @@ impl SeqScan {
             ranges_narrowed: false,
             properties,
             stream_ctx,
-            pruner: Mutex::new(Weak::new()),
+            pruner,
             metrics_list: PartitionMetricsList::default(),
-        }
-    }
-
-    fn shared_pruner(&self) -> Arc<Pruner> {
-        let mut slot = self.pruner.lock().unwrap();
-        if let Some(pruner) = slot.upgrade() {
-            pruner
-        } else {
-            // Create the shared pruner; workers start on the first prune request.
-            let num_workers = common_stat::get_total_cpu_cores().max(1);
-            let pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
-            *slot = Arc::downgrade(&pruner);
-            pruner
         }
     }
 
@@ -241,12 +232,11 @@ impl SeqScan {
             .await;
         }
 
-        let pruner = self.shared_pruner();
         let reader = Self::merge_all_flat_ranges_for_compaction(
             &self.stream_ctx,
             partition_ranges,
             &part_metrics,
-            pruner,
+            self.pruner.clone(),
         )
         .await?;
         Ok(reader)
@@ -567,7 +557,7 @@ impl SeqScan {
         let compaction = self.stream_ctx.input.compaction;
         let file_scan_semaphore = if compaction { None } else { semaphore.clone() };
         let table_progress = self.properties.table_progress().cloned();
-        let pruner = self.shared_pruner();
+        let pruner = self.pruner.clone();
         // Initializes ref counts for the pruner.
         // If we call scan_batch_in_partition() multiple times but don't read all batches from the stream,
         // then the ref count won't be decremented.
@@ -828,7 +818,8 @@ impl RegionScanner for SeqScan {
         }
         self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
-        self.pruner = Mutex::new(Weak::new());
+        let num_workers = common_stat::get_total_cpu_cores().max(1);
+        self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.metrics_list = PartitionMetricsList::default();
     }
 
@@ -1028,11 +1019,6 @@ impl SeqScan {
     /// Returns the input.
     pub(crate) fn input(&self) -> &ScanInput {
         &self.stream_ctx.input
-    }
-
-    /// Returns the active shared pruner, if a partition stream has created it.
-    pub(crate) fn active_pruner(&self) -> Option<Arc<Pruner>> {
-        self.pruner.lock().unwrap().upgrade()
     }
 }
 

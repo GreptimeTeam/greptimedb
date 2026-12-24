@@ -126,7 +126,6 @@ pub struct QueryEngineState {
     experimental_native_promql: bool,
     experimental_slice_agg_cache: bool,
     experimental_time_range_join_chunk: bool,
-    experimental_time_range_aggregate_chunk: bool,
     /// Whether this engine plans distributed statements.
     with_dist_planner: bool,
     /// Allocation policy of the engine's memory pool, kept so a scoped pool can
@@ -385,8 +384,6 @@ impl QueryEngineState {
             experimental_native_promql: options.experimental_native_promql,
             experimental_slice_agg_cache: options.experimental_slice_agg_cache,
             experimental_time_range_join_chunk: options.experimental_time_range_join_chunk,
-            experimental_time_range_aggregate_chunk: options
-                .experimental_time_range_aggregate_chunk,
             with_dist_planner,
             memory_pool_policy: options.experimental_memory_pool_policy,
             scalar_functions: Arc::new(RwLock::new(HashMap::new())),
@@ -459,18 +456,12 @@ impl QueryEngineState {
             .map_or(self.experimental_time_range_join_chunk, |enabled| {
                 enabled == "true"
             });
-        let time_range_aggregate_chunk = options
-            .get("query.experimental_time_range_aggregate_chunk")
-            .map_or(self.experimental_time_range_aggregate_chunk, |enabled| {
-                enabled == "true"
-            });
         state
             .config_mut()
             .options_mut()
             .extensions
             .insert(TimeRangeChunkOptions {
                 join: time_range_join_chunk,
-                aggregate: time_range_aggregate_chunk,
             });
         if let Some(fallback) = options.get("query.allow_query_fallback") {
             state
