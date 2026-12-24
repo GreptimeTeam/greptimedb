@@ -708,6 +708,11 @@ class BenchmarkImagePullTest(unittest.TestCase):
         text = (SCRIPTS.parent / "workflows/general-logs.yml").read_text()
         self.assertIn("  workflow_dispatch:", text)
         self.assertNotIn("pull_request:", text)
+        checkouts = [step for step in text.split("\n    - ") if "repository: GreptimeTeam/o11ybench" in step]
+        self.assertEqual(len(checkouts), 2)
+        for checkout in checkouts:
+            self.assertIn("token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}", checkout)
+            self.assertIn("persist-credentials: false", checkout)
         self.assertLess(text.index("scripts/run_general_logs.py"), text.index("  provision:"))
         self.assertLess(text.index("pull-benchmark-image.sh"), text.index("Load and check selected workloads"))
         self.assertIn('cmp "$ARTIFACT_ROOT/results/report.json" "$ARTIFACT_ROOT/report.json"', text)
