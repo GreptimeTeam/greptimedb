@@ -68,20 +68,20 @@ jobs:
     name: Detect docs-only changes
     runs-on: ubuntu-slim
     timeout-minutes: 5
-    permissions:
-      pull-requests: read
     outputs:
       result: ${{ steps.detect.outputs.result }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # Diff the merge commit of this event. The file list from the API is the
+      # current one, which may differ from the revision under test.
       - id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         # Keep the pattern in sync with `paths` above and `paths-ignore` in
         # rust.yml and integration.yml.
         run: |
-          files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
-            --jq '.[] | .filename, (.previous_filename // empty)')"
+          files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"
           if grep -qvE '^(docs|config|docker|grafana)/|\.md$|^(\.dockerignore|\.gitignore|Makefile)$' <<<"${files}"; then
             echo "result=false" >>"${GITHUB_OUTPUT}"
           else

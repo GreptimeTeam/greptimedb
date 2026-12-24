@@ -28,18 +28,20 @@ spec.loader.exec_module(admission)
 
 
 class CiAdmissionTest(unittest.TestCase):
-    def run_check(self, number=30, limit="2", ready=(10, 20, 30), broken=(), fixes=(), labels=(),
+    def run_check(self, number=30, limit="2", ready=(10, 20, 30), broken=(), owners=("dev",), fixes=(), labels=(),
                   reviews=(), error=None, **pr):
         state = {
             "pullRequest": {
                 "state": "OPEN", "isDraft": False, "baseRefName": "main",
                 "author": {"login": "dev", "__typename": "User"},
                 "labels": {"nodes": [{"name": name} for name in labels]},
-                "closingIssuesReferences": {"nodes": [{"number": n} for n in fixes]},
+                "closingIssuesReferences": {"nodes": [{"id": n, "number": 7} for n in fixes]},
                 "latestOpinionatedReviews": {"nodes": [{"state": state} for state in reviews]},
                 **pr,
             },
-            "issues": {"nodes": [{"number": n, "url": f"https://example/{n}"} for n in broken]},
+            "issues": {"nodes": [{"id": n, "number": 7, "url": f"https://example/{n}",
+                                  "assignees": {"nodes": [{"login": login} for login in owners]}}
+                                 for n in broken]},
         }
         # Two pages, plus a draft and another author's PR that must not count.
         nodes = [{"number": n, "isDraft": False, "author": {"login": "dev"}} for n in ready]
@@ -77,10 +79,14 @@ class CiAdmissionTest(unittest.TestCase):
         self.assertEqual(self.run_check(labels=["ci:admit"])[0], 0)
         self.assertEqual(self.run_check(author={"login": "app", "__typename": "Bot"})[0], 0)
 
-    def test_broken_main_blocks_every_ready_pr_except_its_fix(self):
+    def test_broken_main_blocks_its_owner_except_for_the_fix(self):
         code, output = self.run_check(number=10, limit="0", broken=[7], reviews=["APPROVED"])
         self.assertEqual(code, 1)
         self.assertIn("https://example/7", output)
+        for owners in ([], ["other"]):
+            self.assertEqual(self.run_check(number=10, broken=[7], owners=owners)[0], 0)
+        self.assertEqual(self.run_check(number=10, broken=[7], owners=["other", "dev"])[0], 1)
+        # Same number, but an issue in another repository.
         self.assertEqual(self.run_check(number=10, broken=[7], fixes=[8])[0], 1)
         # The fix runs even when its author is over the limit.
         self.assertEqual(self.run_check(number=30, broken=[7], fixes=[7])[0], 0)

@@ -915,7 +915,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_scope_job_cannot_fail_and_skip_the_gates(self):
         block = self.job_blocks()["scope"]
         self.assertNotIn("Fail-open defaults", block)
-        self.assertIn("github.event.merge_group.base_sha", block)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha ||", block)
         self.assertIn("CI_SCOPE_FORCE_ALL", block)
         # Every step that can fail must be continue-on-error: a failed scope job
         # would make GitHub skip the gated jobs instead of running them.

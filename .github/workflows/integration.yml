@@ -96,16 +96,16 @@ jobs:
       export_import_v2: ${{ steps.classify.outputs.export_import_v2 }}
       sqlness_kvbackend: ${{ steps.classify.outputs.sqlness_kvbackend }}
     steps:
-      # Rules come from the pull request base (the queue base on merge_group),
-      # so a pull request cannot weaken its own gate. If this job or the Classify
-      # step fails, the outputs stay empty and every gate below treats an absent
-      # value as "run", which keeps CI fail-open.
+      # Rules come from the pull request base, so a pull request cannot weaken
+      # its own gate. If this job or the Classify step fails, the outputs stay
+      # empty and every gate below treats an absent value as "run", which keeps
+      # CI fail-open.
       - uses: actions/checkout@v4
         # A checkout failure leaves the outputs empty, which every gate treats
         # as "run"; letting the step fail would skip the gates instead.
         continue-on-error: true
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           persist-credentials: false
       - name: Classify
         id: classify
@@ -391,7 +391,7 @@ jobs:
       artifact-name: bins
 
   compat-updater-check:
-    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) && github.event_name == 'pull_request' }}
+    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'pull_request' && (github.event.pull_request.draft == false || github.run_attempt > 1) }}
     name: Check compat version updater
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -425,25 +425,45 @@ jobs:
           path: .
       - name: Unzip binaries
         run: tar -xvf ./bins.tar.gz
-      - name: Compute nightly compat window
-        id: nightly
-        if: ${{ github.event_name == 'schedule' }}
-        shell: bash
-        run: echo "extra=$(python3 .github/scripts/update-compat-versions.py --nightly-window)" >> "$GITHUB_OUTPUT"
       - name: Run compatibility test
-        env:
-          NIGHTLY_EXTRA: ${{ steps.nightly.outputs.extra }}
-        run: |
-          EXTRA=""
-          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && -n "${NIGHTLY_EXTRA}" ]]; then
-            EXTRA="--from-versions-extra=${NIGHTLY_EXTRA}"
-          fi
-          python3 .github/scripts/run-compat.py --preserve-state ${EXTRA}
+        run: python3 .github/scripts/run-compat.py --preserve-state
       - name: Upload compatibility logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: compatibility-logs
+          path: /tmp/sqlness-compat*
+          retention-days: 3
+
+  # Older releases, nightly only. A separate job, so that its failures neither
+  # hide nor get closed by the result of the suites that every run shares.
+  compat-extended:
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *' }}
+    name: Compatibility Test (older releases)
+    needs: [github-script-tests, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Download pre-built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bins
+          path: .
+      - name: Unzip binaries
+        run: tar -xvf ./bins.tar.gz
+      - name: Run compatibility test
+        run: |
+          versions="$(python3 .github/scripts/update-compat-versions.py --nightly-window)"
+          python3 .github/scripts/run-compat.py --preserve-state --extra-only --from-versions-extra="${versions}"
+      - name: Upload compatibility logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compatibility-extended-logs
           path: /tmp/sqlness-compat*
           retention-days: 3
 
@@ -1195,3 +1215,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CI_REPORT_STATUS: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+
+  report-compat-extended:
+    if: ${{ always() && github.repository == 'GreptimeTeam/greptimedb' && github.event_name == 'schedule' && github.event.schedule != '0 3,9,21 * * *' && needs['compat-extended'].result != 'skipped' }}
+    name: Report older releases result
+    needs: [compat-extended]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # report-ci-failure opens or closes an issue.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cyborg
+      - name: Report CI status
+        working-directory: cyborg
+        run: pnpm tsx bin/report-ci-failure.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CI_REPORT_NAME: Compatibility Test (older releases)
+          CI_REPORT_STATUS: ${{ needs['compat-extended'].result == 'success' }}

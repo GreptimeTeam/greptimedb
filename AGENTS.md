@@ -152,8 +152,8 @@ After opening a PR:
 - If CI fails in code your diff does not touch, check whether `main` is broken
   before changing anything, and follow
   [`.github/heavy-ci.md`](.github/heavy-ci.md#broken-main).
-- The author of the PR that breaks `main` fixes or reverts it; for external
-  contributors, the last approver does.
+- The author of the PR that breaks `main` owns the fix, together with the last
+  approver if the author is an external contributor. Anyone may fix or revert it.
 
 ## Release notes
 

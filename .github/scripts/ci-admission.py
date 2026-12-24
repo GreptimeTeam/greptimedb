@@ -33,10 +33,10 @@ query($owner: String!, $repo: String!, $number: Int!, $broken: [String!]) {
       state isDraft baseRefName
       author { login __typename }
       labels(first: 100) { nodes { name } }
-      closingIssuesReferences(first: 50) { nodes { number } }
+      closingIssuesReferences(first: 50) { nodes { id } }
       latestOpinionatedReviews(first: 100, writersOnly: true) { nodes { state } }
     }
-    issues(first: 20, states: OPEN, labels: $broken) { nodes { number url } }
+    issues(first: 20, states: OPEN, labels: $broken) { nodes { id url assignees(first: 20) { nodes { login } } } }
   }
 }"""
 
@@ -96,20 +96,27 @@ def rejection(number, limit):
     if pr["state"] != "OPEN" or pr["isDraft"] or BYPASS_LABEL in labels:
         return None
 
-    # A release branch does not contain the breakage.
-    broken = state["issues"]["nodes"] if pr["baseRefName"] == "main" else []
-    fixes = {issue["number"] for issue in pr["closingIssuesReferences"]["nodes"]}
-    if any(issue["number"] in fixes for issue in broken):
+    broken = state["issues"]["nodes"]
+    # Numbers are not enough: a PR can close an issue in another repository.
+    fixes = {issue["id"] for issue in pr["closingIssuesReferences"]["nodes"]}
+    if any(issue["id"] in fixes for issue in broken):
         return None
-    if broken:
-        urls = ", ".join(issue["url"] for issue in broken)
-        return (
-            f"main is broken: {urls}. After the issue is closed, convert the PR to draft and "
-            "mark it ready again; a re-run would test the old, broken main. "
-            "A PR that fixes or reverts the breakage must link the issue with `Closes #N`."
-        )
 
     author = pr["author"] or {}
+    owned = [
+        issue["url"]
+        for issue in broken
+        if author.get("login") in {user["login"] for user in issue["assignees"]["nodes"]}
+    ]
+    # A release branch does not contain the breakage.
+    if owned and pr["baseRefName"] == "main":
+        return (
+            f"the author is assigned to a breakage of main: {', '.join(owned)}. After the issue "
+            "is closed, convert the PR to draft and mark it ready again; a re-run would test the "
+            "old, broken main. A PR that fixes or reverts the breakage must link the issue with "
+            "`Closes #N`."
+        )
+
     if limit <= 0 or approved(pr) or author.get("__typename") != "User":
         return None
     if number in ready_prs(author["login"])[:limit]:

@@ -64,7 +64,7 @@ test('batch schedule runs the PR suites on main and leaves the rest to the night
     assert.match(workflow, /^  report-scheduled:\n    if: \$\{\{ always\(\) && [^\n]*github\.event_name == 'schedule' \}\}/m);
   }
   for (const [workflow, jobs] of [
-    [integration, [...suites, ...prerequisites]], [rust, ['coverage', 'check-windows', 'check-riscv64']],
+    [integration, [...suites, ...prerequisites, 'compat-extended']], [rust, ['coverage', 'check-windows', 'check-riscv64']],
   ]) {
     for (const job of jobs) {
       assert.equal(enabled(job, { ...batch, workflow }), false, job);
