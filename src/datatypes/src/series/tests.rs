@@ -388,3 +388,49 @@ fn detached_batch_labels_release_the_batch() {
     };
     assert!(Arc::ptr_eq(a, b));
 }
+
+#[test]
+fn estimated_size_reserves_dictionary_labels_like_the_plain_equivalent() {
+    use super::SeriesLabelBatch;
+    use arrow::array::{ArrayRef, DictionaryArray, PrimitiveArray, StringArray};
+    use arrow::buffer::NullBuffer;
+    use arrow::datatypes::UInt32Type;
+    use arrow::record_batch::RecordBatch;
+
+    // Rows: "node", a referenced null entry, a null key whose physical slot is out of range, a
+    // duplicate key, an empty string, and "node-b". Entry 4 is a never
+    // referenced null slot.
+    let entries = vec![Some("node"), None, Some(""), Some("node-b"), None];
+    let keys = PrimitiveArray::<UInt32Type>::new(
+        vec![0u32, 1, 9, 0, 2, 3].into(),
+        Some(NullBuffer::from(vec![true, true, false, true, true, true])),
+    );
+    let host = DictionaryArray::<UInt32Type>::try_new(
+        keys,
+        Arc::new(StringArray::from(entries)) as ArrayRef,
+    )
+    .unwrap();
+    let dictionary = RecordBatch::try_from_iter([("host", Arc::new(host) as ArrayRef)]).unwrap();
+    let plain = StringArray::from(vec![
+        Some("node"),
+        None,
+        None,
+        Some("node"),
+        Some(""),
+        Some("node-b"),
+    ]);
+    let plain = RecordBatch::try_from_iter([("host", Arc::new(plain) as ArrayRef)]).unwrap();
+
+    let label_bytes = |record: RecordBatch| {
+        let batch =
+            SeriesLabelBatch::try_new(record, vec![(Arc::from("host"), 0)], Arc::new(())).unwrap();
+        batch.estimated_size() - batch.batch.get_array_memory_size()
+    };
+    for (offset, length) in [(0, 6), (2, 3), (6, 0)] {
+        assert_eq!(
+            label_bytes(dictionary.slice(offset, length)),
+            label_bytes(plain.slice(offset, length)),
+            "offset = {offset}, length = {length}"
+        );
+    }
+}
