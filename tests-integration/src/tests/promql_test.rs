@@ -4367,58 +4367,144 @@ async fn native_promql_non_millisecond_time_index_answers_like_legacy() {
     assert_eq!(legacy, expected, "{sql}");
 }
 
-/// Discovery across physical tables whose time indexes differ in unit is deliberately unsupported:
-/// a native input carries one time unit, so answering would read one source's ticks in the other's.
-/// Fixing it needs a per-source rescale, and the planned one changes the `RawSeriesSource` wire
-/// format (#10767).
+/// Discovery across physical tables whose time indexes differ in unit and whose value columns carry
+/// different names answers in the finest unit under one field layout: each source's scan is bounded
+/// in its own unit, its frame is re-declared and widened above that scan, and the union and the node
+/// above it read one layout in one unit.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_discovery_over_mixed_time_units_is_unsupported() {
-    let (standalone, _observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+async fn native_promql_discovery_over_mixed_time_units() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_discovery_mixed_units",
     ))
     .await;
     let instance = standalone.fe_instance().clone();
+    // `sensor_a` stores its time index in milliseconds and its value in `v`; `sensor_b` stores its
+    // time index in microseconds and its value in `w`. 1s + 999us is a sample of its own, not one
+    // rounded into 1s.
     execute_all(
         &instance,
-        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP TIME INDEX, v DOUBLE) \
+        "CREATE TABLE mixed_phy_ms (ts TIMESTAMP(3) TIME INDEX, v DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
-         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, v DOUBLE) \
+         CREATE TABLE mixed_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) \
              ENGINE=metric WITH (\"physical_metric_table\" = \"\"); \
-         CREATE TABLE mixed_a (host STRING NULL, ts TIMESTAMP NOT NULL, v DOUBLE NULL, \
+         CREATE TABLE sensor_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_ms'); \
-         CREATE TABLE mixed_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, v DOUBLE NULL, \
+         CREATE TABLE sensor_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, \
              TIME INDEX (ts), PRIMARY KEY (host)) \
              ENGINE=metric WITH (on_physical_table = 'mixed_phy_us'); \
-         INSERT INTO mixed_a (host, ts, v) VALUES ('a', 1000, 2); \
-         INSERT INTO mixed_b (host, ts, v) VALUES ('b', 1000000, 8)",
+         INSERT INTO sensor_a (host, ts, v) VALUES ('a', 1000, 2), ('a', 2000, 4), \
+             ('a', -2000, 3), ('a', -1000, 6); \
+         INSERT INTO sensor_b (host, ts, w) VALUES ('b', 1000000, 20), ('b', 2000000, 40), \
+             ('b', 1000999, 41), ('b', -2000000, 30), ('b', -1000000, 60)",
         QueryContext::arc(),
     )
     .await;
-    let mut ctx = QueryContext::with_db_name(None);
-    ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true".to_string());
-    let declined = || {
-        query::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-            .with_label_values(&["discovered_metrics_disagree_on_time_unit"])
-            .get()
-    };
-    let declined_before = declined();
-    let result = instance
-        .do_query(
-            r#"TQL EVAL (2, 2, '1s') count_over_time({host=~"a|b"}[2s])"#,
-            Arc::new(ctx),
+
+    // A bare selector keeps every series' name and labels, whichever unit it came from.
+    observer.clear();
+    let rows = native_rows(
+        native_tql_output(
+            &instance,
+            r#"TQL EVAL (1, 2, '1s') {__name__=~"sensor_a|sensor_b"}"#,
+            true,
         )
-        .await
-        .remove(0);
+        .await,
+        None,
+    )
+    .await;
+    assert_native_rows_plan(&observer);
     assert_eq!(
-        declined() - declined_before,
-        1,
-        "the native route must decline for the mixed units, not for another cause"
+        vec![
+            (1000, "host=a,__name__=sensor_a".to_string(), 2.0),
+            (1000, "host=b,__name__=sensor_b".to_string(), 20.0),
+            (2000, "host=a,__name__=sensor_a".to_string(), 4.0),
+            (2000, "host=b,__name__=sensor_b".to_string(), 40.0),
+        ],
+        rows
     );
-    // The existing plan, which the statement keeps, refuses a nameless selector.
-    if let Ok(output) = result {
-        panic!("answered natively: {:?}", native_rows(output, None).await);
+
+    // The aggregate crosses the two units at every step. A step of 500ms shows the microsecond
+    // source's sub-millisecond sample: at 1500ms it selects `41` at 1.000999s, so that sample is
+    // neither rounded into the 1s point nor dropped.
+    for (step, expected) in [
+        ("1s", vec![(1000, 22.0), (2000, 44.0)]),
+        ("500ms", vec![(1000, 22.0), (1500, 43.0), (2000, 44.0)]),
+    ] {
+        observer.clear();
+        let sum = native_scalar_rows(
+            native_tql_output(
+                &instance,
+                &format!(r#"TQL EVAL (1, 2, '{step}') sum({{__name__=~"sensor_a|sensor_b"}})"#),
+                true,
+            )
+            .await,
+        )
+        .await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(expected, sum, "sum at {step}");
     }
+
+    // `count_over_time` reads `(t - 2s, t]` on the stored ticks: the -1s samples are out and the
+    // 1.000999s microsecond sample is counted at 2s.
+    observer.clear();
+    let rows = native_rows(
+        native_tql_output(
+            &instance,
+            r#"TQL EVAL (1, 2, '1s') count_over_time({__name__=~"sensor_a|sensor_b"}[2s])"#,
+            true,
+        )
+        .await,
+        None,
+    )
+    .await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        vec![
+            (1000, "host=a".to_string(), 1.0),
+            (1000, "host=b".to_string(), 1.0),
+            (2000, "host=a".to_string(), 2.0),
+            (2000, "host=b".to_string(), 3.0),
+        ],
+        rows
+    );
+
+    // `scalar` of that sum reports the one element it folds.
+    observer.clear();
+    let scalar = native_scalar_rows(
+        native_tql_output(
+            &instance,
+            r#"TQL EVAL (1, 2, '1s') scalar(sum({__name__=~"sensor_a|sensor_b"}))"#,
+            true,
+        )
+        .await,
+    )
+    .await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(vec![(1000, 22.0), (2000, 44.0)], scalar);
+
+    // A time before the epoch is placed on the same timeline as one after it.
+    observer.clear();
+    let rows = native_rows(
+        native_tql_output(
+            &instance,
+            r#"TQL EVAL ('-2', '-1', '1s') {__name__=~"sensor_a|sensor_b"}"#,
+            true,
+        )
+        .await,
+        None,
+    )
+    .await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        vec![
+            (-2000, "host=a,__name__=sensor_a".to_string(), 3.0),
+            (-2000, "host=b,__name__=sensor_b".to_string(), 30.0),
+            (-1000, "host=a,__name__=sensor_a".to_string(), 6.0),
+            (-1000, "host=b,__name__=sensor_b".to_string(), 60.0),
+        ],
+        rows
+    );
 }
 
 /// `output` with its stream read here: [`eval_text_rows`] blocks on the stream, which inside this
@@ -7973,6 +8059,523 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
     }
 }
 
+/// A discovered-metric aggregate over one physical table exports one metric-bound `Partial` per
+/// metric from both datanodes' regions and folds every group in the single frontend `Final`.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_discovered_metrics_fold_partial_states_into_one_final() {
+    common_telemetry::init_default_ut_logging();
+    let observer = Arc::new(NativePlanObserver::default());
+    let frontend_plugins = Plugins::new();
+    let wrapper: PhysicalPlanWrapperRef = observer.clone();
+    frontend_plugins.insert(wrapper);
+    let datanode_observer = Arc::clone(&observer);
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_discovered_states")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_frontend_plugins(frontend_plugins)
+        .with_datanode_plugins(move |_| {
+            let plugins = Plugins::new();
+            let wrapper: PhysicalPlanWrapperRef = datanode_observer.clone();
+            plugins.insert(wrapper);
+            plugins
+        })
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE disc_state_phy (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+          ENGINE=metric WITH ('physical_metric_table' = 'true');
+        CREATE TABLE disc_state_alpha (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) ENGINE=metric WITH ('on_physical_table' = 'disc_state_phy');
+        CREATE TABLE disc_state_beta (
+            host STRING,
+            job STRING,
+            site STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job, site)
+        ) ENGINE=metric WITH ('on_physical_table' = 'disc_state_phy');
+        INSERT INTO disc_state_alpha (host, job, ts, val) VALUES
+            ('a', 'api', 60000, 2), ('a', 'api', 120000, 4),
+            ('z', 'api', 60000, 10), ('z', 'api', 120000, 20);
+        INSERT INTO disc_state_beta (host, job, site, ts, val) VALUES
+            ('b', 'api', 'edge', 60000, 6), ('b', 'api', 'edge', 120000, 8),
+            ('c', 'api', 'edge', 60000, 12), ('c', 'api', 'edge', 120000, 16),
+            ('y', 'api', 'edge', 60000, 10), ('y', 'api', 'edge', 120000, 12);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expression = r#"avg by (job) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 120, '60s') {expression}");
+    observer.clear();
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let (columns, rows) = native_labelled_rows(output).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "job".to_string(),
+        "ts".to_string(),
+        expression_name(expression),
+    ];
+    expected_columns.sort();
+    assert_eq!(expected_columns, columns, "{expression}");
+    let expected = vec![
+        (
+            60_000,
+            BTreeMap::from([("job".to_string(), "api".to_string())]),
+            8.0,
+        ),
+        (
+            120_000,
+            BTreeMap::from([("job".to_string(), "api".to_string())]),
+            12.0,
+        ),
+    ];
+    assert_eq!(
+        expected, rows,
+        "{expression}: both metrics and both datanodes contribute to job=api"
+    );
+    assert_eq!(cluster.network_do_get_active(), 0, "every body is drained");
+
+    fn fused_own_tree(node: &Arc<dyn ExecutionPlan>) -> String {
+        datafusion::physical_plan::displayable(node.as_ref())
+            .one_line()
+            .to_string()
+    }
+    fn scan_metric_names(node: &Arc<dyn ExecutionPlan>) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            if let Some(scan) = node.downcast_ref::<SeriesScanExec>()
+                && let RawLabelSource::PrimaryKey { metric_name, .. } = scan.scan_binding()
+            {
+                names.insert(metric_name.to_string());
+            }
+            stack.extend(node.children().into_iter().cloned());
+        }
+        names
+    }
+
+    let fused = observed_physical_nodes(&observer)
+        .into_iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .collect::<Vec<_>>();
+    let rendered = || {
+        fused
+            .iter()
+            .map(fused_own_tree)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let finals = fused
+        .iter()
+        .filter(|node| fused_own_tree(node).contains(" final"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let partials = fused
+        .iter()
+        .filter(|node| fused_own_tree(node).contains(" partial"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        1,
+        finals.len(),
+        "one global Final folds the discovered states: {}",
+        rendered()
+    );
+    assert!(
+        partials.len() >= 2,
+        "each discovered metric exports region Partial state: {}",
+        rendered()
+    );
+
+    let frontend_fused = native_plan_nodes(&plan)
+        .into_iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        1,
+        frontend_fused.len(),
+        "the frontend answers with its one Final: {}",
+        display_plan_tree(&plan)
+    );
+    let final_tree = fused_own_tree(&frontend_fused[0]);
+    assert!(final_tree.contains(" final"), "{final_tree}");
+    assert!(
+        final_tree.contains("Aggregate: avg by [job] final"),
+        "{final_tree}"
+    );
+    assert!(
+        final_tree.contains("Input: aggregate state"),
+        "{final_tree}"
+    );
+    assert!(!final_tree.contains("Input: raw samples"), "{final_tree}");
+
+    for partial in &partials {
+        let tree = fused_own_tree(partial);
+        assert!(tree.contains("Aggregate: avg by [job] partial"), "{tree}");
+        assert!(tree.contains("Input: raw samples"), "{tree}");
+        let metrics = scan_metric_names(partial);
+        assert_eq!(
+            1,
+            metrics.len(),
+            "a region Partial is bound to one discovered metric: {metrics:?}\n{tree}"
+        );
+        let declaration =
+            datatypes::series::frame::SeriesFrameDeclaration::parse(partial.schema().as_ref())
+                .unwrap_or_else(|error| {
+                    panic!("invalid Partial frame declaration: {error}:\n{tree}")
+                });
+        assert_eq!(
+            datatypes::series::frame::FrameContent::AggregateState,
+            declaration.content(),
+            "a region Partial exports aggregate state: {tree}"
+        );
+    }
+    let partial_metrics = partials
+        .iter()
+        .flat_map(scan_metric_names)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        std::collections::BTreeSet::from([
+            "disc_state_alpha".to_string(),
+            "disc_state_beta".to_string(),
+        ]),
+        partial_metrics,
+        "both discovered metrics export metric-bound region states"
+    );
+
+    let merge_scans = native_plan_nodes(&plan)
+        .into_iter()
+        .filter_map(|node| {
+            node.downcast_ref::<MergeScanExec>()
+                .map(|scan| scan.regions().to_vec())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        partial_metrics.len(),
+        merge_scans.len(),
+        "one frontend region read per discovered metric: {}",
+        display_plan_tree(&plan)
+    );
+    for regions in &merge_scans {
+        assert_eq!(
+            2,
+            regions.len(),
+            "each discovered metric reads both regions: {}",
+            display_plan_tree(&plan)
+        );
+    }
+    let regions = merge_scans
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(2, regions.len(), "the fixture spans two regions");
+
+    let mut owners = BTreeMap::new();
+    for (datanode_id, datanode) in &cluster.datanode_instances {
+        let mito = datanode
+            .region_server()
+            .mito_engine()
+            .expect("the datanode serves mito regions");
+        let owned = regions
+            .iter()
+            .filter(|region_id| mito.find_region(**region_id).is_some())
+            .count();
+        if owned > 0 {
+            owners.insert(*datanode_id, owned);
+        }
+    }
+    assert_eq!(
+        2,
+        owners.len(),
+        "the fixture's two regions are owned by both datanodes: {owners:?}"
+    );
+    assert_eq!(
+        2,
+        owners.values().sum::<usize>(),
+        "each region belongs to one of the two datanodes: {owners:?}"
+    );
+
+    let counted =
+        r#"count by (__name__) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 60, '60s') {counted}");
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let (_, counted_rows) = native_labelled_rows(output).await;
+    let named = |name: &str| BTreeMap::from([("__name__".to_string(), name.to_string())]);
+    assert_eq!(
+        vec![
+            (60_000, named("disc_state_alpha"), 2.0),
+            (60_000, named("disc_state_beta"), 3.0),
+        ],
+        counted_rows,
+        "{counted}: one group per discovered metric, named and counted on its own"
+    );
+
+    let sum = r#"sum by (job, site) ({__name__=~"disc_state_alpha|disc_state_beta", job="api"})"#;
+    let sql = format!("TQL EVAL (60, 120, '60s') {sum}");
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let (_, summed_rows) = native_labelled_rows(output).await;
+    let edge = BTreeMap::from([
+        ("job".to_string(), "api".to_string()),
+        ("site".to_string(), "edge".to_string()),
+    ]);
+    assert_eq!(
+        vec![
+            (
+                60_000,
+                BTreeMap::from([("job".to_string(), "api".to_string())]),
+                12.0,
+            ),
+            (
+                120_000,
+                BTreeMap::from([("job".to_string(), "api".to_string())]),
+                24.0,
+            ),
+            (60_000, edge.clone(), 28.0),
+            (120_000, edge, 36.0),
+        ],
+        summed_rows,
+        "{sum}: each discovered metric's Partial keeps its own source tags"
+    );
+
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE disc_state_gamma (
+            host STRING,
+            job STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY (host, job)
+        ) ENGINE=metric WITH ('on_physical_table' = 'disc_state_phy');
+        INSERT INTO disc_state_alpha (host, job, ts, val) VALUES
+            ('a', 'clash', 60000, 5), ('a', 'clash', 120000, 6);
+        INSERT INTO disc_state_gamma (host, job, ts, val) VALUES
+            ('a', 'api', 600000, 40), ('a', 'api', 660000, 70),
+            ('z', 'api', 600000, 30), ('z', 'api', 660000, 60),
+            ('a', 'clash', 60000, 1), ('a', 'clash', 120000, 3);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let assert_rate_plan = |plan: &Arc<dyn ExecutionPlan>,
+                            observer: &Arc<NativePlanObserver>,
+                            context: &str| {
+        let canonical = native_plan_nodes(plan)
+            .into_iter()
+            .filter(|node| {
+                node.name() == "FusedSeriesExec"
+                    && promql::extension_plan::is_canonical_producer_exec(node.as_ref())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            1,
+            canonical.len(),
+            "{context}: one global canonical merge producer: {}",
+            display_plan_tree(plan)
+        );
+        let merge_tree = fused_own_tree(&canonical[0]);
+        assert!(
+            merge_tree.contains("Merge: canonical label-set merge"),
+            "{context}: {merge_tree}"
+        );
+        assert!(
+            merge_tree.contains("Input: evaluated samples source=0"),
+            "{context}: the global merge reads evaluated frames: {merge_tree}"
+        );
+        assert!(
+            !merge_tree.contains("Window:") && !merge_tree.contains("Aggregate"),
+            "{context}: the global merge evaluates neither the windows nor a fold: {merge_tree}"
+        );
+        let declaration = SeriesFrameDeclaration::parse(canonical[0].schema().as_ref())
+            .unwrap_or_else(|error| panic!("{context}: merge frame: {error}"));
+        assert_eq!(
+            FrameContent::Evaluated,
+            declaration.content(),
+            "{context}: the merge exports evaluated frames"
+        );
+        let routers = find_plan_nodes_over(plan, "SeriesRepartitionExec", "FusedSeriesExec");
+        assert!(
+            routers
+                .iter()
+                .any(|router| router.children().iter().any(|child| {
+                    promql::extension_plan::is_canonical_producer_exec(child.as_ref())
+                })),
+            "{context}: the canonical router reads the global merge producer: {}",
+            display_plan_tree(plan)
+        );
+        for region in observer.region_plans() {
+            assert!(
+                native_plan_nodes(&region).iter().all(|node| {
+                    !promql::extension_plan::is_canonical_producer_exec(node.as_ref())
+                }),
+                "{context}: the canonical merge stays global: {}",
+                display_plan_tree(&region)
+            );
+        }
+        let mut region_windows = BTreeMap::new();
+        for region in observer.region_plans() {
+            for node in fused_nodes_in_root(&region) {
+                let tree = fused_own_tree(&node);
+                if !tree.contains("Window: rate ") {
+                    continue;
+                }
+                assert!(
+                    !tree.contains("Aggregate") && tree.contains("Input: raw samples source=0"),
+                    "{context}: a regional window producer evaluates its metric's rate: {tree}"
+                );
+                let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
+                    .unwrap_or_else(|error| panic!("{context}: window frame: {error}"));
+                assert_eq!(
+                    FrameContent::Evaluated,
+                    declaration.content(),
+                    "{context}: the regional window exports evaluated frames: {tree}"
+                );
+                let metrics = scan_metric_names(&node);
+                assert_eq!(
+                    1,
+                    metrics.len(),
+                    "{context}: a regional window producer reads one metric: {metrics:?}\n{tree}"
+                );
+                region_windows.insert(metrics.into_iter().next().expect("one metric"), tree);
+            }
+        }
+        assert_eq!(
+            std::collections::BTreeSet::from([
+                "disc_state_alpha".to_string(),
+                "disc_state_gamma".to_string(),
+            ]),
+            region_windows
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "{context}: each discovered metric evaluates its window in the regions: \
+             {region_windows:?}"
+        );
+        let merge_scans = native_plan_nodes(plan)
+            .into_iter()
+            .filter(|node| node.downcast_ref::<MergeScanExec>().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            2,
+            merge_scans.len(),
+            "{context}: one region read per discovered metric: {}",
+            display_plan_tree(plan)
+        );
+        for scan in &merge_scans {
+            let scan = scan.downcast_ref::<MergeScanExec>().expect("merge scan");
+            let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+                .unwrap_or_else(|error| panic!("{context}: merge scan frame: {error}"));
+            assert_eq!(
+                (FrameContent::Evaluated, FrameLabelMode::Explicit),
+                (declaration.content(), declaration.labels()),
+                "{context}: the regions ship evaluated window frames, not aggregate states"
+            );
+        }
+    };
+
+    let expression = r#"rate({__name__=~"disc_state_alpha|disc_state_gamma", job="api"}[2m])"#;
+    let sql = format!("TQL EVAL (120, 660, '60s') {expression}");
+    observer.clear();
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed: {error}"));
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let (columns, rows) = native_labelled_rows(output).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "host".to_string(),
+        "job".to_string(),
+        "ts".to_string(),
+        expression_name(expression),
+    ];
+    expected_columns.sort();
+    assert_eq!(expected_columns, columns, "{expression}");
+    let api = |host: &str| {
+        BTreeMap::from([
+            ("host".to_string(), host.to_string()),
+            ("job".to_string(), "api".to_string()),
+        ])
+    };
+    let expected = vec![
+        (120_000, api("a"), 1.0 / 30.0),
+        (660_000, api("a"), 0.5),
+        (120_000, api("z"), 1.0 / 6.0),
+        (660_000, api("z"), 0.5),
+    ];
+    assert_eq!(expected.len(), rows.len(), "{expression}: {rows:?}");
+    for (actual, expected) in rows.iter().zip(&expected) {
+        assert_eq!(
+            (actual.0, &actual.1),
+            (expected.0, &expected.1),
+            "{expression}: {rows:?}"
+        );
+        assert!(
+            (actual.2 - expected.2).abs() < 1e-9,
+            "{expression}: {actual:?} != {expected:?}"
+        );
+    }
+    assert_rate_plan(&plan, &observer, expression);
+
+    let overlap = r#"rate({__name__=~"disc_state_alpha|disc_state_gamma", job="clash"}[2m])"#;
+    let sql = format!("TQL EVAL (120, 120, '60s') {overlap}");
+    observer.clear();
+    let output = instance
+        .do_query(&sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("`{sql}` failed to plan: {error}"));
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let error = collect_error(output).await;
+    assert!(
+        error.contains("vector cannot contain metrics with the same labelset"),
+        "{overlap}: the overlapping evaluation position reports the duplicate label set: {error}"
+    );
+    assert!(
+        error.contains("host=\"a\"") && error.contains("job=\"clash\""),
+        "{overlap}: the duplicate is the ordinary label set both metrics map to: {error}"
+    );
+    assert_rate_plan(&plan, &observer, overlap);
+}
+
 /// A discovered selector over two metrics whose value fields are named differently re-declares
 /// one metric's field above its merge scan, and the distributed plan executes that node.
 ///
@@ -11430,63 +12033,520 @@ async fn native_promql_cross_table_pairs_run_above_both_regions() {
     }
 }
 
-/// A nameless selector reads every metric it matches, and each output row keeps its own name.
-///
-/// The two metrics hold the same ordinary label `job="api"` and differ only in their values, so
-/// `__name__` is the one thing that tells their series apart: a plan that dropped it would report
-/// one label set twice, and a plan that bound one metric's name to both rows would report a name
-/// one of them does not carry. Each row's name is asserted together with its value, so a row cannot
-/// pass by carrying the right name and another metric's samples.
-///
-/// The aggregate form of the same selector folds the names away, so it is asserted separately in
-/// [`native_promql_discovery_under_an_aggregate_sums_the_discovered_metric`].
+fn labelled(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect()
+}
+
+fn assert_discovery_route(observer: &NativePlanObserver, series_scans: usize, context: &str) {
+    assert_eq!(
+        observed_series_scans(observer).len(),
+        series_scans,
+        "{context}: the discovered selector plans {series_scans} series scans over the one \
+         physical table"
+    );
+    assert!(
+        observed_physical_nodes(observer)
+            .iter()
+            .any(|node| node.name() == "FusedSeriesExec"),
+        "{context}: the discovered selector did not reach the fused node"
+    );
+}
+
+fn assert_no_join_discovery(observer: &NativePlanObserver, context: &str) {
+    let nodes = observed_physical_nodes(observer)
+        .iter()
+        .map(|node| node.name().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        nodes.iter().any(|name| name == "FusedSeriesExec"),
+        "{context}: did not reach the fused node: {nodes:?}"
+    );
+    assert!(
+        nodes.iter().all(|name| name != "JoinExec"),
+        "{context}: discovery joined metric tables instead of enumerating them: {nodes:?}"
+    );
+}
+
+/// Compares rows without dumping a large fixture on failure.
+fn assert_labelled_rows(
+    actual: &[(i64, BTreeMap<String, String>, f64)],
+    expected: &[(i64, BTreeMap<String, String>, f64)],
+    context: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: {} rows, expected {}",
+        actual.len(),
+        expected.len()
+    );
+    if let Some((index, (found, want))) = actual
+        .iter()
+        .zip(expected)
+        .enumerate()
+        .find(|(_, (found, want))| found != want)
+    {
+        panic!(
+            "{context}: row {index} of {} differs: actual={found:?}, expected={want:?}",
+            actual.len()
+        );
+    }
+}
+
+/// A nameless selector answers every metric it matches, and each output row keeps its own name:
+/// both metrics carry the same `job="api"` label and differ only in their values, so `__name__`
+/// is what tells their series apart.
+async fn assert_native_promql_discovery_names_each_metric_it_reads(
+    instance_name: &str,
+    physical: &str,
+    alpha: &str,
+    beta: &str,
+    physical_options: &str,
+) {
+    let (standalone, observer) =
+        native_test_instance(GreptimeDbStandaloneBuilder::new(instance_name)).await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        &format!(
+            r#"
+            CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("physical_metric_table" = "true"{physical_options});
+            CREATE TABLE {alpha} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("on_physical_table" = "{physical}");
+            CREATE TABLE {beta} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+                ENGINE=metric WITH ("on_physical_table" = "{physical}");
+            INSERT INTO {alpha} (job, ts, val) VALUES ('api', 0, 1);
+            INSERT INTO {beta} (job, ts, val) VALUES ('api', 0, 2);
+            "#
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expected_rows = vec![
+        (0, labelled(&[("__name__", alpha), ("job", "api")]), 1.0),
+        (0, labelled(&[("__name__", beta), ("job", "api")]), 2.0),
+    ];
+    let expected_groups = vec![
+        (0, labelled(&[("__name__", alpha)]), 1.0),
+        (0, labelled(&[("__name__", beta)]), 2.0),
+    ];
+    for (phase, flush) in [("before flush", false), ("after flush", true)] {
+        if flush {
+            execute_all(
+                &instance,
+                &format!("ADMIN FLUSH_TABLE('{physical}')"),
+                QueryContext::arc(),
+            )
+            .await;
+        }
+        for (form, query, expected) in [
+            (
+                "selector",
+                r#"{job="api"}"#.to_string(),
+                expected_rows.clone(),
+            ),
+            (
+                "sum by (__name__)",
+                r#"sum by (__name__) ({job="api"})"#.to_string(),
+                expected_groups.clone(),
+            ),
+        ] {
+            observer.clear();
+            let (_, rows) = native_labelled_rows(discovery_query(&instance, &query).await).await;
+            let context = format!("`{form}` {phase}");
+            assert_discovery_route(&observer, 1, &context);
+            assert_labelled_rows(&rows, &expected, &context);
+        }
+    }
+}
+
+/// Default `sst_format` (flat) and its default sparse primary key.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_names_each_metric_it_reads() {
     common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+    assert_native_promql_discovery_names_each_metric_it_reads(
         "native_promql_discovery_names",
-    ))
+        "native_dn_phy",
+        "native_dn_alpha",
+        "native_dn_beta",
+        "",
+    )
     .await;
-    let instance = standalone.fe_instance().clone();
-    // Two logical metrics of one physical table, whose rows hold the same ordinary label: only the
-    // metric name tells their series apart.
+}
+
+/// Narthex physical table.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_names_each_metric_it_reads_narthex() {
+    common_telemetry::init_default_ut_logging();
+    assert_native_promql_discovery_names_each_metric_it_reads(
+        "native_promql_discovery_names_narthex",
+        "native_dn_narthex_phy",
+        "native_dn_narthex_alpha",
+        "native_dn_narthex_beta",
+        r#", "sst_format" = "narthex""#,
+    )
+    .await;
+}
+
+/// An explicit dense primary key encoding shares one scan before and after a flush.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_names_each_metric_it_reads_dense() {
+    common_telemetry::init_default_ut_logging();
+    assert_native_promql_discovery_names_each_metric_it_reads(
+        "native_promql_discovery_names_dense",
+        "native_dn_dense_phy",
+        "native_dn_dense_alpha",
+        "native_dn_dense_beta",
+        r#", "primary_key_encoding" = "dense""#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_discovery_restores_shared_metric_names() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("dist_native_shared_names")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
     execute_all(
         &instance,
         r#"
-        CREATE TABLE native_dn_phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+        CREATE TABLE shared_time_phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:00:00', ts >= '1970-01-01 00:00:00')
             ENGINE=metric WITH ("physical_metric_table" = "true");
-        CREATE TABLE native_dn_alpha (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("on_physical_table" = "native_dn_phy");
-        CREATE TABLE native_dn_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-            ENGINE=metric WITH ("on_physical_table" = "native_dn_phy");
-        INSERT INTO native_dn_alpha (job, ts, val) VALUES ('api', 0, 1);
-        INSERT INTO native_dn_beta (job, ts, val) VALUES ('api', 0, 2);
-        ADMIN FLUSH_TABLE('native_dn_phy');
+        CREATE TABLE shared_time_alpha (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "shared_time_phy");
+        CREATE TABLE shared_time_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "shared_time_phy");
+        INSERT INTO shared_time_alpha (job, ts, val) VALUES ('api', -1000, 10), ('api', 0, 2);
+        INSERT INTO shared_time_beta (job, ts, val) VALUES ('api', -1000, 20), ('api', 0, 3);
+
+        CREATE TABLE shared_tag_phy (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            PARTITION ON COLUMNS (pod) (pod < 'm', pod >= 'm')
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE shared_tag_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            ENGINE=metric WITH ("on_physical_table" = "shared_tag_phy");
+        CREATE TABLE shared_tag_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "shared_tag_phy");
+        INSERT INTO shared_tag_alpha (job, pod, ts, val) VALUES ('web', 'west', 0, 5), ('web', 'excluded', 0, 99);
+        INSERT INTO shared_tag_beta (job, ts, val) VALUES ('web', 0, 7);
         "#,
         QueryContext::arc(),
     )
     .await;
 
-    observer.clear();
-    let (columns, rows) =
-        native_labelled_rows(discovery_query(&instance, "{job=\"api\"}").await).await;
-    assert!(
-        observed_physical_nodes(&observer)
-            .into_iter()
-            .any(|node| node.name() == "FusedSeriesExec"),
-        "the discovered selector did not reach the fused node: {columns:?} {rows:?}"
-    );
-    let named = rows
-        .iter()
-        .map(|(_, labels, value)| (labels.get("__name__").cloned().unwrap_or_default(), *value))
+    for (query, expected) in [
+        (
+            r#"sum by (__name__) ({__name__=~"shared_time_.+", job="api"})"#,
+            [("shared_time_alpha", 2.0), ("shared_time_beta", 3.0)],
+        ),
+        (
+            r#"sum by (__name__) ({__name__=~"shared_tag_.+", job="web", pod!="excluded"})"#,
+            [("shared_tag_alpha", 5.0), ("shared_tag_beta", 7.0)],
+        ),
+    ] {
+        cluster.reset_network_do_get_peak();
+        let output = discovery_query(&instance, query).await;
+        let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+        let shape = native_plan_shape(plan);
+        assert!(
+            shape.fused > 0,
+            "{query}: expected native execution: {plan:?}"
+        );
+        assert_eq!(
+            shape.regions_per_scan,
+            [2],
+            "{query}: one shared scan: {plan:?}"
+        );
+        // Region plans omit the name bindings. Only the frontend can restore them.
+        assert!(
+            native_plan_nodes(plan).iter().any(|node| {
+                node.name() == "RawSeriesSourceExec"
+                    && find_plan_node(node, "MergeScanExec").is_some()
+            }),
+            "{query}: missing name restoration above MergeScan: {plan:?}"
+        );
+        let (_, rows) = native_labelled_rows(output).await;
+        assert!(cluster.network_do_get_peak_active() > 0, "{query}");
+        assert_labelled_rows(
+            &rows,
+            &expected.map(|(name, value)| (0, labelled(&[("__name__", name)]), value)),
+            query,
+        );
+    }
+}
+
+/// Covers `metric_count` logical metrics on one explicit Narthex physical table: every logical
+/// metric holds the same `job="api"` and `job="other"` rows at timestamp 0, and
+/// `native_scale_control` is excluded by every case's regex.
+///
+/// Each case is a `(label, selected, name regex)` tuple.
+async fn native_promql_discovery_shared_scan_scale(
+    instance: &Arc<Instance>,
+    observer: &Arc<NativePlanObserver>,
+    metric_count: usize,
+    cases: &[(&str, &[usize], &str)],
+) {
+    const BATCH: usize = 128;
+    let physical = "native_scale_phy";
+    let control = "native_scale_control";
+    let name = |index: usize| format!("native_scale_{index:04}");
+    execute_all(
+        instance,
+        &format!(
+            "CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
+             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"sst_format\" = \"narthex\")"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    let tables = (0..metric_count)
+        .map(|index| (name(index), index))
+        .chain(std::iter::once((control.to_string(), metric_count)))
         .collect::<Vec<_>>();
-    assert_eq!(
-        named,
-        vec![
-            ("native_dn_alpha".to_string(), 1.0),
-            ("native_dn_beta".to_string(), 2.0),
+    for chunk in tables.chunks(BATCH) {
+        let sql = chunk
+            .iter()
+            .map(|(table, _)| {
+                format!(
+                    "CREATE TABLE {table} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
+                     ENGINE=metric WITH (\"on_physical_table\" = \"{physical}\")"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        let outputs = instance
+            .create_logical_tables(&sql, QueryContext::arc())
+            .await
+            .unwrap();
+        assert_eq!(
+            outputs.len(),
+            chunk.len(),
+            "logical table batch created every table"
+        );
+    }
+
+    let schema = vec![
+        ColumnSchema {
+            column_name: "job".to_string(),
+            datatype: ColumnDataType::String as i32,
+            semantic_type: SemanticType::Tag as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "ts".to_string(),
+            datatype: ColumnDataType::TimestampMillisecond as i32,
+            semantic_type: SemanticType::Timestamp as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "val".to_string(),
+            datatype: ColumnDataType::Float64 as i32,
+            semantic_type: SemanticType::Field as i32,
+            ..Default::default()
+        },
+    ];
+    for chunk in tables.chunks(BATCH) {
+        let inserts = chunk
+            .iter()
+            .map(|(table, index)| RowInsertRequest {
+                table_name: table.clone(),
+                rows: Some(Rows {
+                    schema: schema.clone(),
+                    rows: vec![
+                        Row {
+                            values: vec![
+                                ValueData::StringValue("api".to_string()).into(),
+                                ValueData::TimestampMillisecondValue(0).into(),
+                                ValueData::F64Value(*index as f64 + 1.0).into(),
+                            ],
+                        },
+                        Row {
+                            values: vec![
+                                ValueData::StringValue("other".to_string()).into(),
+                                ValueData::TimestampMillisecondValue(0).into(),
+                                ValueData::F64Value((metric_count + *index + 1) as f64).into(),
+                            ],
+                        },
+                    ],
+                }),
+            })
+            .collect::<Vec<_>>();
+        instance
+            .handle_row_inserts(
+                RowInsertRequests { inserts },
+                QueryContext::arc(),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let prepared = cases
+        .iter()
+        .map(|&(case, selected, pattern)| {
+            let selector = format!(r#"{{__name__=~"{pattern}", job="api"}}"#);
+            let mut expected = selected
+                .iter()
+                .map(|index| {
+                    let mut labels = BTreeMap::new();
+                    labels.insert("__name__".to_string(), name(*index));
+                    labels.insert("job".to_string(), "api".to_string());
+                    (0, labels, *index as f64 + 1.0)
+                })
+                .collect::<Vec<_>>();
+            expected.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+            (case, selector, selected, expected)
+        })
+        .collect::<Vec<_>>();
+
+    for (phase, flush) in [("before flush", false), ("after flush", true)] {
+        if flush {
+            execute_all(
+                instance,
+                &format!("ADMIN FLUSH_TABLE('{physical}')"),
+                QueryContext::arc(),
+            )
+            .await;
+        }
+        for (case, selector, _, expected) in &prepared {
+            observer.clear();
+            let (_, rows) = native_labelled_rows(discovery_query(instance, selector).await).await;
+            let context = format!("{case} {phase}");
+            assert_discovery_route(observer, 1, &context);
+            assert_labelled_rows(&rows, expected, &context);
+        }
+    }
+
+    for (case, selector, selected, _) in &prepared {
+        observer.clear();
+        let (_, groups) = native_labelled_rows(
+            discovery_query(instance, &format!("sum by (__name__) ({selector})")).await,
+        )
+        .await;
+        let context = format!("{case}: sum by (__name__)");
+        assert_discovery_route(observer, 1, &context);
+        let mut expected_groups = selected
+            .iter()
+            .map(|index| {
+                let mut labels = BTreeMap::new();
+                labels.insert("__name__".to_string(), name(*index));
+                (0, labels, *index as f64 + 1.0)
+            })
+            .collect::<Vec<_>>();
+        expected_groups.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+        assert_labelled_rows(&groups, &expected_groups, &context);
+    }
+}
+
+/// The regular scale case covers 129 logical metrics on one explicit Narthex physical table.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_shared_scan_129_metrics() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_shared_scan_129",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let selected = (0..129).collect::<Vec<_>>();
+    let cases: &[(&str, &[usize], &str)] = &[
+        (
+            "narrow 3",
+            &[0, 64, 128],
+            r"^native_scale_(0000|0064|0128)$",
+        ),
+        (
+            "129 metrics",
+            selected.as_slice(),
+            r"^native_scale_[0-9]{4}$",
+        ),
+    ];
+    native_promql_discovery_shared_scan_scale(&instance, &observer, 129, cases).await;
+
+    let explain = r#"TQL EXPLAIN (0, 0, '1s') {__name__=~"^native_scale_[0-9]{4}$", job="api"}"#;
+    let output = native_tql_output(&instance, explain, true).await;
+    let plan = native_output_text(output).await;
+    assert!(
+        plan.contains("FusedSeriesExec") && plan.contains("Input: raw samples source=0"),
+        "the 129-metric EXPLAIN plan did not take the native fused route"
+    );
+    assert!(
+        !plan.contains("metrics="),
+        "TQL EXPLAIN must plan without executing the samples"
+    );
+}
+
+/// One discovered metric carries `pod` and one does not: `pod!="excluded"` rejects the excluded
+/// pod and still matches the series whose logical table has no `pod` column.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_discovery_heterogeneous_tags",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE native_ht_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
+        CREATE TABLE native_ht_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
+            ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
+        CREATE TABLE native_ht_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
+        INSERT INTO native_ht_alpha (job, pod, ts, val) VALUES
+            ('api', 'keep', 0, 1.5),
+            ('api', 'excluded', 0, 99.5),
+            ('other', 'keep', 0, 98.5);
+        INSERT INTO native_ht_beta (job, ts, val) VALUES
+            ('api', 0, 2.5),
+            ('other', 0, 97.5);
+        ADMIN FLUSH_TABLE('native_ht_phy');
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let query = r#"{__name__=~"^(native_ht_alpha|native_ht_beta)$", job="api", pod!="excluded"}"#;
+    observer.clear();
+    let (_, rows) = native_labelled_rows(discovery_query(&instance, query).await).await;
+    assert_discovery_route(&observer, 1, query);
+    assert_labelled_rows(
+        &rows,
+        &[
+            (
+                0,
+                labelled(&[
+                    ("__name__", "native_ht_alpha"),
+                    ("job", "api"),
+                    ("pod", "keep"),
+                ]),
+                1.5,
+            ),
+            (
+                0,
+                labelled(&[("__name__", "native_ht_beta"), ("job", "api")]),
+                2.5,
+            ),
         ],
-        "each row reports its own metric's name and samples: {rows:?}"
+        query,
     );
 }
 
@@ -11941,14 +13001,11 @@ async fn native_labelled_rows(
     (columns, rows)
 }
 
-/// `sum({job="api"})` over one discovered metric is planned and executed natively, and folds the
-/// one series the matcher keeps.
+/// `sum({job="api"})` over one discovered metric is planned and executed natively, folding the
+/// metric's `api` series (2) and dropping the row the matcher rejects.
 ///
-/// The selector names no metric, so the frontend answers it by enumerating the schema's logical
-/// metric tables: one here, on its own physical metric table. The aggregate folds that metric's
-/// `api` series (2) and drops the row the matcher rejects. The observer proves the fused route is
-/// what ran - a fused node was planned, and none of the observed nodes is a join, since discovery
-/// enumerates the metric tables instead of joining them.
+/// Discovery enumerates the schema's logical metric tables, so the selector is planned over the
+/// metric's own physical metric table; a fused node and no join is what proves that route ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric() {
     common_telemetry::init_default_ut_logging();
@@ -11971,17 +13028,9 @@ async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric()
     .await;
 
     observer.clear();
-    let (columns, rows) =
+    let (_, rows) =
         native_labelled_rows(discovery_query(&instance, r#"sum({job="api"})"#).await).await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the aggregated discovery did not reach the fused node: {columns:?} {rows:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {rows:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum({job="api"})"#);
     let values = rows
         .iter()
         .map(|(_, labels, value)| (labels.len(), *value))
@@ -11997,13 +13046,9 @@ async fn native_promql_discovery_under_an_aggregate_sums_the_discovered_metric()
 /// `sum({job="api"})` over two discovered metrics is planned and executed natively, and keeps the
 /// two metrics apart when the aggregate groups by their name.
 ///
-/// The selector names no metric, so the frontend answers it by enumerating the schema's logical
-/// metric tables: two here, each on its own physical metric table. The aggregate folds both `api`
-/// series (2 and 3) and drops the rows the matcher rejects; grouping by `__name__` instead reports
-/// one group per metric, even though the ordinary labels of their series are identical. The
-/// observer proves the fused route is what ran for both statements - a fused node was planned, and
-/// none of the observed nodes is a join, since discovery enumerates the metric tables instead of
-/// joining them.
+/// Each metric sits on its own physical metric table: the aggregate folds both `api` series (2 and
+/// 3), and `sum by (__name__)` reports one group per metric even though their ordinary labels are
+/// identical.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both() {
     common_telemetry::init_default_ut_logging();
@@ -12031,17 +13076,9 @@ async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both()
     .await;
 
     observer.clear();
-    let (columns, rows) =
+    let (_, rows) =
         native_labelled_rows(discovery_query(&instance, r#"sum({job="api"})"#).await).await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the aggregated discovery did not reach the fused node: {columns:?} {rows:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {rows:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum({job="api"})"#);
     let values = rows
         .iter()
         .map(|(_, labels, value)| (labels.len(), *value))
@@ -12056,19 +13093,11 @@ async fn native_promql_discovery_over_two_metrics_under_an_aggregate_sums_both()
     // Grouping by the metric name must keep the two metrics apart even though their ordinary
     // labels are identical: two groups, each named after its own metric.
     observer.clear();
-    let (columns, groups) = native_labelled_rows(
+    let (_, groups) = native_labelled_rows(
         discovery_query(&instance, r#"sum by (__name__) ({job="api"})"#).await,
     )
     .await;
-    let observed = observed_physical_nodes(&observer);
-    assert!(
-        observed.iter().any(|node| node.name() == "FusedSeriesExec"),
-        "the grouped discovery did not reach the fused node: {columns:?} {groups:?}"
-    );
-    assert!(
-        observed.iter().all(|node| node.name() != "JoinExec"),
-        "discovery joined metric tables instead of enumerating them: {columns:?} {groups:?}"
-    );
+    assert_no_join_discovery(&observer, r#"sum by (__name__) ({job="api"})"#);
     // The answer's row order is a plan choice, so the groups are compared by name.
     let mut named = groups
         .iter()
