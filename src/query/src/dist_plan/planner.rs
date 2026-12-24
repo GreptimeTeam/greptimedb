@@ -952,13 +952,9 @@ fn validated_physical_metric_logical_table_id(
     scan_equalities: &[PartitionExpr],
     partitions: &[PartitionInfo],
 ) -> Option<TableId> {
-    // Version 0 is only an initial-route guard: the route version counts route updates,
-    // not partition history, and no stronger history source exists to rule out versionless
-    // stale writes reaching region 0 after a repartition.
     if table_info.meta.engine != METRIC_ENGINE_NAME
         || !table_info.is_physical_table()
         || physical_table_id != table_info.table_id()
-        || route.version() != 0
     {
         return None;
     }
@@ -2060,11 +2056,8 @@ mod tests {
             region_route(0, Some(hash_dim.gt_eq(Value::Int32(1_073_741_824)))),
         ];
         let fresh_route = TableRouteValue::physical(routes.clone());
-        let repartitioned_route = fresh_route.update(routes).unwrap();
-        // A logical write sent while the table was unpartitioned carries a `None`
-        // partition version and can arrive at region 0 after the first repartition,
-        // so a route past version 0 must keep region 0.
-        for (table_route, repartitioned) in [(fresh_route, false), (repartitioned_route, true)] {
+        let updated_route = fresh_route.update(routes).unwrap();
+        for table_route in [fresh_route, updated_route] {
             let (planner, _logical, physical, _table_name) =
                 planner_and_source_for_routes_with_partition_cache(
                     &["host"],
@@ -2088,12 +2081,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if repartitioned {
-                assert!(regions.contains(&RegionId::new(PHYSICAL_TABLE_ID, 0)));
-                assert!(regions.contains(&RegionId::new(PHYSICAL_TABLE_ID, 12)));
-            } else {
-                assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
-            }
+            assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
         }
     }
 

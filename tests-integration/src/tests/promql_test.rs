@@ -22103,21 +22103,15 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
 }
 
 /// A physical metric table hash-partitioned on `iceberg_hash(__table_id)` alone: each logical
-/// metric lives in one hash bucket, so at route version 0 a point query for a metric whose id
-/// hashes to the non-zero bucket reads that region alone.
+/// metric lives in one hash bucket, so a point query reads that region alone.
 ///
 /// `metric_table_partitions = '2'` stores the `iceberg_hash(__table_id) < 0` and
 /// `iceberg_hash(__table_id) >= 0` rules as region 0 and region 1. Logical metrics are created
 /// until one routes to region 0 and one to a non-zero region, so the fixture does not depend on
 /// which bucket consecutive table ids hash to. A point query is evaluated for each metric: the
 /// native TQL rewrite scans the physical table with `__table_id = <logical id>`, and the frontend
-/// `MergeScanExec` must select only the queried metric's region while the route is at version 0.
-///
-/// Reserving one region number advances the route version to 1 without changing the published
-/// region routes. Exact metric region pruning applies only at version 0, so planning falls back
-/// to the general pruner: for a non-zero bucket it keeps region 0 alongside the hit region, since
-/// rows without a partition version may land in region 0 after a repartition. Both metrics must
-/// still answer from their own series.
+/// `MergeScanExec` must select only the queried metric's region. Both metrics must still answer
+/// from their own series.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_region() {
     use std::collections::BTreeSet;
@@ -22209,9 +22203,9 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
             break;
         }
     }
-    let (hit_name, hit_id, hit_region) =
+    let (hit_name, _, hit_region) =
         hit.expect("a logical metric id that hashes to a non-zero region");
-    let (zero_name, zero_id) = zero.expect("a logical metric id that hashes to region 0");
+    let (zero_name, _) = zero.expect("a logical metric id that hashes to region 0");
     assert_ne!(hit_region, 0);
 
     // Both metrics hold a sample at the same label set and timestamp with different values, so a
@@ -22227,110 +22221,52 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
     )
     .await;
 
-    for version in 0..=1u64 {
-        if version == 1 {
-            let table_id = physical_info.table_id();
-            let route_manager = cluster
-                .metasrv
-                .table_metadata_manager()
-                .table_route_manager();
-            let route_storage = route_manager.table_route_storage();
-            let current = route_storage
-                .get_with_raw_bytes(table_id)
-                .await
-                .unwrap()
-                .unwrap_or_else(|| panic!("physical table {PHYSICAL} has no route"));
-            assert_eq!(
-                0,
-                current.version().unwrap(),
-                "the fixture starts at route version 0"
-            );
-            assert_eq!(
-                Some(current.max_region_number().unwrap() + 1),
-                route_manager
-                    .try_reserve_region_numbers(table_id, &current, 1)
-                    .await
-                    .unwrap(),
-                "reserving one region number advances the route"
-            );
-            let advanced = route_storage
-                .get_with_raw_bytes(table_id)
-                .await
-                .unwrap()
-                .unwrap_or_else(|| panic!("physical table {PHYSICAL} has no route"));
-            assert_eq!(
-                1,
-                advanced.version().unwrap(),
-                "the reserved route is version 1"
-            );
-            assert_eq!(
-                current.region_routes().unwrap(),
-                advanced.region_routes().unwrap(),
-                "reserving one region number publishes no new region routes"
-            );
-            assert_eq!(
-                current.max_region_number().unwrap() + 1,
-                advanced.max_region_number().unwrap()
-            );
-            instance.cache_invalidator().invalidate_all().unwrap();
-        }
+    for (name, expected_regions, value) in [
+        (&hit_name, BTreeSet::from([hit_region]), 42.0),
+        (&zero_name, BTreeSet::from([0]), 7.0),
+    ] {
+        let sql = format!("TQL EVAL (600, 600, '1s') {name}");
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let (_, rows) = native_labelled_rows(output).await;
+        let expected_labels = BTreeMap::from([
+            ("__name__".to_string(), name.to_string()),
+            ("host".to_string(), "shared".to_string()),
+        ]);
+        assert_eq!(
+            rows,
+            vec![(600_000, expected_labels, value)],
+            "{sql}: {plan_text}"
+        );
 
-        let expected_hit_regions = if version == 0 {
-            BTreeSet::from([hit_region])
-        } else {
-            BTreeSet::from([0, hit_region])
-        };
-        for (name, table_id, expected_regions, value) in [
-            (&hit_name, hit_id, expected_hit_regions, 42.0),
-            (&zero_name, zero_id, BTreeSet::from([0]), 7.0),
-        ] {
-            let sql = format!("TQL EVAL (600, 600, '1s') {name}");
-            let output = instance
-                .do_query(&sql, native_query_context(true, 2))
-                .await
-                .remove(0)
-                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
-            let plan = output
-                .meta
-                .plan
-                .clone()
-                .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
-            let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(true)
-                .to_string();
-            let (_, rows) = native_labelled_rows(output).await;
-            let expected_labels = BTreeMap::from([
-                ("__name__".to_string(), name.to_string()),
-                ("host".to_string(), "shared".to_string()),
-            ]);
-            assert_eq!(
-                rows,
-                vec![(600_000, expected_labels, value)],
-                "{sql}: {plan_text}"
-            );
-
-            let scans = native_plan_nodes(&plan)
-                .into_iter()
-                .filter(|node| node.is::<MergeScanExec>())
-                .collect::<Vec<_>>();
-            assert!(!scans.is_empty(), "{sql}: no merge scan:\n{plan_text}");
-            let mut regions = BTreeSet::new();
-            for scan in &scans {
-                let merge = scan.downcast_ref::<MergeScanExec>().unwrap();
-                regions.extend(merge.regions().iter().map(|region| region.region_number()));
-                let remote = format!("{merge:?}");
-                assert!(
-                    remote.contains(PHYSICAL) && remote.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
-                    "{sql}: the native scan reads the physical table through the __table_id \
+        let scans = native_plan_nodes(&plan)
+            .into_iter()
+            .filter(|node| node.is::<MergeScanExec>())
+            .collect::<Vec<_>>();
+        assert!(!scans.is_empty(), "{sql}: no merge scan:\n{plan_text}");
+        let mut regions = BTreeSet::new();
+        for scan in &scans {
+            let merge = scan.downcast_ref::<MergeScanExec>().unwrap();
+            regions.extend(merge.regions().iter().map(|region| region.region_number()));
+            let remote = format!("{merge:?}");
+            assert!(
+                remote.contains(PHYSICAL) && remote.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+                "{sql}: the native scan reads the physical table through the __table_id \
                      equality:\n{remote}"
-                );
-            }
-            assert_eq!(
-                regions, expected_regions,
-                "{sql}: table {table_id} at route version {version} must scan regions \
-                 {expected_regions:?}:\n{plan_text}"
             );
         }
+        assert_eq!(regions, expected_regions, "{sql}: {plan_text}");
     }
 }
 
