@@ -11419,14 +11419,23 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
     )
     .await;
 
+    let regional_pair = |sql: &str| {
+        assert_cte_native_frontend_merge_scan(&observer.root_plan(), sql);
+        let plan = observer.two_input_fused();
+        assert_two_source_native_plan(&observer, &plan, true);
+        for child in plan.children() {
+            assert!(through_native_edge(child).is::<SeriesScanExec>(), "{sql}");
+        }
+        plan
+    };
+
     // Distinct matcher inputs produce an independently checked noncommutative result.
     let instant_sql =
         format!("TQL EVAL (5, 5, '1s') {table}{{kind=\"a\"}} - on(host) {table}{{kind=\"b\"}}");
     observer.clear();
     let instant_rows =
         native_result_rows(native_tql_output(&instance, &instant_sql, true).await).await;
-    let instant_plan = observer.two_input_fused();
-    assert_two_source_native_plan(&observer, &instant_plan, true);
+    regional_pair(&instant_sql);
     let instant_expected = (0..HOSTS)
         .map(|host| (5_000, format!("h{host:04}"), -915.0))
         .collect::<Vec<_>>();
@@ -11443,8 +11452,7 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
     observer.clear();
     let wrapped_rows =
         native_result_rows(native_tql_output(&instance, &wrapped_sql, true).await).await;
-    let wrapped_match = observer.two_input_fused();
-    assert_two_source_native_plan(&observer, &wrapped_match, true);
+    regional_pair(&wrapped_sql);
     let wrapped_expected = (0..HOSTS)
         .map(|host| {
             (
@@ -11466,60 +11474,31 @@ async fn native_promql_binary_join_uses_two_independent_scans() {
     );
     observer.clear();
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
-    let plan = observer.two_input_fused();
-    assert_two_source_native_plan(&observer, &plan, true);
-    let input_samples = fused_metric_set(&plan)
-        .iter()
-        .filter_map(|metric| match metric.value() {
-            datafusion::physical_plan::metrics::MetricValue::Count { name, count }
-                if name.as_ref() == "native.root.input_samples" =>
-            {
-                Some(count.value())
-            }
-            _ => None,
-        })
-        .sum::<usize>();
-    assert_eq!(
-        input_samples,
-        HOSTS * 2,
-        "the binary consumes one evaluated value from each operand per host"
-    );
-    for metric_name in [
-        "native.root.left.input_samples",
-        "native.root.right.input_samples",
+    let plan = regional_pair(&sql);
+    // The region evaluates both windows before matching one value per side and host.
+    let metrics = fused_metric_set(&plan);
+    for (metric_name, expected) in [
+        ("native.root.input_samples", HOSTS * 2),
+        ("native.root.left.input_samples", HOSTS * 4),
+        ("native.root.right.input_samples", HOSTS * 2),
+        ("native.root.left.output_values", HOSTS),
+        ("native.root.right.output_values", HOSTS),
     ] {
-        let source_samples = fused_metric_set(&plan)
+        let actual = metrics
             .iter()
-            .filter_map(|metric| match metric.value() {
-                datafusion::physical_plan::metrics::MetricValue::Count { name, count }
-                    if name.as_ref() == metric_name =>
-                {
-                    Some(count.value())
-                }
-                _ => None,
-            })
+            .filter(|metric| metric.value().name() == metric_name)
+            .map(|metric| metric.value().as_usize())
             .sum::<usize>();
+        assert_eq!(actual, expected, "{metric_name}: {sql}");
+    }
+    for (child, samples) in plan.children().into_iter().zip([4, 2]) {
+        let scan = through_native_edge(child);
         assert_eq!(
-            source_samples, HOSTS,
-            "{metric_name}: each operand reaches the frontend match as one evaluated sample per host"
+            scan.metrics().and_then(|metrics| metrics.output_rows()),
+            Some(HOSTS * samples),
+            "each operand reads its own raw window: {sql}"
         );
     }
-    // The two windows stay independent: the left operand reads four raw samples per host, the
-    // right operand two, and both scans run in their own region producer.
-    let mut raw_samples = observed_series_scans(&observer)
-        .into_iter()
-        .map(|scan| {
-            scan.metrics()
-                .and_then(|metrics| metrics.output_rows())
-                .unwrap_or(0)
-        })
-        .collect::<Vec<_>>();
-    raw_samples.sort_unstable();
-    assert_eq!(
-        raw_samples,
-        vec![HOSTS * 2, HOSTS * 4],
-        "each operand reads its own raw window"
-    );
     let expected = (0..HOSTS)
         .map(|host| (5_000, format!("h{host:04}"), -3.0))
         .collect::<Vec<_>>();
@@ -17324,11 +17303,24 @@ async fn native_promql_answers_numeric_fields_as_float64() {
         let sql = format!("TQL EVAL (0, 2, '1s') {query}");
         observer.clear();
         let native = native_answer(native_tql_output(&instance, &sql, true).await).await;
-        assert_eq!(
-            Some("FusedSeriesExec".to_string()),
-            observer.answering_node(),
-            "`{query}` must answer from the fused node, not the existing plan"
-        );
+        if query == format!("{TABLE} - {TABLE}") {
+            assert_cte_native_frontend_merge_scan(&observer.root_plan(), &sql);
+            let pair = observer.two_input_fused();
+            let children = pair.children();
+            let left = through_native_edge(children[0]);
+            let right = through_native_edge(children[1]);
+            assert!(
+                left.is::<SeriesScanExec>() && right.is::<SeriesScanExec>(),
+                "{sql}"
+            );
+            assert!(!Arc::ptr_eq(&left, &right), "{sql}: independent scans");
+        } else {
+            assert_eq!(
+                Some("FusedSeriesExec".to_string()),
+                observer.answering_node(),
+                "`{query}` must answer from the fused node, not the existing plan"
+            );
+        }
         assert!(
             native
                 .value_types
