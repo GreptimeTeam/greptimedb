@@ -26,7 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -182,6 +182,9 @@ type PreparedInput = (
     // `partitioned`: the table is split into regions along a partition column.
     bool,
     // `split_series`: a partition column is not a tag, so one series can span regions.
+    bool,
+    // verified Narthex logical-table rewrite: the scan was rewritten onto a physical Narthex
+    // metric table with a `__table_id` filter.
     bool,
 );
 
@@ -606,6 +609,9 @@ impl PromPlanner {
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
         let partitioned = table_meta.partition_column_names().next().is_some();
+        let verified_narthex_metric = has_verified_metric_rewrite
+            && table_meta.engine == METRIC_ENGINE_NAME
+            && table_meta.options.is_narthex_physical_table();
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
         // metric-engine selector needs its verified logical rewrite or names the physical table.
@@ -680,6 +686,7 @@ impl PromPlanner {
                 tags,
                 false,
                 false,
+                false,
             )));
         }
         if reads_rows {
@@ -724,6 +731,7 @@ impl PromPlanner {
             tags,
             partitioned,
             split_series,
+            verified_narthex_metric,
         )))
     }
 
@@ -1063,6 +1071,7 @@ impl PromPlanner {
                 selector_tags,
                 discovered_partitioned,
                 discovered_split_series,
+                false,
             ),
             regional,
         )))
@@ -2195,7 +2204,7 @@ impl PromPlanner {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let runtime_tags = |(_, _, metric, _, tags, _, _): &PreparedInput| {
+        let runtime_tags = |(_, _, metric, _, tags, ..): &PreparedInput| {
             let mut tags = tags.clone();
             if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
                 tags.push(METRIC_NAME.to_string());
@@ -2310,6 +2319,7 @@ impl PromPlanner {
                         tags.clone(),
                         false,
                         false,
+                        false,
                     ));
                 }
             }
@@ -2325,7 +2335,7 @@ impl PromPlanner {
                 .filter(|scan| !is_typed_empty_input(scan)),
         ) || logical_ids_differ;
         let has_known_layout_input = prepared.iter().any(has_known_layout);
-        let Some((_, _, metric, _, tags, _, _)) = prepared
+        let Some((_, _, metric, _, tags, ..)) = prepared
             .iter()
             .find(|(scan, ..)| !is_typed_empty_input(scan))
             .or_else(|| prepared.first())
@@ -2342,7 +2352,7 @@ impl PromPlanner {
         // `with_row_name_column`.
         let source_tags = prepared
             .iter()
-            .map(|(_, _, metric, _, tags, _, _)| {
+            .map(|(_, _, metric, _, tags, ..)| {
                 let mut tags = tags.clone();
                 if multi_input && metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
                     tags.push(METRIC_NAME.to_string());
@@ -2356,7 +2366,7 @@ impl PromPlanner {
         // canonical pass uses it to decide whether dropping `__name__` can merge series.
         let runtime_source_metrics = prepared
             .iter()
-            .map(|(_, _, metric, _, _, _, _)| metric.clone())
+            .map(|(_, _, metric, ..)| metric.clone())
             .collect::<Vec<_>>();
         let any_partitioned = prepared.iter().any(|input| input.5);
         let source_kind = |index: usize| match compiled.inputs.get(index).map(|input| &input.origin)
@@ -2692,7 +2702,7 @@ impl PromPlanner {
         {
             let mut routes = vec![SelectorRoute::default(); prepared.len()];
             let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
-            for (input, (scan, _, metric, _, tags, _, split)) in
+            for (input, (scan, _, metric, _, tags, _, split, _)) in
                 compiled.inputs.iter().zip(prepared.iter())
             {
                 let (table_name, bare_scan) = match scan {
@@ -2743,6 +2753,14 @@ impl PromPlanner {
         } else {
             None
         };
+        let narrow_partial_projection = partial_on_regions
+            && single_bare_scan
+            && statement_kind == Some(FieldKind::Float)
+            && prepared.len() == 1
+            && {
+                let (scan, _, _, _, _, _, _, verified_narthex) = &prepared[0];
+                *verified_narthex && matches!(scan, LogicalPlan::TableScan(_))
+            };
         // Only materialize member scans for an actual regional cut. Rebuild the matchers
         // against each member's projection so absent labels still compare as empty strings.
         for (index, input) in compiled.inputs.iter().enumerate() {
@@ -2814,7 +2832,7 @@ impl PromPlanner {
             .collect::<Vec<_>>();
         let children = prepared
             .into_iter()
-            .map(|(scan, schema, metric, _, tags, _, split_series)| {
+            .map(|(scan, schema, metric, _, tags, _, split_series, _)| {
                 if is_typed_empty_input(&scan) {
                     return Ok(scan);
                 }
@@ -2903,6 +2921,11 @@ impl PromPlanner {
                 } else {
                     let Some(rawinput) = children.into_iter().next() else {
                         return Ok(declined("split_aggregate_has_no_input"));
+                    };
+                    let rawinput = if narrow_partial_projection {
+                        narrow_partial_scan(rawinput, &partial, &tags)?
+                    } else {
+                        rawinput
                     };
                     vec![segment::DiscoveredRawSource {
                         input: rawinput,
@@ -3214,7 +3237,16 @@ impl PromPlanner {
 /// frame with explicit labels, no metric name, and `schema`'s fields.
 fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Result<PreparedInput> {
     let input = typed_empty_frame(&schema)?;
-    Ok((input, schema, None, time_index, Vec::new(), false, false))
+    Ok((
+        input,
+        schema,
+        None,
+        time_index,
+        Vec::new(),
+        false,
+        false,
+        false,
+    ))
 }
 
 /// An empty explicit-label series frame declaring `schema`; a raw or evaluated schema decides its
@@ -3660,6 +3692,41 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// Narrows a verified regional `Partial` producer's table scan to the columns its prefix reads.
+///
+/// The scan keeps its existing source indices, their field-first order, its non-tag columns and
+/// its filters; only bound tags the admitted prefix does not read leave the projection.
+fn narrow_partial_scan(
+    rawinput: LogicalPlan,
+    partial: &NativeTree,
+    tags: &[String],
+) -> Result<LogicalPlan> {
+    let LogicalPlan::TableScan(scan) = rawinput else {
+        return Ok(rawinput);
+    };
+    let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {
+        return Ok(LogicalPlan::TableScan(scan));
+    };
+    let bound_labels: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let source_schema = scan.source.schema();
+    let read_indices = scan
+        .projection
+        .clone()
+        .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
+    let projection = read_indices
+        .into_iter()
+        .filter(|&index| {
+            let name = source_schema.field(index).name();
+            !bound_labels.contains(name.as_str()) || needed.contains(name.as_str())
+        })
+        .collect::<Vec<_>>();
+    let scan = TableScanBuilder::from(scan)
+        .with_projection(Some(projection))
+        .build()
+        .context(DataFusionPlanningSnafu)?;
+    Ok(LogicalPlan::TableScan(scan))
 }
 
 /// `frame_tags` replaces the tags derived from the root when a frame already carries them. A

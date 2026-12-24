@@ -202,6 +202,23 @@ impl std::hash::Hash for LabelRewrite {
 }
 
 impl LabelRewrite {
+    /// The labels whose values this rewrite reads from the input series.
+    pub(crate) fn source_labels(&self) -> impl Iterator<Item = &str> + '_ {
+        let (single, multiple): (Option<&str>, &[Arc<str>]) = match &self.0 {
+            Change::Replace { src, .. } => (Some(src.as_ref()), &[]),
+            Change::Join { src, .. } => (None, src.as_ref()),
+        };
+        single
+            .into_iter()
+            .chain(multiple.iter().map(|label| label.as_ref()))
+    }
+
+    /// Whether the destination keeps its input value when the rewrite does not match. Only
+    /// `label_replace` can leave its destination unchanged.
+    pub(crate) fn keeps_destination(&self) -> bool {
+        matches!(&self.0, Change::Replace { .. })
+    }
+
     /// The label this rewrite writes.
     pub fn destination(&self) -> &str {
         match &self.0 {
