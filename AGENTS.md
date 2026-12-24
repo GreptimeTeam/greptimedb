@@ -72,11 +72,6 @@ a module map, read/write paths, change-coupling points, and gotchas:
 - [`tests/compatibility/AGENTS.md`](tests/compatibility/AGENTS.md)
 - [`tests/perf/AGENTS.md`](tests/perf/AGENTS.md)
 
-## Rust style
-
-Follow [`docs/style-guide.md`](docs/style-guide.md) for Rust style, module
-design, naming, and reuse guidance.
-
 ## Read before changing code
 
 - [`.agents/architecture-invariants.md`](.agents/architecture-invariants.md) —
@@ -85,9 +80,10 @@ design, naming, and reuse guidance.
   order, crate layering, async runtimes, error handling, feature gating, the
   DataFusion fork).
 - [`.agents/generated-files.md`](.agents/generated-files.md) — tool-generated
-  artifacts that must not be hand-edited (sqlness `.result`, `config/config.md`,
-  Grafana dashboards, proto).
-- [`docs/style-guide.md`](docs/style-guide.md) — code style.
+  artifacts and their generators; never hand-edit them (sqlness `.result`,
+  `config/config.md`, Grafana dashboards, proto).
+- [`docs/style-guide.md`](docs/style-guide.md) — Rust style, module design,
+  naming, and reuse.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — contribution flow and CLA.
 
 ## High-signal entry points
@@ -103,8 +99,6 @@ design, naming, and reuse guidance.
   and untracked files; re-read files changed by another process.
 - Do not rewrite history, force-push, or remove files in bulk unless the user
   explicitly requests it.
-- Update generated artifacts only through the generators documented in
-  [`.agents/generated-files.md`](.agents/generated-files.md).
 
 ## Validation by change type
 
@@ -117,9 +111,9 @@ blast radius requires it.
 | Cross-workspace Rust behavior | `make test`; inspect `.github/workflows/rust.yml` when CI parity matters |
 | SQL parsing, planning, execution, or output | `cargo sqlness bare -t <case>`; inspect regenerated `.result` files |
 | Persisted metadata or wire format | Add/run a case under `tests/compatibility/`; follow its `README.md` and `AGENTS.md` |
-| Public configuration | Update example TOMLs, loading/serialization snapshots, and docs; run `make config-docs` |
+| Public configuration | Update example TOMLs, loading/serialization snapshots, and user docs; run `make config-docs` (needs Docker) and commit `config/config.md` |
 | Query regression harness or DSL | Follow `tests/perf/AGENTS.md` |
-| Enterprise-gated code | Build/test with `--features enterprise` where applicable and run `make check-enterprise-license` |
+| Enterprise-gated code | Build/test with `--features enterprise` where applicable; for enterprise-only files, update the license header and lists (`.agents/architecture-invariants.md` §7) and run `make check-enterprise-license` |
 
 For import/export, COPY, or snapshot-storage changes, follow the Windows
 portability and validation guidance in
@@ -138,29 +132,28 @@ Reviewers use the tools they prefer. `greptimedb-review-pr`, a blind review
 followed by a comparison with the rationale when one is published, is optional;
 install it as described in [`.agents/README.md`](.agents/README.md).
 
-1. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
+1. Run the validation for your change type above, then `make fmt`,
+   `make clippy`, `make test`, and `make check-udeps` (`make fix-udeps` removes
+   unused dependencies).
+2. If you added a `.rs`, `.py`, or `.ts` file, apply and verify its license
    header with `hawkeye format` followed by `hawkeye check`. Use the inception
    year from `licenserc.toml`, not the current year.
-2. `make fmt`
-3. `make clippy`
-4. `make test`
-5. `make check-udeps` (run `make fix-udeps` if it reports unused dependencies).
-6. If you added or changed a public configuration option, update the applicable
-   example TOMLs, configuration-loading and serialized-config snapshot tests,
-   and related user-facing documentation. Run `make config-docs` (needs Docker)
-   and commit the regenerated `config/config.md`.
-7. If you changed a persisted or wire format, add a compatibility test case (see
-   `.agents/architecture-invariants.md`).
-8. If you added or gated an enterprise-only file, give it the enterprise license
-   header, list it in `licenserc-enterprise.toml` (`includes`) and
-   `licenserc.toml` (`excludes`), and run `make check-enterprise-license`.
-9. Use a conventional-commit title, sign off commits (`git commit -s`), and sign
+3. Use a conventional-commit title, sign off commits (`git commit -s`), and sign
    the CLA.
-10. If the change must also land on release branches, add the matching
-   `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`). The
-   Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
-   onto each target branch and opens a backport PR automatically; on conflicts
-   it aborts and files an issue for a manual backport.
+4. If the change must also land on release branches, add the matching
+   `backport-<target>` labels (e.g. `backport-v1.3` targets `release/v1.3`).
+   `.github/workflows/backport.yml` opens the backport PRs after merge, or files
+   an issue on conflict.
+
+After opening a PR:
+
+- Keep it in draft until local validation passes and no more edits are planned.
+  Address a review round in one push, and rerun failed jobs instead of pushing.
+- If CI fails in code your diff does not touch, check whether `main` is broken
+  before changing anything, and follow
+  [`.github/heavy-ci.md`](.github/heavy-ci.md#broken-main).
+- The author of the PR that breaks `main` fixes or reverts it; for external
+  contributors, the last approver does.
 
 ## Release notes
 

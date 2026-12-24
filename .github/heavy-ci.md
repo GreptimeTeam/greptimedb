@@ -57,5 +57,18 @@ both rules. After the reason is gone, re-run the failed jobs of both workflows;
 nothing restarts them automatically. If the lookup itself fails, the PR is
 admitted with a warning.
 
+## Broken main
+
+1. Search for an open `main-broken` issue and for a PR that already fixes it.
+   If there is no issue, open one with the failing log, the failing SHA, and the
+   last known good SHA. Do not wait for attribution.
+2. The author of the PR that first turned `main` red owns the breakage. If the
+   author is an external contributor or a bot, the last approver does.
+3. The owner opens a fix or revert PR within 3 working hours of being notified
+   (Monday to Friday, 10:00-19:00 UTC+8). After that, or at any time outside
+   working hours when someone is blocked, any member may open a revert.
+4. Link the PR with `Closes #N`. A revert is not a judgement on the change;
+   reland it with the fix.
+
 Validate job admission with `node --test .github/scripts/heavy-ci-policy.test.cjs`.
 These tests verify triggering decisions, not runner availability or performance.
