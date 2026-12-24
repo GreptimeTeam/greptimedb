@@ -58,6 +58,9 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 ///
 /// This must contain three layers, corresponding to [`build_prometheus_metrics_layer`](object_store::layers::build_prometheus_metrics_layer).
 const FILE_DIR: &str = "cache/object/write/";
+/// Present once [FILE_DIR] holds no index versions cached before the background
+/// download used the version's own path: those entries hold the bytes of version 0.
+const VERSIONED_PUFFIN_CHECKED: &str = "cache/object/versioned_puffin_checked";
 
 /// Default percentage for index (puffin) cache (20% of total capacity).
 pub(crate) const DEFAULT_INDEX_CACHE_PERCENT: u8 = 20;
@@ -170,6 +173,12 @@ impl FileCacheInner {
     /// Recovers the index from local store.
     async fn recover(&self, modified_before: Option<SystemTime>) -> Result<()> {
         let now = Instant::now();
+        let purge_versioned_puffin = !self
+            .local_store
+            .exists(VERSIONED_PUFFIN_CHECKED)
+            .await
+            .context(OpenDalSnafu)?;
+        let mut purge_failed = false;
         let mut lister = self
             .local_store
             .lister_with(FILE_DIR)
@@ -200,12 +209,26 @@ impl FileCacheInner {
             {
                 continue;
             }
+            if purge_versioned_puffin && matches!(key.file_type, FileType::Puffin(v) if v > 0) {
+                if let Err(error) = self.local_store.delete(entry.path()).await {
+                    warn!(error; "Failed to delete stale cached index {}", entry.path());
+                    purge_failed = true;
+                }
+                continue;
+            }
             let file_size = metadata.content_length();
             index
                 .insert(key, IndexValue { file_size }, &self.local_store)
                 .await;
             total_size += u128::from(file_size);
             total_keys += 1;
+        }
+
+        if purge_versioned_puffin && !purge_failed {
+            self.local_store
+                .write(VERSIONED_PUFFIN_CHECKED, Vec::<u8>::new())
+                .await
+                .context(OpenDalSnafu)?;
         }
 
         let parquet_index = &self.parquet_index.cache;
@@ -1372,6 +1395,39 @@ mod tests {
         cache.recover(true, None).await;
         assert!(cache.contains_key(&at_cutoff));
         assert!(cache.contains_key(&new));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recover_drops_stale_index_versions_once() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let region = RegionId::new(2000, 0);
+        let file_id = FileId::random();
+        let v0 = IndexKey::new(region, file_id, FileType::Puffin(0));
+        let v2 = IndexKey::new(region, file_id, FileType::Puffin(2));
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        for key in [v0, v2] {
+            store
+                .write(&cache.cache_file_path(key), b"data".as_slice())
+                .await
+                .unwrap();
+        }
+
+        // The first recovery after the upgrade drops versions written by older binaries.
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&v0));
+        assert!(!cache.contains_key(&v2));
+        assert!(!store.exists(&cache.cache_file_path(v2)).await.unwrap());
+
+        // Later recoveries keep versioned entries, which now hold their own version.
+        store
+            .write(&cache.cache_file_path(v2), b"data".as_slice())
+            .await
+            .unwrap();
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&v0));
+        assert!(cache.contains_key(&v2));
     }
 
     #[cfg(unix)]
