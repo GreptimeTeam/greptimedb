@@ -18,6 +18,7 @@ use crate::error::Result;
 use crate::handler::{HandleControl, HeartbeatAccumulator, HeartbeatHandler};
 use crate::metasrv::Context;
 
+/// Clears region reports on the first admitted heartbeat of a term.
 pub struct OnLeaderStartHandler;
 
 #[async_trait::async_trait]
@@ -38,10 +39,10 @@ impl HeartbeatHandler for OnLeaderStartHandler {
 
         if election.in_leader_infancy() {
             ctx.is_infancy = true;
-            // TODO(weny): Unifies the multiple leader state between Context and Metasrv.
-            // we can't ensure the in-memory kv has already been reset in the outside loop.
-            // We still use heartbeat requests to trigger resetting in-memory kv.
-            ctx.reset_in_memory();
+            // A heartbeat admitted in the previous term can finish after the election
+            // loop reset. Clear only region reports here. Concurrent heartbeats
+            // may already have renewed other nodes' leases in the shared store.
+            ctx.leader_region_registry.reset();
         }
 
         Ok(HandleControl::Continue)
