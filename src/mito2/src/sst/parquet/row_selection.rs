@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use index::inverted_index::search::index_apply::ApplyOutput;
@@ -237,58 +237,6 @@ impl RowGroupSelection {
         })
     }
 
-    /// Creates a new `RowGroupSelection` from a set of row IDs.
-    ///
-    /// # Arguments
-    /// * `row_ids` - Set of row IDs to select
-    /// * `row_group_size` - The number of rows in each row group (except possibly the last one)
-    /// * `num_row_groups` - Total number of row groups
-    ///
-    /// # Assumptions
-    /// * All row groups (except possibly the last one) have the same number of rows
-    /// * The last row group may have fewer rows than `row_group_size`
-    /// * All row IDs must within the range of [0, num_row_groups * row_group_size)
-    pub fn from_row_ids(
-        row_ids: BTreeSet<u32>,
-        row_group_size: usize,
-        num_row_groups: usize,
-    ) -> Self {
-        // Step 1: Group row IDs by their row group
-        let row_group_to_row_ids =
-            Self::group_row_ids_by_row_group(row_ids, row_group_size, num_row_groups);
-
-        // Step 2: Create row selections for each row group
-        let mut total_row_count = 0;
-        let mut total_selector_len = 0;
-        let mut selection_in_rg = row_group_to_row_ids
-            .into_iter()
-            .map(|(row_group_id, row_ids)| {
-                let selection =
-                    row_selection_from_sorted_row_ids(row_ids.into_iter(), row_group_size);
-                let row_count = selection.row_count();
-                let selector_len = selector_len(&selection);
-                total_row_count += row_count;
-                total_selector_len += selector_len;
-                (
-                    row_group_id,
-                    RowSelectionWithCount {
-                        selection,
-                        row_count,
-                        selector_len,
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-
-        Self::fill_missing_row_groups(&mut selection_in_rg, num_row_groups);
-
-        Self {
-            selection_in_rg,
-            row_count: total_row_count,
-            selector_len: total_selector_len,
-        }
-    }
-
     /// Creates a new `RowGroupSelection` from a set of row ranges.
     ///
     /// # Arguments
@@ -331,41 +279,6 @@ impl RowGroupSelection {
             row_count: total_row_count,
             selector_len: total_selector_len,
         }
-    }
-
-    /// Groups row IDs by their row group.
-    ///
-    /// # Arguments
-    /// * `row_ids` - Set of row IDs to group
-    /// * `row_group_size` - Size of each row group
-    /// * `num_row_groups` - Total number of row groups
-    ///
-    /// # Returns
-    /// A vector of (row_group_id, row_ids) pairs, where row_ids are the IDs within that row group.
-    fn group_row_ids_by_row_group(
-        row_ids: BTreeSet<u32>,
-        row_group_size: usize,
-        num_row_groups: usize,
-    ) -> Vec<(usize, Vec<usize>)> {
-        let est_rows_per_group = row_ids.len() / num_row_groups;
-        let mut row_group_to_row_ids: Vec<(usize, Vec<usize>)> = Vec::with_capacity(num_row_groups);
-
-        for row_id in row_ids {
-            let row_group_id = row_id as usize / row_group_size;
-            let row_id_in_group = row_id as usize % row_group_size;
-
-            if let Some((rg_id, row_ids)) = row_group_to_row_ids.last_mut()
-                && *rg_id == row_group_id
-            {
-                row_ids.push(row_id_in_group);
-            } else {
-                let mut row_ids = Vec::with_capacity(est_rows_per_group);
-                row_ids.push(row_id_in_group);
-                row_group_to_row_ids.push((row_group_id, row_ids));
-            }
-        }
-
-        row_group_to_row_ids
     }
 
     /// Intersects two `RowGroupSelection`s.
@@ -585,14 +498,6 @@ pub(crate) fn row_selection_from_row_ranges(
     row_ranges: impl Iterator<Item = Range<usize>>,
     total_row_count: usize,
 ) -> RowSelection {
-    let (selectors, _) = build_selectors_from_row_ranges(row_ranges, total_row_count);
-    RowSelection::from(selectors)
-}
-
-fn build_selectors_from_row_ranges(
-    row_ranges: impl Iterator<Item = Range<usize>>,
-    total_row_count: usize,
-) -> (Vec<RowSelector>, usize) {
     let mut selectors: Vec<RowSelector> = Vec::new();
     let mut last_processed_end = 0;
 
@@ -604,36 +509,6 @@ fn build_selectors_from_row_ranges(
 
         add_or_merge_selector(&mut selectors, end - start, false);
         last_processed_end = end;
-    }
-
-    (selectors, last_processed_end)
-}
-
-/// Converts an iterator of sorted row IDs into a `RowSelection`.
-///
-/// Note: the input iterator must be sorted in ascending order and
-///       contain unique row IDs in the range [0, total_row_count).
-pub(crate) fn row_selection_from_sorted_row_ids(
-    row_ids: impl Iterator<Item = usize>,
-    total_row_count: usize,
-) -> RowSelection {
-    let mut selectors: Vec<RowSelector> = Vec::new();
-    let mut last_processed_end = 0;
-
-    for row_id in row_ids {
-        let start = row_id;
-        let end = start + 1;
-
-        if start > last_processed_end {
-            add_or_merge_selector(&mut selectors, start - last_processed_end, true);
-        }
-
-        add_or_merge_selector(&mut selectors, end - start, false);
-        last_processed_end = end;
-    }
-
-    if last_processed_end < total_row_count {
-        add_or_merge_selector(&mut selectors, total_row_count - last_processed_end, true);
     }
 
     RowSelection::from(selectors)
@@ -845,55 +720,6 @@ mod tests {
     }
 
     #[test]
-    fn test_row_ids_to_selection() {
-        let row_ids = [1, 3, 5, 7, 9].into_iter();
-        let selection = row_selection_from_sorted_row_ids(row_ids, 10);
-        let expected = RowSelection::from(vec![
-            RowSelector::skip(1),
-            RowSelector::select(1),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-        ]);
-        assert_eq!(selection, expected);
-    }
-
-    #[test]
-    fn test_row_ids_to_selection_full() {
-        let row_ids = 0..10;
-        let selection = row_selection_from_sorted_row_ids(row_ids, 10);
-        let expected = RowSelection::from(vec![RowSelector::select(10)]);
-        assert_eq!(selection, expected);
-    }
-
-    #[test]
-    fn test_row_ids_to_selection_empty() {
-        let selection = row_selection_from_sorted_row_ids(None.into_iter(), 10);
-        let expected = RowSelection::from(vec![RowSelector::skip(10)]);
-        assert_eq!(selection, expected);
-    }
-
-    #[test]
-    fn test_group_row_ids() {
-        let row_ids = [0, 1, 2, 5, 6, 7, 8, 12].into_iter().collect();
-        let row_group_size = 5;
-        let num_row_groups = 3;
-
-        let row_group_to_row_ids =
-            RowGroupSelection::group_row_ids_by_row_group(row_ids, row_group_size, num_row_groups);
-
-        assert_eq!(
-            row_group_to_row_ids,
-            vec![(0, vec![0, 1, 2]), (1, vec![0, 1, 2, 3]), (2, vec![2])]
-        );
-    }
-
-    #[test]
     fn test_row_group_selection_new() {
         // Test with regular case
         let selection = RowGroupSelection::new(100, 250);
@@ -955,72 +781,6 @@ mod tests {
 
         assert_eq!(selection.get(0).unwrap().row_count(), 10);
         assert_eq!(selection.get(2).unwrap().row_count(), 5);
-    }
-
-    #[test]
-    fn test_from_row_ids() {
-        let row_group_size = 100;
-        let num_row_groups = 3;
-
-        // Test with regular case
-        let row_ids: BTreeSet<u32> = vec![5, 15, 25, 35, 105, 115, 205, 215]
-            .into_iter()
-            .collect();
-        let selection = RowGroupSelection::from_row_ids(row_ids, row_group_size, num_row_groups);
-        assert_eq!(selection.row_count(), 8);
-        assert_eq!(selection.row_group_count(), 3);
-
-        // Check content of each row group
-        let row_selection = selection.get(0).unwrap();
-        assert_eq!(row_selection.row_count(), 4); // 5, 15, 25, 35
-
-        let row_selection = selection.get(1).unwrap();
-        assert_eq!(row_selection.row_count(), 2); // 105, 115
-
-        let row_selection = selection.get(2).unwrap();
-        assert_eq!(row_selection.row_count(), 2); // 205, 215
-
-        // Test with empty row IDs
-        let empty_row_ids: BTreeSet<u32> = BTreeSet::new();
-        let selection =
-            RowGroupSelection::from_row_ids(empty_row_ids, row_group_size, num_row_groups);
-        assert_eq!(selection.row_count(), 0);
-        assert_eq!(selection.row_group_count(), 3);
-
-        // Test with consecutive row IDs
-        let consecutive_row_ids: BTreeSet<u32> = vec![5, 6, 7, 8, 9].into_iter().collect();
-        let selection =
-            RowGroupSelection::from_row_ids(consecutive_row_ids, row_group_size, num_row_groups);
-        assert_eq!(selection.row_count(), 5);
-        assert_eq!(selection.row_group_count(), 3);
-
-        let row_selection = selection.get(0).unwrap();
-        assert_eq!(row_selection.row_count(), 5); // 5, 6, 7, 8, 9
-
-        // Test with row IDs at row group boundaries
-        let boundary_row_ids: BTreeSet<u32> = vec![0, 99, 100, 199, 200, 249].into_iter().collect();
-        let selection =
-            RowGroupSelection::from_row_ids(boundary_row_ids, row_group_size, num_row_groups);
-        assert_eq!(selection.row_count(), 6);
-        assert_eq!(selection.row_group_count(), 3);
-
-        let row_selection = selection.get(0).unwrap();
-        assert_eq!(row_selection.row_count(), 2); // 0, 99
-
-        let row_selection = selection.get(1).unwrap();
-        assert_eq!(row_selection.row_count(), 2); // 100, 199
-
-        let row_selection = selection.get(2).unwrap();
-        assert_eq!(row_selection.row_count(), 2); // 200, 249
-
-        // Test with single row group
-        let single_group_row_ids: BTreeSet<u32> = vec![5, 10, 15].into_iter().collect();
-        let selection = RowGroupSelection::from_row_ids(single_group_row_ids, row_group_size, 1);
-        assert_eq!(selection.row_count(), 3);
-        assert_eq!(selection.row_group_count(), 1);
-
-        let row_selection = selection.get(0).unwrap();
-        assert_eq!(row_selection.row_count(), 3); // 5, 10, 15
     }
 
     #[test]
