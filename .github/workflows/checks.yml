@@ -116,15 +116,15 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Shares across multiple jobs
-          # Shares with `Clippy` job
+          # Restores the cache written by the `Clippy` job in rust.yml. This job
+          # must not write it: it builds default features only, and the first
+          # writer of a key wins.
           shared-key: "check-lint"
           cache-all-crates: "true"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run cargo check
+          save-if: false
+      # Clippy type-checks the same targets with all features.
+      - name: Run cargo check (default features)
         run: cargo check --locked --workspace --all-targets
-      - name: Run cargo check (all features)
-        run: cargo check --locked --workspace --all-targets --all-features
 
   toml:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}

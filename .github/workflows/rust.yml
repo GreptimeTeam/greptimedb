@@ -85,8 +85,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Shares across multiple jobs
-          # Shares with `Check` job
+          # Also restored by the `Check` job in checks.yml
           shared-key: "check-lint"
           cache-all-crates: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
