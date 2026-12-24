@@ -172,8 +172,20 @@ pub enum MetadataTagScan {
     Physical,
 }
 
+/// Replica constraint at the time the engine takes the scan snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplicaRequirement {
+    /// Allows the local replica regardless of its role.
+    #[default]
+    Any,
+    /// Rejects a follower so the caller can refresh its route.
+    Leader,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Constrains replica selection at the scan snapshot. Internal reads default to [`ReplicaRequirement::Any`].
+    pub replica_requirement: ReplicaRequirement,
     /// Requests a metadata-only tag scan; see [`MetadataTagScan`].
     pub metadata_tag_scan: Option<MetadataTagScan>,
     /// Requests bounded asynchronous statistics preparation for metadata
@@ -322,6 +334,14 @@ impl Display for ScanRequest {
                 delimiter.as_str()
             )?;
         }
+        if self.replica_requirement != ReplicaRequirement::Any {
+            write!(
+                f,
+                "{}replica_requirement: {:?}",
+                delimiter.as_str(),
+                self.replica_requirement
+            )?;
+        }
         if self.read_policy != ScanReadPolicy::Default {
             write!(
                 f,
@@ -360,6 +380,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest {  }");
+
+        let request = ScanRequest {
+            replica_requirement: ReplicaRequirement::Leader,
+            ..Default::default()
+        };
+        assert_eq!(
+            request.to_string(),
+            "ScanRequest { replica_requirement: Leader }"
+        );
 
         let projection = Some(vec![1, 2]);
         let request = ScanRequest {
