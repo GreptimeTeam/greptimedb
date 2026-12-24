@@ -1018,7 +1018,7 @@ struct IntervalStats<'a> {
 impl IntervalStats<'_> {
     /// Whether no file outweighs all the others together.
     fn is_balanced(&self) -> bool {
-        self.largest_file_size <= self.size - self.largest_file_size
+        crate::compaction::bytes_balanced(self.largest_file_size as u128, self.size as u128)
     }
 }
 
