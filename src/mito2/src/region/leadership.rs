@@ -319,13 +319,6 @@ impl RegionLeadership {
         self.staging_partition_info.lock().unwrap().clone()
     }
 
-    /// Installs the partition information before publishing staging.
-    pub(crate) fn set_staging_partition_info(&self, staging_partition_info: StagingPartitionInfo) {
-        let mut current = self.staging_partition_info.lock().unwrap();
-        debug_assert!(current.is_none());
-        *current = Some(staging_partition_info);
-    }
-
     /// Leaves an idle staging leader and clears its partition information.
     pub(crate) fn exit_staging(&self) -> Result<()> {
         self.compare_exchange_state(
@@ -403,9 +396,16 @@ impl RegionLeadership {
         self.promotion_fence.lock().unwrap().reload_pending
     }
 
-    /// Marks the reload pending without the role change that follows it in
-    /// [crate::region::ManifestContext::fence_for_reload].
-    pub(crate) fn set_reload_pending(&self) {
+    /// Blocks promotions before requesting a demotion. An in-flight staging commit
+    /// resolves the role itself in [Self::finish_staging_commit].
+    pub(crate) fn fence_for_reload(&self) {
+        self.promotion_fence.lock().unwrap().reload_pending = true;
+        self.set_role(RegionRole::Follower);
+    }
+
+    /// Simulates the interval between blocking promotions and requesting a demotion.
+    #[cfg(test)]
+    pub(crate) fn set_reload_pending_for_test(&self) {
         self.promotion_fence.lock().unwrap().reload_pending = true;
     }
 
@@ -679,6 +679,13 @@ impl RegionLeadership {
         Ok(())
     }
 
+    /// Installs the partition information before publishing staging.
+    fn set_staging_partition_info(&self, staging_partition_info: StagingPartitionInfo) {
+        let mut current = self.staging_partition_info.lock().unwrap();
+        debug_assert!(current.is_none());
+        *current = Some(staging_partition_info);
+    }
+
     fn clear_staging_partition_info(&self) {
         *self.staging_partition_info.lock().unwrap() = None;
     }
@@ -792,6 +799,7 @@ impl StagingCommitOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{ManifestVersionConflictSnafu, RegionLeaseExpiredSnafu, UnexpectedSnafu};
 
     #[test]
     fn test_staging_commit_precedence() {
@@ -823,6 +831,98 @@ mod tests {
                 .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
             assert_eq!(actual, expected, "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn test_follower_clears_staging_partition_info() {
+        let region = normal_leader();
+        let staged_edit = RegionState::Leader(LeaderState::EDITING_IN_STAGING);
+        assert!(staged_edit.in_staging_session());
+        for state in [
+            staged_edit,
+            RegionState::Leader(LeaderState::ENTERING_STAGING),
+        ] {
+            region.store_state_for_test(state);
+            region.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
+                StagingPartitionDirective::RejectAllWrites,
+            ));
+            region.set_role(RegionRole::Follower);
+            assert_eq!(region.current_state(), RegionState::Follower, "{state:?}");
+            assert!(region.staging_partition_info().is_none(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn test_ending_staging_holds_role_changes() {
+        let region_id = RegionId::new(1024, 0);
+        let lease = Arc::new(NodeLease::default());
+        let leadership = RegionLeadership::new(region_id, RegionState::Follower, lease.clone());
+        let staging = RegionState::Leader(LeaderState::STAGING);
+        let committed: Result<()> = Ok(());
+        let unknown: Result<()> = UnexpectedSnafu { reason: "mock" }.fail();
+        let conflict: Result<()> = ManifestVersionConflictSnafu {
+            version: 1u64,
+            manifest_dir: "manifest/",
+            reason: "mock",
+        }
+        .fail();
+        // Ends staging with `result`, running `during` while the commit runs.
+        let end = |result: &Result<()>, during: &dyn Fn()| {
+            leadership.store_state_for_test(staging);
+            if leadership.staging_partition_info().is_none() {
+                leadership.set_staging_partition_info(
+                    StagingPartitionInfo::from_partition_directive(
+                        StagingPartitionDirective::RejectAllWrites,
+                    ),
+                );
+            }
+            let commit_started_at = leadership.begin_staging_commit().unwrap();
+            during();
+            assert_eq!(
+                leadership.current_state(),
+                RegionState::Leader(LeaderState::ENDING_STAGING)
+            );
+            let state = leadership.finish_staging_commit(
+                commit_started_at,
+                StagingCommitOutcome::from_result(result),
+            );
+            // Only a return to staging keeps the partition info for the retry.
+            assert_eq!(
+                leadership.staging_partition_info().is_some(),
+                state == staging
+            );
+            state
+        };
+        let set_roles = || {
+            for role in [
+                RegionRole::Follower,
+                RegionRole::Leader,
+                RegionRole::StagingLeader,
+                RegionRole::DowngradingLeader,
+            ] {
+                leadership.set_role(role);
+            }
+        };
+
+        assert_eq!(end(&unknown, &set_roles), staging);
+        assert_eq!(
+            end(&committed, &|| leadership.begin_downgrade()),
+            RegionState::Leader(LeaderState::DOWNGRADING)
+        );
+        assert_eq!(
+            end(&committed, &|| {}),
+            RegionState::Leader(LeaderState::NORMAL)
+        );
+        assert_eq!(end(&conflict, &|| {}), RegionState::Follower);
+        let expired: Result<()> = RegionLeaseExpiredSnafu { region_id }.fail();
+        assert_eq!(
+            end(&expired, &|| leadership.begin_downgrade()),
+            RegionState::Follower
+        );
+        // The Leader lease expired while the commit ran; no deadline counts as expired.
+        lease.enable();
+        assert_eq!(end(&committed, &|| {}), RegionState::Follower);
+        assert_eq!(end(&unknown, &|| {}), RegionState::Follower);
     }
 
     fn normal_leader() -> RegionLeadership {

@@ -1106,7 +1106,7 @@ async fn test_periodic_check_while_a_write_is_in_flight() {
     // The next check runs with an append held and a region that is still a leader while it is
     // being fenced, and the worker goes on submitting.
     time_provider.set_elapsed(0);
-    fenced.leadership().set_reload_pending();
+    fenced.leadership().set_reload_pending_for_test();
     log_store.hold_creates();
     let (paused, resume) = test_hooks::pause_after_round(&region);
     let held = put_range(&engine, region_id, &schema, 3, 4);

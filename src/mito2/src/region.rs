@@ -690,7 +690,7 @@ impl MitoRegion {
 
     /// Returns whether the region is readonly.
     pub fn is_follower(&self) -> bool {
-        self.leadership().current_state() == RegionState::Follower
+        self.state() == RegionState::Follower
     }
 
     /// Returns the leadership shared with background manifest writers.
@@ -1410,7 +1410,7 @@ impl MitoRegion {
         &self,
         manager: &mut RwLockWriteGuard<'_, RegionManifestManager>,
     ) -> Result<Option<PendingManifestHook>> {
-        let current_state = self.leadership().current_state();
+        let current_state = self.state();
         ensure!(
             current_state == RegionState::Leader(LeaderState::STAGING),
             RegionStateSnafu {
@@ -2595,9 +2595,7 @@ impl ManifestContext {
         region_id: RegionId,
     ) {
         manager.stop().await;
-        // Marked before the role change, so a promotion in between cannot make it writable again.
-        self.leadership.set_reload_pending();
-        self.leadership.set_role(RegionRole::Follower);
+        self.leadership.fence_for_reload();
         warn!("Region {region_id} is fenced until it is reloaded");
     }
 
@@ -3142,13 +3140,11 @@ mod tests {
     use store_api::logstore::provider::Provider;
     use store_api::metadata::RegionMetadataRef;
     use store_api::region_engine::RegionRole;
-    use store_api::region_request::{PathType, StagingPartitionDirective};
-    use store_api::storage::{FileId, RegionId};
+    use store_api::region_request::PathType;
+    use store_api::storage::FileId;
 
     use crate::access_layer::AccessLayer;
-    use crate::error::{
-        Error, ManifestVersionConflictSnafu, RegionLeaseExpiredSnafu, Result, UnexpectedSnafu,
-    };
+    use crate::error::{Error, Result};
     use crate::manifest::action::{
         RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
     };
@@ -3159,7 +3155,7 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestContext,
         ManifestStats, MitoRegion, RegionLeadership, RegionOperation, RegionState, RegionStats,
-        StagingCommitOutcome, StagingPartitionInfo, TailPublication, TailsEditor,
+        TailPublication, TailsEditor,
     };
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -4314,49 +4310,6 @@ mod tests {
         assert!(!manager.manifest().files.contains_key(&late_file.file_id));
     }
 
-    #[tokio::test]
-    async fn test_follower_clears_staging_partition_info() {
-        let env = SchedulerEnv::new().await;
-        let version_control = VersionControlBuilder::new().build();
-        let ctx = env
-            .mock_manifest_context(version_control.current().version.metadata.clone())
-            .await;
-        ctx.leadership
-            .store_state_for_test(RegionState::Leader(LeaderState::EDITING_IN_STAGING));
-        assert!(ctx.leadership.current_state().in_staging_session());
-        ctx.leadership
-            .set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
-                StagingPartitionDirective::RejectAllWrites,
-            ));
-        ctx.leadership.set_role(RegionRole::Follower);
-        assert_eq!(
-            ctx.leadership.current_state(),
-            RegionState::Follower,
-            "staged edit"
-        );
-        assert!(
-            ctx.leadership.staging_partition_info().is_none(),
-            "staged edit"
-        );
-
-        ctx.leadership
-            .store_state_for_test(RegionState::Leader(LeaderState::ENTERING_STAGING));
-        ctx.leadership
-            .set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
-                StagingPartitionDirective::RejectAllWrites,
-            ));
-        ctx.leadership.set_role(RegionRole::Follower);
-        assert_eq!(
-            ctx.leadership.current_state(),
-            RegionState::Follower,
-            "entering staging"
-        );
-        assert!(
-            ctx.leadership.staging_partition_info().is_none(),
-            "entering staging"
-        );
-    }
-
     /// A catchup begins on no writable leader whose wait for a Leader lease ended, and promotes no
     /// stopped region.
     #[tokio::test]
@@ -4381,79 +4334,6 @@ mod tests {
         assert!(region.leadership().is_stopped());
         assert!(!region.leadership().promote_after_catchup(None));
         assert!(region.is_follower());
-    }
-
-    #[test]
-    fn test_ending_staging_holds_role_changes() {
-        let region_id = RegionId::new(1024, 0);
-        let lease = Arc::new(crate::lease::NodeLease::default());
-        let leadership = RegionLeadership::new(region_id, RegionState::Follower, lease.clone());
-        let staging = RegionState::Leader(LeaderState::STAGING);
-        let committed: Result<()> = Ok(());
-        let unknown: Result<()> = UnexpectedSnafu { reason: "mock" }.fail();
-        let conflict: Result<()> = ManifestVersionConflictSnafu {
-            version: 1u64,
-            manifest_dir: "manifest/",
-            reason: "mock",
-        }
-        .fail();
-        // Ends staging with `result`, running `during` while the commit runs.
-        let end = |result: &Result<()>, during: &dyn Fn()| {
-            leadership.store_state_for_test(staging);
-            if leadership.staging_partition_info().is_none() {
-                leadership.set_staging_partition_info(
-                    StagingPartitionInfo::from_partition_directive(
-                        StagingPartitionDirective::RejectAllWrites,
-                    ),
-                );
-            }
-            let commit_started_at = leadership.begin_staging_commit().unwrap();
-            during();
-            assert_eq!(
-                leadership.current_state(),
-                RegionState::Leader(LeaderState::ENDING_STAGING)
-            );
-            let state = leadership.finish_staging_commit(
-                commit_started_at,
-                StagingCommitOutcome::from_result(result),
-            );
-            // Only a return to staging keeps the partition info for the retry.
-            assert_eq!(
-                leadership.staging_partition_info().is_some(),
-                state == staging
-            );
-            state
-        };
-        let set_roles = || {
-            for role in [
-                RegionRole::Follower,
-                RegionRole::Leader,
-                RegionRole::StagingLeader,
-                RegionRole::DowngradingLeader,
-            ] {
-                leadership.set_role(role);
-            }
-        };
-
-        assert_eq!(end(&unknown, &set_roles), staging);
-        assert_eq!(
-            end(&committed, &|| leadership.begin_downgrade()),
-            RegionState::Leader(LeaderState::DOWNGRADING)
-        );
-        assert_eq!(
-            end(&committed, &|| {}),
-            RegionState::Leader(LeaderState::NORMAL)
-        );
-        assert_eq!(end(&conflict, &|| {}), RegionState::Follower);
-        let expired: Result<()> = RegionLeaseExpiredSnafu { region_id }.fail();
-        assert_eq!(
-            end(&expired, &|| leadership.begin_downgrade()),
-            RegionState::Follower
-        );
-        // The Leader lease expired while the commit ran; no deadline counts as expired.
-        lease.enable();
-        assert_eq!(end(&committed, &|| {}), RegionState::Follower);
-        assert_eq!(end(&unknown, &|| {}), RegionState::Follower);
     }
 
     #[tokio::test]
