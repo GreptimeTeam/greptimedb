@@ -718,17 +718,17 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
+            let options = RangesOptions::default().with_sequence(SequenceRange::new(
+                self.request.memtable_min_sequence,
+                self.request.memtable_max_sequence,
+            ));
             let ranges_in_memtable = if keys_only {
-                m.ranges(None, RangesOptions::default().with_keys_only(true))?
+                m.ranges(None, options.with_keys_only(true))?
             } else {
                 m.ranges(
                     Some(&read_col_ids),
-                    RangesOptions::default()
+                    options
                         .with_predicate(predicate.clone())
-                        .with_sequence(SequenceRange::new(
-                            self.request.memtable_min_sequence,
-                            self.request.memtable_max_sequence,
-                        ))
                         .with_pre_filter_mode(filter_mode),
                 )?
             };
@@ -1830,9 +1830,7 @@ impl ScanInput {
             .scan_memory_tracker
             .as_ref()
             .is_some_and(|tracker| tracker.limit() > 0);
-        #[cfg(feature = "enterprise")]
-        let covered = covered && self.extension_ranges.is_empty();
-        covered
+        covered && !self.has_flat_extension_ranges()
     }
 
     /// Builds memtable ranges to scan by `index`.

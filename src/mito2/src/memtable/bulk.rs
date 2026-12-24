@@ -1109,7 +1109,12 @@ impl IterBuilder for BulkRangeIterBuilder {
     }
 
     fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        part::bulk_primary_keys(&self.part.batch)
+        // Coalesced writes can straddle the leader view. Filter before
+        // collapsing repeated keys so an older visible row keeps its series.
+        let sequence = self.sequence.filter(
+            |range| !matches!(range, SequenceRange::LtEq { max } if self.part.sequence <= *max),
+        );
+        part::bulk_primary_keys(&self.part.batch, sequence)
     }
 
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {

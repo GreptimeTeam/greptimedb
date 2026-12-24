@@ -3021,6 +3021,237 @@ mod tests {
 
     #[cfg(feature = "enterprise")]
     #[tokio::test]
+    async fn narthex_mixed_extension_scan() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_recordbatch::QueryMemoryTracker;
+        use common_time::range::TimestampRange;
+        use datatypes::arrow::datatypes::Float64Type;
+        use store_api::region_engine::{QueryScanContext, RegionScanner};
+        use store_api::storage::ScanRequest;
+
+        use crate::cache::CacheStrategy;
+        use crate::extension::{
+            ExtensionRangeProvider, ExtensionSources, InclusiveTimeRange, MemtableTail, RangeInfo,
+        };
+        use crate::read::scan_region::ScanRegion;
+        use crate::read::stream::ScanBatch;
+        use crate::region::MitoRegionRef;
+        use crate::sst::FormatType;
+
+        struct Provider(MitoRegionRef);
+
+        #[derive(Debug)]
+        struct Tail {
+            region: MitoRegionRef,
+            tail: MemtableTail,
+            flushed: u64,
+            upper: u64,
+            schema: u64,
+        }
+
+        impl RangeInfo for Tail {
+            fn time_range(&self) -> InclusiveTimeRange {
+                self.tail.time_range
+            }
+
+            fn num_rows(&self) -> u64 {
+                self.tail.num_rows
+            }
+
+            fn num_row_groups(&self) -> u64 {
+                1
+            }
+        }
+
+        impl NarthexReader for Tail {
+            fn read(
+                self: Arc<Self>,
+                read: NarthexReadRequest,
+            ) -> crate::read::BoxedRecordBatchStream {
+                let request = ScanRequest {
+                    memtable_max_sequence: Some(self.upper),
+                    ..Default::default()
+                };
+                Box::pin(async_stream::try_stream! {
+                    let mut stream = self.region
+                        .scan_leader_tail(request, self.flushed, self.schema, read)
+                        .await?;
+                    while let Some(batch) = stream.try_next().await? {
+                        let ScanBatch::RecordBatch(batch) = batch else {
+                            panic!("expected a leader tail record batch");
+                        };
+                        yield batch;
+                    }
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ExtensionRangeProvider for Provider {
+            async fn find_sources(
+                &self,
+                _format: FormatType,
+                _flushed: u64,
+                time: TimestampRange,
+                _request: &ScanRequest,
+            ) -> Result<ExtensionSources> {
+                let sources = self.0.capture_narthex_sources(time)?;
+                let (flushed, upper, schema) = (
+                    sources.flushed_sequence,
+                    sources.committed_sequence,
+                    sources.schema_version,
+                );
+                Ok(self.0.narthex_scan_sources(sources, |tail| {
+                    Arc::new(Tail {
+                        region: self.0.clone(),
+                        tail,
+                        flushed,
+                        upper,
+                        schema,
+                    })
+                }))
+            }
+        }
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let id = RegionId::new(10844, 0);
+        engine
+            .handle_request(
+                id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await?;
+        let region = engine.get_region(id).unwrap();
+        let put = |tsid, tag| {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 10, tsid);
+            engine.handle_request(id, sparse_metric_put(key, 1000, Some(tsid as f64)))
+        };
+        let follower_version = region.version();
+        put(1, "sst").await?;
+        flush_region(&engine, id, None).await;
+        let scan = |limit| {
+            let mut scan = ScanRegion::new(
+                follower_version.clone(),
+                region.access_layer(),
+                ScanRequest::default(),
+                CacheStrategy::Disabled,
+            )
+            .with_max_concurrent_scan_files(1)
+            .with_scan_memory_tracker(QueryMemoryTracker::builder(limit).build());
+            scan.set_extension_range_provider(Box::new(Provider(region.clone())));
+            scan
+        };
+        let mut sources = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        sources.schema_version += 1;
+        let ExtensionSources::Narthex(stale) =
+            region.narthex_scan_sources(sources, |_| unreachable!())
+        else {
+            unreachable!()
+        };
+        assert!(matches!(
+            stale.prepare(&mut region.version(), &ScanRequest::default()),
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
+        scan(1 << 24).series_scan().await?.check_scan_limit()?;
+        put(2, "tail").await?;
+        assert!(matches!(
+            scan(0).series_scan().await?.check_scan_limit(),
+            Err(crate::error::Error::TooManyFilesToRead { .. })
+        ));
+        let scanner = scan(1 << 24).series_scan().await?;
+        let mut stream = scanner.build_stream().await?;
+        let mut values = vec![];
+        while let Some(batch) = stream.try_next().await? {
+            let data = batch.df_record_batch();
+            values.extend_from_slice(
+                data.column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values(),
+            );
+        }
+        values.sort_by(f64::total_cmp);
+        assert_eq!(values, [1.0, 2.0]);
+        scanner.check_scan_limit()?;
+
+        let tiny = Arc::new(GreedyMemoryPool::new(1));
+        let ctx = QueryScanContext {
+            memory_pool: tiny.clone(),
+            ..Default::default()
+        };
+        let scanner = scan(1 << 24).series_scan().await?;
+        let mut stream = scanner.scan_partition(&ctx, &Default::default(), 0)?;
+        assert!(stream.try_next().await.is_err());
+        drop(stream);
+        assert_eq!(tiny.reserved(), 0);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn leader_tail_series_at_coalesced_boundary()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::range::TimestampRange;
+        use store_api::storage::ScanRequest;
+
+        use crate::read::stream::ScanBatch;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let id = RegionId::new(10843, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        // Keep the small writes in raw fragments until they coalesce.
+        create
+            .options
+            .remove("memtable.bulk.encode_bytes_threshold");
+        create.options.remove("memtable.bulk.encode_row_threshold");
+        create.options.remove("memtable.bulk.merge_threshold");
+        engine
+            .handle_request(id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(id).unwrap();
+        let put = |tsid, tag, ts| {
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 10, tsid);
+            engine.handle_request(id, sparse_metric_put(key, ts, Some(1.0)))
+        };
+        put(1, "old", 1000).await?;
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        // The 64th small write coalesces the raw fragments across the fence.
+        put(1, "old", 1001).await?;
+        for ts in 1002..1064 {
+            put(2, "new", ts).await?;
+        }
+        let memtables = region.version().memtables.list_memtables();
+        let ranges = memtables[0].ranges(
+            None,
+            crate::memtable::RangesOptions::default().with_keys_only(true),
+        )?;
+        assert_eq!(ranges.ranges.len(), 1);
+        let raw = ranges.ranges.values().next().unwrap();
+        assert_eq!(raw.primary_keys().unwrap().count(), 2);
+        assert!(!raw.filters_unmerged_versions());
+        assert!(raw.stats().max_sequence > view.committed_sequence);
+        let mut stream = region
+            .scan_leader_tail(
+                ScanRequest {
+                    memtable_max_sequence: Some(view.committed_sequence),
+                    ..Default::default()
+                },
+                view.flushed_sequence,
+                view.schema_version,
+                NarthexReadRequest::Series(vec![TSID_COLUMN.to_string()]),
+            )
+            .await?;
+        let mut ids = vec![];
+        while let Some(ScanBatch::RecordBatch(batch)) = stream.try_next().await? {
+            ids.extend_from_slice(batch.column(0).as_primitive::<UInt64Type>().values());
+        }
+        assert_eq!(ids, [1]);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
     async fn leader_tail_selects_encoded_blocks_before_decoding()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use common_time::range::TimestampRange;

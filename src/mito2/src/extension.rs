@@ -169,10 +169,7 @@ impl NarthexScan {
         let region_id = version.metadata.region_id;
         ensure!(
             self.sources.schema_version == version.metadata.schema_version,
-            InvalidRequestSnafu {
-                region_id,
-                reason: "leader and follower schemas differ"
-            }
+            StaleLeaderViewSnafu { region_id }
         );
         ensure!(
             !request.snapshot_on_scan
