@@ -36,8 +36,8 @@ use pipeline::util::to_pipeline_version;
 use pipeline::{
     ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefinition, SchemaInfo,
 };
+use promql_parser::util::unquote_string;
 use prost::Message;
-use quoted_string::test_utils::TestSpec;
 use servers_api::error::{
     DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, Error, InvalidLokiLabelsSnafu,
     InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
@@ -494,6 +494,9 @@ impl Iterator for LokiJsonParser {
             }
 
             let (stream_index, stream) = self.streams.next()?;
+            if matches!(stream, VrlValue::Null) {
+                continue;
+            }
             match parse_json_stream(stream_index, stream) {
                 Ok(stream) => self.current_stream = Some(stream),
                 Err(error) => return Some(Err(error)),
@@ -811,40 +814,43 @@ pub fn parse_loki_labels(labels: &str) -> Result<BTreeMap<String, String>> {
     );
 
     let mut result = BTreeMap::new();
-    labels = &labels[1..labels.len() - 1];
+    labels = labels[1..labels.len() - 1].trim();
 
     while !labels.is_empty() {
         // parse key
         let first_index = labels.find("=").with_context(|| InvalidLokiLabelsSnafu {
             msg: format!("missing `=` near: {}", labels),
         })?;
-        let key = &labels[..first_index];
-        labels = &labels[first_index + 1..];
+        let key = labels[..first_index].trim_end();
+        labels = labels[first_index + 1..].trim_start();
 
-        // parse value
-        let qs = quoted_string::parse::<TestSpec>(labels)
-            .map_err(|e| {
-                InvalidLokiLabelsSnafu {
-                    msg: format!(
-                        "failed to parse quoted string near: {}, reason: {}",
-                        labels, e.1
-                    ),
-                }
-                .build()
-            })?
-            .quoted_string;
-
-        labels = &labels[qs.len()..];
-
-        let value = quoted_string::to_content::<TestSpec>(qs).map_err(|e| {
+        // Find the closing quote, leaving Go-style escapes to the PromQL decoder.
+        let mut chars = labels.char_indices();
+        ensure!(
+            chars.next() == Some((0, '"')),
             InvalidLokiLabelsSnafu {
-                msg: format!("failed to unquote the string: {}, reason: {}", qs, e),
+                msg: "expected a quoted label value"
             }
-            .build()
-        })?;
-
-        // insert key and value
-        result.insert(key.to_string(), value.to_string());
+        );
+        let end = loop {
+            match chars.next() {
+                Some((i, '"')) => break i + 1,
+                Some((_, '\\')) => {
+                    chars.next();
+                }
+                Some(_) => {}
+                None => {
+                    return InvalidLokiLabelsSnafu {
+                        msg: "unterminated label value",
+                    }
+                    .fail();
+                }
+            }
+        };
+        let value =
+            unquote_string(&labels[..end]).map_err(|msg| InvalidLokiLabelsSnafu { msg }.build())?;
+        result.insert(key.to_string(), value);
+        labels = labels[end..].trim_start();
 
         if labels.is_empty() {
             break;
@@ -899,8 +905,12 @@ fn process_labels(
     // insert labels
     for (k, v) in labels {
         if let Some(index) = column_indexer.get(&k) {
-            // exist in schema
-            // insert value using index
+            ensure!(
+                *index >= LOKI_INIT_SCHEMAS.len(),
+                InvalidLokiLabelsSnafu {
+                    msg: format!("label '{k}' conflicts with a built-in Loki column"),
+                }
+            );
             row[*index] = GreptimeValue {
                 value_data: Some(ValueData::StringValue(v)),
             };
@@ -1083,7 +1093,7 @@ mod tests {
     async fn test_protobuf_parser_decodes_snappy_push_request() {
         let request = PushRequest {
             streams: vec![StreamAdapter {
-                labels: r#"{job="api"}"#.to_string(),
+                labels: r#"{job = "api", filename="/var/log/日志.log" }"#.to_string(),
                 entries: vec![EntryAdapter {
                     timestamp: Some(Timestamp {
                         seconds: 1731748568,
@@ -1115,6 +1125,7 @@ mod tests {
         assert_eq!(items[0].ts, 1731748568804293888);
         assert_eq!(items[0].line, "line one");
         assert_eq!(items[0].labels.get("job"), Some(&"api".to_string()));
+        assert_eq!(items[0].labels["filename"], "/var/log/日志.log");
         assert!(!items[0].structured_metadata.is_empty());
     }
 
@@ -1278,8 +1289,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_direct_write_rejects_reserved_label_names() {
+        for name in [
+            greptime_timestamp(),
+            LOKI_LINE_COLUMN,
+            LOKI_STRUCTURED_METADATA_COLUMN,
+        ] {
+            let payload = serde_json::json!({
+                "streams": [{"stream": {(name): {"n": 1}}, "values": [["1", "original"]]}]
+            });
+            let err =
+                insert_error(JSON_CONTENT_TYPE.clone(), Bytes::from(payload.to_string())).await;
+            assert!(matches!(err, InvalidLokiLabels { .. }), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_json_parser_treats_missing_or_null_values_as_empty() {
-        let cases: [(&str, &[u8]); 3] = [
+        let cases: [(&str, &[u8]); 4] = [
+            (
+                "null entries inside streams",
+                br#"{"streams":[null,{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
+            ),
             (
                 "missing values",
                 br#"{"streams":[{"stream":{"job":"empty"}},{"stream":{"job":"api"},"values":[["1700000000000000000","valid"]]}]}"#,
@@ -1433,6 +1464,9 @@ mod tests {
         let re = parse_loki_labels(valid_labels);
         assert!(re.is_ok());
         assert_eq!(re.unwrap(), expected);
+
+        let escaped = parse_loki_labels(r#"{job="a\",b\\c\x21"}"#).unwrap();
+        assert_eq!(escaped["job"], "a\",b\\c!");
 
         // too short
         let too_short = r#"}"#;
