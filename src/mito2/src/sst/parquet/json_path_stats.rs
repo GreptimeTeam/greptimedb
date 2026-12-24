@@ -1,0 +1,1664 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Per-SST JSON2 remainder path statistics.
+//!
+//! [`PathStatsBuilder`] records which JSON2 remainder paths occur in each row group of the file it
+//! tracks, and [`PathStats`] reads them back from the footer entry
+//! [`JSON2_REMAINDER_PATHS_KEY`](crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY) so a reader can skip
+//! a row group without decoding it.
+//!
+//! Only the root `!__remainder__!` of a JSON2 layout v2 column is described, and every path is
+//! relative to the JSON object of that column, which is looked up by its exact physical column name.
+//! Segments are exact object keys, so the key `"a.b"` is the one-segment path `["a.b"]` and stays
+//! distinct from the two-segment path `["a", "b"]`. Explicit (promoted) children of the root struct
+//! are not described: a caller must only ask about paths its source cannot resolve from an explicit
+//! column. Nesting is read through the native Variant accessors, so no JSON value is rebuilt.
+//!
+//! A recorded path means some row of the row group holds a value or a JSON null there, so the
+//! statistics prove the absence of a path. They cannot decide a predicate that is satisfied by a
+//! missing path, such as `json_get(j, 'a') IS NULL`.
+//!
+//! Descend stops below arrays: the node of an array becomes opaque, and every path below an opaque
+//! node is reported as possibly contained while its siblings stay prunable.
+//!
+//! Both the builder and the payload are bounded ([`MAX_NODES`], [`MAX_ROOTS`],
+//! [`MAX_SEGMENT_BYTES`], [`MAX_ROW_GROUPS`], [`MAX_GROUP_ENTRIES`], [`MAX_ENCODED_BYTES`]).
+//! Exceeding a structural bound drops the whole payload, and a payload whose checksum does not
+//! match, that cannot be decoded, or that does not describe the row groups of the file is ignored.
+//! A missing or rejected payload only costs pruning, never correctness.
+
+use std::collections::{BTreeMap, HashMap};
+use std::mem;
+
+use datatypes::arrow::array::{Array, StructArray};
+use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::arrow_array::binary_array_value;
+use datatypes::extension::json::{
+    JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type, json2_remainder_field,
+};
+use parquet::file::metadata::{KeyValue, ParquetMetaData};
+use parquet::variant::{Variant, VariantArray};
+use serde::{Deserialize, Serialize};
+
+use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+
+/// Node id of the synthetic root that parents the node of every JSON2 column of a file.
+const ROOT: u32 = 0;
+
+/// Version of the encoded payload.
+const FORMAT_VERSION: u8 = 1;
+
+/// Hex digits of the CRC32 checksum prefixed to the encoded payload.
+const CHECKSUM_CHARS: usize = 8;
+
+/// Child name of the Variant metadata part.
+const VARIANT_METADATA_FIELD: &str = "metadata";
+
+/// Child name of the Variant value part.
+const VARIANT_VALUE_FIELD: &str = "value";
+
+/// Maximum number of trie nodes, shared by every JSON2 column of the file.
+const MAX_NODES: usize = 4096;
+
+/// Maximum number of JSON2 root columns described by the payload.
+const MAX_ROOTS: usize = 256;
+
+/// Maximum bytes of one path segment.
+const MAX_SEGMENT_BYTES: usize = 256;
+
+/// Maximum number of described row groups.
+const MAX_ROW_GROUPS: usize = 16 * 1024;
+
+/// Maximum number of node ids recorded over all row groups of one file.
+const MAX_GROUP_ENTRIES: usize = 256 * 1024;
+
+/// Maximum bytes of the encoded payload, checksum prefix included.
+const MAX_ENCODED_BYTES: usize = 256 * 1024;
+
+/// Builds the JSON2 remainder path statistics of one SST while its writer appends batches.
+///
+/// The builder must be created per file and receive every batch of that file, in file order, with
+/// the `row_group_rows` the writer cuts row groups at. Row groups are cut every `row_group_rows`
+/// rows from the start of the file like the Parquet writers do, so the last one may be shorter.
+/// A batch whose schema differs from the first one drops the statistics of the file.
+pub(crate) struct PathStatsBuilder {
+    row_group_rows: usize,
+    /// Trie shared by every JSON2 column of the file.
+    trie: PathTrie,
+    /// Trie node of each described root column, keyed by the column name.
+    roots: BTreeMap<String, u32>,
+    /// Schema of the file, known once the first batch was inspected.
+    schema: Option<SchemaRef>,
+    /// Batch column index and trie node of every described root column.
+    columns: Vec<(usize, u32)>,
+    /// Row group being built.
+    current: GroupPaths,
+    /// Completed row groups, in file order.
+    groups: Vec<GroupPaths>,
+    /// Node ids recorded in the completed row groups.
+    finished_entries: usize,
+    /// Set when the first batch has no JSON2 column, which no later batch can change.
+    disabled: bool,
+    /// Set when a structural bound is exceeded or the schema changed.
+    overflow: bool,
+}
+
+impl PathStatsBuilder {
+    /// Creates a builder for a file whose row groups hold `row_group_rows` rows.
+    pub(crate) fn new(row_group_rows: usize) -> Self {
+        Self {
+            row_group_rows: row_group_rows.max(1),
+            trie: PathTrie::new(),
+            roots: BTreeMap::new(),
+            schema: None,
+            columns: Vec::new(),
+            current: GroupPaths::default(),
+            groups: Vec::new(),
+            finished_entries: 0,
+            disabled: false,
+            overflow: false,
+        }
+    }
+
+    /// Adds the next batch written to the file.
+    pub(crate) fn update(&mut self, batch: &RecordBatch) {
+        let rows = batch.num_rows();
+        if self.disabled || self.overflow || rows == 0 {
+            return;
+        }
+        if !self.detect(batch) {
+            return;
+        }
+
+        let columns = self.remainders(batch);
+        let mut offset = 0;
+        while offset < rows {
+            let len = (self.row_group_rows - self.current.rows).min(rows - offset);
+            self.record_slice(&columns, offset, len);
+            offset += len;
+            if self.over_entries() || self.trie.exhausted {
+                self.overflow = true;
+                return;
+            }
+            if self.current.rows == self.row_group_rows {
+                self.close_group();
+                if self.overflow {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Returns the footer entry of the file, or nothing when the file has no describable paths.
+    pub(crate) fn finish(mut self) -> Option<KeyValue> {
+        if self.overflow || self.trie.exhausted || self.roots.is_empty() {
+            return None;
+        }
+        if self.current.rows > 0 {
+            self.close_group();
+        }
+        if self.overflow || self.groups.is_empty() {
+            return None;
+        }
+
+        // A row group that never saw a described root cannot tell whether it holds paths below it.
+        let roots = self.roots.values().copied().collect::<Vec<_>>();
+        for group in &mut self.groups {
+            for root in &roots {
+                if !group.contains(*root) {
+                    group.mark_opaque(*root);
+                }
+            }
+        }
+        let entries = self
+            .groups
+            .iter()
+            .map(|group| group.nodes.len() + group.opaque.len())
+            .sum::<usize>();
+        if entries > MAX_GROUP_ENTRIES {
+            return None;
+        }
+
+        let payload = self.encode()?;
+        Some(KeyValue::new(
+            JSON2_REMAINDER_PATHS_KEY.to_string(),
+            payload,
+        ))
+    }
+
+    /// Inspects the schema of the first batch of the file.
+    ///
+    /// Returns `false` when the statistics must be dropped, either because the schema changed
+    /// later or because a root column cannot be described.
+    fn detect(&mut self, batch: &RecordBatch) -> bool {
+        let schema = batch.schema();
+        if let Some(detected) = &self.schema {
+            if detected.as_ref() != schema.as_ref() {
+                self.overflow = true;
+                return false;
+            }
+            return true;
+        }
+
+        for (index, field) in schema.fields().iter().enumerate() {
+            // The extension check keeps the metadata parse of `json2_remainder_field` off every
+            // column that is not JSON2 at all, and only a layout v2 column has a Variant remainder.
+            if !is_json2_extension_type(field) {
+                continue;
+            }
+            if json2_remainder_field(field).ok().flatten().is_none() {
+                continue;
+            }
+            let Some(root) = self.register_root(field.name()) else {
+                self.overflow = true;
+                return false;
+            };
+            self.columns.push((index, root));
+        }
+        // A file whose first batch has no JSON2 remainder cannot gain one later, and must not
+        // collect empty row groups before it is known to be undescribed.
+        self.disabled = self.columns.is_empty();
+        if self.disabled {
+            return false;
+        }
+        self.schema = Some(schema);
+        true
+    }
+
+    /// Returns the trie node of the root column `name`.
+    fn register_root(&mut self, name: &str) -> Option<u32> {
+        if self.roots.len() >= MAX_ROOTS {
+            return None;
+        }
+        let root = self.trie.intern(ROOT, name)?;
+        self.roots.insert(name.to_string(), root);
+        Some(root)
+    }
+
+    /// Locates the remainder parts of the described root columns of `batch`.
+    fn remainders(&self, batch: &RecordBatch) -> Vec<RootColumn> {
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for (index, root) in &self.columns {
+            let variants = batch
+                .column(*index)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .and_then(|column| column.column_by_name(JSON2_REMAINDER_FIELD_NAME))
+                .and_then(|remainder| remainder.as_any().downcast_ref::<StructArray>())
+                .and_then(unshredded_variant);
+            columns.push(RootColumn {
+                root: *root,
+                variants,
+            });
+        }
+        columns
+    }
+
+    /// Records rows `offset..offset + len` of `batch` into the row group being built.
+    fn record_slice(&mut self, columns: &[RootColumn], offset: usize, len: usize) {
+        {
+            let mut recorder = Recorder {
+                trie: &mut self.trie,
+                group: &mut self.current,
+            };
+            for column in columns {
+                if recorder.trie.exhausted {
+                    break;
+                }
+                match &column.variants {
+                    Some(variants) => recorder.record_column(column.root, variants, offset, len),
+                    None => recorder.group.mark_opaque(column.root),
+                }
+            }
+        }
+
+        // A described root missing from this batch leaves its rows of this group unknown.
+        if columns.len() != self.roots.len() {
+            let roots = &self.roots;
+            let current = &mut self.current;
+            for root in roots.values() {
+                if !columns.iter().any(|column| column.root == *root) {
+                    current.mark_opaque(*root);
+                }
+            }
+        }
+
+        self.current.rows += len;
+    }
+
+    /// Closes the row group being built.
+    fn close_group(&mut self) {
+        if self.groups.len() >= MAX_ROW_GROUPS {
+            self.overflow = true;
+            return;
+        }
+        self.finished_entries += self.current.nodes.len() + self.current.opaque.len();
+        self.groups.push(mem::take(&mut self.current));
+    }
+
+    /// Returns whether the recorded node ids exceed [`MAX_GROUP_ENTRIES`].
+    fn over_entries(&self) -> bool {
+        self.finished_entries + self.current.nodes.len() + self.current.opaque.len()
+            > MAX_GROUP_ENTRIES
+    }
+
+    /// Encodes the payload, or nothing when it exceeds [`MAX_ENCODED_BYTES`].
+    fn encode(self) -> Option<String> {
+        let nodes = self
+            .trie
+            .nodes
+            .into_iter()
+            .enumerate()
+            .map(|(id, node)| EncodedNode {
+                parent: (id as u32 != ROOT).then_some(node.parent),
+                segment: node.segment,
+            })
+            .collect();
+        let roots = self.roots.into_values().collect();
+        let groups = self
+            .groups
+            .into_iter()
+            .map(|group| EncodedGroup {
+                rows: group.rows as u64,
+                nodes: group.nodes,
+                opaque: group.opaque,
+            })
+            .collect();
+
+        let encoded = EncodedStats {
+            version: FORMAT_VERSION,
+            nodes,
+            roots,
+            groups,
+        };
+        // The checksum prefix covers bit flips that leave a well-formed payload behind.
+        let body = serde_json::to_string(&encoded).ok()?;
+        if body.len() + CHECKSUM_CHARS > MAX_ENCODED_BYTES {
+            return None;
+        }
+        Some(format!("{:08x}{body}", crc32fast::hash(body.as_bytes())))
+    }
+}
+
+/// One JSON2 root column of a batch and the location of its remainders.
+struct RootColumn {
+    /// Trie node of the column name.
+    root: u32,
+    /// Unshredded Variant parts, or `None` when the column does not use that layout.
+    variants: Option<VariantArray>,
+}
+
+/// Returns the parts of an unshredded Variant struct.
+///
+/// Any other layout, including a shredded Variant and a Variant without both parts, is not
+/// described: its typed parts would have to be reconstructed, so the caller treats the column as
+/// unknown.
+fn unshredded_variant(structs: &StructArray) -> Option<VariantArray> {
+    // Exactly the two-part layout, with both parts present under their canonical names.
+    if structs.num_columns() != 2
+        || structs.column_by_name(VARIANT_METADATA_FIELD).is_none()
+        || structs.column_by_name(VARIANT_VALUE_FIELD).is_none()
+    {
+        return None;
+    }
+
+    let variants = VariantArray::try_new(structs).ok()?;
+    if variants.typed_value_column().is_some() {
+        return None;
+    }
+    Some(variants)
+}
+
+/// Records the remainder paths of one row group.
+struct Recorder<'a> {
+    trie: &'a mut PathTrie,
+    group: &'a mut GroupPaths,
+}
+
+impl Recorder<'_> {
+    /// Records rows `offset..offset + len` of one root column.
+    fn record_column(&mut self, root: u32, variants: &VariantArray, offset: usize, len: usize) {
+        self.group.add(root);
+        // Nothing below a column that is already unknown can be decided by later rows.
+        if self.group.is_opaque(root) {
+            return;
+        }
+
+        let metadata = variants.metadata_column();
+        let value = variants.value_column();
+        for index in offset..offset + len {
+            if self.trie.exhausted {
+                return;
+            }
+            // A null Variant cell, or a null part, describes no path.
+            if variants.is_null(index) || value.is_null(index) || metadata.is_null(index) {
+                continue;
+            }
+            // `binary_array_value` documents that it does not check for nulls.
+            let metadata_bytes = binary_array_value(metadata, index);
+            let value_bytes = binary_array_value(value, index);
+            if metadata_bytes.is_empty() || value_bytes.is_empty() {
+                self.group.mark_opaque(root);
+                return;
+            }
+            let variant = Variant::new(metadata_bytes, value_bytes);
+            // Nothing below the column can be decided once a row made it unknown.
+            if !self.record_row(root, variant) {
+                return;
+            }
+        }
+    }
+
+    /// Records the paths of one remainder value of the root column `root`.
+    ///
+    /// Returns `false` when the column became unknown, which ends the row group for it.
+    fn record_row(&mut self, root: u32, value: Variant<'_, '_>) -> bool {
+        match value {
+            Variant::Null => true,
+            value => {
+                if self.record_children(root, value) {
+                    return true;
+                }
+                self.group.mark_opaque(root);
+                false
+            }
+        }
+    }
+
+    /// Records the object fields of `value` under `parent`, reporting whether every key of the
+    /// object was enumerated.
+    ///
+    /// A value whose own fields are unknown makes only its own node opaque, so its siblings stay
+    /// prunable.
+    fn record_children(&mut self, parent: u32, value: Variant<'_, '_>) -> bool {
+        match value {
+            Variant::Object(object) => {
+                for (segment, child) in object.iter() {
+                    let Some(node) = self.trie.intern(parent, segment) else {
+                        return false;
+                    };
+                    self.group.add(node);
+                    if !self.record_children(node, child) {
+                        self.group.mark_opaque(node);
+                    }
+                }
+                true
+            }
+            // The fields of an array are not enumerated.
+            Variant::List(_) => false,
+            _ => true,
+        }
+    }
+}
+
+/// Interns the path segments of one file so equal segments are stored once.
+struct PathTrie {
+    /// Nodes indexed by id. [`ROOT`] is the synthetic root and has no parent.
+    nodes: Vec<Node>,
+    /// Children of each node, keyed by segment.
+    children: HashMap<u32, HashMap<String, u32>>,
+    /// Set when a path was dropped because the node budget is exhausted.
+    exhausted: bool,
+}
+
+impl PathTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![Node {
+                parent: ROOT,
+                segment: String::new(),
+            }],
+            children: HashMap::new(),
+            exhausted: false,
+        }
+    }
+
+    /// Returns the node of `segment` under `parent`, creating it on demand.
+    ///
+    /// Returns `None` when the segment cannot be recorded, either because it is longer than
+    /// [`MAX_SEGMENT_BYTES`] or because the trie is full. The caller must treat `parent` as opaque
+    /// then.
+    fn intern(&mut self, parent: u32, segment: &str) -> Option<u32> {
+        if let Some(node) = self.children.get(&parent).and_then(|x| x.get(segment)) {
+            return Some(*node);
+        }
+        if segment.len() > MAX_SEGMENT_BYTES {
+            return None;
+        }
+        if self.nodes.len() >= MAX_NODES {
+            self.exhausted = true;
+            return None;
+        }
+
+        let node = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            parent,
+            segment: segment.to_string(),
+        });
+        self.children
+            .entry(parent)
+            .or_default()
+            .insert(segment.to_string(), node);
+        Some(node)
+    }
+}
+
+/// One trie node: the segment leading to it and its parent.
+struct Node {
+    parent: u32,
+    segment: String,
+}
+
+/// Paths recorded in one row group.
+#[derive(Default)]
+struct GroupPaths {
+    /// Rows of the row group.
+    rows: usize,
+    /// Sorted ids of the nodes whose path occurs in the row group. Contains the node of every
+    /// recorded ancestor.
+    nodes: Vec<u32>,
+    /// Sorted subset of [`Self::nodes`] whose paths below are not completely described.
+    opaque: Vec<u32>,
+}
+
+impl GroupPaths {
+    /// Adds `node` to the paths of the row group.
+    fn add(&mut self, node: u32) {
+        if let Err(index) = self.nodes.binary_search(&node) {
+            self.nodes.insert(index, node);
+        }
+    }
+
+    /// Marks the paths below `node` as not completely described.
+    fn mark_opaque(&mut self, node: u32) {
+        self.add(node);
+        if let Err(index) = self.opaque.binary_search(&node) {
+            self.opaque.insert(index, node);
+        }
+    }
+
+    /// Returns whether the path of `node` occurs in the row group.
+    fn contains(&self, node: u32) -> bool {
+        self.nodes.binary_search(&node).is_ok()
+    }
+
+    /// Returns whether the paths below `node` of the row group are not completely described.
+    fn is_opaque(&self, node: u32) -> bool {
+        self.opaque.binary_search(&node).is_ok()
+    }
+}
+
+/// JSON2 remainder path statistics of one file, restored from its footer entry.
+///
+/// The caller must only ask about paths that the source cannot resolve from an explicit column,
+/// because only the root remainder of each JSON2 column is described. See the module documentation.
+pub(crate) struct PathStats {
+    /// Children of each trie node, keyed by segment.
+    children: HashMap<u32, HashMap<String, u32>>,
+    /// Trie node of each described root column, keyed by the column name.
+    roots: HashMap<String, u32>,
+    /// Described row groups, in file order.
+    groups: Vec<GroupPaths>,
+}
+
+impl PathStats {
+    /// Reads the statistics of a file, or nothing when the footer has no usable entry.
+    pub(crate) fn from_metadata(metadata: &ParquetMetaData) -> Option<Self> {
+        let mut entries = metadata
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .filter(|kv| kv.key == JSON2_REMAINDER_PATHS_KEY);
+        let payload = entries.next()?.value.as_deref()?;
+        // A duplicated entry is ambiguous, so none of them can be trusted.
+        if entries.next().is_some() {
+            return None;
+        }
+        let stats = Self::decode(payload)?;
+
+        // The payload must describe exactly the row groups written to this file.
+        if stats.groups.len() != metadata.num_row_groups() {
+            return None;
+        }
+        for (group, row_group) in stats.groups.iter().zip(metadata.row_groups()) {
+            if i64::try_from(group.rows).ok()? != row_group.num_rows() {
+                return None;
+            }
+        }
+        Some(stats)
+    }
+
+    /// Returns whether row group `group` of `column` may hold `path` below the remainder of the
+    /// JSON2 column `column`.
+    ///
+    /// A path is relative to the JSON object of the column. Returns `true` when the file does not
+    /// describe the column or the row group, and below every node whose descendants are unknown.
+    pub(crate) fn may_contain(&self, column: &str, group: usize, path: &[String]) -> bool {
+        let Some(root) = self.roots.get(column).copied() else {
+            return true;
+        };
+        let Some(group) = self.groups.get(group) else {
+            return true;
+        };
+
+        if !group.contains(root) {
+            return true;
+        }
+
+        let mut node = root;
+        for segment in path {
+            // A node whose descendants are unknown decides every path below it.
+            if group.is_opaque(node) {
+                return true;
+            }
+            match self.children.get(&node).and_then(|x| x.get(segment)) {
+                Some(child) if group.contains(*child) => node = *child,
+                _ => return false,
+            }
+        }
+        group.contains(node)
+    }
+
+    /// Restores the statistics from the footer payload.
+    fn decode(payload: &str) -> Option<Self> {
+        if payload.len() > MAX_ENCODED_BYTES {
+            return None;
+        }
+        let checksum = u32::from_str_radix(payload.get(..CHECKSUM_CHARS)?, 16).ok()?;
+        let body = payload.get(CHECKSUM_CHARS..)?;
+        if checksum != crc32fast::hash(body.as_bytes()) {
+            return None;
+        }
+
+        let encoded = serde_json::from_str::<EncodedStats>(body).ok()?;
+        if encoded.version != FORMAT_VERSION
+            || encoded.nodes.is_empty()
+            || encoded.nodes.len() > MAX_NODES
+        {
+            return None;
+        }
+
+        let node_count = encoded.nodes.len();
+        let mut children: HashMap<u32, HashMap<String, u32>> = HashMap::new();
+        let mut parents = vec![ROOT; node_count];
+        // Column-level nodes by id, so the roots need not repeat the column names.
+        let mut column_nodes: HashMap<u32, String> = HashMap::new();
+        for (id, node) in encoded.nodes.iter().enumerate() {
+            let id = id as u32;
+            if id == ROOT {
+                if node.parent.is_some() || !node.segment.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            // A parent below its child also rules out cycles.
+            let parent = node.parent.filter(|parent| *parent < id)?;
+            // A column name is never empty, while an empty object key is legal.
+            if node.segment.len() > MAX_SEGMENT_BYTES || (parent == ROOT && node.segment.is_empty())
+            {
+                return None;
+            }
+            let siblings = children.entry(parent).or_default();
+            if siblings.insert(node.segment.clone(), id).is_some() {
+                return None;
+            }
+            parents[id as usize] = parent;
+            if parent == ROOT {
+                column_nodes.insert(id, node.segment.clone());
+            }
+        }
+
+        if encoded.roots.is_empty() || encoded.roots.len() > MAX_ROOTS {
+            return None;
+        }
+        let mut roots = HashMap::with_capacity(encoded.roots.len());
+        for node in &encoded.roots {
+            // A root must name a column-level node, and the name comes from that node.
+            let column = column_nodes.get(node)?;
+            if roots.insert(column.clone(), *node).is_some() {
+                return None;
+            }
+        }
+        // Every column-level node must be described by exactly one root.
+        if roots.len() != column_nodes.len() {
+            return None;
+        }
+
+        if encoded.groups.len() > MAX_ROW_GROUPS {
+            return None;
+        }
+        let mut entries = 0;
+        let mut groups = Vec::with_capacity(encoded.groups.len());
+        let mut reachable = vec![false; node_count];
+        for group in encoded.groups {
+            let nodes = sorted_node_ids(group.nodes, node_count)?;
+            let opaque = sorted_node_ids(group.opaque, node_count)?;
+            if !opaque.iter().all(|node| nodes.binary_search(node).is_ok()) {
+                return None;
+            }
+            entries += nodes.len() + opaque.len();
+            if entries > MAX_GROUP_ENTRIES {
+                return None;
+            }
+
+            // A query stops at the first member whose ancestors are missing, so a group must
+            // describe a rooted subtree: every member has all its ancestors and every root column
+            // is a member. Ids ascend and every parent id is smaller, so one pass suffices, and the
+            // same members then clear the marks.
+            for node in &nodes {
+                let parent = parents[*node as usize];
+                if parent != ROOT && !reachable[parent as usize] {
+                    return None;
+                }
+                reachable[*node as usize] = true;
+            }
+            for root in roots.values() {
+                if !reachable[*root as usize] {
+                    return None;
+                }
+            }
+            for node in &nodes {
+                reachable[*node as usize] = false;
+            }
+
+            groups.push(GroupPaths {
+                rows: usize::try_from(group.rows).ok()?,
+                nodes,
+                opaque,
+            });
+        }
+
+        Some(Self {
+            children,
+            roots,
+            groups,
+        })
+    }
+}
+
+/// Returns `ids` when it is strictly increasing and stays in `0..node_count`.
+fn sorted_node_ids(ids: Vec<u32>, node_count: usize) -> Option<Vec<u32>> {
+    let mut previous = None;
+    for id in &ids {
+        if *id as usize >= node_count || previous.is_some_and(|previous| previous >= *id) {
+            return None;
+        }
+        previous = Some(*id);
+    }
+    Some(ids)
+}
+
+/// Encoded statistics of one file.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedStats {
+    /// Format version, see [`FORMAT_VERSION`].
+    version: u8,
+    /// Trie nodes indexed by id; the first one is [`ROOT`].
+    nodes: Vec<EncodedNode>,
+    /// Trie node of each described root column.
+    roots: Vec<u32>,
+    /// Described row groups, in file order.
+    groups: Vec<EncodedGroup>,
+}
+
+/// One encoded trie node.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedNode {
+    /// Parent node id, `None` for [`ROOT`].
+    parent: Option<u32>,
+    /// Segment leading from the parent to this node.
+    segment: String,
+}
+
+/// One encoded row group.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedGroup {
+    /// Rows of the row group.
+    rows: u64,
+    /// Sorted node ids whose path occurs in the row group.
+    nodes: Vec<u32>,
+    /// Sorted node ids whose paths below are not completely described.
+    opaque: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datatypes::arrow::array::{ArrayRef, BinaryViewArray, Int64Array, StringArray};
+    use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use parquet::variant::{VariantType, json_to_variant};
+
+    use super::*;
+
+    /// Returns a JSON2 layout v2 root column holding `values` as its remainder.
+    fn json2_column(column: &str, values: &[Option<&str>]) -> (Field, ArrayRef) {
+        let json: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+        let remainder = json_to_variant(&json).unwrap();
+        let remainder_field = Arc::new(remainder.field(JSON2_REMAINDER_FIELD_NAME));
+        let remainder: ArrayRef = ArrayRef::from(remainder);
+        let hot_field = Arc::new(Field::new("hot", DataType::Int64, true));
+        let hot: ArrayRef = Arc::new(Int64Array::from(vec![Some(1_i64); values.len()]));
+
+        let children = Fields::from(vec![remainder_field, hot_field]);
+        let data = StructArray::new(children.clone(), vec![remainder, hot], None);
+        let field = Field::new(column, DataType::Struct(children), true).with_extension_type(
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::default()))),
+        );
+        (field, Arc::new(data))
+    }
+
+    /// Returns the field and array of a legacy JSON2 column, which has no Variant remainder.
+    fn legacy_column(column: &str, rows: usize) -> (Field, ArrayRef) {
+        let child = Arc::new(Field::new("a", DataType::Int64, true));
+        let children = Fields::from(vec![child]);
+        let field = Field::new(column, DataType::Struct(children.clone()), true)
+            .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(
+                JsonSettings::default(),
+            ))));
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![None::<i64>; rows]));
+        let data = StructArray::new(children, vec![values], None);
+        (field, Arc::new(data))
+    }
+
+    /// Returns the raw Variant parts of one JSON value.
+    fn variant_parts(json: &str) -> (Vec<u8>, Vec<u8>) {
+        let values: ArrayRef = Arc::new(StringArray::from(vec![Some(json)]));
+        let variants = json_to_variant(&values).unwrap();
+        let structs = variants.inner();
+        let metadata = structs
+            .column_by_name(VARIANT_METADATA_FIELD)
+            .expect("metadata");
+        let value = structs.column_by_name(VARIANT_VALUE_FIELD).expect("value");
+        (
+            binary_array_value(metadata, 0).to_vec(),
+            binary_array_value(value, 0).to_vec(),
+        )
+    }
+
+    /// Returns a JSON2 layout v2 root column holding the given raw Variant parts.
+    fn raw_variant_column(
+        column: &str,
+        parts: &[(Option<&[u8]>, Option<&[u8]>)],
+    ) -> (Field, ArrayRef) {
+        let metadata: ArrayRef = Arc::new(BinaryViewArray::from_iter(parts.iter().map(|x| x.0)));
+        let value: ArrayRef = Arc::new(BinaryViewArray::from_iter(parts.iter().map(|x| x.1)));
+        let children = Fields::from(vec![
+            Arc::new(Field::new(
+                VARIANT_METADATA_FIELD,
+                DataType::BinaryView,
+                true,
+            )),
+            Arc::new(Field::new(VARIANT_VALUE_FIELD, DataType::BinaryView, true)),
+        ]);
+        let remainder = Arc::new(
+            Field::new(
+                JSON2_REMAINDER_FIELD_NAME,
+                DataType::Struct(children.clone()),
+                true,
+            )
+            .with_extension_type(VariantType),
+        );
+        let remainders: ArrayRef =
+            Arc::new(StructArray::new(children, vec![metadata, value], None));
+        let field = Field::new(
+            column,
+            DataType::Struct(Fields::from(vec![Arc::clone(&remainder)])),
+            true,
+        )
+        .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::default(),
+        ))));
+        let data = StructArray::new(Fields::from(vec![remainder]), vec![remainders], None);
+        (field, Arc::new(data))
+    }
+
+    /// Returns a batch with one JSON2 layout v2 column.
+    fn json2_batch(columns: &[(&str, &[Option<&str>])]) -> RecordBatch {
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut arrays = Vec::with_capacity(columns.len());
+        for (column, values) in columns {
+            let (field, array) = json2_column(column, values);
+            fields.push(field);
+            arrays.push(array);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    /// Returns a batch with one JSON2 layout v2 column named `data`.
+    fn one_column(values: &[Option<&str>]) -> RecordBatch {
+        json2_batch(&[("data", values)])
+    }
+
+    /// Returns a batch with one non-JSON2 column.
+    fn plain_batch(rows: i64) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            true,
+        )]));
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+        RecordBatch::try_new(schema, vec![values]).unwrap()
+    }
+
+    /// Writes `batches` as one file, cutting row groups like a writer using `row_group_rows`.
+    fn footer(
+        batches: &[RecordBatch],
+        row_group_rows: usize,
+        key_value: Option<KeyValue>,
+    ) -> ParquetMetaData {
+        footer_with(batches, row_group_rows, key_value.into_iter().collect())
+    }
+
+    /// Writes `batches` as one file with `key_values` as its footer entries.
+    fn footer_with(
+        batches: &[RecordBatch],
+        row_group_rows: usize,
+        key_values: Vec<KeyValue>,
+    ) -> ParquetMetaData {
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(row_group_rows))
+            .set_key_value_metadata(Some(key_values))
+            .build();
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batches[0].schema(), Some(props))
+            .expect("create writer");
+        for batch in batches {
+            writer.write(batch).expect("write batch");
+        }
+        writer.close().expect("close writer")
+    }
+
+    /// Builds the footer entry of `batches`.
+    fn build_stats(batches: &[RecordBatch], row_group_rows: usize) -> Option<KeyValue> {
+        let mut builder = PathStatsBuilder::new(row_group_rows);
+        for batch in batches {
+            builder.update(batch);
+        }
+        builder.finish()
+    }
+
+    /// Builds the statistics of `batches` and reads them back from a file with the same row groups.
+    fn stats_of(batches: &[RecordBatch], row_group_rows: usize) -> PathStats {
+        let key_value = build_stats(batches, row_group_rows);
+        let metadata = footer(batches, row_group_rows, key_value);
+        PathStats::from_metadata(&metadata).expect("statistics of the written file")
+    }
+
+    /// Returns the checksummed footer value of `batches`.
+    fn footer_value(batches: &[RecordBatch], row_group_rows: usize) -> String {
+        build_stats(batches, row_group_rows)
+            .expect("payload")
+            .value
+            .expect("payload value")
+    }
+
+    /// Returns `body` prefixed with its checksum.
+    fn with_checksum(body: &str) -> String {
+        format!("{:08x}{body}", crc32fast::hash(body.as_bytes()))
+    }
+
+    /// Returns the unchecksummed payload of `batches`.
+    fn payload_of(batches: &[RecordBatch], row_group_rows: usize) -> serde_json::Value {
+        let value = footer_value(batches, row_group_rows);
+        let body = value.get(CHECKSUM_CHARS..).expect("checksum prefix");
+        serde_json::from_str(body).expect("payload json")
+    }
+
+    fn path(segments: &[&str]) -> Vec<String> {
+        segments.iter().map(|segment| segment.to_string()).collect()
+    }
+
+    #[test]
+    fn test_stats_prune_paths_by_row_group() {
+        let batch = one_column(&[
+            Some(r#"{"a": {"b": 1}}"#),
+            Some(r#"{"a": {"b": 2}}"#),
+            Some(r#"{"c": 3}"#),
+            Some(r#"{"c": {"d": 4}}"#),
+        ]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a", "c"])));
+        assert!(!stats.may_contain("data", 0, &path(&["c"])));
+        assert!(stats.may_contain("data", 1, &path(&["c"])));
+        assert!(stats.may_contain("data", 1, &path(&["c", "d"])));
+        assert!(!stats.may_contain("data", 1, &path(&["a"])));
+
+        // An unknown column or row group cannot be pruned.
+        assert!(stats.may_contain("other", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 2, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_row_groups_include_the_final_partial_group() {
+        let batch = one_column(&[
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 1}"#),
+            Some(r#"{"c": 1}"#),
+            Some(r#"{"d": 1}"#),
+            Some(r#"{"e": 1}"#),
+        ]);
+        let key_value = build_stats(&[batch.clone()], 2);
+        let metadata = footer(&[batch], 2, key_value);
+        assert_eq!(3, metadata.num_row_groups());
+
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 2, &path(&["e"])));
+        assert!(!stats.may_contain("data", 2, &path(&["d"])));
+        assert!(!stats.may_contain("data", 0, &path(&["c"])));
+    }
+
+    #[test]
+    fn test_final_short_row_group_across_batches() {
+        let batches = [
+            one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
+            one_column(&[Some(r#"{"c": 1}"#), Some(r#"{"d": 1}"#)]),
+            one_column(&[Some(r#"{"e": 1}"#)]),
+        ];
+        let key_value = build_stats(&batches, 4).expect("statistics");
+        let metadata = footer(&batches, 4, Some(key_value));
+        assert_eq!(2, metadata.num_row_groups());
+        assert_eq!(4, metadata.row_group(0).num_rows());
+        assert_eq!(1, metadata.row_group(1).num_rows());
+
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["d"])));
+        assert!(!stats.may_contain("data", 0, &path(&["e"])));
+        assert!(stats.may_contain("data", 1, &path(&["e"])));
+        assert!(!stats.may_contain("data", 1, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_batches_spanning_row_groups() {
+        let batches = [
+            one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
+            one_column(&[Some(r#"{"c": 1}"#), Some(r#"{"d": 1}"#)]),
+            one_column(&[Some(r#"{"e": 1}"#), Some(r#"{"f": 1}"#)]),
+        ];
+        let stats = stats_of(&batches, 3);
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["c"])));
+        assert!(!stats.may_contain("data", 0, &path(&["d"])));
+        assert!(stats.may_contain("data", 1, &path(&["d"])));
+        assert!(stats.may_contain("data", 1, &path(&["f"])));
+        assert!(!stats.may_contain("data", 1, &path(&["c"])));
+    }
+
+    #[test]
+    fn test_single_row_group_covers_every_batch() {
+        let batches = [
+            one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
+            one_column(&[Some(r#"{"c": 1}"#)]),
+        ];
+        let stats = stats_of(&batches, usize::MAX);
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["c"])));
+        assert!(!stats.may_contain("data", 0, &path(&["d"])));
+        assert!(stats.may_contain("data", 1, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_misaligned_row_group_size_is_rejected() {
+        let batch = one_column(&[
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 1}"#),
+            Some(r#"{"c": 1}"#),
+            Some(r#"{"d": 1}"#),
+        ]);
+        // Two recorded groups of three and one rows, but the file holds one row group.
+        let recorded = build_stats(&[batch.clone()], 3);
+        let metadata = footer(&[batch], 4, recorded);
+        assert!(PathStats::from_metadata(&metadata).is_none());
+
+        // The same group count with different rows is rejected as well.
+        let batch = one_column(&[
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 1}"#),
+            Some(r#"{"c": 1}"#),
+            Some(r#"{"d": 1}"#),
+            Some(r#"{"e": 1}"#),
+            Some(r#"{"f": 1}"#),
+            Some(r#"{"g": 1}"#),
+            Some(r#"{"h": 1}"#),
+        ]);
+        let recorded = build_stats(&[batch.clone()], 4);
+        let metadata = footer(&[batch], 5, recorded);
+        assert_eq!(2, metadata.num_row_groups());
+        assert!(PathStats::from_metadata(&metadata).is_none());
+    }
+
+    #[test]
+    fn test_dotted_and_nested_segments_are_distinct() {
+        let batch = one_column(&[Some(r#"{"a.b": 1}"#), Some(r#"{"x": 1}"#)]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a.b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a"])));
+
+        let batch = one_column(&[Some(r#"{"a": {"b": 1}}"#), Some(r#"{"x": 1}"#)]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a.b"])));
+    }
+
+    #[test]
+    fn test_root_columns_are_independent() {
+        let batch = json2_batch(&[
+            ("j1", &[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)]),
+            ("j2", &[Some(r#"{"b": 1}"#), Some(r#"{"b": 2}"#)]),
+        ]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("j1", 0, &path(&["a"])));
+        assert!(!stats.may_contain("j1", 0, &path(&["b"])));
+        assert!(stats.may_contain("j2", 0, &path(&["b"])));
+        assert!(!stats.may_contain("j2", 0, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_only_layout_v2_columns_are_described() {
+        let (legacy_field, legacy) = legacy_column("legacy", 2);
+        let legacy_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![legacy_field.clone()])),
+            vec![legacy.clone()],
+        )
+        .unwrap();
+        let mut builder = PathStatsBuilder::new(2);
+        builder.update(&legacy_batch);
+        assert!(builder.finish().is_none());
+
+        let (field, array) = json2_column("data", &[Some(r#"{"a": 1}"#), None]);
+        let mixed = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![legacy_field, field])),
+            vec![legacy, array],
+        )
+        .unwrap();
+        let stats = stats_of(&[mixed], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        // The legacy column is not described at all.
+        assert!(stats.may_contain("legacy", 0, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_non_json2_batches_are_skipped() {
+        let mut builder = PathStatsBuilder::new(2);
+        builder.update(&plain_batch(3));
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_schema_switch_drops_the_statistics() {
+        let mut builder = PathStatsBuilder::new(4);
+        builder.update(&one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)]));
+        builder.update(&plain_batch(2));
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_null_remainders_record_no_paths() {
+        let batch = one_column(&[None, None]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(!stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&[])));
+    }
+
+    #[test]
+    fn test_scalar_and_null_values_close_their_path() {
+        let batch = one_column(&[Some(r#"{"a": 1, "b": null}"#), Some(r#"{"x": 1}"#)]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a", "nested"])));
+        assert!(!stats.may_contain("data", 0, &path(&["b", "nested"])));
+    }
+
+    #[test]
+    fn test_array_value_is_opaque_below_its_path() {
+        let batch = one_column(&[Some(r#"{"items": [1, 2]}"#), Some(r#"{"x": 1}"#)]);
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["items"])));
+        // Fixed object paths cannot describe array elements.
+        assert!(stats.may_contain("data", 0, &path(&["items", "0"])));
+        assert!(stats.may_contain("data", 0, &path(&["items", "name"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_opaque_child_keeps_sibling_pruning() {
+        let batch = one_column(&[Some(r#"{"items": [{"x": 1}], "z": 1}"#)]);
+        let stats = stats_of(&[batch], 1);
+
+        assert!(stats.may_contain("data", 0, &path(&["items"])));
+        assert!(stats.may_contain("data", 0, &path(&["items", "x"])));
+        assert!(stats.may_contain("data", 0, &path(&["z"])));
+        assert!(!stats.may_contain("data", 0, &path(&["z", "nested"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_overlong_segment_makes_the_parent_opaque() {
+        let long = "k".repeat(MAX_SEGMENT_BYTES + 1);
+        let json = format!(r#"{{"p": {{"{long}": 1, "k": 1}}, "short": 2}}"#);
+        let batch = one_column(&[Some(json.as_str())]);
+        let stats = PathStats::decode(&footer_value(&[batch], 1)).expect("decode");
+
+        assert!(stats.may_contain("data", 0, &path(&["p", long.as_str()])));
+        assert!(stats.may_contain("data", 0, &path(&["p", "k"])));
+        // The dropped segment makes only its own object opaque.
+        assert!(stats.may_contain("data", 0, &path(&["short"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_overlong_segment_before_other_keys_is_conservative() {
+        let long = "k".repeat(MAX_SEGMENT_BYTES + 1);
+        // The first row cannot enumerate the keys after `long`, which come later in key order.
+        let first = format!(r#"{{"{long}": 1, "z": {{"actual": 1}}}}"#);
+        let batch = one_column(&[Some(first.as_str()), Some(r#"{"z": {"other": 1}}"#)]);
+        let stats = PathStats::decode(&footer_value(&[batch], 2)).expect("decode");
+
+        // The root of the row group is opaque, so no path below it can be pruned.
+        assert!(stats.may_contain("data", 0, &path(&["z", "actual"])));
+        assert!(stats.may_contain("data", 0, &path(&["z", "missing"])));
+        assert!(stats.may_contain("data", 0, &path(&["z"])));
+    }
+
+    #[test]
+    fn test_node_budget_overflow_drops_the_payload() {
+        // The shared trie holds at most `MAX_NODES` nodes, so many rows are needed to fill it.
+        let keys_per_row = 64;
+        let object = |row: usize| {
+            let keys = (0..keys_per_row)
+                .map(|column| format!(r#""k{row}_{column}": 1"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{keys}}}")
+        };
+
+        let batches = (0..MAX_NODES / keys_per_row + 2)
+            .map(|row| {
+                let json = object(row);
+                one_column(&[Some(json.as_str())])
+            })
+            .collect::<Vec<_>>();
+
+        let mut builder = PathStatsBuilder::new(usize::MAX);
+        for batch in &batches {
+            builder.update(batch);
+        }
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_long_string_values_keep_the_row_group_precise() {
+        let log600 = format!(r#"{{"msg": "{}", "level": "info"}}"#, "l".repeat(600));
+        let log4k = format!(r#"{{"msg": "{}", "level": "warn"}}"#, "l".repeat(4096));
+        let log70k = format!(r#"{{"msg": "{}", "level": "error"}}"#, "l".repeat(70_000));
+
+        let batch = one_column(&[
+            Some(r#"{"id": 1}"#),
+            Some(log600.as_str()),
+            Some(log4k.as_str()),
+            Some(log70k.as_str()),
+        ]);
+        let stats = stats_of(&[batch], 4);
+
+        assert!(stats.may_contain("data", 0, &path(&["id"])));
+        assert!(stats.may_contain("data", 0, &path(&["msg"])));
+        assert!(stats.may_contain("data", 0, &path(&["level"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+        assert!(!stats.may_contain("data", 0, &path(&["msg", "missing"])));
+    }
+
+    #[test]
+    fn test_opaque_root_stops_the_batch() {
+        let (metadata, value) = variant_parts(r#"{"a": 1}"#);
+
+        // Row 0 cannot be decoded and makes the root of the first row group opaque, so its later
+        // rows are skipped.
+        let first: &[(Option<&[u8]>, Option<&[u8]>)] = &[
+            (Some(metadata.as_slice()), Some(b"")),
+            (Some(metadata.as_slice()), Some(value.as_slice())),
+            (Some(metadata.as_slice()), Some(value.as_slice())),
+        ];
+        let (field, array) = raw_variant_column("data", first);
+        let first = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let (field, array) = raw_variant_column(
+            "data",
+            &[
+                (Some(metadata.as_slice()), Some(value.as_slice())),
+                (Some(metadata.as_slice()), Some(value.as_slice())),
+            ],
+        );
+        let second = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let stats = PathStats::decode(&footer_value(&[first, second], 3)).expect("decode");
+
+        // The skipped rows of the first group are unknown, not absent.
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["missing"])));
+        // The next row group is unaffected by the skip.
+        assert!(stats.may_contain("data", 1, &path(&["a"])));
+        assert!(!stats.may_contain("data", 1, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_raw_variant_bytes_are_decoded() {
+        let values = [Some(r#"{"a": {"b": 1}, "c": 2}"#), Some(r#"{"d": 1}"#)];
+        let (_, array) = json2_column("data", &values);
+        let root = array.as_any().downcast_ref::<StructArray>().expect("root");
+        let structs = root
+            .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+            .and_then(|x| x.as_any().downcast_ref::<StructArray>())
+            .expect("remainders");
+        let metadata = structs
+            .column_by_name(VARIANT_METADATA_FIELD)
+            .expect("metadata");
+        let value = structs.column_by_name(VARIANT_VALUE_FIELD).expect("value");
+        let parts = (0..values.len())
+            .map(|index| {
+                (
+                    (!metadata.is_null(index))
+                        .then(|| binary_array_value(metadata, index).to_vec()),
+                    (!value.is_null(index)).then(|| binary_array_value(value, index).to_vec()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let borrowed = parts
+            .iter()
+            .map(|(metadata, value)| (metadata.as_deref(), value.as_deref()))
+            .collect::<Vec<_>>();
+
+        // The raw parts of the writer must describe the same paths as the writer's own batches.
+        let (field, array) = raw_variant_column("data", &borrowed);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(stats.may_contain("data", 0, &path(&["c"])));
+        assert!(stats.may_contain("data", 0, &path(&["d"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a", "missing"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_null_variant_parts_record_no_paths() {
+        let parts: &[(Option<&[u8]>, Option<&[u8]>)] = &[(None, None), (None, None)];
+        let (field, array) = raw_variant_column("data", parts);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let stats = PathStats::decode(&footer_value(&[batch], 2)).expect("decode");
+
+        assert!(!stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&[])));
+    }
+
+    #[test]
+    fn test_bad_variant_parts_are_opaque_per_group() {
+        let (metadata, value) = variant_parts(r#"{"a": 1}"#);
+        // One row group per row, so each kind of corruption can be asserted on its own.
+        let parts: &[(Option<&[u8]>, Option<&[u8]>)] = &[
+            // A value part that cannot be decoded.
+            (Some(b"\x01\x00\x00"), Some(b"")),
+            // A valid row between the two undecodable ones.
+            (Some(metadata.as_slice()), Some(value.as_slice())),
+            // A metadata part that cannot be decoded.
+            (Some(b""), Some(b"\x09A")),
+        ];
+        let (field, array) = raw_variant_column("data", parts);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let stats = PathStats::decode(&footer_value(&[batch], 1)).expect("decode");
+
+        // The bad value hides every path below the column of its own row group.
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["missing"])));
+        // The valid row group keeps its exact description.
+        assert!(stats.may_contain("data", 1, &path(&["a"])));
+        assert!(!stats.may_contain("data", 1, &path(&["missing"])));
+        // The bad metadata hides every path below the column of its own row group.
+        assert!(stats.may_contain("data", 2, &path(&["a"])));
+        assert!(stats.may_contain("data", 2, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_shredded_variant_layout_is_opaque() {
+        // A Variant with a typed part is not described: its values would have to be rebuilt.
+        let children = Fields::from(vec![
+            Arc::new(Field::new(
+                VARIANT_METADATA_FIELD,
+                DataType::BinaryView,
+                true,
+            )),
+            Arc::new(Field::new(VARIANT_VALUE_FIELD, DataType::BinaryView, true)),
+            Arc::new(Field::new("typed_value", DataType::Int64, true)),
+        ]);
+        let remainder = Arc::new(
+            Field::new(
+                JSON2_REMAINDER_FIELD_NAME,
+                DataType::Struct(children.clone()),
+                true,
+            )
+            .with_extension_type(VariantType),
+        );
+        let typed: ArrayRef = Arc::new(Int64Array::from(vec![Some(1_i64)]));
+        let remainders: ArrayRef = Arc::new(StructArray::new(
+            children,
+            vec![
+                Arc::new(BinaryViewArray::from_iter([Some(
+                    b"\x01\x00\x00".as_slice(),
+                )])) as ArrayRef,
+                Arc::new(BinaryViewArray::from_iter([None::<&[u8]>])) as ArrayRef,
+                typed,
+            ],
+            None,
+        ));
+        let field = Field::new(
+            "data",
+            DataType::Struct(Fields::from(vec![Arc::clone(&remainder)])),
+            true,
+        )
+        .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::default(),
+        ))));
+        let data = StructArray::new(Fields::from(vec![remainder]), vec![remainders], None);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![Arc::new(data) as ArrayRef],
+        )
+        .unwrap();
+        let stats = PathStats::decode(&footer_value(&[batch], 1)).expect("decode");
+
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+    }
+
+    #[test]
+    fn test_empty_object_key_round_trip() {
+        let sorted = r#"{"": {"a": 1}, "b": 2}"#;
+        let unsorted = r#"{"": {"x": 1}, "a": 1}"#;
+
+        // One row per row group, so each shape is judged on its own group.
+        let batch = one_column(&[Some(sorted), Some(unsorted), Some(r#"{"c": 1}"#)]);
+        let stats = stats_of(&[batch], 1);
+
+        // Group 0, the sorted dictionary: every path is decided exactly.
+        assert!(stats.may_contain("data", 0, &path(&[""])));
+        assert!(stats.may_contain("data", 0, &path(&["", "a"])));
+        assert!(stats.may_contain("data", 0, &path(&["b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["", "y"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+
+        // Group 1, the unsorted dictionary: its paths are described exactly.
+        assert!(stats.may_contain("data", 1, &path(&[""])));
+        assert!(stats.may_contain("data", 1, &path(&["", "x"])));
+        assert!(stats.may_contain("data", 1, &path(&["a"])));
+        assert!(!stats.may_contain("data", 1, &path(&["", "y"])));
+        assert!(!stats.may_contain("data", 1, &path(&["missing"])));
+
+        // Group 2, an ordinary row: still prunable and not polluted by its neighbours.
+        assert!(stats.may_contain("data", 2, &path(&["c"])));
+        assert!(!stats.may_contain("data", 2, &path(&[""])));
+        assert!(!stats.may_contain("data", 2, &path(&["x"])));
+        assert!(!stats.may_contain("data", 2, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_no_json2_first_batch_short_circuits() {
+        let mut builder = PathStatsBuilder::new(2);
+        builder.update(&plain_batch(2));
+        // A later JSON2 batch cannot revive a file whose first batch has no JSON2 column.
+        builder.update(&one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)]));
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_wide_object_keeps_paths_precise() {
+        let keys = (0..256)
+            .map(|index| format!(r#""k{index}": {{"v": {index}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{{keys}}}");
+
+        let batch = one_column(&[Some(json.as_str())]);
+        let stats = stats_of(&[batch], 1);
+
+        assert!(stats.may_contain("data", 0, &path(&["k0"])));
+        assert!(stats.may_contain("data", 0, &path(&["k0", "v"])));
+        assert!(stats.may_contain("data", 0, &path(&["k255", "v"])));
+        assert!(!stats.may_contain("data", 0, &path(&["k256"])));
+        // The value is validated once, so nested leaves stay described.
+        assert!(!stats.may_contain("data", 0, &path(&["k0", "missing"])));
+    }
+
+    #[test]
+    fn test_long_array_mixed_with_ordinary_rows_keeps_pruning() {
+        let elements = (0..512)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let row = format!(r#"{{"items": [{elements}], "z": 1}}"#);
+        let batch = one_column(&[
+            Some(row.as_str()),
+            Some(r#"{"id": 1}"#),
+            Some(r#"{"nested": {"b": 1}}"#),
+        ]);
+        let stats = stats_of(&[batch], 2);
+
+        // The array is not expanded, so paths below it stay possible while siblings stay described.
+        assert!(stats.may_contain("data", 0, &path(&["items"])));
+        assert!(stats.may_contain("data", 0, &path(&["items", "x"])));
+        assert!(stats.may_contain("data", 0, &path(&["z"])));
+        assert!(!stats.may_contain("data", 0, &path(&["z", "nested"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+        assert!(stats.may_contain("data", 0, &path(&["id"])));
+
+        // The next row group keeps its exact description.
+        assert!(stats.may_contain("data", 1, &path(&["nested", "b"])));
+        assert!(!stats.may_contain("data", 1, &path(&["items"])));
+        assert!(!stats.may_contain("data", 1, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_sliced_batch() {
+        let batch = one_column(&[
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 1}"#),
+            None,
+            Some(r#"{"c": 1}"#),
+        ]);
+        let stats = stats_of(&[batch.slice(1, 2)], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a"])));
+        assert!(!stats.may_contain("data", 0, &path(&["c"])));
+    }
+
+    #[test]
+    fn test_duplicate_footer_entry_is_rejected() {
+        let batch = one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)]);
+        let first = build_stats(&[batch.clone()], 2).expect("statistics");
+        let second = build_stats(&[batch.clone()], 2).expect("statistics");
+        let metadata = footer_with(&[batch], 2, vec![first, second]);
+        let entries = metadata
+            .file_metadata()
+            .key_value_metadata()
+            .expect("footer entries")
+            .iter()
+            .filter(|kv| kv.key == JSON2_REMAINDER_PATHS_KEY)
+            .count();
+        assert_eq!(2, entries);
+
+        // Neither of the two entries can be attributed to the file.
+        assert!(PathStats::from_metadata(&metadata).is_none());
+    }
+
+    #[test]
+    fn test_checksum_rejects_well_formed_changes() {
+        let batch = one_column(&[Some(r#"{"a": {"b": 1}}"#), Some(r#"{"c": 1}"#)]);
+        let value = footer_value(&[batch], 2);
+        assert!(PathStats::decode(&value).is_some());
+
+        // Both replacements keep the payload well formed, so only the checksum can reject them.
+        assert!(PathStats::decode(&value.replacen("\"data\"", "\"datb\"", 1)).is_none());
+        assert!(PathStats::decode(&value.replacen("\"c\"", "\"d\"", 1)).is_none());
+        assert!(PathStats::decode(&value[..value.len() - 1]).is_none());
+        assert!(PathStats::decode(&value[..CHECKSUM_CHARS - 1]).is_none());
+        assert!(PathStats::decode("").is_none());
+
+        // A payload that is not well formed fails even with a matching checksum.
+        let body = value.get(CHECKSUM_CHARS..).unwrap().to_string();
+        assert!(PathStats::decode(&with_checksum(&body[..body.len() / 2])).is_none());
+        assert!(PathStats::decode(&with_checksum("{}")).is_none());
+    }
+
+    #[test]
+    fn test_decoded_payload_rejects_inconsistent_contents() {
+        let batch = one_column(&[Some(r#"{"a": {"b": 1}}"#), Some(r#"{"c": 1}"#)]);
+        let payload = payload_of(&[batch], 2);
+        let mutate = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = payload.clone();
+            change(&mut value);
+            PathStats::decode(&with_checksum(&value.to_string()))
+        };
+
+        // A different version and an unknown field are rejected.
+        assert!(mutate(&|value| value["version"] = serde_json::json!(2)).is_none());
+        assert!(mutate(&|value| value["extra"] = serde_json::json!(1)).is_none());
+        // A parent that does not precede its child would allow a cycle.
+        assert!(mutate(&|value| value["nodes"][1]["parent"] = serde_json::json!(3)).is_none());
+        // The synthetic root must not have a parent or a segment.
+        assert!(mutate(&|value| value["nodes"][0]["parent"] = serde_json::json!(0)).is_none());
+        assert!(
+            mutate(&|value| value["nodes"][0]["segment"] = serde_json::json!("data")).is_none()
+        );
+        // An empty trie, an empty segment and duplicate siblings are rejected.
+        assert!(mutate(&|value| value["nodes"] = serde_json::json!([])).is_none());
+        assert!(mutate(&|value| value["nodes"][1]["segment"] = serde_json::json!("")).is_none());
+        assert!(
+            mutate(&|value| value["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"parent": 0, "segment": "data"})))
+            .is_none()
+        );
+        // A root must name a column-level node, once.
+        assert!(mutate(&|value| value["roots"][0] = serde_json::json!(ROOT)).is_none());
+        assert!(mutate(&|value| value["roots"][0] = serde_json::json!(999)).is_none());
+        assert!(mutate(&|value| value["roots"][0] = serde_json::json!(2)).is_none());
+        assert!(
+            mutate(&|value| {
+                let root = value["roots"][0].clone();
+                value["roots"].as_array_mut().unwrap().push(root);
+            })
+            .is_none()
+        );
+        // A column-level node without a root is rejected.
+        assert!(
+            mutate(&|value| value["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"parent": 0, "segment": "orphan"})))
+            .is_none()
+        );
+        // A row group must contain every root column and the ancestors of every member.
+        assert!(mutate(&|value| value["groups"][0]["nodes"] = serde_json::json!([])).is_none());
+        assert!(mutate(&|value| value["groups"][0]["nodes"] = serde_json::json!([2, 3])).is_none());
+        assert!(mutate(&|value| value["groups"][0]["nodes"] = serde_json::json!([1, 3])).is_none());
+        // Row group node ids must be sorted, in range and include the opaque ones.
+        assert!(mutate(&|value| value["groups"][0]["nodes"] = serde_json::json!([1, 1])).is_none());
+        assert!(mutate(&|value| value["groups"][0]["nodes"] = serde_json::json!([999])).is_none());
+        assert!(mutate(&|value| value["groups"][0]["opaque"] = serde_json::json!([999])).is_none());
+        assert!(
+            mutate(&|value| value["groups"][0]["opaque"] = serde_json::json!([ROOT])).is_none()
+        );
+    }
+}

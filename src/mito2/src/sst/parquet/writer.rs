@@ -66,6 +66,7 @@ use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
+use crate::sst::parquet::json_path_stats::PathStatsBuilder;
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
@@ -245,6 +246,8 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     large_value_columns: Vec<String>,
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
+    /// JSON2 remainder path stats per row group of the current file.
+    json_path_stats: Option<PathStatsBuilder>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -460,6 +463,7 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            json_path_stats: None,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -545,6 +549,13 @@ where
                 .take()
                 .map(RowGroupValueBytes::into_key_values)
                 .unwrap_or_default()
+            {
+                writer.append_key_value_metadata(kv);
+            }
+            if let Some(kv) = self
+                .json_path_stats
+                .take()
+                .and_then(PathStatsBuilder::finish)
             {
                 writer.append_key_value_metadata(kv);
             }
@@ -777,6 +788,9 @@ where
             if let Some(value_bytes) = &mut self.row_group_value_bytes {
                 value_bytes.update(&arrow_batch);
             }
+            if let Some(path_stats) = &mut self.json_path_stats {
+                path_stats.update(&arrow_batch);
+            }
             self.metrics.write_batch += start.elapsed();
 
             self.check_cancelled()?;
@@ -856,6 +870,7 @@ where
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
             self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
+            self.json_path_stats = Some(PathStatsBuilder::new(opts.row_group_size));
             let props_builder = apply_float_field_encoding(
                 props_builder,
                 &self.metadata,

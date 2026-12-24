@@ -47,6 +47,7 @@ pub mod file_range;
 pub mod flat_format;
 pub mod format;
 pub(crate) mod json_align;
+pub(crate) mod json_path_stats;
 pub mod metadata;
 pub mod parallel_writer;
 pub mod prefilter;
@@ -194,6 +195,11 @@ pub const MAX_ROW_GROUP_VALUE_BYTES_KEY: &str = "greptime:max_row_group_value_by
 /// Footer key holding the largest average decoded bytes of string and binary values per row
 /// within one row group.
 pub const MAX_ROW_VALUE_WIDTH_KEY: &str = "greptime:max_row_value_width";
+/// Footer key holding the JSON2 remainder path statistics of the file.
+///
+/// Written by the path stats tracker of the writer that produced the file, so it describes that
+/// file's row groups only.
+pub const JSON2_REMAINDER_PATHS_KEY: &str = "greptime:json2_remainder_paths_v1";
 
 /// Tracks, over the row groups of a file, the largest [var_len_value_bytes] of a row group and
 /// the largest of those bytes per row. Row groups are cut every `row_group_rows` rows from the

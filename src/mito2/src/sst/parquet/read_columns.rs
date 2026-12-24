@@ -406,6 +406,42 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
         .collect::<Vec<_>>()
 }
 
+/// Returns whether a JSON2 object path only lives in the remainder of its column.
+///
+/// The statistics of a file describe its remainder alone, so they can decide a path only when
+/// the file materializes no key of it. A materialized key, including a Variant leaf that holds
+/// further keys, can hold the values of the path on its own.
+///
+/// `column` is the physical root name of the column and `path` its object keys. Returns `false`
+/// when the file has no such column or when the name is ambiguous.
+pub(crate) fn json_path_in_remainder_only(
+    parquet_schema_desc: &SchemaDescriptor,
+    column: &str,
+    path: &[String],
+) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut roots = parquet_schema_desc
+        .root_schema()
+        .get_fields()
+        .iter()
+        .filter(|field| field.name() == column);
+    let (Some(mut field), None) = (roots.next(), roots.next()) else {
+        return false;
+    };
+    for name in path {
+        if !field.is_group() {
+            return false;
+        }
+        let Some(child) = field.get_fields().iter().find(|field| field.name() == name) else {
+            return true;
+        };
+        field = child;
+    }
+    false
+}
+
 fn find_nearest_variant_parent(
     parquet_schema_desc: &SchemaDescriptor,
     root_idx: usize,
@@ -650,6 +686,45 @@ mod tests {
 
         assert_eq!(vec![true], plan.projected_root_presence);
         assert_eq!(ProjectionMask::leaves(&parquet, [4]), plan.mask);
+        Ok(())
+    }
+
+    #[test]
+    fn test_v2_json_path_in_remainder_only() -> Result<(), ParquetError> {
+        let parquet = build_test_v2_schema()?;
+        let keys = |path: &[&str]| {
+            path.iter()
+                .map(|key| (*key).to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // Only paths without any materialized key are stored in the remainder alone.
+        for path in [&["missing"][..], &["commit", "nope"][..]] {
+            assert!(
+                json_path_in_remainder_only(&parquet, "j", &keys(path)),
+                "{path:?}"
+            );
+        }
+        // A materialized key keeps the path undecided, including a Variant leaf that holds
+        // further keys.
+        for path in [
+            &["hot"][..],
+            &["commit"][..],
+            &["commit", "operation"][..],
+            &["opaque", "leaf"][..],
+            &[][..],
+        ] {
+            assert!(
+                !json_path_in_remainder_only(&parquet, "j", &keys(path)),
+                "{path:?}"
+            );
+        }
+        // Unknown columns stay undecided.
+        assert!(!json_path_in_remainder_only(
+            &parquet,
+            "missing",
+            &keys(&["hot"])
+        ));
         Ok(())
     }
 

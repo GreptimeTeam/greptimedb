@@ -75,6 +75,7 @@ use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
+use crate::sst::parquet::json_path_stats::PathStatsBuilder;
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
@@ -1647,14 +1648,12 @@ impl BulkPartEncoder {
         self
     }
 
-    /// Returns a tracker cutting row groups like a writer using `props`.
-    fn row_group_value_bytes(props: &Option<WriterProperties>) -> RowGroupValueBytes {
-        RowGroupValueBytes::new(
-            props
-                .as_ref()
-                .and_then(WriterProperties::max_row_group_row_count)
-                .unwrap_or(usize::MAX),
-        )
+    /// Returns the row group row count a writer using `props` cuts at.
+    fn row_group_rows(props: &Option<WriterProperties>) -> usize {
+        props
+            .as_ref()
+            .and_then(WriterProperties::max_row_group_row_count)
+            .unwrap_or(usize::MAX)
     }
 
     /// Returns writer properties for a part whose first batch is `batch`.
@@ -1735,7 +1734,9 @@ impl BulkPartEncoder {
         };
         let mut buf = Vec::with_capacity(4096);
         let props = self.writer_props_for(&first);
-        let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+        let row_group_rows = Self::row_group_rows(&props);
+        let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+        let mut json_path_stats = PathStatsBuilder::new(row_group_rows);
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
@@ -1752,6 +1753,7 @@ impl BulkPartEncoder {
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
             row_group_value_bytes.update(&batch);
+            json_path_stats.update(&batch);
             metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
@@ -1763,6 +1765,9 @@ impl BulkPartEncoder {
 
         let close_start = Instant::now();
         for kv in row_group_value_bytes.into_key_values() {
+            writer.append_key_value_metadata(kv);
+        }
+        if let Some(kv) = json_path_stats.finish() {
             writer.append_key_value_metadata(kv);
         }
         if self.dedup_mode == Some(MergeMode::LastNonNull) {
@@ -1821,12 +1826,18 @@ impl BulkPartEncoder {
 
         let file_metadata = {
             let props = self.writer_props_for(&part.batch);
-            let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+            let row_group_rows = Self::row_group_rows(&props);
+            let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+            let mut json_path_stats = PathStatsBuilder::new(row_group_rows);
             let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
                 .context(EncodeMemtableSnafu)?;
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
             row_group_value_bytes.update(&part.batch);
+            json_path_stats.update(&part.batch);
             for kv in row_group_value_bytes.into_key_values() {
+                writer.append_key_value_metadata(kv);
+            }
+            if let Some(kv) = json_path_stats.finish() {
                 writer.append_key_value_metadata(kv);
             }
             writer.finish().context(EncodeMemtableSnafu)?
