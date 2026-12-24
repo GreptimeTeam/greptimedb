@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_query::json_get;
+use common_query::json_get::{self, JsonPathSegment};
 use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
 use common_telemetry::{debug, error, tracing, warn};
@@ -1520,14 +1520,15 @@ impl ParquetReaderBuilder {
     }
 }
 
-/// Collects the exact JSON2 object paths a predicate requires to hold a value.
+/// Collects the exact JSON2 remainder paths a predicate requires to hold a value.
 ///
-/// Only conjunctions of `json_get(column, path) = literal` count, with an exact object path
-/// and a non-null literal: the comparison can only hold for a row whose path holds a value.
+/// Only conjunctions of `json_get(column, path) = literal` count, with object keys, single fixed
+/// numeric indices, and a non-null literal: the comparison can only hold for a row whose path
+/// holds a value. Other selectors are not bounded.
 fn collect_json2_non_null_paths(
     predicate: &Predicate,
     metadata: &RegionMetadataRef,
-) -> Vec<(String, Vec<String>)> {
+) -> Vec<(String, Vec<JsonPathSegment>)> {
     let mut targets = Vec::new();
     for expr in predicate.exprs().iter().flat_map(split_conjunction) {
         let Expr::BinaryExpr(binary) = expr else {
@@ -1570,7 +1571,7 @@ fn collect_json2_non_null_paths(
         else {
             continue;
         };
-        let Ok(Some(path)) = json_get::json_object_path(path) else {
+        let Ok(Some(path)) = json_get::json_path_segments(path) else {
             continue;
         };
         if path.is_empty() {
@@ -4316,14 +4317,16 @@ mod tests {
         let paths =
             |exprs: Vec<Expr>| collect_json2_non_null_paths(&Predicate::new(exprs), &metadata);
 
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let expected = |segments: Vec<JsonPathSegment>| vec![("j".to_string(), segments)];
         let equals = |value: Expr| binary_expr(json_get_expr(col("j"), "a.x"), Operator::Eq, value);
         assert_eq!(
-            vec![("j".to_string(), vec!["a".to_string(), "x".to_string()])],
+            expected(vec![key("a"), key("x")]),
             paths(vec![equals(lit(5_i64))])
         );
         // The literal may be on either side.
         assert_eq!(
-            vec![("j".to_string(), vec!["a".to_string(), "x".to_string()])],
+            expected(vec![key("a"), key("x")]),
             paths(vec![binary_expr(
                 lit(5_i64),
                 Operator::Eq,
@@ -4339,10 +4342,68 @@ mod tests {
             ])
             .len()
         );
+        // Fixed indices select the same shared array element marker.
+        let indexed = vec![key("a"), JsonPathSegment::Array, key("x")];
+        for path in ["a[0].x", "a[1].x"] {
+            assert_eq!(
+                expected(indexed.clone()),
+                paths(vec![binary_expr(
+                    json_get_expr(col("j"), path),
+                    Operator::Eq,
+                    lit(5_i64)
+                )]),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            expected(vec![
+                key("a"),
+                JsonPathSegment::Array,
+                key("b"),
+                JsonPathSegment::Array,
+                key("x")
+            ]),
+            paths(vec![binary_expr(
+                json_get_expr(col("j"), "a[0].b[1].x"),
+                Operator::Eq,
+                lit(5_i64)
+            )])
+        );
+        // Literal keys that look like selectors stay object keys.
+        for (path, name) in [
+            (r#"$["a[0]"]"#, "a[0]"),
+            (r#"$["0"]"#, "0"),
+            (r#"$["[*]"]"#, "[*]"),
+        ] {
+            assert_eq!(
+                expected(vec![key(name)]),
+                paths(vec![binary_expr(
+                    json_get_expr(col("j"), path),
+                    Operator::Eq,
+                    lit(5_i64)
+                )]),
+                "{path}"
+            );
+        }
 
         let unsupported = vec![
-            // Array access and the root path are not exact object keys.
-            binary_expr(json_get_expr(col("j"), "a[0]"), Operator::Eq, lit(5_i64)),
+            // Wildcards, ranges, last, multiple indices and other selectors are not decided.
+            binary_expr(json_get_expr(col("j"), "a[*].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(
+                json_get_expr(col("j"), "a[0 to 1].x"),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            binary_expr(
+                json_get_expr(col("j"), "a[last].x"),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            binary_expr(
+                json_get_expr(col("j"), "a[0,1].x"),
+                Operator::Eq,
+                lit(5_i64),
+            ),
             binary_expr(json_get_expr(col("j"), "a.*"), Operator::Eq, lit(5_i64)),
             binary_expr(json_get_expr(col("j"), "$"), Operator::Eq, lit(5_i64)),
             // A null literal matches no row.
@@ -4418,11 +4479,13 @@ mod tests {
     #[tokio::test]
     async fn test_prunes_row_groups_by_json2_remainder_stats()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
-        // Only the remainder of the first row group holds `b.c`; the second row group has
-        // nothing in its remainder, and the file materializes `net.present` in both.
+        // Only the remainder of the first row group holds `b.c`; the other row groups have
+        // nothing in their remainder, and the file materializes `net.present` everywhere.
         let (metadata, batch) = json2_flat_batch(&[
-            r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}}"#,
-            r#"{"a": {"x": 2}}"#,
+            r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}, "events": [{"other": 1}, {"name": 7}]}"#,
+            r#"{"a": {"x": 2}, "events": [{"other": 1}]}"#,
+            r#"{"events": []}"#,
+            r#"{"events": {"name": 7}}"#,
         ])?;
         let mut path_stats = PathStatsBuilder::new(1);
         path_stats.update(&batch);
@@ -4462,20 +4525,52 @@ mod tests {
             }
         };
 
-        // The row group whose remainder holds `b.c` stays selected, the other one does not.
+        // The row group whose remainder holds `b.c` stays selected, the others do not.
         let selected = build("b.c")
             .await?
             .ok_or("the first row group must stay selected")?;
         assert!(selected.contains_row_group(0));
-        assert!(!selected.contains_row_group(1));
+        for group in 1..4 {
+            assert!(!selected.contains_row_group(group));
+        }
 
         // A missing path below an object the remainder holds is decided on its own, so the
         // row group that holds `b.c` is pruned for `b.absent` too.
         assert!(build("b.absent").await?.is_none());
 
         // The same holds when the file materializes the object: it holds `net.present` but no
-        // `net.absent`, so neither row group can match.
+        // `net.absent`, so no row group can match.
         assert!(build("net.absent").await?.is_none());
+
+        // Fixed indices map to the same array element path: an element with `name` keeps the
+        // group, an element without it or an empty array prunes it, and an object is not an array.
+        let fixed = build("events[0].name")
+            .await?
+            .ok_or("the array element row group must stay selected")?;
+        let second_index = build("events[1].name")
+            .await?
+            .ok_or("both indices share the array element path")?;
+        for group in 0..4 {
+            assert_eq!(
+                fixed.contains_row_group(group),
+                second_index.contains_row_group(group),
+                "group {group}"
+            );
+        }
+        assert!(fixed.contains_row_group(0));
+        assert!(!fixed.contains_row_group(1));
+        assert!(!fixed.contains_row_group(2));
+        assert!(!fixed.contains_row_group(3));
+        assert!(build("events[0].missing").await?.is_none());
+
+        // An object path does not descend through an array marker; the object row group stays.
+        let object = build("events.name")
+            .await?
+            .ok_or("the object row group must stay selected")?;
+        assert!(!object.contains_row_group(0));
+        assert!(!object.contains_row_group(1));
+        assert!(!object.contains_row_group(2));
+        assert!(object.contains_row_group(3));
         Ok(())
     }
 

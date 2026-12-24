@@ -21,7 +21,7 @@
 //!
 //! Only the root `!__remainder__!` of a JSON2 layout v2 column is described, and every path is
 //! relative to the JSON object of that column, which is looked up by its exact physical column name.
-//! Segments are exact object keys, so the key `"a.b"` is the one-segment path `["a.b"]` and stays
+//! Object segments are exact keys, so the key `"a.b"` is the one-segment path `["a.b"]` and stays
 //! distinct from the two-segment path `["a", "b"]`. Explicit (promoted) children of the root struct
 //! are not described: a caller must only ask about paths its source cannot resolve from an explicit
 //! column. Nesting is read through the native Variant accessors, so no JSON value is rebuilt.
@@ -30,8 +30,11 @@
 //! statistics prove the absence of a path. They cannot decide a predicate that is satisfied by a
 //! missing path, such as `json_get(j, 'a') IS NULL`.
 //!
-//! Descend stops below arrays: the node of an array becomes opaque, and every path below an opaque
-//! node is reported as possibly contained while its siblings stay prunable.
+//! Each array layer adds one shared element marker node. A path below an array records the keys
+//! that occur in at least one element, not the element index; a literal object key such as `"0"`,
+//! `"[*]"` or `""` stays a distinct key segment. An empty array records no element marker. Format
+//! version 1 payloads have no element marker, so their opaque array nodes keep every path below
+//! them possible. Only object keys and single fixed numeric indices are queried below.
 //!
 //! Both the builder and the payload are bounded ([`MAX_NODES`], [`MAX_ROOTS`],
 //! [`MAX_SEGMENT_BYTES`], [`MAX_ROW_GROUPS`], [`MAX_GROUP_ENTRIES`], [`MAX_ENCODED_BYTES`]).
@@ -42,6 +45,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
 
+use common_query::json_get::JsonPathSegment;
 use datatypes::arrow::array::{Array, StructArray};
 use datatypes::arrow::datatypes::SchemaRef;
 use datatypes::arrow::record_batch::RecordBatch;
@@ -59,7 +63,10 @@ use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
 const ROOT: u32 = 0;
 
 /// Version of the encoded payload.
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
+
+/// Version of a payload whose arrays are opaque and carry no element markers.
+const LEGACY_FORMAT_VERSION: u8 = 1;
 
 /// Hex digits of the CRC32 checksum prefixed to the encoded payload.
 const CHECKSUM_CHARS: usize = 8;
@@ -325,6 +332,7 @@ impl PathStatsBuilder {
             .map(|(id, node)| EncodedNode {
                 parent: (id as u32 != ROOT).then_some(node.parent),
                 segment: node.segment,
+                array: node.array,
             })
             .collect();
         let roots = self.roots.into_values().collect();
@@ -438,8 +446,8 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records the object fields of `value` under `parent`, reporting whether every key of the
-    /// object was enumerated.
+    /// Records the object fields or array elements of `value` under `parent`, reporting whether
+    /// every descendant was enumerated.
     ///
     /// A value whose own fields are unknown makes only its own node opaque, so its siblings stay
     /// prunable.
@@ -457,8 +465,22 @@ impl Recorder<'_> {
                 }
                 true
             }
-            // The fields of an array are not enumerated.
-            Variant::List(_) => false,
+            Variant::List(list) => {
+                if list.is_empty() {
+                    return true;
+                }
+                let Some(elements) = self.trie.intern_array(parent) else {
+                    return false;
+                };
+                self.group.add(elements);
+                for element in list.iter() {
+                    if self.trie.exhausted || !self.record_children(elements, element) {
+                        self.group.mark_opaque(elements);
+                        break;
+                    }
+                }
+                true
+            }
             _ => true,
         }
     }
@@ -470,6 +492,8 @@ struct PathTrie {
     nodes: Vec<Node>,
     /// Children of each node, keyed by segment.
     children: HashMap<u32, HashMap<String, u32>>,
+    /// Element marker of an array-valued node.
+    array_children: HashMap<u32, u32>,
     /// Set when a path was dropped because the node budget is exhausted.
     exhausted: bool,
 }
@@ -480,8 +504,10 @@ impl PathTrie {
             nodes: vec![Node {
                 parent: ROOT,
                 segment: String::new(),
+                array: false,
             }],
             children: HashMap::new(),
+            array_children: HashMap::new(),
             exhausted: false,
         }
     }
@@ -507,11 +533,32 @@ impl PathTrie {
         self.nodes.push(Node {
             parent,
             segment: segment.to_string(),
+            array: false,
         });
         self.children
             .entry(parent)
             .or_default()
             .insert(segment.to_string(), node);
+        Some(node)
+    }
+
+    /// Returns the element marker shared by every array below `parent`.
+    fn intern_array(&mut self, parent: u32) -> Option<u32> {
+        if let Some(node) = self.array_children.get(&parent) {
+            return Some(*node);
+        }
+        if self.nodes.len() >= MAX_NODES {
+            self.exhausted = true;
+            return None;
+        }
+
+        let node = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            parent,
+            segment: String::new(),
+            array: true,
+        });
+        self.array_children.insert(parent, node);
         Some(node)
     }
 }
@@ -520,6 +567,8 @@ impl PathTrie {
 struct Node {
     parent: u32,
     segment: String,
+    /// Whether this node is the shared element marker of one array layer.
+    array: bool,
 }
 
 /// Paths recorded in one row group.
@@ -568,6 +617,8 @@ impl GroupPaths {
 pub(crate) struct PathStats {
     /// Children of each trie node, keyed by segment.
     children: HashMap<u32, HashMap<String, u32>>,
+    /// Element marker of each node that holds an array.
+    array_children: HashMap<u32, u32>,
     /// Trie node of each described root column, keyed by the column name.
     roots: HashMap<String, u32>,
     /// Described row groups, in file order.
@@ -606,7 +657,7 @@ impl PathStats {
     ///
     /// A path is relative to the JSON object of the column. Returns `true` when the file does not
     /// describe the column or the row group, and below every node whose descendants are unknown.
-    pub(crate) fn may_contain(&self, column: &str, group: usize, path: &[String]) -> bool {
+    pub(crate) fn may_contain(&self, column: &str, group: usize, path: &[JsonPathSegment]) -> bool {
         let Some(root) = self.roots.get(column).copied() else {
             return true;
         };
@@ -624,8 +675,16 @@ impl PathStats {
             if group.is_opaque(node) {
                 return true;
             }
-            match self.children.get(&node).and_then(|x| x.get(segment)) {
-                Some(child) if group.contains(*child) => node = *child,
+            let child = match segment {
+                JsonPathSegment::Key(key) => self
+                    .children
+                    .get(&node)
+                    .and_then(|children| children.get(key))
+                    .copied(),
+                JsonPathSegment::Array => self.array_children.get(&node).copied(),
+            };
+            match child {
+                Some(child) if group.contains(child) => node = child,
                 _ => return false,
             }
         }
@@ -644,7 +703,8 @@ impl PathStats {
         }
 
         let encoded = serde_json::from_str::<EncodedStats>(body).ok()?;
-        if encoded.version != FORMAT_VERSION
+        let legacy = encoded.version == LEGACY_FORMAT_VERSION;
+        if (encoded.version != FORMAT_VERSION && !legacy)
             || encoded.nodes.is_empty()
             || encoded.nodes.len() > MAX_NODES
         {
@@ -653,32 +713,44 @@ impl PathStats {
 
         let node_count = encoded.nodes.len();
         let mut children: HashMap<u32, HashMap<String, u32>> = HashMap::new();
+        let mut array_children: HashMap<u32, u32> = HashMap::new();
         let mut parents = vec![ROOT; node_count];
         // Column-level nodes by id, so the roots need not repeat the column names.
         let mut column_nodes: HashMap<u32, String> = HashMap::new();
         for (id, node) in encoded.nodes.iter().enumerate() {
             let id = id as u32;
             if id == ROOT {
-                if node.parent.is_some() || !node.segment.is_empty() {
+                if node.parent.is_some() || !node.segment.is_empty() || node.array {
                     return None;
                 }
                 continue;
             }
             // A parent below its child also rules out cycles.
             let parent = node.parent.filter(|parent| *parent < id)?;
-            // A column name is never empty, while an empty object key is legal.
-            if node.segment.len() > MAX_SEGMENT_BYTES || (parent == ROOT && node.segment.is_empty())
-            {
-                return None;
-            }
-            let siblings = children.entry(parent).or_default();
-            if siblings.insert(node.segment.clone(), id).is_some() {
-                return None;
+            if node.array {
+                // Array markers have no name and never sit at column level.
+                if legacy || parent == ROOT || !node.segment.is_empty() {
+                    return None;
+                }
+                if array_children.insert(parent, id).is_some() {
+                    return None;
+                }
+            } else {
+                // A column name is never empty, while an empty object key is legal.
+                if node.segment.len() > MAX_SEGMENT_BYTES
+                    || (parent == ROOT && node.segment.is_empty())
+                {
+                    return None;
+                }
+                let siblings = children.entry(parent).or_default();
+                if siblings.insert(node.segment.clone(), id).is_some() {
+                    return None;
+                }
+                if parent == ROOT {
+                    column_nodes.insert(id, node.segment.clone());
+                }
             }
             parents[id as usize] = parent;
-            if parent == ROOT {
-                column_nodes.insert(id, node.segment.clone());
-            }
         }
 
         if encoded.roots.is_empty() || encoded.roots.len() > MAX_ROOTS {
@@ -743,6 +815,7 @@ impl PathStats {
 
         Some(Self {
             children,
+            array_children,
             roots,
             groups,
         })
@@ -782,7 +855,15 @@ struct EncodedNode {
     /// Parent node id, `None` for [`ROOT`].
     parent: Option<u32>,
     /// Segment leading from the parent to this node.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     segment: String,
+    /// Whether this node is the shared element marker of one array layer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    array: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One encoded row group.
@@ -985,8 +1066,11 @@ mod tests {
         serde_json::from_str(body).expect("payload json")
     }
 
-    fn path(segments: &[&str]) -> Vec<String> {
-        segments.iter().map(|segment| segment.to_string()).collect()
+    fn path(segments: &[&str]) -> Vec<JsonPathSegment> {
+        segments
+            .iter()
+            .map(|segment| JsonPathSegment::Key(segment.to_string()))
+            .collect()
     }
 
     #[test]
@@ -1204,14 +1288,22 @@ mod tests {
     }
 
     #[test]
-    fn test_array_value_is_opaque_below_its_path() {
+    fn test_array_elements_use_one_shared_marker() {
         let batch = one_column(&[Some(r#"{"items": [1, 2]}"#), Some(r#"{"x": 1}"#)]);
         let stats = stats_of(&[batch], 2);
 
         assert!(stats.may_contain("data", 0, &path(&["items"])));
-        // Fixed object paths cannot describe array elements.
-        assert!(stats.may_contain("data", 0, &path(&["items", "0"])));
-        assert!(stats.may_contain("data", 0, &path(&["items", "name"])));
+        assert!(stats.may_contain(
+            "data",
+            0,
+            &[
+                JsonPathSegment::Key("items".to_string()),
+                JsonPathSegment::Array
+            ]
+        ));
+        // Literal object keys stay distinct from array elements.
+        assert!(!stats.may_contain("data", 0, &path(&["items", "0"])));
+        assert!(!stats.may_contain("data", 0, &path(&["items", "name"])));
         assert!(!stats.may_contain("data", 0, &path(&["missing"])));
     }
 
@@ -1221,7 +1313,16 @@ mod tests {
         let stats = stats_of(&[batch], 1);
 
         assert!(stats.may_contain("data", 0, &path(&["items"])));
-        assert!(stats.may_contain("data", 0, &path(&["items", "x"])));
+        assert!(!stats.may_contain("data", 0, &path(&["items", "x"])));
+        assert!(stats.may_contain(
+            "data",
+            0,
+            &[
+                JsonPathSegment::Key("items".to_string()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("x".to_string())
+            ]
+        ));
         assert!(stats.may_contain("data", 0, &path(&["z"])));
         assert!(!stats.may_contain("data", 0, &path(&["z", "nested"])));
         assert!(!stats.may_contain("data", 0, &path(&["missing"])));
@@ -1520,6 +1621,128 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_and_partial_array_paths_by_row_group() {
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let batch = one_column(&[
+            Some(r#"{"events": [{"other": 1}, {"name": 7}]}"#),
+            Some(r#"{"events": [[{"name": 7}]]}"#),
+            Some(r#"{"events": []}"#),
+            Some(r#"{"events": {"0": {"name": 7}, "[*]": {"name": 7}, "": {"name": 7}}}"#),
+        ]);
+        let stats = stats_of(&[batch], 1);
+
+        // Any element with the key keeps the group, while a missing key prunes it.
+        let events_name = [key("events"), JsonPathSegment::Array, key("name")];
+        assert!(stats.may_contain("data", 0, &events_name));
+        assert!(stats.may_contain(
+            "data",
+            0,
+            &[key("events"), JsonPathSegment::Array, key("other")]
+        ));
+        assert!(!stats.may_contain(
+            "data",
+            0,
+            &[key("events"), JsonPathSegment::Array, key("missing")]
+        ));
+        // An object path does not descend through an array marker.
+        assert!(!stats.may_contain("data", 0, &path(&["events", "name"])));
+
+        // Each nested array layer adds its own marker node.
+        assert!(stats.may_contain(
+            "data",
+            1,
+            &[
+                key("events"),
+                JsonPathSegment::Array,
+                JsonPathSegment::Array,
+                key("name")
+            ]
+        ));
+        assert!(!stats.may_contain(
+            "data",
+            1,
+            &[
+                key("events"),
+                JsonPathSegment::Array,
+                JsonPathSegment::Array,
+                key("missing")
+            ]
+        ));
+
+        // An empty array has no element marker.
+        assert!(stats.may_contain("data", 2, &path(&["events"])));
+        assert!(!stats.may_contain("data", 2, &[key("events"), JsonPathSegment::Array]));
+        assert!(!stats.may_contain("data", 2, &events_name));
+
+        // Literal keys such as "0", "[*]" and "" are not array selectors.
+        assert!(stats.may_contain("data", 3, &path(&["events", "0", "name"])));
+        assert!(stats.may_contain("data", 3, &path(&["events", "[*]", "name"])));
+        assert!(stats.may_contain("data", 3, &path(&["events", "", "name"])));
+        assert!(!stats.may_contain("data", 3, &path(&["events", "name"])));
+        assert!(!stats.may_contain("data", 3, &events_name));
+    }
+
+    #[test]
+    fn test_legacy_opaque_array_payload_stays_possible() {
+        let body = r#"{"version":1,"nodes":[{"parent":null,"segment":""},{"parent":0,"segment":"data"},{"parent":1,"segment":"events"}],"roots":[1],"groups":[{"rows":1,"nodes":[1,2],"opaque":[2]}]}"#;
+        let stats = PathStats::decode(&with_checksum(body)).expect("legacy decode");
+
+        assert!(stats.may_contain(
+            "data",
+            0,
+            &[
+                JsonPathSegment::Key("events".to_string()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("name".to_string())
+            ]
+        ));
+        assert!(stats.may_contain("data", 0, &path(&["events", "name"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_array_marker_payload_is_structured() {
+        let batch = one_column(&[Some(r#"{"a": [{"b": 1}]}"#)]);
+        let payload = payload_of(&[batch], 1);
+        let nodes = payload["nodes"].as_array().expect("nodes");
+        let marker = nodes
+            .iter()
+            .position(|node| node["array"].as_bool() == Some(true))
+            .expect("array marker");
+        let stats = PathStats::decode(&with_checksum(&payload.to_string())).expect("decode");
+        let array_b = [
+            JsonPathSegment::Key("a".to_string()),
+            JsonPathSegment::Array,
+            JsonPathSegment::Key("b".to_string()),
+        ];
+        assert!(stats.may_contain("data", 0, &array_b));
+        assert!(!stats.may_contain(
+            "data",
+            0,
+            &[
+                JsonPathSegment::Key("a".to_string()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("missing".to_string())
+            ]
+        ));
+
+        let mutated = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = payload.clone();
+            change(&mut value);
+            PathStats::decode(&with_checksum(&value.to_string()))
+        };
+        assert!(
+            mutated(&|value| value["nodes"][marker]["segment"] = serde_json::json!("a")).is_none()
+        );
+        assert!(
+            mutated(&|value| value["nodes"][marker]["parent"] = serde_json::json!(ROOT)).is_none()
+        );
+        assert!(
+            mutated(&|value| value["version"] = serde_json::json!(LEGACY_FORMAT_VERSION)).is_none()
+        );
+    }
+
+    #[test]
     fn test_long_array_mixed_with_ordinary_rows_keeps_pruning() {
         let elements = (0..512)
             .map(|index| index.to_string())
@@ -1533,9 +1756,9 @@ mod tests {
         ]);
         let stats = stats_of(&[batch], 2);
 
-        // The array is not expanded, so paths below it stay possible while siblings stay described.
+        // The scalar elements record no object keys while siblings stay described.
         assert!(stats.may_contain("data", 0, &path(&["items"])));
-        assert!(stats.may_contain("data", 0, &path(&["items", "x"])));
+        assert!(!stats.may_contain("data", 0, &path(&["items", "x"])));
         assert!(stats.may_contain("data", 0, &path(&["z"])));
         assert!(!stats.may_contain("data", 0, &path(&["z", "nested"])));
         assert!(!stats.may_contain("data", 0, &path(&["missing"])));
@@ -1611,7 +1834,9 @@ mod tests {
         };
 
         // A different version and an unknown field are rejected.
-        assert!(mutate(&|value| value["version"] = serde_json::json!(2)).is_none());
+        assert!(
+            mutate(&|value| value["version"] = serde_json::json!(FORMAT_VERSION + 1)).is_none()
+        );
         assert!(mutate(&|value| value["extra"] = serde_json::json!(1)).is_none());
         // A parent that does not precede its child would allow a cycle.
         assert!(mutate(&|value| value["nodes"][1]["parent"] = serde_json::json!(3)).is_none());

@@ -15,10 +15,11 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use common_query::json_get::JsonPathSegment;
 use datatypes::arrow::datatypes::Schema as ArrowSchema;
 use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type};
 use parquet::arrow::ProjectionMask;
-use parquet::basic::{ConvertedType, Type as PhysicalType};
+use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 
 use crate::error::Result as MitoResult;
@@ -406,18 +407,18 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
         .collect::<Vec<_>>()
 }
 
-/// Returns whether a JSON2 object path only lives in the remainder of its column.
+/// Returns whether a JSON2 remainder path only lives in the remainder of its column.
 ///
 /// The statistics of a file describe its remainder alone, so they can decide a path only when
-/// the file materializes no key of it. A materialized key, including a Variant leaf that holds
-/// further keys, can hold the values of the path on its own.
+/// the file materializes no key or array around it. A materialized key, a Variant leaf that holds
+/// further keys, or a materialized list can hold the values of the path on its own.
 ///
-/// `column` is the physical root name of the column and `path` its object keys. Returns `false`
+/// `column` is the physical root name of the column and `path` its steps. Returns `false`
 /// when the file has no such column or when the name is ambiguous.
 pub(crate) fn json_path_in_remainder_only(
     parquet_schema_desc: &SchemaDescriptor,
     column: &str,
-    path: &[String],
+    path: &[JsonPathSegment],
 ) -> bool {
     if path.is_empty() {
         return false;
@@ -430,10 +431,21 @@ pub(crate) fn json_path_in_remainder_only(
     let (Some(mut field), None) = (roots.next(), roots.next()) else {
         return false;
     };
-    for name in path {
+    for segment in path {
         if !field.is_group() {
             return false;
         }
+        let info = field.get_basic_info();
+        if info.logical_type_ref() == Some(&LogicalType::List)
+            || info.converted_type() == ConvertedType::LIST
+            || matches!(info.logical_type_ref(), Some(LogicalType::Variant(_)))
+            || (info.has_repetition() && info.repetition() == Repetition::REPEATED)
+        {
+            return false;
+        }
+        let JsonPathSegment::Key(name) = segment else {
+            return false;
+        };
         let Some(child) = field.get_fields().iter().find(|field| field.name() == name) else {
             return true;
         };
@@ -694,7 +706,7 @@ mod tests {
         let parquet = build_test_v2_schema()?;
         let keys = |path: &[&str]| {
             path.iter()
-                .map(|key| (*key).to_string())
+                .map(|key| JsonPathSegment::Key((*key).to_string()))
                 .collect::<Vec<_>>()
         };
 
@@ -719,6 +731,40 @@ mod tests {
                 "{path:?}"
             );
         }
+        // A materialized list or Variant, and any array step below an explicit field, stay
+        // undecided.
+        for path in [
+            vec![JsonPathSegment::Key("events".to_string())],
+            vec![
+                JsonPathSegment::Key("events".to_string()),
+                JsonPathSegment::Key("name".to_string()),
+            ],
+            vec![
+                JsonPathSegment::Key("events".to_string()),
+                JsonPathSegment::Array,
+            ],
+            vec![
+                JsonPathSegment::Key("commit".to_string()),
+                JsonPathSegment::Array,
+            ],
+            vec![
+                JsonPathSegment::Key("variant".to_string()),
+                JsonPathSegment::Key("leaf".to_string()),
+            ],
+        ] {
+            assert!(
+                !json_path_in_remainder_only(&parquet, "j", &path),
+                "{path:?}"
+            );
+        }
+        assert!(json_path_in_remainder_only(
+            &parquet,
+            "j",
+            &[
+                JsonPathSegment::Key("missing".to_string()),
+                JsonPathSegment::Array,
+            ]
+        ));
         // Unknown columns stay undecided.
         assert!(!json_path_in_remainder_only(
             &parquet,
@@ -876,10 +922,36 @@ mod tests {
                 .with_repetition(Repetition::OPTIONAL)
                 .build()?,
         );
+        let list_element = Arc::new(
+            Type::primitive_type_builder("element", parquet::basic::Type::INT64)
+                .with_repetition(Repetition::REPEATED)
+                .build()?,
+        );
+        let events = Arc::new(
+            Type::group_type_builder("events")
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(LogicalType::List))
+                .with_fields(vec![list_element])
+                .build()?,
+        );
+        let variant_leaf = Arc::new(
+            Type::primitive_type_builder("leaf", parquet::basic::Type::INT64)
+                .with_repetition(Repetition::OPTIONAL)
+                .build()?,
+        );
+        let variant = Arc::new(
+            Type::group_type_builder("variant")
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(LogicalType::Variant(VariantType {
+                    specification_version: None,
+                })))
+                .with_fields(vec![variant_leaf])
+                .build()?,
+        );
         let root = Arc::new(
             Type::group_type_builder("j")
                 .with_repetition(Repetition::OPTIONAL)
-                .with_fields(vec![remainder, commit, hot, opaque])
+                .with_fields(vec![remainder, commit, hot, opaque, events, variant])
                 .build()?,
         );
         Ok(SchemaDescriptor::new(Arc::new(

@@ -15,7 +15,7 @@
 //! JSON path handling shared by the `json_get` function and index pruning.
 
 use datafusion_common::{Result, exec_datafusion_err};
-use jsonb::jsonpath::{JsonPath, Path, parse_json_path};
+use jsonb::jsonpath::{ArrayIndex, Index, JsonPath, Path, parse_json_path};
 
 /// Function name used for registration and predicate matching.
 pub const NAME: &str = "json_get";
@@ -29,6 +29,38 @@ pub fn parse_json_get_path(path: &str) -> std::result::Result<JsonPath<'_>, json
         });
     }
     parse_json_path(path.as_bytes())
+}
+
+/// One step of a parsed `json_get` path used by remainder path statistics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonPathSegment {
+    /// An exact object key.
+    Key(String),
+    /// One array element layer selected by a single fixed numeric index.
+    Array,
+}
+
+/// Returns the steps of `path` made of object keys and single fixed numeric indices,
+/// or `None` for paths containing any other selector.
+pub fn json_path_segments(path: &str) -> Result<Option<Vec<JsonPathSegment>>> {
+    let json_path = parse_json_get_path(path)
+        .map_err(|e| exec_datafusion_err!("Invalid JSONPath {path:?}: {e}"))?;
+    let mut segments = Vec::with_capacity(json_path.paths.len());
+    for segment in json_path.paths {
+        match segment {
+            Path::Root => {}
+            Path::DotField(name) | Path::ColonField(name) | Path::ObjectField(name) => {
+                segments.push(JsonPathSegment::Key(name.into_owned()));
+            }
+            Path::ArrayIndices(indices)
+                if matches!(indices.as_slice(), [ArrayIndex::Index(Index::Index(_))]) =>
+            {
+                segments.push(JsonPathSegment::Array);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(segments))
 }
 
 /// Returns object keys for an exact JSON path (e.g., `$.a.b` → `["a", "b"]`),
