@@ -16,8 +16,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, DictionaryArray, Int64Array, RecordBatch, StringViewArray};
-use arrow::compute::cast;
+use arrow::array::{
+    Array, AsArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringViewArray,
+};
+use arrow::compute::{cast, take};
 use arrow::datatypes::Int32Type;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_stream::try_stream;
@@ -39,7 +41,6 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
-use datatypes::arrow_array::cast_string_array;
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::schema::STRING_DICTIONARY_TYPE;
 use futures::TryStreamExt;
@@ -319,8 +320,9 @@ impl ExecutionPlan for PositionCountExec {
                         yield emit_counts(&schema, &mut totals)?;
                         reservation.free();
                     }
-                    // A partial count of one per row is valid input to the final aggregate.
-                    yield row_counts(&schema, dict)?;
+                    for partial in batch_counts(&schema, dict) {
+                        yield partial?;
+                    }
                     continue;
                 }
                 add_positions(dict, &mut totals);
@@ -365,13 +367,32 @@ fn reserve_counts(
     pool.size() >= bytes || pool.try_resize(bytes).is_ok()
 }
 
-fn row_counts(schema: &SchemaRef, dict: &DictionaryArray<Int32Type>) -> Result<RecordBatch> {
-    let names = cast_string_array(dict, schema.field(0).data_type())?;
-    let counts = Int64Array::from_iter_values(std::iter::repeat_n(1, dict.len()));
-    Ok(RecordBatch::try_new(
-        schema.clone(),
-        vec![names, Arc::new(counts)],
-    )?)
+// Keep only referenced positions and bound scratch space even for wide dictionaries.
+// The final aggregate merges equal values across positions and chunks.
+fn batch_counts(
+    schema: &SchemaRef,
+    dict: &DictionaryArray<Int32Type>,
+) -> impl Iterator<Item = Result<RecordBatch>> {
+    let mut keys = dict.keys().iter();
+    std::iter::from_fn(move || {
+        let mut counts = BTreeMap::new();
+        for key in keys.by_ref() {
+            *counts.entry(key).or_insert(0i64) += 1;
+            if counts.len() == MAX_GROUPS {
+                break;
+            }
+        }
+        (!counts.is_empty()).then_some(counts)
+    })
+    .map(|counts| {
+        let positions = Int32Array::from_iter(counts.keys().copied());
+        let names = take(dict.values(), &positions, None)?;
+        let counts = Int64Array::from_iter_values(counts.into_values());
+        Ok(RecordBatch::try_new(
+            schema.clone(),
+            vec![cast(&names, schema.field(0).data_type())?, Arc::new(counts)],
+        )?)
+    })
 }
 
 fn add_positions(dict: &DictionaryArray<Int32Type>, totals: &mut Totals) {
@@ -399,16 +420,16 @@ fn emit_counts(schema: &SchemaRef, totals: &mut Totals) -> Result<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Int32Array, StringArray};
+    use arrow::array::StringArray;
     use common_function::function_registry::FUNCTION_REGISTRY;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::physical_plan::streaming::StreamingTableExec;
 
     use super::*;
 
-    fn output_schema() -> SchemaRef {
+    fn output_schema(key_type: DataType) -> SchemaRef {
         Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Utf8View, true),
+            Field::new("key", key_type, true),
             Field::new("count", DataType::Int64, false),
         ]))
     }
@@ -469,10 +490,30 @@ mod tests {
             totals,
             Totals::from([(None, 2), (Some("a".into()), 3), (Some("b".into()), 3)])
         );
-        let batch = emit_counts(&output_schema(), &mut totals)?;
+        let batch = emit_counts(&output_schema(DataType::Utf8View), &mut totals)?;
         assert!(totals.is_empty());
         assert_eq!(batch.num_rows(), 3);
         assert!(batch.column(0).is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_long_dictionary_value_fallback() -> Result<()> {
+        let value = "x".repeat(300 * 1024);
+        let dict = DictionaryArray::try_new(
+            Int32Array::from(vec![0; 8192]),
+            Arc::new(StringArray::from(vec![value.as_str()])),
+        )?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+        let reservation = MemoryConsumer::new("counts").register(&pool);
+        assert!(!reserve_counts(&dict, &Totals::new(), &reservation));
+        let batches =
+            batch_counts(&output_schema(DataType::Utf8), &dict).collect::<Result<Vec<_>>>()?;
+        assert_eq!(batches.len(), 1);
+        let rows = &batches[0];
+        assert_eq!(rows.num_rows(), 1);
+        assert_eq!(rows.column(0).as_string::<i32>().value(0), value);
+        assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![8192]));
         Ok(())
     }
 
@@ -493,19 +534,27 @@ mod tests {
         let held = MemoryConsumer::new("held").register(&pool);
         held.try_grow(4096)?;
         assert!(!reserve_counts(&dict, &totals, &reservation));
-        let rows = row_counts(&output_schema(), &dict)?;
+        let batches =
+            batch_counts(&output_schema(DataType::Utf8View), &dict).collect::<Result<Vec<_>>>()?;
+        assert_eq!(batches.len(), 1);
+        let rows = &batches[0];
         assert_eq!(
             rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
-            vec![Some("a"), None, None]
+            vec![None, Some("a"), None]
         );
         assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![1, 1, 1]));
         held.free();
 
         let wide = DictionaryArray::try_new(
-            Int32Array::from(vec![0]),
-            Arc::new(StringArray::from(vec!["x"; MAX_GROUPS + 1])),
+            Int32Array::from_iter_values(0..=MAX_GROUPS as i32),
+            Arc::new(StringArray::from(vec!["x"; MAX_GROUPS + 2])),
         )?;
         assert!(!reserve_counts(&wide, &totals, &reservation));
+        let batches =
+            batch_counts(&output_schema(DataType::Utf8View), &wide).collect::<Result<Vec<_>>>()?;
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].num_rows(), MAX_GROUPS);
+        assert_eq!(batches[1].num_rows(), 1);
         Ok(())
     }
 }
