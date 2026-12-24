@@ -55,6 +55,54 @@ impl MemoryLimit {
             MemoryLimit::Unlimited => true,
         }
     }
+
+    /// Parse an absolute limit without the saturating float-to-integer conversion
+    /// that `ReadableSize` intentionally retains for persisted options.
+    fn parse_absolute(s: &str) -> Result<Self, String> {
+        let invalid = || format!("invalid absolute memory limit: {s:?}");
+        let number_end = s
+            .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+            .unwrap_or(s.len());
+        let (number, unit) = s.split_at(number_end);
+        // Let the existing parser interpret the unit and whitespace, but not
+        // the actual quantity: parsing a single unit cannot saturate or round.
+        let scale = format!("1{unit}")
+            .parse::<ReadableSize>()
+            .map_err(|_| invalid())?
+            .as_bytes();
+        if number.starts_with('-') {
+            return Err(invalid());
+        }
+        let bytes = if number.contains(['.', 'e', 'E']) {
+            let bytes = number.parse::<f64>().map_err(|_| invalid())? * scale as f64;
+            // u64::MAX as f64 rounds up to 2^64, the first unrepresentable byte count.
+            if bytes >= u64::MAX as f64 {
+                return Err(invalid());
+            }
+            if bytes < 1.0
+                && number
+                    .bytes()
+                    .take_while(|&b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9'))
+            {
+                // A nonzero significand can also underflow before scaling.
+                return Err("a nonzero memory limit must be at least one byte".to_string());
+            }
+            bytes as u64
+        } else {
+            // Integer byte counts, including u64::MAX, need no float conversion.
+            number
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(scale))
+                .ok_or_else(invalid)?
+        };
+        if bytes == 0 {
+            Ok(Self::Unlimited)
+        } else {
+            Ok(Self::Size(ReadableSize(bytes)))
+        }
+    }
 }
 
 impl FromStr for MemoryLimit {
@@ -83,20 +131,7 @@ impl FromStr for MemoryLimit {
                 Ok(MemoryLimit::Percentage(pct))
             }
         } else {
-            let size = ReadableSize::from_str(s)?;
-            if size.as_bytes() == 0 {
-                // Only explicit zero disables the limit. Check the significand because
-                // a nonzero value can underflow even before truncation to whole bytes.
-                if s.bytes()
-                    .take_while(|&b| !matches!(b, b'e' | b'E'))
-                    .any(|b| matches!(b, b'1'..=b'9'))
-                {
-                    return Err("a nonzero memory limit must be at least one byte".to_string());
-                }
-                Ok(MemoryLimit::Unlimited)
-            } else {
-                Ok(MemoryLimit::Size(size))
-            }
+            Self::parse_absolute(s)
         }
     }
 }
@@ -108,7 +143,7 @@ impl Display for MemoryLimit {
                 // Display is also used for configuration serialization. A rounded
                 // size can change the limit or even exceed u64::MAX on reload.
                 let rounded = size.to_string();
-                if rounded.parse::<ReadableSize>() == Ok(*size) {
+                if Self::parse_absolute(&rounded) == Ok(*self) {
                     f.write_str(&rounded)
                 } else {
                     write!(f, "{}B", size.as_bytes())
@@ -181,6 +216,39 @@ mod tests {
         assert!("0.5B".parse::<MemoryLimit>().is_err());
         assert!("1e-999B".parse::<MemoryLimit>().is_err());
         assert!("invalid".parse::<MemoryLimit>().is_err());
+    }
+
+    #[test]
+    fn test_absolute_memory_limit_boundaries() {
+        for (input, bytes) in [
+            (" +512 MiB ", 512 << 20),
+            ("1.5B", 1),
+            ("1e-1K", 102),
+            ("9007199254740993B", (1 << 53) + 1),
+            ("18446744073709551615B", u64::MAX),
+        ] {
+            assert_eq!(
+                input.parse(),
+                Ok(MemoryLimit::Size(ReadableSize(bytes))),
+                "{input}"
+            );
+        }
+        for input in ["0.00e-200B", "+0 GiB"] {
+            assert_eq!(input.parse(), Ok(MemoryLimit::Unlimited), "{input}");
+        }
+        for input in [
+            "-1",
+            "-0.5KiB",
+            "18446744073709551616B",
+            "16384PiB",
+            "1e999B",
+            "1 2",
+            "1kB",
+        ] {
+            assert!(input.parse::<MemoryLimit>().is_err(), "{input}");
+        }
+        // Persisted table options use ReadableSize, not MemoryLimit.
+        assert_eq!("-1".parse::<ReadableSize>(), Ok(ReadableSize(0)));
     }
 
     #[test]
