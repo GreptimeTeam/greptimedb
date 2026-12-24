@@ -35,7 +35,7 @@ pub struct LoadPool {
 
 impl LoadPool {
     /// Creates a pool that runs at most `max_concurrency` jobs at a time.
-    /// Excess jobs wait for a slot in FIFO order.
+    /// Tasks waiting on the semaphore receive permits in FIFO order.
     pub fn new(
         max_concurrency: NonZeroUsize,
         spawn: impl Fn(BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> + Send + Sync + 'static,
