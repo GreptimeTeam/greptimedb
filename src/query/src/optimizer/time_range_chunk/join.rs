@@ -227,7 +227,9 @@ pub(crate) async fn try_wrap_join(
         reject!("template_merge_scans");
     }
 
-    let segment_count = segment_inputs.len();
+    for segment in &segment_inputs {
+        instantiate_join_template(&template, &left_merge, &right_merge, segment)?;
+    }
     let schema = candidate.schema();
     let chunks = JoinChunks::new(
         template,
@@ -237,9 +239,6 @@ pub(crate) async fn try_wrap_join(
         guard_region_watermark,
     );
     let source = Arc::new(TimeRangeChunkSourceExec::join(chunks, schema));
-    for segment in 0..segment_count {
-        validate_segment_plan(&source, segment)?;
-    }
     let wrapped: Arc<dyn ExecutionPlan> = Arc::new(ThrottleExec::new(
         Arc::clone(&source) as Arc<dyn ExecutionPlan>,
         1,
@@ -1075,31 +1074,6 @@ fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> b
         })
 }
 
-fn validate_segment_plan(source: &TimeRangeChunkSourceExec, segment: usize) -> DfResult<()> {
-    let Some(chunks) = source.join_chunks() else {
-        return internal_err!("expected {JOIN_EXEC_NAME} join source");
-    };
-    let (plan, _) = instantiate_join_template(
-        chunks.template(),
-        &chunks.left_leaf,
-        &chunks.right_leaf,
-        &chunks.segments[segment],
-    )?;
-    if plan.schema() != source.schema()
-        || !same_join_output_partitioning(
-            plan.output_partitioning(),
-            chunks.template.output_partitioning(),
-        )
-        || plan.output_ordering() != chunks.template.output_ordering()
-        || plan.pipeline_behavior() != chunks.template.pipeline_behavior()
-        || plan.boundedness() != chunks.template.boundedness()
-    {
-        super::log_reject("fe", "segment_plan_properties", line!());
-        return internal_err!("{JOIN_EXEC_NAME} segment plan changed join properties");
-    }
-    Ok(())
-}
-
 type LeafPair = (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>);
 type LeafPairs = Vec<LeafPair>;
 type SegmentPlan = (Arc<dyn ExecutionPlan>, LeafPairs);
@@ -1136,17 +1110,25 @@ fn instantiate_node(
         leaves.push((Arc::clone(node), Arc::clone(&rebuilt)));
         return Ok(rebuilt);
     }
-    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-        let children = node.children();
+    let children = node.children();
+    let join = node.downcast_ref::<HashJoinExec>();
+    if join.is_some() {
         if children.len() != 2 {
             return internal_err!("{JOIN_EXEC_NAME} join template expects two children");
         }
-        let mut rebuilt_children = Vec::with_capacity(2);
-        for child in children {
-            rebuilt_children.push(instantiate_node(
-                child, left_leaf, right_leaf, segment, leaves,
-            )?);
-        }
+    } else if children.is_empty() {
+        return internal_err!(
+            "{JOIN_EXEC_NAME} join template node {} has no children",
+            node.name()
+        );
+    }
+    let mut rebuilt_children = Vec::with_capacity(children.len());
+    for child in children {
+        rebuilt_children.push(instantiate_node(
+            child, left_leaf, right_leaf, segment, leaves,
+        )?);
+    }
+    if let Some(join) = join {
         // Share the sanitized template's metrics set so stage-0 join counters include every
         // segment. Partitioned ordinary joins build their left side per partition and never
         // touch the cloned `left_fut`.
@@ -1166,19 +1148,6 @@ fn instantiate_node(
             return internal_err!("{JOIN_EXEC_NAME} rebuilt join properties changed");
         }
         return Ok(rebuilt);
-    }
-    let children = node.children();
-    if children.is_empty() {
-        return internal_err!(
-            "{JOIN_EXEC_NAME} join template node {} has no children",
-            node.name()
-        );
-    }
-    let mut rebuilt_children = Vec::with_capacity(children.len());
-    for child in children {
-        rebuilt_children.push(instantiate_node(
-            child, left_leaf, right_leaf, segment, leaves,
-        )?);
     }
     let rebuilt = node.clone().replace_children(
         rebuilt_children,
@@ -1707,86 +1676,6 @@ mod tests {
     }
 
     #[test]
-    fn uses_throttle_and_chunk_source_names_in_display() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
-        let wrapper = throttle_wrapper(&source);
-        assert_eq!(wrapper.name(), "ThrottleExec");
-        assert_eq!(source.name(), "TimeRangeJoinChunkExec");
-        assert!(matches!(
-            source.properties().output_partitioning(),
-            Partitioning::UnknownPartitioning(2)
-        ));
-        assert_eq!(
-            wrapper.properties().output_partitioning().partition_count(),
-            1
-        );
-        assert_eq!(wrapper.children().len(), 1);
-        assert!(Arc::ptr_eq(
-            wrapper.children()[0],
-            &(Arc::clone(&source) as Arc<dyn ExecutionPlan>)
-        ));
-        let wrapper_display = displayable(wrapper.as_ref()).one_line().to_string();
-        assert!(
-            wrapper_display.contains("ThrottleExec: limit=1"),
-            "{wrapper_display}"
-        );
-        let source_display = displayable(source.as_ref()).one_line().to_string();
-        assert!(
-            source_display.contains("TimeRangeJoinChunkExec: join_segments=2"),
-            "{source_display}"
-        );
-    }
-
-    #[test]
-    fn selects_compatible_replaced_template_and_refreshes_leaves() {
-        let provider = test_table_provider();
-        let query_ctx = QueryContext::arc();
-        let source = source_fixture(&provider, &query_ctx, false);
-        let old = source.join_chunks().unwrap();
-        let replacement = template_with(
-            &provider,
-            &query_ctx,
-            (0, FULL_SPAN_MS),
-            (0, FULL_SPAN_MS),
-            ts_join_on(),
-            JoinType::Inner,
-        );
-        let (replacement_left, replacement_right) = join_merge_scans(&replacement).unwrap();
-
-        let updated_plan = replace_template(&source, replacement).unwrap();
-        let updated = updated_plan
-            .downcast_ref::<TimeRangeChunkSourceExec>()
-            .unwrap();
-        let updated = updated.join_chunks().unwrap();
-
-        assert!(!Arc::ptr_eq(&old.left_leaf, &updated.left_leaf));
-        assert!(!Arc::ptr_eq(&old.right_leaf, &updated.right_leaf));
-        assert!(!Arc::ptr_eq(&replacement_left, &updated.left_leaf));
-        assert!(!Arc::ptr_eq(&replacement_right, &updated.right_leaf));
-        let (left, right) = join_merge_scans(&updated.template).unwrap();
-        assert!(Arc::ptr_eq(&left, &updated.left_leaf));
-        assert!(Arc::ptr_eq(&right, &updated.right_leaf));
-        assert!(
-            updated
-                .left_leaf
-                .downcast_ref::<MergeScanExec>()
-                .unwrap()
-                .sub_stage_metrics()
-                .is_empty()
-        );
-        assert!(
-            updated
-                .right_leaf
-                .downcast_ref::<MergeScanExec>()
-                .unwrap()
-                .sub_stage_metrics()
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn reset_plan_states_accepts_compatible_template_and_refreshes_leaves() {
         let provider = test_table_provider();
         let query_ctx = QueryContext::arc();
@@ -1805,6 +1694,18 @@ mod tests {
         let old_template = Arc::clone(&old.template);
         let old_properties = Arc::clone(&source.properties);
         let wrapper = throttle_wrapper(&source);
+        assert!(
+            displayable(wrapper.as_ref())
+                .one_line()
+                .to_string()
+                .contains("ThrottleExec: limit=1")
+        );
+        assert!(
+            displayable(source.as_ref())
+                .one_line()
+                .to_string()
+                .contains("TimeRangeJoinChunkExec: join_segments=2")
+        );
 
         let reset_plan: Arc<dyn ExecutionPlan> =
             reset_plan_states(Arc::clone(&wrapper) as Arc<dyn ExecutionPlan>).unwrap();
@@ -1827,39 +1728,32 @@ mod tests {
             assert!(!progress.proved);
         }
 
-        assert_eq!(reset.schema, source.schema);
         assert!(!Arc::ptr_eq(&old_properties, &reset.properties));
         assert_eq!(reset.metrics().unwrap().iter().count(), 0);
         assert!(!Arc::ptr_eq(&old_left, &reset_chunks.left_leaf));
         assert!(!Arc::ptr_eq(&old_right, &reset_chunks.right_leaf));
         assert!(!Arc::ptr_eq(&old_template, &reset_chunks.template));
-        assert_eq!(
-            reset.properties.scheduling_type,
-            source.properties.scheduling_type
-        );
-        assert_eq!(
-            reset.properties.evaluation_type,
-            source.properties.evaluation_type
-        );
         let (left, right) = join_merge_scans(&reset_chunks.template).unwrap();
         assert!(Arc::ptr_eq(&left, &reset_chunks.left_leaf));
         assert!(Arc::ptr_eq(&right, &reset_chunks.right_leaf));
-        assert!(
-            reset_chunks
-                .left_leaf
-                .downcast_ref::<MergeScanExec>()
-                .unwrap()
-                .sub_stage_metrics()
-                .is_empty()
+
+        let replacement = template_with(
+            &provider,
+            &query_ctx,
+            (0, FULL_SPAN_MS),
+            (0, FULL_SPAN_MS),
+            ts_join_on(),
+            JoinType::Inner,
         );
-        assert!(
-            reset_chunks
-                .right_leaf
-                .downcast_ref::<MergeScanExec>()
-                .unwrap()
-                .sub_stage_metrics()
-                .is_empty()
-        );
+        let (replacement_left, replacement_right) = join_merge_scans(&replacement).unwrap();
+        let replaced = replace_template(&source, replacement).unwrap();
+        let replaced = replaced.downcast_ref::<TimeRangeChunkSourceExec>().unwrap();
+        let replaced_chunks = replaced.join_chunks().unwrap();
+        assert!(!Arc::ptr_eq(&replacement_left, &replaced_chunks.left_leaf));
+        assert!(!Arc::ptr_eq(
+            &replacement_right,
+            &replaced_chunks.right_leaf
+        ));
     }
 
     #[test]

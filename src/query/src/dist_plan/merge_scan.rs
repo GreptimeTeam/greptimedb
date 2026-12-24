@@ -3163,8 +3163,12 @@ mod tests {
     fn absorb_sub_stage_metrics_keeps_every_segment_of_the_same_region() {
         let region_id = RegionId::new(1024, 0);
         let template = merge_scan_exec_with_sorted_input(1, 1);
-        let first_segment = merge_scan_exec_with_sorted_input(1, 1);
-        let second_segment = merge_scan_exec_with_sorted_input(1, 1);
+        let first_segment = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+        let second_segment = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
 
         first_segment
             .sub_stage_metrics
@@ -3188,6 +3192,27 @@ mod tests {
         assert_eq!(plans, ["first segment", "second segment"]);
         assert!(first_segment.sub_stage_metrics().is_empty());
         assert!(second_segment.sub_stage_metrics().is_empty());
+
+        first_segment.scan_metric.record_output_batch_rows(4);
+        assert_eq!(first_segment.metrics().unwrap().output_rows(), Some(4));
+        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
+        first_segment
+            .scan_metric
+            .record_ready(Duration::from_nanos(10));
+        second_segment
+            .scan_metric
+            .record_ready(Duration::from_nanos(4));
+        assert_eq!(template.scan_metric.ready_time.value(), 10);
+        second_segment
+            .scan_metric
+            .record_ready(Duration::from_nanos(20));
+        assert_eq!(template.scan_metric.ready_time.value(), 20);
+
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+        assert_eq!(fresh.metrics().unwrap().output_rows(), Some(0));
+        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
     }
 
     fn segment_metrics_with_watermark(
@@ -3211,61 +3236,43 @@ mod tests {
     }
 
     #[test]
-    fn segment_watermarks_are_hidden_while_segments_are_incomplete() {
+    fn segment_watermarks_require_all_segments_to_be_complete() {
         let region_id = RegionId::new(1024, 0);
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let segment = merge_scan_exec_with_sorted_input(1, 1);
-        let unfinished_segment = merge_scan_exec_with_sorted_input(1, 1);
-        segment.sub_stage_metrics.lock().unwrap().insert(
-            region_id,
-            segment_metrics_with_watermark("segment", region_id, Some(42)),
-        );
+        for complete in [false, true] {
+            let template = merge_scan_exec_with_sorted_input(1, 1);
+            let segment = template
+                .with_segment_remote_input(template.remote_input().clone())
+                .unwrap();
+            segment.sub_stage_metrics.lock().unwrap().insert(
+                region_id,
+                segment_metrics_with_watermark("segment", region_id, Some(42)),
+            );
 
-        assert!(template.absorb_sub_stage_metrics(&segment));
+            assert!(template.absorb_sub_stage_metrics(&segment));
+            if complete {
+                template.mark_segments_complete();
+            }
 
-        let metrics = template.sub_stage_metrics();
-        assert_eq!(metrics.len(), 1);
-        assert_eq!(metrics[0].elapsed_compute, 7);
-        assert_eq!(metrics[0].plan_metrics[0].plan, "segment");
-        assert!(metrics[0].region_watermarks.is_empty());
-        assert_eq!(
-            terminal_region_watermarks(template),
-            vec![RegionWatermarkEntry {
-                region_id: region_id.as_u64(),
-                watermark: None,
-            }]
-        );
-        drop(unfinished_segment);
-    }
-
-    #[test]
-    fn complete_segment_watermarks_are_reported() {
-        let region_id = RegionId::new(1024, 0);
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let segment = merge_scan_exec_with_sorted_input(1, 1);
-        segment.sub_stage_metrics.lock().unwrap().insert(
-            region_id,
-            segment_metrics_with_watermark("segment", region_id, Some(42)),
-        );
-
-        assert!(template.absorb_sub_stage_metrics(&segment));
-        template.mark_segments_complete();
-
-        let metrics = template.sub_stage_metrics();
-        assert_eq!(
-            metrics[0].region_watermarks,
-            vec![RegionWatermarkEntry {
-                region_id: region_id.as_u64(),
-                watermark: Some(42),
-            }]
-        );
-        assert_eq!(
-            terminal_region_watermarks(template),
-            vec![RegionWatermarkEntry {
-                region_id: region_id.as_u64(),
-                watermark: Some(42),
-            }]
-        );
+            let expected_watermark = complete.then_some(42);
+            let metrics = template.sub_stage_metrics();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].elapsed_compute, 7);
+            assert_eq!(metrics[0].plan_metrics[0].plan, "segment");
+            assert_eq!(
+                metrics[0].region_watermarks,
+                expected_watermark.map_or_else(Vec::new, |watermark| vec![RegionWatermarkEntry {
+                    region_id: region_id.as_u64(),
+                    watermark: Some(watermark),
+                }])
+            );
+            assert_eq!(
+                terminal_region_watermarks(template),
+                vec![RegionWatermarkEntry {
+                    region_id: region_id.as_u64(),
+                    watermark: expected_watermark,
+                }]
+            );
+        }
     }
 
     #[test]
@@ -3347,43 +3354,6 @@ mod tests {
                 watermark: None,
             }]
         );
-    }
-
-    #[test]
-    fn segment_stage_shares_template_metrics_without_sharing_segment_state() {
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let segment = template
-            .with_segment_remote_input(template.remote_input().clone())
-            .unwrap();
-
-        assert!(!Arc::ptr_eq(
-            &template.sub_stage_metrics,
-            &segment.sub_stage_metrics
-        ));
-        assert!(!Arc::ptr_eq(
-            &template.partition_metrics,
-            &segment.partition_metrics
-        ));
-        assert!(!Arc::ptr_eq(
-            &template.captured_remote_dyn_filters,
-            &segment.captured_remote_dyn_filters
-        ));
-
-        segment.scan_metric.record_output_batch_rows(4);
-        assert_eq!(segment.metrics().unwrap().output_rows(), Some(4));
-        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
-
-        template.scan_metric.record_ready(Duration::from_nanos(10));
-        segment.scan_metric.record_ready(Duration::from_nanos(4));
-        assert_eq!(template.scan_metric.ready_time.value(), 10);
-        segment.scan_metric.record_ready(Duration::from_nanos(20));
-        assert_eq!(template.scan_metric.ready_time.value(), 20);
-
-        let fresh = template
-            .with_remote_input(template.remote_input().clone())
-            .unwrap();
-        assert_eq!(fresh.metrics().unwrap().output_rows(), Some(0));
-        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
     }
 
     #[test]

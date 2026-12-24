@@ -881,6 +881,7 @@ impl TimeRangeChunkSourceExec {
         }
     }
 
+    #[cfg(test)]
     fn join_chunks(&self) -> Option<&join::JoinChunks> {
         match &self.kind {
             ChunkSourceKind::Join(chunks) => Some(chunks),
@@ -1497,6 +1498,18 @@ mod tests {
         session: SessionState,
     }
 
+    impl TestFixture {
+        async fn wrapped(
+            &self,
+            session: &dyn Session,
+            planner: &DefaultPhysicalPlanner,
+        ) -> Arc<dyn ExecutionPlan> {
+            maybe_wrap_physical_plan(&self.logical, Arc::clone(&self.physical), session, planner)
+                .await
+                .unwrap()
+        }
+    }
+
     fn flow_function_context(extensions: &[(&str, &str)]) -> FunctionContext {
         let mut function = FunctionContext::default();
         let mut query_ctx = function.query_ctx.as_ref().clone();
@@ -1634,18 +1647,11 @@ mod tests {
             .config_mut()
             .options_mut()
             .extensions
-            .insert(flow_function_context(&[]));
-        assert!(!full_flow_query_context(&session));
-
-        let mut session = test_session(None);
-        session
-            .config_mut()
-            .options_mut()
-            .extensions
             .insert(flow_function_context(&[(FLOW_RETURN_REGION_SEQ, "true")]));
         assert!(full_flow_query_context(&session));
 
-        let extra_extensions: [&[(&str, &str)]; 3] = [
+        let extra_extensions: [&[(&str, &str)]; 4] = [
+            &[],
             &[
                 (FLOW_RETURN_REGION_SEQ, "true"),
                 (FLOW_INCREMENTAL_AFTER_SEQS, r#"{"1":10}"#),
@@ -1809,12 +1815,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_maybe_wrap_requires_aggregate_option_and_honors_flow_binding() {
-        let TestFixture {
-            logical,
-            physical,
-            session,
-            ..
-        } = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
         let planner = DefaultPhysicalPlanner::default();
 
         for options in [
@@ -1825,101 +1826,59 @@ mod tests {
             }),
         ] {
             let disabled = test_session(options);
-            let wrapped =
-                maybe_wrap_physical_plan(&logical, Arc::clone(&physical), &disabled, &planner)
-                    .await
-                    .unwrap();
-            assert!(Arc::ptr_eq(&wrapped, &physical));
+            let wrapped = fixture.wrapped(&disabled, &planner).await;
+            assert!(Arc::ptr_eq(&wrapped, &fixture.physical));
         }
 
-        let wrapped = maybe_wrap_physical_plan(&logical, Arc::clone(&physical), &session, &planner)
-            .await
-            .unwrap();
-        assert!(!Arc::ptr_eq(&wrapped, &physical));
-        let _source = chunk_source(&wrapped);
+        let wrapped = fixture.wrapped(&fixture.session, &planner).await;
+        assert!(!Arc::ptr_eq(&wrapped, &fixture.physical));
+        chunk_source(&wrapped);
 
-        let TestFixture {
-            logical: flow_logical,
-            physical: flow_physical,
-            session: flow_session,
-            ..
-        } = wrap_fixture(true, ScanRequest::default(), (0, 7_200_000)).await;
-        let flow_wrapped = maybe_wrap_physical_plan(
-            &flow_logical,
-            Arc::clone(&flow_physical),
-            &flow_session,
-            &planner,
-        )
-        .await
-        .unwrap();
-        assert!(!Arc::ptr_eq(&flow_wrapped, &flow_physical));
-        let _flow_source = chunk_source(&flow_wrapped);
+        let flow_fixture = wrap_fixture(true, ScanRequest::default(), (0, 7_200_000)).await;
+        let flow_wrapped = flow_fixture.wrapped(&flow_fixture.session, &planner).await;
+        assert!(!Arc::ptr_eq(&flow_wrapped, &flow_fixture.physical));
+        chunk_source(&flow_wrapped);
     }
 
     #[tokio::test]
     async fn test_maybe_wrap_rejects_ineligible_plans() {
         let planner = DefaultPhysicalPlanner::default();
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 3_600_000)).await;
+        let wrapped = fixture.wrapped(&fixture.session, &planner).await;
+        assert!(Arc::ptr_eq(&wrapped, &fixture.physical));
+
         let session = test_session(Some(TimeRangeChunkOptions {
             join: false,
             aggregate: true,
         }));
-
-        let (logical, physical) = {
-            let provider = Arc::new(TestTableProvider::new(
-                TEST_ROWS.to_vec(),
-                false,
-                ScanRequest::default(),
-            ));
-            build_plan(&session, provider, (0, 3_600_000)).await
-        };
+        let provider = Arc::new(TestTableProvider::new(
+            TEST_ROWS.to_vec(),
+            true,
+            ScanRequest {
+                skip_sst_files: true,
+                ..Default::default()
+            },
+        ));
+        let (logical, physical) = build_plan(&session, provider, (0, 7_200_000)).await;
         let wrapped = maybe_wrap_physical_plan(&logical, Arc::clone(&physical), &session, &planner)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&wrapped, &physical));
-
-        let (flow_logical, flow_physical) = {
-            let provider = Arc::new(TestTableProvider::new(
-                TEST_ROWS.to_vec(),
-                true,
-                ScanRequest {
-                    skip_sst_files: true,
-                    ..Default::default()
-                },
-            ));
-            build_plan(&session, provider, (0, 7_200_000)).await
-        };
-        let wrapped = maybe_wrap_physical_plan(
-            &flow_logical,
-            Arc::clone(&flow_physical),
-            &session,
-            &planner,
-        )
-        .await
-        .unwrap();
-        assert!(Arc::ptr_eq(&wrapped, &flow_physical));
     }
 
     #[tokio::test]
     async fn test_wrapped_plan_executes_segments_and_stops_early() {
         let planner = DefaultPhysicalPlanner::default();
-        let TestFixture {
-            logical,
-            physical,
-            provider,
-            session,
-        } = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
-        let wrapped = maybe_wrap_physical_plan(&logical, physical, &session, &planner)
-            .await
-            .unwrap();
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         let source = chunk_source(&wrapped);
-        assert_eq!(source.output_partitioning().partition_count(), 2);
         assert!(matches!(
             source.output_partitioning(),
             Partitioning::UnknownPartitioning(2)
         ));
         assert_eq!(wrapped.output_partitioning().partition_count(), 1);
 
-        let context = session.task_ctx();
+        let context = fixture.session.task_ctx();
         let mut stream = wrapped.execute(0, Arc::clone(&context)).unwrap();
         let mut rows = 0;
         while let Some(batch) = stream.next().await {
@@ -1934,7 +1893,7 @@ mod tests {
             TEST_ROWS.len()
         );
         {
-            let scans = provider.scans.lock().unwrap();
+            let scans = fixture.provider.scans.lock().unwrap();
             assert!(scans.get(&(0, 3_600_000)).unwrap().load(Ordering::Relaxed) > 0);
             assert!(
                 scans
@@ -1949,17 +1908,10 @@ mod tests {
             );
         }
 
-        let TestFixture {
-            logical,
-            physical,
-            provider,
-            session,
-        } = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
-        let wrapped = maybe_wrap_physical_plan(&logical, physical, &session, &planner)
-            .await
-            .unwrap();
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         let source = chunk_source(&wrapped);
-        let context = session.task_ctx();
+        let context = fixture.session.task_ctx();
         let mut stream = wrapped.execute(0, context).unwrap();
         let first = stream.next().await.unwrap().unwrap();
         assert!(first.num_rows() > 0);
@@ -1967,7 +1919,7 @@ mod tests {
         assert_eq!(metric_usize(&source, "chunk_segments"), 1);
         assert_eq!(metric_usize(&source, "chunk_segments_released"), 0);
         assert_eq!(metric_usize(&source, "chunk_output_rows"), first.num_rows());
-        let scans = provider.scans.lock().unwrap();
+        let scans = fixture.provider.scans.lock().unwrap();
         assert!(scans.get(&(0, 3_600_000)).unwrap().load(Ordering::Relaxed) > 0);
         assert_eq!(
             scans
