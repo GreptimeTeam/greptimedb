@@ -700,9 +700,10 @@ impl DistExtensionPlanner {
                 residual_partitions = Some(residual);
             }
 
-            // Repartition publishes bounds before staging regions serve them. Region requests
-            // carry no partition version, and IgnoreAllWrites routes can reject matching writes.
-            // Neither state proves that other regions hold no matching rows.
+            // Repartition publishes bounds before staging regions serve them. Write routing
+            // skips IgnoreAllWrites routes, so unmatched writes can fall back to region 0.
+            // Skip hash inference for the whole table in either case. Region requests carry no
+            // partition version; MergeScanExec rechecks the route layout at execution.
             let scan_equalities = if partition_expressions.is_empty()
                 || physical_table_route
                     .region_routes
@@ -730,14 +731,14 @@ impl DistExtensionPlanner {
                     )
                     .await
             {
-                let physical_metric_table =
+                let is_physical_metric_table =
                     table_info.meta.engine == METRIC_ENGINE_NAME && table_info.is_physical_table();
                 match ConstraintPruner::prune_regions_with_scan_equalities(
                     &partition_expressions,
                     partitions,
                     column_types,
                     &scan_equalities,
-                    physical_metric_table.then_some(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+                    is_physical_metric_table.then_some(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
                 ) {
                     Ok(pruned) => regions.extend(pruned),
                     Err(err) => {
@@ -1267,6 +1268,13 @@ mod tests {
     const LOGICAL_TABLE_ID: u32 = 1024;
     const PHYSICAL_TABLE_ID: u32 = 2048;
 
+    struct PlannerTestFixture {
+        planner: DistExtensionPlanner,
+        logical_source: Arc<DefaultTableSource>,
+        physical_source: Arc<DefaultTableSource>,
+        table_name: TableName,
+    }
+
     struct UnusedRegionQueryHandler;
 
     #[async_trait]
@@ -1387,15 +1395,19 @@ mod tests {
         table_route: TableRouteValue,
         stale_partition_cache: Option<PhysicalPartitionInfo>,
     ) -> (DistExtensionPlanner, LogicalPlan, TableName) {
-        let (planner, table_source, _physical_source, table_name) =
-            planner_and_source_for_routes_with_partition_cache(
-                &["host"],
-                physical_partition_keys,
-                table_route,
-                stale_partition_cache,
-                None,
-            )
-            .await;
+        let PlannerTestFixture {
+            planner,
+            logical_source: table_source,
+            table_name,
+            ..
+        } = planner_and_source_for_routes_with_partition_cache(
+            &["host"],
+            physical_partition_keys,
+            table_route,
+            stale_partition_cache,
+            None,
+        )
+        .await;
         (planner, filtered_probe_plan(table_source), table_name)
     }
 
@@ -1427,15 +1439,19 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         routes: Vec<RegionRoute>,
     ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
-        let (planner, source, _physical_source, table_name) =
-            planner_and_source_for_routes_with_partition_cache(
-                logical_columns,
-                physical_partition_keys,
-                TableRouteValue::physical(routes),
-                None,
-                None,
-            )
-            .await;
+        let PlannerTestFixture {
+            planner,
+            logical_source: source,
+            table_name,
+            ..
+        } = planner_and_source_for_routes_with_partition_cache(
+            logical_columns,
+            physical_partition_keys,
+            TableRouteValue::physical(routes),
+            None,
+            None,
+        )
+        .await;
         (planner, source, table_name)
     }
 
@@ -1445,12 +1461,7 @@ mod tests {
         table_route: TableRouteValue,
         stale_partition_cache: Option<PhysicalPartitionInfo>,
         format: Option<&str>,
-    ) -> (
-        DistExtensionPlanner,
-        Arc<DefaultTableSource>,
-        Arc<DefaultTableSource>,
-        TableName,
-    ) {
+    ) -> PlannerTestFixture {
         let mut physical_info = table_info(
             PHYSICAL_TABLE_ID,
             "physical",
@@ -1587,12 +1598,12 @@ mod tests {
         let physical_source = Arc::new(DefaultTableSource::new(Arc::new(
             DfTableProviderAdapter::new(physical_table),
         )));
-        (
+        PlannerTestFixture {
             planner,
-            table_source,
+            logical_source: table_source,
             physical_source,
-            TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "logical"),
-        )
+            table_name: TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "logical"),
+        }
     }
 
     fn physical_partition_expressions() -> Vec<Option<PartitionExpr>> {
@@ -1619,15 +1630,19 @@ mod tests {
             (None, SeriesIdentityEncoding::PrimaryKey),
             (Some("narthex"), SeriesIdentityEncoding::MetricId),
         ] {
-            let (planner, source, _physical_source, name) =
-                planner_and_source_for_routes_with_partition_cache(
-                    &["host"],
-                    vec![0],
-                    TableRouteValue::physical(vec![region_route(1, None)]),
-                    None,
-                    format,
-                )
-                .await;
+            let PlannerTestFixture {
+                planner,
+                logical_source: source,
+                table_name: name,
+                ..
+            } = planner_and_source_for_routes_with_partition_cache(
+                &["host"],
+                vec![0],
+                TableRouteValue::physical(vec![region_route(1, None)]),
+                None,
+                format,
+            )
+            .await;
             let raw = RawSeriesSource::try_new(
                 Arc::from("logical"),
                 vec!["host".into()],
@@ -1972,15 +1987,18 @@ mod tests {
             region_route(0, Some(hash_dim.gt_eq(Value::Int32(1_073_741_824)))),
         ];
         let fresh_route = TableRouteValue::physical(routes);
-        let (planner, _logical, physical, _table_name) =
-            planner_and_source_for_routes_with_partition_cache(
-                &["host"],
-                vec![2, 3],
-                fresh_route,
-                None,
-                None,
-            )
-            .await;
+        let PlannerTestFixture {
+            planner,
+            physical_source: physical,
+            ..
+        } = planner_and_source_for_routes_with_partition_cache(
+            &["host"],
+            vec![2, 3],
+            fresh_route,
+            None,
+            None,
+        )
+        .await;
         let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
             .unwrap()
             .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))

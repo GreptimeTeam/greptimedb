@@ -51,6 +51,10 @@ impl ConstraintPruner {
     }
 
     /// Also prunes hash dimensions using equalities that apply directly to the scan.
+    ///
+    /// `always_supplied_column` may be set only when writers always provide a non-NULL
+    /// value for that hash input before routing. For ordinary columns that may be omitted
+    /// or nullable, pass `None` so the NULL route remains a candidate.
     pub(crate) fn prune_regions_with_scan_equalities(
         query_expressions: &[PartitionExpr],
         partitions: &[PartitionInfo],
@@ -649,9 +653,9 @@ mod tests {
     }
 
     #[test]
-    fn test_guaranteed_column_uses_only_literal_and_one_equality_can_prove_coverage() {
-        let guaranteed = Value::from("covered");
-        let Value::Int32(hash_value) = IcebergHash::evaluate_value(&guaranteed).unwrap() else {
+    fn test_always_supplied_column_uses_only_literal_and_one_equality_can_prove_coverage() {
+        let routing_value = Value::from("covered");
+        let Value::Int32(hash_value) = IcebergHash::evaluate_value(&routing_value).unwrap() else {
             unreachable!()
         };
         let hash = Operand::IcebergHash(IcebergHash::new("routing_id"));
@@ -668,7 +672,7 @@ mod tests {
             create_test_partition_info(1, Some(hash.clone().eq(Value::Int32(hash_value)))),
             create_test_partition_info(2, Some(hash.eq(Value::Null))),
         ];
-        let routing_eq = col("routing_id").eq(guaranteed);
+        let routing_eq = col("routing_id").eq(routing_value);
         let unrelated_eq = col("other").eq(Value::from("x"));
         let types = HashMap::from_iter([
             (
