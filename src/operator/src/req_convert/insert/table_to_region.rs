@@ -14,7 +14,6 @@
 
 use api::helper::vectors_to_rows;
 use api::v1::Rows;
-use api::v1::region::InsertRequests as RegionInsertRequests;
 use partition::manager::PartitionRuleManager;
 use table::metadata::TableInfo;
 use table::requests::InsertRequest as TableInsertRequest;
@@ -60,22 +59,17 @@ impl<'a> TableToRegion<'a> {
         rows: Rows,
         skip_wal: bool,
     ) -> Result<InstantAndNormalInsertRequests> {
-        let requests = Partitioner::new(self.partition_manager)
-            .partition_insert_requests(self.table_info, rows, skip_wal)
+        let mut output = InstantAndNormalInsertRequests::default();
+        Partitioner::new(self.partition_manager)
+            .append_inserts(
+                self.table_info,
+                rows,
+                skip_wal,
+                &mut output,
+                self.table_info.is_ttl_instant_table(),
+            )
             .await?;
-
-        let requests = RegionInsertRequests { requests };
-        if self.table_info.is_ttl_instant_table() {
-            Ok(InstantAndNormalInsertRequests {
-                normal_requests: Default::default(),
-                instant_requests: requests,
-            })
-        } else {
-            Ok(InstantAndNormalInsertRequests {
-                normal_requests: requests,
-                instant_requests: Default::default(),
-            })
-        }
+        Ok(output)
     }
 }
 
