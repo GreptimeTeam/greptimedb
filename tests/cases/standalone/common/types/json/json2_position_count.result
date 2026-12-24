@@ -499,3 +499,81 @@ DROP TABLE json2_seq_count;
 
 Affected Rows: 0
 
+-- One SST predates both fields. Defaults must match the dictionary scan schema.
+CREATE TABLE low_cardinality_defaults (
+    val INT,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_defaults VALUES (1, 1), (2, 2);
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('low_cardinality_defaults');
+
++-----------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_defaults') |
++-----------------------------------------------+
+| 0                                             |
++-----------------------------------------------+
+
+ALTER TABLE low_cardinality_defaults ADD COLUMN host STRING;
+
+Affected Rows: 0
+
+ALTER TABLE low_cardinality_defaults ADD COLUMN zone STRING DEFAULT 'west';
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_defaults (val, ts, host, zone) VALUES
+    (3, 3, 'node', 'west'), (4, 4, '', 'east');
+
+Affected Rows: 2
+
+ADMIN FLUSH_TABLE('low_cardinality_defaults');
+
++-----------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_defaults') |
++-----------------------------------------------+
+| 0                                             |
++-----------------------------------------------+
+
+SELECT k IS NULL AS is_null, k, n FROM (
+    SELECT to_low_cardinality(host) AS k, count(*) AS n
+    FROM low_cardinality_defaults GROUP BY k
+) ORDER BY k ASC NULLS LAST;
+
++---------+------+---+
+| is_null | k    | n |
++---------+------+---+
+| false   |      | 1 |
+| false   | node | 1 |
+| true    |      | 2 |
++---------+------+---+
+
+SELECT to_low_cardinality(zone) AS k, count(*) AS n
+FROM low_cardinality_defaults GROUP BY k ORDER BY k;
+
++------+---+
+| k    | n |
++------+---+
+| east | 1 |
+| west | 3 |
++------+---+
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(zone) AS k, count(*) AS n
+FROM low_cardinality_defaults GROUP BY k ORDER BY k;
+
+PositionCountExec
+Dictionary scan
+
+
+DROP TABLE low_cardinality_defaults;
+
+Affected Rows: 0
+
