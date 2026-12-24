@@ -169,6 +169,22 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Cannot query information_schema.{table} on the source"))]
+    QuerySystemTable {
+        table: &'static str,
+        #[snafu(source)]
+        error: crate::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Cannot detect changed data, try again later: {reason}"))]
+    Detection {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Snapshot not found at '{}'", uri))]
     SnapshotNotFound {
         uri: String,
@@ -255,7 +271,11 @@ impl ErrorExt for Error {
 
             Error::Io { .. } => StatusCode::External,
 
-            Error::Database { error, .. } => error.status_code(),
+            Error::Database { error, .. } | Error::QuerySystemTable { error, .. } => {
+                error.status_code()
+            }
+
+            Error::Detection { .. } => StatusCode::RegionNotReady,
 
             Error::SnapshotNotFound { .. } => StatusCode::InvalidArguments,
             Error::SchemaNotFound { .. } => StatusCode::DatabaseNotFound,
@@ -271,7 +291,9 @@ impl ErrorExt for Error {
             Error::StorageOperation { error, .. } | Error::BuildObjectStore { error, .. } => {
                 retry_hint_from_opendal_error(error)
             }
-            Error::Database { error, .. } => error.retry_hint(),
+            Error::Database { error, .. } | Error::QuerySystemTable { error, .. } => {
+                error.retry_hint()
+            }
             _ => RetryHint::NonRetryable,
         }
     }

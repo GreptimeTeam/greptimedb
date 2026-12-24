@@ -222,7 +222,10 @@ mod tests {
         // An incremental snapshot allows a chunk without a table of the DDL.
         let mut incremental = decode(&sample_manifest()).unwrap();
         incremental.data_layout = manifest.data_layout.clone();
+        let range = incremental.chunks[0].time_range.clone();
         incremental.chunks = manifest.chunks.clone();
+        incremental.chunks[0].time_range = range.clone();
+        incremental.time_range = range;
         incremental.incremental.as_mut().unwrap().pending = None;
         let ddl = storage.read_text("schema/ddl/public.sql").await.unwrap();
         storage

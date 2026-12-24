@@ -42,6 +42,7 @@ mod repartition_event;
 #[macro_use]
 mod repartition_expr_version;
 mod export_logical_tables;
+mod export_v2_detection;
 mod mysql;
 mod native_prefix;
 mod object_store_authority;

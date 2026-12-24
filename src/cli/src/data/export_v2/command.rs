@@ -737,7 +737,8 @@ impl ExportCreate {
         &self,
         schema: &str,
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
-        let physical_tables = self.get_metric_physical_tables(schema).await?;
+        let physical_tables =
+            get_metric_physical_tables(&self.database_client, &self.config.catalog, schema).await?;
         let physical_set: HashSet<&str> = physical_tables.iter().map(String::as_str).collect();
         let sql = format!(
             "SELECT table_name, table_type FROM information_schema.tables \
@@ -776,33 +777,35 @@ impl ExportCreate {
 
         Ok((physical_tables, tables, views))
     }
+}
 
-    async fn get_metric_physical_tables(&self, schema: &str) -> Result<Vec<String>> {
-        let sql = format!(
-            "SELECT DISTINCT table_name FROM information_schema.columns \
-             WHERE table_catalog = '{}' AND table_schema = '{}' AND column_name = '__tsid'",
-            escape_sql_literal(&self.config.catalog),
-            escape_sql_literal(schema)
-        );
-        let records: Option<Vec<Vec<Value>>> = self
-            .database_client
-            .sql_in_public(&sql)
-            .await
-            .context(DatabaseSnafu)?;
+/// Returns the names of the Metric physical tables of a schema.
+pub(super) async fn get_metric_physical_tables(
+    client: &DatabaseClient,
+    catalog: &str,
+    schema: &str,
+) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT DISTINCT table_name FROM information_schema.columns \
+         WHERE table_catalog = '{}' AND table_schema = '{}' AND column_name = '__tsid'",
+        escape_sql_literal(catalog),
+        escape_sql_literal(schema)
+    );
+    let records: Option<Vec<Vec<Value>>> =
+        client.sql_in_public(&sql).await.context(DatabaseSnafu)?;
 
-        let mut tables = HashSet::new();
-        if let Some(rows) = records {
-            for row in rows {
-                let name = match row.first() {
-                    Some(Value::String(name)) => name.clone(),
-                    _ => return UnexpectedValueTypeSnafu.fail(),
-                };
-                tables.insert(name);
-            }
+    let mut tables = HashSet::new();
+    if let Some(rows) = records {
+        for row in rows {
+            let name = match row.first() {
+                Some(Value::String(name)) => name.clone(),
+                _ => return UnexpectedValueTypeSnafu.fail(),
+            };
+            tables.insert(name);
         }
-
-        Ok(tables.into_iter().collect())
     }
+
+    Ok(tables.into_iter().collect())
 }
 
 fn require_metric_export_format(format: DataFormat) -> Result<()> {

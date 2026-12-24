@@ -15,10 +15,12 @@
 //! State that incremental snapshots keep in a version-3 manifest.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::data::export_v2::chunker::generate_chunks;
 use crate::data::export_v2::manifest::{ChunkStatus, Manifest, TimeRange};
 
 /// Table names by schema.
@@ -141,6 +143,14 @@ pub(super) fn validate(manifest: &Manifest) -> Result<(), String> {
             ));
         }
         published.insert(chunk.id);
+    }
+    // A later run plans from this grid, so a gap would never be exported.
+    let mut ranges: Vec<_> = manifest.chunks.iter().map(|c| &c.time_range).collect();
+    ranges.sort_by_key(|range| range.start);
+    let window = Duration::from_secs(state.chunk_time_window_secs);
+    let grid = generate_chunks(&manifest.time_range, window);
+    if manifest.schema_id.is_some() && !ranges.into_iter().eq(grid.iter().map(|c| &c.time_range)) {
+        return Err("version-3 chunks must cover the time range on the chunk grid".into());
     }
     validate_regions(&state.regions)?;
 
@@ -403,6 +413,8 @@ pub(crate) mod tests {
             ("/chunks/1/id", json!(1)),
             ("/chunks/1/files", json!(["data/public/3/cpu.parquet"])),
             ("/chunks/1/checksum", json!("sha256:abc")),
+            ("/chunks/1/time_range/start", json!("2026-11-01T01:30:00Z")),
+            ("/time_range/end", json!("2026-11-01T02:45:00Z")),
             ("/incremental/chunk_time_window_secs", json!(0)),
             ("/incremental/next_chunk_id", json!(3)),
             ("/incremental/next_chunk_id", json!(5)),
