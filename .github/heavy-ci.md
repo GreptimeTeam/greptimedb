@@ -38,5 +38,24 @@ For a same-repository branch, use **Run workflow** and select `fuzz_profile`
 integration without fuzz. The existing `/ci fuzz ...` commands remain available
 for same-repository draft PRs with their existing authorization rules.
 
+## Admission of ready PRs
+
+`.github/scripts/ci-admission.py` runs first in the required script-test jobs of
+Rust CI and Integration CI. When it rejects a PR, those jobs fail, no expensive
+job in the two workflows starts, and the PR cannot merge. Drafts, merge groups,
+scheduled runs, and manual runs are not checked. Either rule rejects a PR:
+
+- **Broken main:** an issue labeled `main-broken` is open and the PR does not
+  link it with `Closes #N`. Add the label after confirming that `main` fails a
+  required check, not for flaky, fuzz, or platform failures.
+- **Ready PR limit:** the author has more than 10 ready PRs and this one is not
+  among the 10 oldest. Approved PRs and bot authors are exempt. The repository
+  variable `MAX_READY_PRS_WITH_CI` overrides the number; `0` disables the rule.
+
+A PR that links the `main-broken` issue, or has the `ci:admit` label, bypasses
+both rules. After the reason is gone, re-run the failed jobs of both workflows;
+nothing restarts them automatically. If the lookup itself fails, the PR is
+admitted with a warning.
+
 Validate job admission with `node --test .github/scripts/heavy-ci-policy.test.cjs`.
 These tests verify triggering decisions, not runner availability or performance.

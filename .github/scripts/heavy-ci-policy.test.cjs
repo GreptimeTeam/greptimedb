@@ -7,7 +7,7 @@ const integration = readFileSync(resolve(workflows, 'integration.yml'), 'utf8');
 const suites = ['fuzztest', 'unstable-fuzztest', 'distributed-fuzztest', 'distributed-fuzztest-with-chaos'];
 const batchCron = '0 3,9,21 * * *';
 const prerequisites = ['prepare-fuzz-targets', 'build-greptime-ci'];
-function enabled(job, { event = 'pull_request', action = 'synchronize', draft = false, attempt = 1, profile = 'none', repository = 'GreptimeTeam/greptimedb', outputs = {}, results = {}, cancelled = false, workflow = integration, schedule } = {}) {
+function enabled(job, { event = 'pull_request', action = 'synchronize', draft = false, attempt = 1, profile = 'none', repository = 'GreptimeTeam/greptimedb', outputs = {}, results = {}, cancelled = false, workflow = integration, schedule, docsOnly } = {}) {
   const block = workflow.split(`  ${job}:\n`)[1].split(/\n  [a-z][\w-]*:/)[0];
   if (block.includes("needs['github-script-tests']")) {
     assert.match(block, /^    needs: \[.*github-script-tests.*\]/m);
@@ -17,7 +17,7 @@ function enabled(job, { event = 'pull_request', action = 'synchronize', draft = 
   return new Function('github', 'inputs', 'needs', 'cancelled', `return (${expression});`)(
     { repository, event_name: event, event: { action, schedule, pull_request: { draft } }, run_attempt: attempt },
     { fuzz_profile: profile, ci_command: false },
-    { scope: { outputs }, ...Object.fromEntries(['github-script-tests', 'build', ...prerequisites].map(name => [name, { result: results[name] || 'success' }])) },
+    { scope: { outputs }, 'docs-only': { outputs: { result: docsOnly } }, ...Object.fromEntries(['github-script-tests', 'build', ...prerequisites].map(name => [name, { result: results[name] || 'success' }])) },
     () => cancelled
   );
 }
@@ -76,7 +76,9 @@ test('merge groups run Clippy, and placeholders report only Integration CI check
   assert.equal(enabled('merge-queue-placeholders', { workflow: docs, event }), true);
   assert.equal(enabled('merge-queue-placeholders', { workflow: docs }), false);
   assert.equal(enabled('required-checks', { workflow: docs, event }), false);
-  assert.equal(enabled('required-checks', { workflow: docs }), true);
+  for (const [result, expected] of [['true', true], ['false', false], [undefined, false]]) {
+    assert.equal(enabled('required-checks', { workflow: docs, docsOnly: result }), expected);
+  }
   const listed = docs.split('  merge-queue-placeholders:\n')[1].matchAll(/^          - (.+)$/gm);
   assert.deepEqual([...listed].map(match => match[1]), [
     'Sqlness Test (Basic)', 'Sqlness Test (Remote WAL)', 'Sqlness Test (Flat format)',

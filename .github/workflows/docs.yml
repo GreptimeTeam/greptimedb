@@ -61,8 +61,36 @@ jobs:
           persist-credentials: false
       - uses: korandoru/hawkeye@v5
 
+  # A PR that also changes code gets these checks from the real jobs. Reporting
+  # them here too could satisfy a required check before its real job starts.
+  docs-only:
+    if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    name: Detect docs-only changes
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      result: ${{ steps.detect.outputs.result }}
+    steps:
+      - id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        # Keep the pattern in sync with `paths` above and `paths-ignore` in
+        # rust.yml and integration.yml.
+        run: |
+          files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)')"
+          if grep -qvE '^(docs|config|docker|grafana)/|\.md$|^(\.dockerignore|\.gitignore|Makefile)$' <<<"${files}"; then
+            echo "result=false" >>"${GITHUB_OUTPUT}"
+          else
+            echo "result=true" >>"${GITHUB_OUTPUT}"
+          fi
+
   required-checks:
-    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
+    needs: [docs-only]
+    if: ${{ !cancelled() && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs['docs-only'].outputs.result == 'true') }}
     name: ${{ matrix.check }}
     runs-on: ubuntu-slim
     strategy:
