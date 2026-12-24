@@ -2616,6 +2616,23 @@ impl Inserter {
             {
                 return Ok(());
             }
+            let (has_histogram, _) = table_field_kinds(&info);
+            if !has_histogram {
+                let mut scalar_only = true;
+                for req in &requests.inserts {
+                    let Some(rows) = req.rows.as_ref().filter(|rows| !rows.rows.is_empty()) else {
+                        continue;
+                    };
+                    ensure_logical_destination(req.table_name != physical_table)?;
+                    if classify_metric_sample_kind(&rows.schema)? != MetricSampleKind::Float {
+                        scalar_only = false;
+                        break;
+                    }
+                }
+                if scalar_only {
+                    return Ok(());
+                }
+            }
             Some(table)
         };
         self.metric_targets(requests, ctx, physical_table, base, None)
@@ -9213,6 +9230,71 @@ mod tests {
             }
         }
         assert_eq!(1, ddl.requests.lock().unwrap().len());
+    }
+
+    #[tokio::test]
+    async fn auto_scalar_preflight_skips_logical_destination_lookups() {
+        let base = metric_physical("phy", "narthex", false);
+        let colliding_companion = metric_physical("phy_histograms", "parquet", false);
+        let cpu = logical_float(51, "cpu", "phy");
+        let disk = logical_float(52, "disk", "phy");
+        let (original, _, _, catalog, _) =
+            make_ddl_test_harness(&[&base, &colliding_companion, &cpu, &disk], true).await;
+        let counting = Arc::new(CountingCatalog {
+            inner: catalog,
+            calls: Default::default(),
+        });
+        let inserter = Inserter::new(
+            counting.clone(),
+            original.partition_manager.clone(),
+            original.node_manager.clone(),
+            original.table_flownode_set_cache.clone(),
+            true,
+        );
+
+        let scalar_requests = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_float_request("disk", &[]),
+                prom_float_request("ram", &[]),
+            ],
+        };
+        inserter
+            .ensure_narthex_metric_targets(&scalar_requests, &default_ctx(), "phy")
+            .await
+            .unwrap();
+        let calls = counting.calls.lock().unwrap().clone();
+        assert_eq!(Some(&1), calls.get("phy"));
+        assert!(!calls.contains_key("cpu"));
+        assert!(!calls.contains_key("disk"));
+        assert!(!calls.contains_key("ram"));
+
+        let direct_physical = RowInsertRequests {
+            inserts: vec![prom_float_request("phy", &[])],
+        };
+        let err = inserter
+            .ensure_narthex_metric_targets(&direct_physical, &default_ctx(), "phy")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("direct writes to a physical metric table"),
+            "{err}"
+        );
+
+        // A histogram in Auto mode still runs full companion validation and catches collisions.
+        let mixed_requests = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_histogram_request("latency"),
+            ],
+        };
+        let err = inserter
+            .ensure_narthex_metric_targets(&mixed_requests, &default_ctx(), "phy")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("phy_histograms"), "{err}");
     }
 
     fn register_metric(catalog: &catalog::memory::MemoryCatalogManager, table: TableRef) {
