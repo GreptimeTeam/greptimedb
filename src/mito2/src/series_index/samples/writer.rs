@@ -536,12 +536,13 @@ impl SamplesWriter {
         let Destination::Memory {
             parts,
             series,
-            blocks,
+            mut blocks,
             ..
         } = self.outputs
         else {
             unreachable!()
         };
+        blocks.shrink_to_fit();
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
             flush_outputs: Default::default(),
@@ -1371,10 +1372,8 @@ fn encode_block(
                 require(array.len() == rows.len(), "sample field row count mismatch")?;
                 // An all-null field has no chunk, as for Float64 fields.
                 if array.null_count() != rows.len() {
-                    let encoded = histogram::encode(array)?;
-
                     let start = scratch.encoded.len();
-                    scratch.encoded.extend_from_slice(&encoded);
+                    histogram::encode(array, &mut scratch.encoded)?;
                     push(
                         4,
                         field.column_id,
