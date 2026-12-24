@@ -29,7 +29,7 @@ use store_api::storage::ColumnId;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{StatValues, leaf_null_counts, leaf_values_by_type};
-use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
+use crate::sst::parquet::json_leaf::{JsonBinding, JsonBindingSource, JsonLeafBindings};
 
 /// Statistics for pruning row groups.
 pub(crate) struct RowGroupPruningStats<'a, T> {
@@ -71,23 +71,16 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
         self
     }
 
-    /// Returns the binding for a rewritten internal column name.
-    fn binding(&self, name: &str) -> Option<&JsonLeafBinding> {
-        self.bindings?.by_name(name)
+    /// Returns the expanded-leaf binding for a rewritten internal column name.
+    fn binding(&self, name: &str) -> Option<&JsonBinding> {
+        let binding = self.bindings?.by_name(name)?;
+        matches!(binding.source(), JsonBindingSource::Expanded { .. }).then_some(binding)
     }
 
     /// Gates a bound leaf through its root column's metadata identity and skip_fields rule.
-    fn validated_binding(&self, binding: &JsonLeafBinding) -> Option<()> {
+    fn validated_binding(&self, binding: &JsonBinding) -> Option<()> {
         let root_id = self.column_id_to_prune(binding.root_column_name())?;
-        if root_id != binding.root_column_id() {
-            return None;
-        }
-        binding
-            .validate_root(
-                self.read_format.metadata(),
-                self.expected_metadata.as_deref(),
-            )
-            .then_some(())
+        (root_id == binding.root_column_id()).then_some(())
     }
 
     /// Returns the column id of specific column name if we need to read it.
@@ -207,8 +200,8 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
             self.validated_binding(binding)?;
             return leaf_values_by_type(
                 self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index(),
+                binding.column_type(),
+                binding.expanded_leaf_index()?,
                 true,
             );
         }
@@ -225,8 +218,8 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
             self.validated_binding(binding)?;
             return leaf_values_by_type(
                 self.row_groups,
-                binding.leaf_type(),
-                binding.leaf_index(),
+                binding.column_type(),
+                binding.expanded_leaf_index()?,
                 false,
             );
         }
@@ -245,7 +238,7 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
             self.validated_binding(binding)?;
-            return leaf_null_counts(self.row_groups, binding.leaf_index());
+            return leaf_null_counts(self.row_groups, binding.expanded_leaf_index()?);
         }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.null_counts(self.row_groups, column_id) {

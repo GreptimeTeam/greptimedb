@@ -89,7 +89,7 @@ use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index}
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::json_leaf::{
-    JsonBinding, JsonLeafBinding, JsonLeafBindings, bind_json_leaf_predicate,
+    BoundJsonLeafPredicate, JsonBinding, JsonLeafBindings, bind_json_leaf_predicate,
     bind_json_remainder_predicate,
 };
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
@@ -575,7 +575,7 @@ impl ParquetReaderBuilder {
         let enable_json_leaf_binding = !self.compaction
             && self.json2_rewrite_targets.is_empty()
             && !self.pre_filter_mode.skip_fields();
-        let bound_json_leaf_predicate = if enable_json_leaf_binding {
+        let mut bound_json_leaf_predicate = if enable_json_leaf_binding {
             self.predicate.as_ref().and_then(|predicate| {
                 bind_json_leaf_predicate(
                     predicate,
@@ -588,9 +588,6 @@ impl ParquetReaderBuilder {
         } else {
             None
         };
-        let json_leaf_bindings = bound_json_leaf_predicate
-            .as_ref()
-            .map(|bound| &bound.bindings);
         let leaf_predicate = bound_json_leaf_predicate
             .as_ref()
             .map(|bound| &bound.predicate)
@@ -600,7 +597,9 @@ impl ParquetReaderBuilder {
                 &read_format,
                 &parquet_meta,
                 leaf_predicate,
-                json_leaf_bindings,
+                bound_json_leaf_predicate
+                    .as_ref()
+                    .map(|bound| &bound.bindings),
                 &mut metrics.filter_metrics,
             )
             .await;
@@ -610,30 +609,43 @@ impl ParquetReaderBuilder {
             return Ok(None);
         }
 
-        let enable_json_remainder_prefilter =
-            enable_json_leaf_binding && self.enable_predicate_prefilter;
-        let bound_json_remainder_predicate = if enable_json_remainder_prefilter {
-            leaf_predicate.and_then(|predicate| {
-                bind_json_remainder_predicate(
-                    predicate,
-                    json_leaf_bindings,
+        let mut standalone_bound_predicate = None;
+        if enable_json_leaf_binding && self.enable_predicate_prefilter {
+            if let Some(bound) = bound_json_leaf_predicate.as_mut() {
+                if let Some(predicate) = bind_json_remainder_predicate(
+                    &bound.predicate,
+                    &mut bound.bindings,
                     read_format.metadata(),
                     self.expected_metadata.as_deref(),
                     &read_format,
                     parquet_schema_desc,
-                )
-            })
-        } else {
-            None
-        };
-        let json_filter_bindings = bound_json_remainder_predicate
+                ) {
+                    bound.predicate = predicate;
+                }
+            } else if let Some(predicate) = self.predicate.as_ref() {
+                let mut bindings = JsonLeafBindings::default();
+                if let Some(predicate) = bind_json_remainder_predicate(
+                    predicate,
+                    &mut bindings,
+                    read_format.metadata(),
+                    self.expected_metadata.as_deref(),
+                    &read_format,
+                    parquet_schema_desc,
+                ) {
+                    standalone_bound_predicate = Some(BoundJsonLeafPredicate {
+                        predicate,
+                        bindings,
+                    });
+                }
+            }
+        }
+        let bound_json_predicate = standalone_bound_predicate
             .as_ref()
-            .map(|bound| &bound.bindings)
-            .or(json_leaf_bindings);
-        let predicate = bound_json_remainder_predicate
-            .as_ref()
+            .or(bound_json_leaf_predicate.as_ref());
+        let json_filter_bindings = bound_json_predicate.map(|bound| &bound.bindings);
+        let predicate = bound_json_predicate
             .map(|bound| &bound.predicate)
-            .or(leaf_predicate);
+            .or(self.predicate.as_ref());
 
         let prune_schema = self
             .expected_metadata
@@ -652,7 +664,6 @@ impl ParquetReaderBuilder {
             self.expected_metadata.as_deref(),
             self.pre_filter_mode,
             self.enable_predicate_prefilter,
-            enable_json_leaf_binding,
             self.postpone_time_index_filter,
             &read_format,
             &codec,
@@ -2190,10 +2201,8 @@ impl SimpleFilterContext {
         bindings: Option<&JsonLeafBindings>,
     ) -> Option<Self> {
         let filter = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
-            if let Some(data_type) =
-                bindings.and_then(|bindings| bindings.column_type_by_name(name))
-            {
-                Some(data_type)
+            if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(name)) {
+                Some(binding.column_type().clone())
             } else {
                 expected_meta
                     .unwrap_or(sst_meta)
@@ -2201,21 +2210,19 @@ impl SimpleFilterContext {
                     .map(|column| column.column_schema.data_type.as_arrow_type())
             }
         })?;
-        let expr_str = format!("{expr:?}");
-        if let Some(binding) =
-            bindings.and_then(|bindings| bindings.binding_by_name(filter.column_name()))
+        if let Some(binding) = bindings
+            .and_then(|bindings| bindings.by_name(filter.column_name()))
+            .cloned()
         {
-            if !binding.validate_root(sst_meta, expected_meta) {
-                return None;
-            }
             return Some(Self {
                 filter: MaybeFilter::Filter(filter),
-                expr_str,
+                expr_str: String::new(),
                 column_id: binding.root_column_id(),
                 semantic_type: SemanticType::Field,
                 binding: Some(binding),
             });
         }
+        let expr_str = format!("{expr:?}");
         let (column_metadata, maybe_filter) = match expected_meta {
             Some(meta) => {
                 // Gets the column metadata from the expected metadata.
@@ -2288,11 +2295,6 @@ impl SimpleFilterContext {
     /// Returns the JSON2 binding this filter reads, if rewritten.
     pub(crate) fn json_binding(&self) -> Option<&JsonBinding> {
         self.binding.as_ref()
-    }
-
-    /// Returns the materialized JSON2 leaf binding this filter reads, if rewritten.
-    pub(crate) fn leaf_binding(&self) -> Option<&JsonLeafBinding> {
-        self.binding.as_ref().and_then(JsonBinding::leaf_binding)
     }
 
     /// Returns the filter to evaluate.
@@ -2382,13 +2384,11 @@ impl PhysicalFilterContext {
         if !Self::is_prefilter_candidate(expr) {
             return None;
         }
-        let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
-        if let Some(binding) = bindings.and_then(|bindings| bindings.binding_by_name(&column_name))
+        if let Some(binding) = bindings
+            .and_then(|bindings| bindings.by_name(&column_name))
+            .cloned()
         {
-            if !binding.validate_root(sst_meta, expected_meta) {
-                return None;
-            }
             let field = Arc::new(Field::new(
                 &column_name,
                 binding.column_type().clone(),
@@ -2404,7 +2404,7 @@ impl PhysicalFilterContext {
             return Some(Self {
                 filter: Some(physical_expr),
                 dynamic: None,
-                expr_str,
+                expr_str: String::new(),
                 column_id: binding.root_column_id(),
                 column_name,
                 semantic_type: SemanticType::Field,
@@ -2413,6 +2413,7 @@ impl PhysicalFilterContext {
                 binding: Some(binding),
             });
         }
+        let expr_str = format!("{expr:?}");
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
         // The column must be present in the projected arrow schema for the
@@ -2927,13 +2928,14 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
+    use crate::sst::parquet::json_leaf::JsonBindingSource;
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         PrefilterContext, build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
         prefilter_read_projection,
     };
     use crate::sst::parquet::read_columns::{
-        ParquetReadColumn, ParquetReadColumns, find_json_leaf_index, find_json_remainder_leaves,
+        ParquetReadColumn, ParquetReadColumns, find_json_leaf_index,
     };
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
@@ -3517,7 +3519,6 @@ mod tests {
             Some(&predicate),
             None,
             PreFilterMode::All,
-            true,
             true,
             false,
             &read_format,
@@ -5696,7 +5697,7 @@ mod tests {
             context
                 .filters()
                 .iter()
-                .all(|filter| filter.leaf_binding().is_none())
+                .all(|filter| filter.json_binding().is_none())
         );
         let reader_builder = context.reader_builder();
         let prefilter_builder = reader_builder.prefilter_builder.as_ref().unwrap();
@@ -5764,14 +5765,41 @@ mod tests {
         })
     }
 
+    fn remainder_leaf_indices(schema: &parquet::schema::types::SchemaDescriptor) -> (usize, usize) {
+        let metadata = find_json_leaf_index(
+            schema,
+            &[
+                "j".into(),
+                datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
+                "metadata".into(),
+            ],
+        )
+        .unwrap();
+        let value = find_json_leaf_index(
+            schema,
+            &[
+                "j".into(),
+                datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
+                "value".into(),
+            ],
+        )
+        .unwrap();
+        (metadata, value)
+    }
+
+    fn has_binding(prefilter: &PrefilterContext, remainder: bool) -> bool {
+        prefilter
+            .simple_filters()
+            .iter()
+            .filter_map(|filter| filter.json_binding().map(JsonBinding::source))
+            .any(|source| match source {
+                JsonBindingSource::Remainder { .. } => remainder,
+                JsonBindingSource::Expanded { .. } => !remainder,
+            })
+    }
+
     fn assert_remainder_bound(prefilter: &PrefilterContext) {
-        assert!(
-            prefilter
-                .simple_filters()
-                .iter()
-                .any(|filter| matches!(filter.json_binding(), Some(JsonBinding::Remainder(_)))),
-            "expected a remainder binding"
-        );
+        assert!(has_binding(prefilter, true), "expected a remainder binding");
     }
 
     async fn run_remainder(
@@ -5795,24 +5823,7 @@ mod tests {
     async fn test_json_remainder_prefilter_selects_sparse_rows_and_projections() {
         let sst = behavior_json_sst().await;
         let schema = sst.parquet_schema();
-        let metadata_leaf = find_json_leaf_index(
-            schema,
-            &[
-                "j".into(),
-                datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
-                "metadata".into(),
-            ],
-        )
-        .unwrap();
-        let value_leaf = find_json_leaf_index(
-            schema,
-            &[
-                "j".into(),
-                datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
-                "value".into(),
-            ],
-        )
-        .unwrap();
+        let (metadata_leaf, value_leaf) = remainder_leaf_indices(schema);
 
         let predicate = || Predicate::new(vec![json_i64_eq("j", "cold", 5)]);
         let (groups, rows) = run_remainder(&sst, predicate(), JsonNativeType::Variant).await;
@@ -5914,18 +5925,42 @@ mod tests {
         ))
         .await
         .unwrap();
-        let prefilter = context
-            .reader_builder()
-            .prefilter_builder
-            .as_ref()
-            .unwrap()
-            .build(0);
-        let remainder_filters = prefilter
+        let reader_builder = context.reader_builder();
+        let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(0);
+        let remainder_bindings = prefilter
             .simple_filters()
             .iter()
-            .filter(|filter| matches!(filter.json_binding(), Some(JsonBinding::Remainder(_))))
+            .filter_map(|filter| filter.json_binding())
+            .filter(|binding| matches!(binding.source(), JsonBindingSource::Remainder { .. }))
             .collect::<Vec<_>>();
-        assert_eq!(2, remainder_filters.len());
+        assert_eq!(2, remainder_bindings.len());
+        let projection = prefilter_read_projection(&prefilter, sst.parquet_schema()).unwrap();
+        let mut stream = reader_builder
+            .build_with_projection(0, None, projection, None, None)
+            .await
+            .unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        let mut outputs = remainder_bindings
+            .iter()
+            .map(|binding| {
+                let array = binding.array_in_batch(&batch).unwrap();
+                (
+                    array.data_type().clone(),
+                    ScalarValue::try_from_array(&array, 0).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        outputs.sort_by(|(left, _), (right, _)| format!("{left}").cmp(&format!("{right}")));
+        assert_eq!(
+            outputs,
+            vec![
+                (DataType::Int64, ScalarValue::Int64(Some(5))),
+                (
+                    DataType::Utf8View,
+                    ScalarValue::Utf8View(Some("5".to_string()))
+                ),
+            ]
+        );
 
         let same_path_or = Predicate::new(vec![
             json_i64_eq("j", "cold", 5).or(json_i64_eq("j", "cold", 6)),
@@ -6066,52 +6101,29 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .build(2);
-            let filters = prefilter.simple_filters();
-            assert!(
-                filters
-                    .iter()
-                    .any(|filter| matches!(filter.json_binding(), Some(JsonBinding::Leaf(_))))
-            );
-            assert!(
-                filters
-                    .iter()
-                    .any(|filter| matches!(filter.json_binding(), Some(JsonBinding::Remainder(_))))
-            );
+            assert!(has_binding(&prefilter, false));
+            assert!(has_binding(&prefilter, true));
             if pass == 0 {
                 let projection = prefilter_read_projection(&prefilter, schema).unwrap();
                 let i_leaf = find_json_leaf_index(schema, &["j".into(), "i".into()]).unwrap();
-                let metadata_leaf = find_json_leaf_index(
-                    schema,
-                    &[
-                        "j".into(),
-                        datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
-                        "metadata".into(),
-                    ],
-                )
-                .unwrap();
-                let value_leaf = find_json_leaf_index(
-                    schema,
-                    &[
-                        "j".into(),
-                        datatypes::json::JSON2_REMAINDER_FIELD_NAME.into(),
-                        "value".into(),
-                    ],
-                )
-                .unwrap();
+                let (metadata_leaf, value_leaf) = remainder_leaf_indices(schema);
                 assert!(projection.leaf_included(i_leaf));
                 assert!(projection.leaf_included(metadata_leaf));
                 assert!(projection.leaf_included(value_leaf));
-                let remainder_leaf = find_json_remainder_leaves(schema, 0);
-                assert_eq!(vec![metadata_leaf, value_leaf], remainder_leaf);
             }
         }
-        let (_, rows) = run_remainder(
+        let (groups, rows) = read_with_builder(behavior_builder(
             &sst,
-            Predicate::new(vec![json_i64_eq("j", "cold", 5)]),
-            JsonNativeType::Variant,
-        )
+            Some(predicate()),
+            Some(read_columns),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
         .await;
-        assert_eq!(vec![0, 3, 5], rows);
+        assert_eq!(vec![2], groups);
+        assert_eq!(vec![5], rows);
     }
 
     #[tokio::test]

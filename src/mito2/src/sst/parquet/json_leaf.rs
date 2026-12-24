@@ -21,7 +21,7 @@
 //! internal column names once per file so row-group pruning and prefiltering can share the
 //! ordinary column machinery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
@@ -45,13 +45,26 @@ use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::read_columns::{find_json_leaf_index, find_json_remainder_leaves};
+use crate::sst::parquet::read_columns::find_json_leaf_index;
 
 const JSON_LEAF_BINDINGS_CACHE_MARKER: &str = "json-leaf-bindings:v1";
 
-/// One proven JSON2 path access bound to one physical scalar leaf.
+/// The physical source proving one bound JSON2 path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum JsonBindingSource {
+    /// A materialized scalar leaf, also usable for row-group pruning.
+    Expanded { leaf_index: usize },
+    /// A remainder-only path, usable only by the prefilter pass.
+    Remainder {
+        metadata_leaf_index: usize,
+        value_leaf_index: usize,
+        intermediate_type: Option<ArrowDataType>,
+    },
+}
+
+/// One proven JSON2 path access bound to a file-local synthetic column.
 #[derive(Debug, Clone)]
-pub(crate) struct JsonLeafBinding {
+pub(crate) struct JsonBinding {
     /// Internal column name that replaces the equivalent `json_get` subtree.
     synthetic_name: String,
     /// Name of the JSON2 root column.
@@ -60,13 +73,17 @@ pub(crate) struct JsonLeafBinding {
     root_column_id: ColumnId,
     /// Exact object path segments below the root column.
     path: Vec<String>,
-    /// Index of the unique non-repeated parquet leaf column.
-    leaf_index: usize,
-    /// Arrow type of the physical leaf, with explicit strings normalized to `Utf8View`.
-    leaf_type: ArrowDataType,
+    /// Arrow type of the rewritten `json_get` result.
+    output_type: ArrowDataType,
+    /// Physical source backing the rewritten column.
+    source: JsonBindingSource,
 }
 
-impl JsonLeafBinding {
+impl JsonBinding {
+    pub(crate) fn source(&self) -> &JsonBindingSource {
+        &self.source
+    }
+
     pub(crate) fn root_column_name(&self) -> &str {
         &self.root_column_name
     }
@@ -75,45 +92,71 @@ impl JsonLeafBinding {
         self.root_column_id
     }
 
-    pub(crate) fn leaf_index(&self) -> usize {
-        self.leaf_index
+    pub(crate) fn column_type(&self) -> &ArrowDataType {
+        &self.output_type
     }
 
-    pub(crate) fn leaf_type(&self) -> &ArrowDataType {
-        &self.leaf_type
+    pub(crate) fn expanded_leaf_index(&self) -> Option<usize> {
+        match self.source {
+            JsonBindingSource::Expanded { leaf_index } => Some(leaf_index),
+            JsonBindingSource::Remainder { .. } => None,
+        }
     }
 
-    /// Returns whether the bound root still matches both metadata views.
-    pub(crate) fn validate_root(
-        &self,
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-    ) -> bool {
-        validate_root_column(
-            &self.root_column_name,
-            self.root_column_id,
-            sst_meta,
-            expected_meta,
-        )
-    }
-
-    /// Fetches the leaf array from a batch carrying the root column as a nested struct.
+    /// Fetches the bound value from a prefilter batch.
     pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
         let (root_idx, _) = batch.schema().column_with_name(&self.root_column_name)?;
-        let mut array = batch.column(root_idx).clone();
-        for segment in &self.path {
-            let structs = array.as_any().downcast_ref::<StructArray>()?;
-            array = structs.column_by_name(segment)?.clone();
+        match &self.source {
+            JsonBindingSource::Expanded { .. } => {
+                let mut array = batch.column(root_idx).clone();
+                for segment in &self.path {
+                    let structs = array.as_any().downcast_ref::<StructArray>()?;
+                    array = structs.column_by_name(segment)?.clone();
+                }
+                if array.data_type() == &self.output_type {
+                    return Some(array);
+                }
+                if is_string_type(array.data_type())
+                    && normalize_json_string_type(array.data_type()) == self.output_type
+                {
+                    return cast(array.as_ref(), &self.output_type).ok();
+                }
+                None
+            }
+            JsonBindingSource::Remainder {
+                intermediate_type, ..
+            } => {
+                let root = batch.column(root_idx);
+                let extracted = match intermediate_type {
+                    Some(intermediate_type) => {
+                        let intermediate = JsonArray::from(root)
+                            .project_remainder_path(&self.path, intermediate_type)
+                            .ok()?;
+                        JsonArray::from(&intermediate)
+                            .project_to(&self.output_type)
+                            .ok()?
+                    }
+                    None => JsonArray::from(root)
+                        .project_remainder_path(&self.path, &self.output_type)
+                        .ok()?,
+                };
+                (extracted.data_type() == &self.output_type).then_some(extracted)
+            }
         }
-        if array.data_type() == &self.leaf_type {
-            return Some(array);
+    }
+
+    pub(crate) fn append_leaf_indices(&self, out: &mut Vec<usize>) {
+        match self.source {
+            JsonBindingSource::Expanded { leaf_index } => out.push(leaf_index),
+            JsonBindingSource::Remainder {
+                metadata_leaf_index,
+                value_leaf_index,
+                ..
+            } => {
+                out.push(metadata_leaf_index);
+                out.push(value_leaf_index);
+            }
         }
-        if is_string_type(array.data_type())
-            && normalize_json_string_type(array.data_type()) == self.leaf_type
-        {
-            return cast(array.as_ref(), &self.leaf_type).ok();
-        }
-        None
     }
 
     fn cache_key(&self) -> String {
@@ -122,209 +165,47 @@ impl JsonLeafBinding {
             self.root_column_id,
             self.root_column_name,
             self.path,
-            self.leaf_index,
-            self.leaf_type,
+            self.expanded_leaf_index().unwrap_or_default(),
+            self.output_type,
             self.synthetic_name
         )
     }
 }
 
-/// One proven JSON2 remainder path access bound only for prefiltering.
-#[derive(Debug, Clone)]
-pub(crate) struct JsonRemainderBinding {
-    /// Internal column name that replaces the equivalent `json_get` subtree.
-    synthetic_name: String,
-    /// Name of the JSON2 root column.
-    root_column_name: String,
-    /// Metadata id of the JSON2 root column.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct JsonBindingKey {
     root_column_id: ColumnId,
-    /// Exact object path segments below the root column.
     path: Vec<String>,
-    /// Parquet leaf index of the variant metadata child.
-    metadata_leaf_index: usize,
-    /// Parquet leaf index of the variant value child.
-    value_leaf_index: usize,
-    /// Primitive type of the projected narrow leaf, or `None` for a root Variant read.
-    intermediate_type: Option<ArrowDataType>,
-    /// Arrow type of the rewritten `json_get` result.
     output_type: ArrowDataType,
+    source: JsonBindingSource,
 }
 
-impl JsonRemainderBinding {
-    pub(crate) fn root_column_name(&self) -> &str {
-        &self.root_column_name
-    }
-
-    pub(crate) fn root_column_id(&self) -> ColumnId {
-        self.root_column_id
-    }
-
-    pub(crate) fn output_type(&self) -> &ArrowDataType {
-        &self.output_type
-    }
-
-    pub(crate) fn validate_root(
-        &self,
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-    ) -> bool {
-        validate_root_column(
-            &self.root_column_name,
-            self.root_column_id,
-            sst_meta,
-            expected_meta,
-        )
-    }
-
-    pub(crate) fn append_leaf_indices(&self, out: &mut Vec<usize>) {
-        out.push(self.metadata_leaf_index);
-        out.push(self.value_leaf_index);
-    }
-
-    /// Projects the bound remainder path from a batch carrying the root struct.
-    pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
-        let (root_idx, _) = batch.schema().column_with_name(&self.root_column_name)?;
-        let root = batch.column(root_idx);
-        let extracted = match &self.intermediate_type {
-            Some(intermediate_type) => {
-                let intermediate = JsonArray::from(root)
-                    .project_remainder_path(&self.path, intermediate_type)
-                    .ok()?;
-                JsonArray::from(&intermediate)
-                    .project_to(&self.output_type)
-                    .ok()?
-            }
-            None => JsonArray::from(root)
-                .project_remainder_path(&self.path, &self.output_type)
-                .ok()?,
-        };
-        (extracted.data_type() == &self.output_type).then_some(extracted)
-    }
-}
-
-/// A file-local JSON2 access bound for filtering.
-#[derive(Debug, Clone)]
-pub(crate) enum JsonBinding {
-    /// A materialized scalar leaf, also usable for row-group pruning.
-    Leaf(JsonLeafBinding),
-    /// A remainder-only path, usable only by the prefilter pass.
-    Remainder(JsonRemainderBinding),
-}
-
-impl JsonBinding {
-    pub(crate) fn leaf_binding(&self) -> Option<&JsonLeafBinding> {
-        match self {
-            Self::Leaf(binding) => Some(binding),
-            Self::Remainder(_) => None,
-        }
-    }
-
-    pub(crate) fn column_type(&self) -> &ArrowDataType {
-        match self {
-            Self::Leaf(binding) => binding.leaf_type(),
-            Self::Remainder(binding) => binding.output_type(),
-        }
-    }
-
-    pub(crate) fn root_column_name(&self) -> &str {
-        match self {
-            Self::Leaf(binding) => binding.root_column_name(),
-            Self::Remainder(binding) => binding.root_column_name(),
-        }
-    }
-
-    pub(crate) fn root_column_id(&self) -> ColumnId {
-        match self {
-            Self::Leaf(binding) => binding.root_column_id(),
-            Self::Remainder(binding) => binding.root_column_id(),
-        }
-    }
-
-    pub(crate) fn validate_root(
-        &self,
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-    ) -> bool {
-        match self {
-            Self::Leaf(binding) => binding.validate_root(sst_meta, expected_meta),
-            Self::Remainder(binding) => binding.validate_root(sst_meta, expected_meta),
-        }
-    }
-
-    pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
-        match self {
-            Self::Leaf(binding) => binding.array_in_batch(batch),
-            Self::Remainder(binding) => binding.array_in_batch(batch),
-        }
-    }
-
-    pub(crate) fn append_leaf_indices(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Leaf(binding) => out.push(binding.leaf_index()),
-            Self::Remainder(binding) => binding.append_leaf_indices(out),
-        }
-    }
-}
-
-/// File-local collection of proven JSON2 leaf and remainder bindings.
+/// File-local collection of proven JSON2 bindings.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct JsonLeafBindings {
-    bindings: Vec<JsonLeafBinding>,
+    bindings: Vec<JsonBinding>,
     by_name: HashMap<String, usize>,
-    remainder_bindings: Vec<JsonRemainderBinding>,
-    remainder_by_name: HashMap<String, usize>,
+    by_key: HashMap<JsonBindingKey, usize>,
+    next_name: usize,
 }
 
 impl JsonLeafBindings {
     pub(crate) fn is_empty(&self) -> bool {
-        self.bindings.is_empty() && self.remainder_bindings.is_empty()
+        self.bindings.is_empty()
     }
 
-    pub(crate) fn by_name(&self, name: &str) -> Option<&JsonLeafBinding> {
+    pub(crate) fn by_name(&self, name: &str) -> Option<&JsonBinding> {
         self.by_name
             .get(name)
             .and_then(|index| self.bindings.get(*index))
     }
 
-    pub(crate) fn remainder_by_name(&self, name: &str) -> Option<&JsonRemainderBinding> {
-        self.remainder_by_name
-            .get(name)
-            .and_then(|index| self.remainder_bindings.get(*index))
-    }
-
-    pub(crate) fn column_type_by_name(&self, name: &str) -> Option<ArrowDataType> {
-        self.by_name(name)
-            .map(|binding| binding.leaf_type().clone())
-            .or_else(|| {
-                self.remainder_by_name(name)
-                    .map(|binding| binding.output_type().clone())
-            })
-    }
-
-    pub(crate) fn binding_by_name(&self, name: &str) -> Option<JsonBinding> {
-        if let Some(binding) = self.by_name(name) {
-            return Some(JsonBinding::Leaf(binding.clone()));
-        }
-        self.remainder_by_name(name)
-            .map(|binding| JsonBinding::Remainder(binding.clone()))
-    }
-
-    fn synthetic_names(&self) -> impl Iterator<Item = &str> {
-        self.bindings
-            .iter()
-            .map(|binding| binding.synthetic_name.as_str())
-            .chain(
-                self.remainder_bindings
-                    .iter()
-                    .map(|binding| binding.synthetic_name.as_str()),
-            )
-    }
-
-    /// Returns the schema fields appended to a pruning schema for bound leaves.
+    /// Returns the schema fields appended to a pruning schema for expanded leaves.
     pub(crate) fn schema_fields(&self) -> Vec<Field> {
         self.bindings
             .iter()
-            .map(|binding| Field::new(&binding.synthetic_name, binding.leaf_type.clone(), true))
+            .filter(|binding| binding.expanded_leaf_index().is_some())
+            .map(|binding| Field::new(&binding.synthetic_name, binding.output_type.clone(), true))
             .collect()
     }
 
@@ -334,21 +215,21 @@ impl JsonLeafBindings {
         let mut binding_keys = self
             .bindings
             .iter()
-            .map(JsonLeafBinding::cache_key)
+            .filter(|binding| binding.expanded_leaf_index().is_some())
+            .map(JsonBinding::cache_key)
             .collect::<Vec<_>>();
         binding_keys.sort();
         keys.extend(binding_keys);
     }
 }
 
-/// A predicate whose equivalent JSON2 leaf accesses are bound, with the bindings it uses.
+/// A predicate whose equivalent JSON2 accesses are bound, with the bindings it uses.
 pub(crate) struct BoundJsonLeafPredicate {
     pub(crate) predicate: Predicate,
     pub(crate) bindings: JsonLeafBindings,
 }
 
-/// Rewrites `predicate` into a file-local bound predicate, or returns `None` if no subtree
-/// is provably equivalent to a materialized scalar leaf.
+/// Rewrites `predicate` into a file-local expanded-leaf bound predicate.
 pub(crate) fn bind_json_leaf_predicate(
     predicate: &Predicate,
     sst_meta: &RegionMetadataRef,
@@ -356,113 +237,80 @@ pub(crate) fn bind_json_leaf_predicate(
     read_format: &FlatReadFormat,
     parquet_schema: &SchemaDescriptor,
 ) -> Option<BoundJsonLeafPredicate> {
-    if !read_format.batch_has_raw_pk_columns() {
+    if !predicate_has_json_get(predicate) || !read_format.batch_has_raw_pk_columns() {
         return None;
     }
-
-    let arrow_schema = read_format.arrow_schema();
-    let used_names = collect_used_names(arrow_schema, sst_meta, expected_meta, parquet_schema);
-
-    let mut builder = BindingBuilder {
+    let mut bindings = JsonLeafBindings::default();
+    let predicate = rewrite_predicate(
+        predicate,
+        &mut bindings,
+        JsonBindingMode::Expanded,
         sst_meta,
         expected_meta,
         read_format,
-        arrow_schema,
         parquet_schema,
-        used_names,
-        bindings: Vec::new(),
-        by_key: HashMap::new(),
-        by_name: HashMap::new(),
-        next_name: 0,
-    };
-
-    let mut changed = false;
-    let mut exprs = Vec::with_capacity(predicate.exprs().len());
-    for expr in predicate.exprs() {
-        let transformed = expr
-            .clone()
-            .transform_down(|node| {
-                if let Some(bound) = builder.bind_expr(&node) {
-                    changed = true;
-                    Ok(Transformed::new(bound, true, TreeNodeRecursion::Jump))
-                } else {
-                    Ok(Transformed::no(node))
-                }
-            })
-            .ok()?;
-        changed |= transformed.transformed;
-        exprs.push(transformed.data);
-    }
-    if !changed || builder.bindings.is_empty() {
-        return None;
-    }
-
-    let bindings = JsonLeafBindings {
-        bindings: builder.bindings,
-        by_name: builder.by_name,
-        remainder_bindings: Vec::new(),
-        remainder_by_name: HashMap::new(),
-    };
-    let predicate = Predicate::with_dyn_filters(exprs, predicate.dyn_filters().as_ref().clone());
+    )?;
     Some(BoundJsonLeafPredicate {
         predicate,
         bindings,
     })
 }
 
-/// Rewrites remaining provable `json_get` subtrees to remainder-only prefilter columns.
-///
-/// The input predicate may already carry materialized leaf bindings; those bindings and
-/// their synthetic names are kept. Returns `None` without cloning the predicate when no
-/// subtree can be bound.
+/// Appends remainder-only bindings to `bindings` for the remaining `json_get` subtrees.
 pub(crate) fn bind_json_remainder_predicate(
     predicate: &Predicate,
-    existing_bindings: Option<&JsonLeafBindings>,
+    bindings: &mut JsonLeafBindings,
     sst_meta: &RegionMetadataRef,
     expected_meta: Option<&RegionMetadata>,
     read_format: &FlatReadFormat,
     parquet_schema: &SchemaDescriptor,
-) -> Option<BoundJsonLeafPredicate> {
-    if !read_format.batch_has_raw_pk_columns() {
+) -> Option<Predicate> {
+    if !predicate_has_json_get(predicate) || !read_format.batch_has_raw_pk_columns() {
         return None;
     }
+    rewrite_predicate(
+        predicate,
+        bindings,
+        JsonBindingMode::Remainder,
+        sst_meta,
+        expected_meta,
+        read_format,
+        parquet_schema,
+    )
+}
 
+fn predicate_has_json_get(predicate: &Predicate) -> bool {
+    predicate.exprs().iter().any(|expr| {
+        expr.exists(|node| {
+            Ok(matches!(
+                node,
+                Expr::ScalarFunction(function) if function.func.name() == json_get::NAME
+            ))
+        })
+        .unwrap_or(false)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_predicate(
+    predicate: &Predicate,
+    bindings: &mut JsonLeafBindings,
+    mode: JsonBindingMode,
+    sst_meta: &RegionMetadataRef,
+    expected_meta: Option<&RegionMetadata>,
+    read_format: &FlatReadFormat,
+    parquet_schema: &SchemaDescriptor,
+) -> Option<Predicate> {
     let arrow_schema = read_format.arrow_schema();
-    let mut used_names = collect_used_names(arrow_schema, sst_meta, expected_meta, parquet_schema);
-    if let Some(existing) = existing_bindings {
-        used_names.extend(existing.synthetic_names().map(str::to_string));
-    }
-
-    let mut builder = RemainderBindingBuilder {
+    let mut builder = JsonBindingBuilder {
         sst_meta,
         expected_meta,
         read_format,
         arrow_schema,
         parquet_schema,
-        used_names,
-        bindings: Vec::new(),
-        by_key: HashMap::new(),
-        by_name: HashMap::new(),
-        next_name: 0,
+        bindings,
+        mode,
     };
-
-    let mut has_candidate = false;
-    for expr in predicate.exprs() {
-        let _ = expr.apply(|node| {
-            if builder.prove(node).is_some() {
-                has_candidate = true;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-            Ok(TreeNodeRecursion::Continue)
-        });
-        if has_candidate {
-            break;
-        }
-    }
-    if !has_candidate {
-        return None;
-    }
-
     let mut changed = false;
     let mut exprs = Vec::with_capacity(predicate.exprs().len());
     for expr in predicate.exprs() {
@@ -480,61 +328,19 @@ pub(crate) fn bind_json_remainder_predicate(
         changed |= transformed.transformed;
         exprs.push(transformed.data);
     }
-    if !changed || builder.bindings.is_empty() {
+    if !changed {
         return None;
     }
-
-    let mut bindings = existing_bindings.cloned().unwrap_or_default();
-    let offset = bindings.remainder_bindings.len();
-    bindings.remainder_bindings.extend(builder.bindings);
-    bindings.remainder_by_name.extend(
-        builder
-            .by_name
-            .into_iter()
-            .map(|(name, index)| (name, index + offset)),
-    );
-    let predicate = Predicate::with_dyn_filters(exprs, predicate.dyn_filters().as_ref().clone());
-    Some(BoundJsonLeafPredicate {
-        predicate,
-        bindings,
-    })
+    Some(Predicate::with_dyn_filters(
+        exprs,
+        predicate.dyn_filters().as_ref().clone(),
+    ))
 }
 
-fn collect_used_names(
-    arrow_schema: &SchemaRef,
-    sst_meta: &RegionMetadataRef,
-    expected_meta: Option<&RegionMetadata>,
-    parquet_schema: &SchemaDescriptor,
-) -> HashSet<String> {
-    let mut used_names = HashSet::new();
-    used_names.extend(
-        arrow_schema
-            .fields()
-            .iter()
-            .map(|field| field.name().clone()),
-    );
-    used_names.extend(
-        sst_meta
-            .column_metadatas
-            .iter()
-            .map(|column| column.column_schema.name.clone()),
-    );
-    if let Some(expected_meta) = expected_meta {
-        used_names.extend(
-            expected_meta
-                .column_metadatas
-                .iter()
-                .map(|column| column.column_schema.name.clone()),
-        );
-    }
-    used_names.extend(
-        parquet_schema
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|field| field.name().to_string()),
-    );
-    used_names
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonBindingMode {
+    Expanded,
+    Remainder,
 }
 
 struct JsonGetRoot {
@@ -592,20 +398,17 @@ fn resolve_json_get_root(
     })
 }
 
-struct BindingBuilder<'a> {
+struct JsonBindingBuilder<'a> {
     sst_meta: &'a RegionMetadataRef,
     expected_meta: Option<&'a RegionMetadata>,
     read_format: &'a FlatReadFormat,
     arrow_schema: &'a SchemaRef,
     parquet_schema: &'a SchemaDescriptor,
-    used_names: HashSet<String>,
-    bindings: Vec<JsonLeafBinding>,
-    by_key: HashMap<(ColumnId, Vec<String>, ArrowDataType), usize>,
-    by_name: HashMap<String, usize>,
-    next_name: usize,
+    bindings: &'a mut JsonLeafBindings,
+    mode: JsonBindingMode,
 }
 
-impl BindingBuilder<'_> {
+impl JsonBindingBuilder<'_> {
     fn bind_expr(&mut self, expr: &Expr) -> Option<Expr> {
         let call = resolve_json_get_root(
             expr,
@@ -614,6 +417,72 @@ impl BindingBuilder<'_> {
             self.arrow_schema,
             self.parquet_schema,
         )?;
+        let (output_type, source) = match self.mode {
+            JsonBindingMode::Expanded => self.prove_expanded(&call)?,
+            JsonBindingMode::Remainder => self.prove_remainder(&call)?,
+        };
+        let key = JsonBindingKey {
+            root_column_id: call.root_column_id,
+            path: call.path.clone(),
+            output_type: output_type.clone(),
+            source: source.clone(),
+        };
+        let index = if let Some(&index) = self.bindings.by_key.get(&key) {
+            index
+        } else {
+            let synthetic_name = self.allocate_name();
+            let index = self.bindings.bindings.len();
+            self.bindings.by_name.insert(synthetic_name.clone(), index);
+            self.bindings.by_key.insert(key, index);
+            self.bindings.bindings.push(JsonBinding {
+                synthetic_name,
+                root_column_name: call.root_name,
+                root_column_id: call.root_column_id,
+                path: call.path,
+                output_type,
+                source,
+            });
+            index
+        };
+        let binding = self.bindings.bindings.get(index)?;
+        Some(Expr::Column(Column::from_name(
+            binding.synthetic_name.clone(),
+        )))
+    }
+
+    fn allocate_name(&mut self) -> String {
+        loop {
+            let candidate = format!("__json_leaf_{}", self.bindings.next_name);
+            self.bindings.next_name += 1;
+            if self.bindings.by_name.contains_key(&candidate) {
+                continue;
+            }
+            if self.arrow_schema.column_with_name(&candidate).is_some() {
+                continue;
+            }
+            if self.sst_meta.column_by_name(&candidate).is_some() {
+                continue;
+            }
+            if self
+                .expected_meta
+                .is_some_and(|meta| meta.column_by_name(&candidate).is_some())
+            {
+                continue;
+            }
+            if self
+                .parquet_schema
+                .root_schema()
+                .get_fields()
+                .iter()
+                .any(|field| field.name() == candidate)
+            {
+                continue;
+            }
+            return candidate;
+        }
+    }
+
+    fn prove_expanded(&self, call: &JsonGetRoot) -> Option<(ArrowDataType, JsonBindingSource)> {
         let (_, root_field) = self.arrow_schema.column_with_name(&call.root_name)?;
         let leaf_field = resolve_leaf_field(root_field, &call.path)?;
         let raw_leaf_type = leaf_field.data_type();
@@ -640,83 +509,11 @@ impl BindingBuilder<'_> {
         full_path.push(call.root_name.clone());
         full_path.extend(call.path.iter().cloned());
         let leaf_index = find_json_leaf_index(self.parquet_schema, &full_path)?;
-
-        let key = (call.root_column_id, call.path.clone(), leaf_type.clone());
-        let index = if let Some(index) = self.by_key.get(&key) {
-            *index
-        } else {
-            let synthetic_name = loop {
-                let candidate = format!("__json_leaf_{}", self.next_name);
-                self.next_name += 1;
-                if !self.used_names.contains(&candidate) {
-                    break candidate;
-                }
-            };
-            self.used_names.insert(synthetic_name.clone());
-            let index = self.bindings.len();
-            self.by_name.insert(synthetic_name.clone(), index);
-            self.by_key.insert(key, index);
-            self.bindings.push(JsonLeafBinding {
-                synthetic_name,
-                root_column_name: call.root_name,
-                root_column_id: call.root_column_id,
-                path: call.path,
-                leaf_index,
-                leaf_type,
-            });
-            index
-        };
-        let binding = self.bindings.get(index)?;
-        Some(Expr::Column(Column::from_name(
-            binding.synthetic_name.clone(),
-        )))
+        Some((leaf_type, JsonBindingSource::Expanded { leaf_index }))
     }
-}
 
-#[derive(PartialEq, Eq, Hash)]
-struct RemainderBindingKey {
-    root_column_id: ColumnId,
-    root_column_name: String,
-    path: Vec<String>,
-    metadata_leaf_index: usize,
-    value_leaf_index: usize,
-    intermediate_type: Option<ArrowDataType>,
-    output_type: ArrowDataType,
-}
-
-struct RemainderProof {
-    root_column_name: String,
-    root_column_id: ColumnId,
-    path: Vec<String>,
-    metadata_leaf_index: usize,
-    value_leaf_index: usize,
-    intermediate_type: Option<ArrowDataType>,
-    output_type: ArrowDataType,
-}
-
-struct RemainderBindingBuilder<'a> {
-    sst_meta: &'a RegionMetadataRef,
-    expected_meta: Option<&'a RegionMetadata>,
-    read_format: &'a FlatReadFormat,
-    arrow_schema: &'a SchemaRef,
-    parquet_schema: &'a SchemaDescriptor,
-    used_names: HashSet<String>,
-    bindings: Vec<JsonRemainderBinding>,
-    by_key: HashMap<RemainderBindingKey, usize>,
-    by_name: HashMap<String, usize>,
-    next_name: usize,
-}
-
-impl RemainderBindingBuilder<'_> {
-    fn prove(&self, expr: &Expr) -> Option<RemainderProof> {
-        let call = resolve_json_get_root(
-            expr,
-            self.sst_meta,
-            self.expected_meta,
-            self.arrow_schema,
-            self.parquet_schema,
-        )?;
-        let output_type = call.return_type;
+    fn prove_remainder(&self, call: &JsonGetRoot) -> Option<(ArrowDataType, JsonBindingSource)> {
+        let output_type = call.return_type.clone();
         if !JsonNativeType::try_from(&output_type)
             .ok()
             .is_some_and(|native| native.is_primitive())
@@ -735,9 +532,7 @@ impl RemainderBindingBuilder<'_> {
                     let JsonNativeType::Object(fields) = current else {
                         return None;
                     };
-                    let Some(child) = fields.get(segment) else {
-                        return None;
-                    };
+                    let child = fields.get(segment)?;
                     current = child;
                 }
                 if !current.is_primitive() {
@@ -782,58 +577,14 @@ impl RemainderBindingBuilder<'_> {
             &call.path,
         )?;
 
-        Some(RemainderProof {
-            root_column_name: call.root_name,
-            root_column_id: call.root_column_id,
-            path: call.path,
-            metadata_leaf_index,
-            value_leaf_index,
-            intermediate_type,
+        Some((
             output_type,
-        })
-    }
-
-    fn bind_expr(&mut self, expr: &Expr) -> Option<Expr> {
-        let proof = self.prove(expr)?;
-        let key = RemainderBindingKey {
-            root_column_id: proof.root_column_id,
-            root_column_name: proof.root_column_name.clone(),
-            path: proof.path.clone(),
-            metadata_leaf_index: proof.metadata_leaf_index,
-            value_leaf_index: proof.value_leaf_index,
-            intermediate_type: proof.intermediate_type.clone(),
-            output_type: proof.output_type.clone(),
-        };
-        let index = if let Some(index) = self.by_key.get(&key) {
-            *index
-        } else {
-            let synthetic_name = loop {
-                let candidate = format!("__json_leaf_{}", self.next_name);
-                self.next_name += 1;
-                if !self.used_names.contains(&candidate) {
-                    break candidate;
-                }
-            };
-            self.used_names.insert(synthetic_name.clone());
-            let index = self.bindings.len();
-            self.by_name.insert(synthetic_name.clone(), index);
-            self.by_key.insert(key, index);
-            self.bindings.push(JsonRemainderBinding {
-                synthetic_name,
-                root_column_name: proof.root_column_name,
-                root_column_id: proof.root_column_id,
-                path: proof.path,
-                metadata_leaf_index: proof.metadata_leaf_index,
-                value_leaf_index: proof.value_leaf_index,
-                intermediate_type: proof.intermediate_type,
-                output_type: proof.output_type,
-            });
-            index
-        };
-        let binding = self.bindings.get(index)?;
-        Some(Expr::Column(Column::from_name(
-            binding.synthetic_name.clone(),
-        )))
+            JsonBindingSource::Remainder {
+                metadata_leaf_index,
+                value_leaf_index,
+                intermediate_type,
+            },
+        ))
     }
 }
 
@@ -953,29 +704,19 @@ fn prove_parquet_remainder_path(
         return None;
     }
 
-    let metadata_path = vec![
+    let metadata_path = [
         root_name.to_string(),
         JSON2_REMAINDER_FIELD_NAME.to_string(),
         "metadata".to_string(),
     ];
-    let value_path = vec![
+    let value_path = [
         root_name.to_string(),
         JSON2_REMAINDER_FIELD_NAME.to_string(),
         "value".to_string(),
     ];
     let metadata_leaf_index = find_json_leaf_index(parquet_schema, &metadata_path)?;
     let value_leaf_index = find_json_leaf_index(parquet_schema, &value_path)?;
-    if metadata_leaf_index == value_leaf_index {
-        return None;
-    }
-    let mut leaves = find_json_remainder_leaves(parquet_schema, root_index);
-    leaves.sort_unstable();
-    let mut expected = vec![metadata_leaf_index, value_leaf_index];
-    expected.sort_unstable();
-    if leaves != expected {
-        return None;
-    }
-    Some((metadata_leaf_index, value_leaf_index))
+    (metadata_leaf_index != value_leaf_index).then_some((metadata_leaf_index, value_leaf_index))
 }
 
 fn parse_json_get_call(
@@ -1074,20 +815,6 @@ fn leaf_matches_read_target(
         }
         Some(_) => false,
     }
-}
-
-fn validate_root_column(
-    root_column_name: &str,
-    root_column_id: ColumnId,
-    sst_meta: &RegionMetadataRef,
-    expected_meta: Option<&RegionMetadata>,
-) -> bool {
-    let Some(column) = root_column(sst_meta, expected_meta, root_column_name) else {
-        return false;
-    };
-    column.column_id == root_column_id
-        && column.semantic_type == SemanticType::Field
-        && column.column_schema.data_type.is_json2()
 }
 
 fn root_column<'a>(
