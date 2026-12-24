@@ -822,19 +822,19 @@ impl PromPlanner {
             discovered_split_series |= split_series;
             selector_tags.extend(tags.iter().cloned());
             selector_tags.push(METRIC_NAME.to_string());
-            let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
+            let shareable = physical_info.meta.engine == METRIC_ENGINE_NAME
                 && physical_info.is_physical_table()
-                && !reads_non_nullable_string_tag)
-                .then(|| (physical_info.ident.table_id, fields.clone()));
+                && !reads_non_nullable_string_tag;
+            let key = (physical_info.ident.table_id, fields);
             let member = DiscoveredMember {
                 metric,
                 logical_id,
                 tags,
                 projected_names,
             };
-            if let Some(key) = &key
+            if shareable
                 && let Some(group) = shared_groups
-                    .get(key)
+                    .get(&key)
                     .and_then(|&index| groups.get_mut(index))
             {
                 group.members.push(member);
@@ -846,9 +846,10 @@ impl PromPlanner {
                 )))
                 .context(DataFusionPlanningSnafu);
             }
-            if let Some(key) = key {
-                shared_groups.insert(key, groups.len());
+            if shareable {
+                shared_groups.insert(key.clone(), groups.len());
             }
+            let (_, fields) = key;
             groups.push(DiscoveredScanGroup {
                 physical,
                 fields,
