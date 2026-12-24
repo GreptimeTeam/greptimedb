@@ -536,12 +536,13 @@ impl SamplesWriter {
         let Destination::Memory {
             parts,
             series,
-            blocks,
+            mut blocks,
             ..
         } = self.outputs
         else {
             unreachable!()
         };
+        blocks.shrink_to_fit();
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
             flush_outputs: Default::default(),
