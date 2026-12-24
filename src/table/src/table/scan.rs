@@ -66,7 +66,7 @@ use datafusion_physical_plan::{
 use datatypes::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datatypes::compute::SortOptions;
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
+use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{Stream, StreamExt};
@@ -488,6 +488,14 @@ impl RegionScanExec {
 
     pub fn is_partition_set(&self) -> bool {
         self.is_partition_set
+    }
+
+    /// Returns true when this logical-region scan may be planned with only the logical tags its
+    /// own output schema projects.
+    pub fn supports_partial_label_projection(&self) -> bool {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().is_logical_region()
+            && scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId
     }
 
     /// Returns the number of distinct SST files scanned by this scanner.

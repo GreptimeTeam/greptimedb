@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -204,10 +205,32 @@ fn plan_fused_series(
     let scan_target_partitions = fused_scan_width(&scans, target_partitions, adaptive);
     let mut series_inputs = Vec::with_capacity(scans.len());
     for (scan, field_names) in scans.into_iter().zip(source_fields) {
+        let projected;
+        let tags: &[String] =
+            if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
+                let schema = scan.schema();
+                let scan_names = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<HashSet<_>>();
+                projected = binding
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
+                    return Err(DataFusionError::Plan("required labels missing".into()));
+                }
+                &projected
+            } else {
+                &binding.tags
+            };
         let series_scan = series_scan(
             scan,
             metric_name,
-            &binding.tags,
+            tags,
             &field_names,
             scan_target_partitions,
         )?;

@@ -95,8 +95,8 @@ pub(crate) fn aggregate_float(
 /// Prometheus: a nested aggregation folds them in that order.
 ///
 /// Inputs must be evaluated series on the schema's grid. `sum` and `avg` fold histogram samples,
-/// `count` and `group` count them, and the other operations skip them. `by` naming a value field is
-/// rejected. Owns its grouping labels, so it can live in a stream's state.
+/// `count` and `group` count them, and the other operations skip them. Owns its grouping labels, so
+/// it can live in a stream's state.
 pub struct FloatAggregator {
     schema: Arc<SeriesSchema>,
     op: AggregateOp,
@@ -179,7 +179,7 @@ impl FloatAggregator {
         grouping: Grouping<'_>,
         mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Self> {
-        validate_input(schema, &[], grouping)?;
+        validate_input(schema, &[])?;
         let (by, labels) = match grouping {
             Grouping::By(labels) => (true, labels),
             Grouping::Without(labels) => (false, labels),
@@ -751,7 +751,7 @@ pub fn aggregate_quantile(
     q: &Series,
     grouping: Grouping<'_>,
 ) -> Result<Vec<Series>> {
-    validate_input(schema, input, grouping)?;
+    validate_input(schema, input)?;
     let q_axis = validate_scalar(schema, q)?;
     let q: Vec<(usize, f64)> = q_axis
         .positions()
@@ -838,26 +838,8 @@ pub fn aggregate_quantile(
 }
 
 /// The schema checks of [`count_values`], shared with native runtime construction.
-pub(crate) fn validate_count_values(
-    schema: &SeriesSchema,
-    label: &str,
-    grouping: Grouping<'_>,
-) -> Result<()> {
-    // `by` may list the value label, which this operator writes itself, even when an input field
-    // has that name; grouping by any other field name stays unsupported.
-    let other_labels: Vec<&str>;
-    let checked = match grouping {
-        Grouping::By(labels) => {
-            other_labels = labels
-                .iter()
-                .copied()
-                .filter(|name| *name != label)
-                .collect();
-            Grouping::By(&other_labels)
-        }
-        without => without,
-    };
-    validate_grouping(schema, checked)?;
+pub(crate) fn validate_count_values(schema: &SeriesSchema, label: &str) -> Result<()> {
+    validate_grouping(schema)?;
     if label.is_empty() {
         return Err(DataFusionError::Execution(format!(
             "invalid label name {label:?}"
@@ -876,7 +858,7 @@ pub fn count_values(
     label: &str,
     grouping: Grouping<'_>,
 ) -> Result<Vec<Series>> {
-    validate_count_values(schema, label, grouping)?;
+    validate_count_values(schema, label)?;
     for series in input {
         validate_grid_series(schema, series)?;
     }
@@ -960,47 +942,29 @@ enum Value {
     Histogram(String),
 }
 
-fn validate_input(schema: &SeriesSchema, input: &[Series], grouping: Grouping<'_>) -> Result<()> {
-    validate_grouping(schema, grouping)?;
+fn validate_input(schema: &SeriesSchema, input: &[Series]) -> Result<()> {
+    validate_grouping(schema)?;
     for series in input {
         validate_grid_series(schema, series)?;
     }
     Ok(())
 }
 
-/// Validates the grouping of `topk`, `bottomk` and `limitk`. Native groups by series labels only,
-/// so `by` a value field is refused, which keeps such a statement on the existing plan.
-pub(crate) fn validate_vector_grouping(
-    schema: &SeriesSchema,
-    grouping: Grouping<'_>,
-) -> Result<()> {
-    validate_grouping(schema, grouping)
+/// Validates the grouping of `topk`, `bottomk` and `limitk`.
+pub(crate) fn validate_vector_grouping(schema: &SeriesSchema) -> Result<()> {
+    validate_grouping(schema)
 }
 
-fn validate_grouping(schema: &SeriesSchema, grouping: Grouping<'_>) -> Result<()> {
+fn validate_grouping(schema: &SeriesSchema) -> Result<()> {
     if schema.eval_grid.is_none() {
         return Err(DataFusionError::Execution(
             "Aggregate requires an evaluated grid".into(),
         ));
     }
-    grouping.validate(schema)
+    Ok(())
 }
 
 impl Grouping<'_> {
-    fn validate(self, schema: &SeriesSchema) -> Result<()> {
-        if let Self::By(labels) = self
-            && schema
-                .fields
-                .iter()
-                .any(|field| labels.contains(&field.name.as_ref()))
-        {
-            return Err(DataFusionError::NotImplemented(
-                "aggregate by value field requires a per-point label/schema adapter".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// The group `input` belongs to, labelled by Prometheus `generateGroupingKey`; empty values
     /// are dropped as absent labels. `without` drops `__name__` and keeps `__type__` and `__unit__`
     /// unless it lists them; [`grouping_labels`] drops them from the result. `by` keeps whichever

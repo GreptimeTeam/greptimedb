@@ -307,6 +307,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         }
 
+        #[cfg(test)]
+        super::staging_binding_pause::pause_before_writability_check(region_id);
+
         if !region.is_writable() || self.scheduler_blocks_region_edits(region_id) {
             if matches!(
                 region.state().operation(),
@@ -336,7 +339,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             mut edit,
             waiters,
             preload_sst_cache,
-            staging_partition_expr: _,
+            staging_partition_expr: staging_binding,
         } = request;
         let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind) {
             Ok(bytes) => bytes,
@@ -352,7 +355,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        let editing = match region.begin_edit() {
+        let editing = match region.begin_edit(staging_binding.is_some()) {
             Ok(editing) => editing,
             Err(e) => {
                 let e = Arc::new(e);
@@ -1184,7 +1187,7 @@ mod tests {
                 ..Default::default()
             }
         };
-        let editing = region.begin_edit().unwrap();
+        let editing = region.begin_edit(false).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));

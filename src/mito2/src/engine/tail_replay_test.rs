@@ -1875,7 +1875,7 @@ async fn test_commit_notice_of_replaced_instance_changes_nothing() {
 fn set_busy(region: &MitoRegion, busy: LeaderState) {
     match busy {
         LeaderState::ALTERING => region.begin_alter(),
-        _ => region.begin_edit().map(|_| ()),
+        _ => region.begin_edit(false).map(|_| ()),
     }
     .unwrap();
 }
