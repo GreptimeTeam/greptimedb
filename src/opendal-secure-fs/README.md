@@ -32,8 +32,9 @@ initial slash from object names. A caller that rejects absolute user paths must
 check the original input before calling OpenDAL. The service accepts slash
 separated names and the OpenDAL root marker `/`. Parent directory components
 and NULs are rejected on all platforms. On Windows, backslashes, colons,
-surrounding whitespace, and trailing periods are also rejected. Listing skips
-names that cannot be addressed through the same object path.
+trailing spaces, and trailing periods are also rejected. On Linux, listings
+include non-UTF-8 names with invalid bytes replaced. Reading a listed path
+fails if the replacement name does not exist.
 
 ## Operations
 

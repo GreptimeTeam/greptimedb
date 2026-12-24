@@ -150,6 +150,37 @@ async fn windows_object_paths_reject_alias_components() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_names_with_leading_spaces_round_trip() {
+    let (_directory, operator) = setup();
+    let path = " a.csv";
+    operator.write(path, "data").await.unwrap();
+    assert_eq!(
+        operator.read(path).await.unwrap().to_bytes().as_ref(),
+        b"data"
+    );
+    let entries = operator.list("/").await.unwrap();
+    assert!(entries.iter().any(|entry| entry.path() == path));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn lists_lossy_names_for_non_utf8_files() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (directory, operator) = setup();
+    let file_name = OsStr::from_bytes(b"invalid-\xff.csv");
+    std::fs::write(directory.path().join(file_name), b"data").unwrap();
+
+    let path = "invalid-\u{fffd}.csv";
+    let entries = operator.list("/").await.unwrap();
+    assert!(entries.iter().any(|entry| entry.path() == path));
+    let error = operator.read(path).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn outward_file_and_directory_links_are_denied() {

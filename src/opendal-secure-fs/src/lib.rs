@@ -107,10 +107,8 @@ fn backend_path(path: &str) -> io::Result<PathBuf> {
 }
 
 fn valid_component(component: &str) -> bool {
-    let windows_alias = cfg!(windows)
-        && (component.trim() != component
-            || component.ends_with('.')
-            || component.contains(['\\', ':']));
+    let windows_alias =
+        cfg!(windows) && (component.ends_with([' ', '.']) || component.contains(['\\', ':']));
     !(component.is_empty()
         || matches!(component, "." | "..")
         || component.contains('\0')
@@ -616,10 +614,11 @@ fn read_list_entry(entry: DirEntry, display_prefix: &str) -> io::Result<Option<o
         Err(error) => return Err(error),
     };
     let file_name = entry.file_name();
-    let Some(name) = file_name.to_str().filter(|name| valid_component(name)) else {
-        // Return only names that identify the same file when passed back to OpenDAL.
+    // Preserve entries with non-UTF-8 names so callers can see a read failure.
+    let name = file_name.to_string_lossy();
+    if !valid_component(&name) {
         return Ok(None);
-    };
+    }
     let (path, mode) = if file_type.is_dir() {
         (format!("{display_prefix}{name}/"), EntryMode::DIR)
     } else if file_type.is_file() {
