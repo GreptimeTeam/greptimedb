@@ -2514,6 +2514,7 @@ dependencies = [
  "anyhow",
  "common-error",
  "common-macro",
+ "libc",
  "mappings",
  "pprof_util",
  "snafu 0.8.6",
@@ -4539,6 +4540,7 @@ dependencies = [
  "common-macro",
  "common-telemetry",
  "common-time",
+ "criterion 0.7.0",
  "datafusion-common",
  "enum_dispatch",
  "jsonb",
@@ -7094,6 +7096,7 @@ dependencies = [
  "common-runtime",
  "common-telemetry",
  "common-test-util",
+ "crc32fast",
  "criterion 0.7.0",
  "datatypes",
  "fastbloom",
@@ -7120,6 +7123,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -8971,6 +8975,7 @@ dependencies = [
  "rand 0.9.4",
  "rayon",
  "regex",
+ "roaring",
  "rskafka",
  "rstest",
  "rstest_reuse",
@@ -10744,6 +10749,7 @@ dependencies = [
  "datafusion-optimizer",
  "datafusion-physical-expr",
  "datatypes",
+ "mito-codec",
  "moka",
  "rand 0.8.5",
  "serde",
@@ -10753,6 +10759,7 @@ dependencies = [
  "sqlparser",
  "store-api",
  "table",
+ "tokio",
 ]
 
 [[package]]
@@ -13912,7 +13919,6 @@ dependencies = [
  "datafusion-expr",
  "datafusion-pg-catalog",
  "datatypes",
- "derive_builder 0.20.2",
  "either",
  "futures",
  "futures-util",

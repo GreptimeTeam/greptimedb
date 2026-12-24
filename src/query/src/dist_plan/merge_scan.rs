@@ -90,6 +90,7 @@ use crate::metrics::{MERGE_SCAN_ERRORS_TOTAL, MERGE_SCAN_POLL_ELAPSED, MERGE_SCA
 use crate::options::{
     FlowQueryExtensions, remote_dyn_filter_pushdown_enabled_from_extensions, scan_read_policy,
 };
+use crate::promql::planner::native::requires_whole_series_route;
 use crate::query_engine::{DefaultSerializer, QueryEngineState};
 use crate::region_query::{RegionQueryHandlerRef, RegionReadLimiter};
 use crate::table_progress::RegionTableProgress;
@@ -109,14 +110,7 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .node
             .as_any()
             .downcast_ref::<FusedSeries>()
-            .is_some_and(|fused| {
-                !fused.is_canonical_producer()
-                    && !fused.children().is_empty()
-                    && fused
-                        .children()
-                        .iter()
-                        .all(|child| matches!(child, LogicalPlan::TableScan(_)))
-            })))
+            .is_some_and(requires_whole_series_route)))
     })
 }
 

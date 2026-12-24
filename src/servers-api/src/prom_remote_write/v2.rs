@@ -371,15 +371,17 @@ fn convert_remote_write_v2(
                 .checked_mul(4)?
                 .checked_add(labels_refs.len().checked_mul(128)?)
         }))?;
-        let (prom_ctx, table_name, tags) =
+        let (prom_ctx, table_name, mut tags) =
             resolve_series_labels(&request.symbols, &labels_refs, &mut label_names)?;
         let inherited = if retained_exemplars > 0 {
-            crate::exemplar::labels(
+            let mut inherited = crate::exemplar::labels(
                 tags.iter()
                     .map(|(key, value)| ((*key).to_string(), value.clone())),
                 false,
                 |name| !name.is_empty(),
-            )?
+            )?;
+            inherited.retain(|_, value| !value.is_empty());
+            inherited
         } else {
             Default::default()
         };
@@ -387,6 +389,7 @@ fn convert_remote_write_v2(
         let exemplar_schema = prom_ctx.schema.clone();
         if counts.samples > 0 || counts.histograms > 0 {
             ensure_no_internal_histogram_labels(&tags)?;
+            ensure_no_reserved_labels(&tags, counts.samples > 0)?;
             budget.reserve(
                 request
                     .symbols
@@ -419,6 +422,7 @@ fn convert_remote_write_v2(
                 }
             );
         }
+        tags.retain(|(_, value)| !value.is_empty());
         let column_count =
             tags.len()
                 .checked_add(2)
@@ -1002,6 +1006,19 @@ fn get_or_create_table_data(
         }
         Entry::Vacant(entry) => entry.insert(TableData::new(column_count, row_count)),
     }
+}
+
+fn ensure_no_reserved_labels(tags: &PromTags<'_>, has_samples: bool) -> Result<()> {
+    for (name, _) in tags {
+        ensure!(
+            *name != greptime_timestamp() && (!has_samples || *name != greptime_value()),
+            error::InvalidPromRemoteRequestSnafu {
+                msg: format!("remote write v2 label `{name}` conflicts with a reserved column"),
+            }
+        );
+    }
+
+    Ok(())
 }
 
 fn ensure_no_internal_histogram_labels(tags: &PromTags<'_>) -> Result<()> {
@@ -2090,10 +2107,11 @@ mod tests {
     fn test_schema_widening_reserves_null_padding() {
         let mut request = request_with_sample(vec![(METRIC_NAME_LABEL, "metric")]);
         let series = request.timeseries.pop().unwrap();
+        let value = push_test_symbol(&mut request.symbols, "value");
         for index in 0..200 {
             let mut series = series.clone();
-            series.labels_refs.extend([request.symbols.len() as u32, 0]);
-            request.symbols.push(format!("label_{index}"));
+            let name = push_test_symbol(&mut request.symbols, &format!("label_{index}"));
+            series.labels_refs.extend([name, value]);
             request.timeseries.push(series);
         }
         let body = request.encode_to_vec();
@@ -2129,6 +2147,7 @@ mod tests {
             ("service.name", "api"),
             ("区域", "西"),
             ("has-dash", "value"),
+            ("empty", ""),
         ];
         let mut sample = request_with_sample(labels.clone());
         let name = push_test_symbol(&mut sample.symbols, "trace.id");
@@ -2140,9 +2159,15 @@ mod tests {
         let decoded = decode_test_request(sample.clone()).unwrap();
         assert_eq!(decoded.exemplar_count, 1);
         assert_eq!(decoded.exemplars[&None][0].series_labels["区域"], "西");
+        assert!(
+            !decoded.exemplars[&None][0]
+                .series_labels
+                .contains_key("empty")
+        );
         assert_eq!(decoded.exemplars[&None][0].labels["trace.id"], "abc");
         let (requests, _, _, _) = test_util::write_requests(sample).unwrap();
         let sample_rows = requests[0].rows.as_ref().unwrap();
+        assert_eq!(sample_rows.schema.len(), 5);
         assert_eq!(sample_rows.schema[3].column_name, "区域");
         assert_eq!(
             sample_rows.rows[0].values[3].value_data,
@@ -2150,6 +2175,8 @@ mod tests {
         );
 
         let mut request = request_with_sample(labels);
+        let value_name = push_test_symbol(&mut request.symbols, greptime_value());
+        request.timeseries[0].labels_refs.extend([value_name, 0]);
         request.timeseries[0].samples.clear();
         request.timeseries[0].histograms = vec![
             Histogram {
@@ -2166,6 +2193,7 @@ mod tests {
         let (_, requests, _, count) = test_util::write_requests(request.clone()).unwrap();
         assert_eq!(count, 2);
         let rows = requests[0].rows.as_ref().unwrap();
+        assert_eq!(rows.schema.len(), 5);
         for (index, timestamp) in [i64::MIN, i64::MAX].into_iter().enumerate() {
             assert_eq!(
                 rows.rows[index].values[0].value_data,
@@ -2222,7 +2250,7 @@ mod tests {
             "repeated label name",
             request_with_sample(vec![
                 (METRIC_NAME_LABEL, "metric"),
-                ("job", "api"),
+                ("job", ""),
                 ("job", "worker"),
             ]),
             "label name `job` is repeated",
@@ -2244,7 +2272,7 @@ mod tests {
             "internal histogram label on samples",
             request_with_sample(vec![
                 (METRIC_NAME_LABEL, "metric"),
-                (greptime_native_histogram(), "user_value"),
+                (greptime_native_histogram(), ""),
             ]),
             "conflicts with an internal native histogram label",
         ));
@@ -2455,6 +2483,62 @@ mod tests {
         for (name, request, expected) in cases {
             assert_invalid(name, request, expected);
         }
+
+        for (name, request, column) in [
+            (
+                "timestamp label on samples",
+                request_with_sample(vec![
+                    (METRIC_NAME_LABEL, "metric"),
+                    (greptime_timestamp(), "a"),
+                ]),
+                greptime_timestamp(),
+            ),
+            (
+                "empty timestamp label on samples",
+                request_with_sample(vec![
+                    (METRIC_NAME_LABEL, "metric"),
+                    (greptime_timestamp(), ""),
+                ]),
+                greptime_timestamp(),
+            ),
+            (
+                "value label on samples",
+                request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), (greptime_value(), "a")]),
+                greptime_value(),
+            ),
+            (
+                "empty value label on samples",
+                request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), (greptime_value(), "")]),
+                greptime_value(),
+            ),
+            (
+                "timestamp label on histograms",
+                test_util::request_with_labels_and_histograms(
+                    vec![(METRIC_NAME_LABEL, "metric"), (greptime_timestamp(), "a")],
+                    vec![test_util::histogram(1000)],
+                ),
+                greptime_timestamp(),
+            ),
+            (
+                "empty timestamp label on histograms",
+                test_util::request_with_labels_and_histograms(
+                    vec![(METRIC_NAME_LABEL, "metric"), (greptime_timestamp(), "")],
+                    vec![test_util::histogram(1000)],
+                ),
+                greptime_timestamp(),
+            ),
+        ] {
+            let Err(error) = decode_test_request(request) else {
+                panic!("{name}: expected decoder error");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("conflicts with a reserved column")
+                    && error.to_string().contains(column),
+                "{name}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2473,22 +2557,48 @@ mod tests {
     }
 
     #[test]
-    fn test_into_context_req_allows_empty_label_values() {
-        let ctx_req = decode_test_request(test_util::request_with_labels_and_samples(
-            vec![(METRIC_NAME_LABEL, "metric"), ("job", "")],
+    fn test_into_context_req_treats_empty_label_values_as_missing() {
+        let mut request = test_util::request_with_labels_and_samples(
+            vec![
+                (METRIC_NAME_LABEL, "metric"),
+                ("empty_only", ""),
+                ("job", ""),
+            ],
             vec![Sample {
                 value: 1.0,
                 timestamp: 1000,
                 start_timestamp: 0,
             }],
-        ))
-        .unwrap();
+        );
+        let metric_name = push_test_symbol(&mut request.symbols, METRIC_NAME_LABEL);
+        let metric = push_test_symbol(&mut request.symbols, "metric");
+        let job = push_test_symbol(&mut request.symbols, "job");
+        let api = push_test_symbol(&mut request.symbols, "api");
+        request.timeseries.push(TimeSeries {
+            labels_refs: vec![metric_name, metric, job, api],
+            samples: vec![Sample {
+                value: 2.0,
+                timestamp: 2000,
+                start_timestamp: 0,
+            }],
+            ..Default::default()
+        });
 
+        let ctx_req = decode_test_request(request).unwrap();
         let rows = ctx_req.samples.all_req().next().unwrap().rows.unwrap();
-        let job_idx = column_index(&rows.schema, "job");
         assert_eq!(
-            rows.rows[0].values[job_idx].value_data,
-            Some(ValueData::StringValue(String::new()))
+            rows.schema
+                .iter()
+                .map(|column| column.column_name.as_str())
+                .collect::<Vec<_>>(),
+            vec![greptime_timestamp(), greptime_value(), "job"]
+        );
+        let job = column_index(&rows.schema, "job");
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0].values[job].value_data, None);
+        assert_eq!(
+            rows.rows[1].values[job].value_data,
+            Some(ValueData::StringValue("api".into()))
         );
     }
 

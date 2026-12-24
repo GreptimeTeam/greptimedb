@@ -334,7 +334,7 @@ Error: 1004(InvalidArguments), Invalid column option, column name: message, erro
 
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(backend = 'xor');
 
-Error: 1002(Unexpected), Invalid fulltext option: xor, expected: 'bloom' | 'tantivy'
+Error: 1002(Unexpected), Invalid fulltext option: xor, expected: 'bloom' | 'inverted' | 'tantivy'
 
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinese', case_sensitive = 'true', backend = 'bloom', granularity = 0);
 

@@ -146,13 +146,22 @@ and time bounds. Prepared scans read the requested tag columns directly.
 
 The row count records input rows aggregated for each identifier. Tags are constant
 for that identifier under the uniqueness assumption. The count is not necessarily
-the query-visible row count after deduplication or snapshot filtering.
+the query-visible row count after deduplication or snapshot filtering, nor the
+number of input rows the table received: rows whose index record was skipped
+because existing bounds already covered them are not counted here.
 
 The minimum and maximum timestamps are inclusive bounds of the input rows
 aggregated for the identifier. A stored value `q` stands for `q * granularity`
 in `unit`, and is written as the u64 bit pattern of the i64 `q`. Writers use
 the time index unit and a granularity of 60 seconds, rounding minimums down and
-maximums up, so the bounds contain every input row. A series may have no
+maximums up, so the bounds contain every input row. Bounds may be wider than the
+rows they were aggregated from: a writer that skipped a later write because these
+bounds already covered it widens this record to the covered window instead. A
+reader therefore treats the bounds as a superset of the series' samples, never as
+an exact range, and an index row may stand for samples stored in files that carry
+no index row of their own. File-level `time_range` covers every row it stores, so
+a skipped write's samples are discovered through the index a previous write
+published. A series may have no
 sample at some instants between its bounds. Readers round a scan range outward
 into `unit` and compare it with `q * granularity`, saturating on overflow. The region manifest records file time
 coverage. These two columns are not part of the logical schema readers expose.

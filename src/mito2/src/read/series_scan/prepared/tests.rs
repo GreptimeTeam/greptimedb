@@ -75,8 +75,15 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
     (env, engine, region)
 }
 
+#[rstest::rstest]
+#[case::samples(false, false)]
+#[case::series_indexes(true, true)]
+#[case::index_waits_for_samples(true, false)]
 #[tokio::test]
-async fn cold_sample_opens_overlap_and_preserve_file_order() {
+async fn cold_opens_overlap_and_preserve_file_order(
+    #[case] first_is_index: bool,
+    #[case] second_is_index: bool,
+) {
     use object_store::layers::mock;
     use tokio::sync::Semaphore;
 
@@ -122,9 +129,20 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         (0..region.metadata().column_metadatas.len()).collect(),
     );
     input.files.sort_by_key(|file| file.time_range().0);
-    assert_eq!(input.files.len(), 2);
-    let first = input.files[0].meta_ref().file_id.to_string();
-    let second = input.files[1].meta_ref().file_id.to_string();
+    input
+        .narthex_series_indexes
+        .sort_by_key(|file| file.time_range().0);
+    let file_id = |is_index: bool, i: usize| {
+        let files = if is_index {
+            &input.narthex_series_indexes
+        } else {
+            &input.files
+        };
+        assert_eq!(files.len(), 2);
+        files[i].meta_ref().file_id.to_string()
+    };
+    let first = file_id(first_is_index, 0);
+    let second = file_id(second_is_index, 1);
     let second_done = Arc::new(Semaphore::new(0));
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
@@ -152,7 +170,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     let pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
-    let (sources, _) = tokio::time::timeout(
+    let (sources, series) = tokio::time::timeout(
         Duration::from_secs(10),
         narthex::open_sources(&context, &context.partition_ranges(), None, &pool),
     )
@@ -175,6 +193,9 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         ids.push(id.tsid);
     }
     assert_eq!(ids, [1, 2]);
+    let ranges = series.iter().map(|(_, range)| *range).collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.is_sorted());
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -953,16 +974,21 @@ fn prefilter_distinguishes_colliding_debug_strings() {
     assert_ne!(left.filter_exprs, right.filter_exprs);
 }
 
-#[test]
-fn series_pushdown_preserves_predicate_semantics() {
-    use datafusion_expr::{Expr, Operator};
+fn series_schema() -> Arc<Schema> {
     use datatypes::arrow::datatypes::{DataType, Field};
-    let schema = Arc::new(Schema::new(vec![
+    Arc::new(Schema::new(vec![
         Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
         Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
         Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         Field::new("tag", DataType::Utf8, true),
-    ]));
+    ]))
+}
+
+#[test]
+fn series_pushdown_preserves_predicate_semantics() {
+    use datafusion_expr::{Expr, Operator};
+    use datatypes::arrow::datatypes::DataType;
+    let schema = series_schema();
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -1041,7 +1067,7 @@ fn series_pushdown_preserves_predicate_semantics() {
     let (request, accepted) = series_read_request(&schema, &conjuncts);
     assert_eq!(vec![false], accepted);
     assert!(request.filters.is_empty());
-    assert_eq!(None, request.table_id);
+    assert!(request.table_ids.is_unrestricted());
     // A conjunct the reader cannot apply exactly is kept for the residual filters.
     let unsupported = Expr::Not(Box::new(col("tag").eq(lit("alpha"))));
     let predicate = Predicate::new(vec![unsupported]);
@@ -1078,7 +1104,91 @@ fn series_pushdown_preserves_predicate_semantics() {
     let predicate = Predicate::new(vec![lit(20u32).eq(table)]);
     let conjuncts = predicate_conjuncts(Some(&predicate));
     let request = series_read_request(&schema, &conjuncts).0;
-    assert_eq!(Some(20), request.table_id);
+    assert!(!request.table_ids.contains(10));
+    assert!(request.table_ids.contains(20));
+}
+
+#[test]
+fn table_id_in_list_extracts_exact_table_restriction_for_both_expression_forms() {
+    use datafusion_common::ScalarValue;
+
+    let schema = series_schema();
+    let table_id = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let raw_in = table_id
+        .clone()
+        .in_list(vec![lit(11u32), lit(7u32), lit(11u32)], false);
+    let rewritten = table_id
+        .clone()
+        .eq(lit(7u32))
+        .or(table_id.clone().eq(lit(11u32)));
+    let admitted = |request: &SeriesReadRequest| {
+        [3u32, 7, 9, 11]
+            .into_iter()
+            .filter(|&table_id| request.table_ids.contains(table_id))
+            .collect::<Vec<_>>()
+    };
+
+    for expr in [&raw_in, &rewritten] {
+        let (request, _) = series_read_request(&schema, &[expr]);
+        assert_eq!(vec![7, 11], admitted(&request));
+    }
+
+    for single in [
+        table_id.clone().in_list(vec![lit(7u32)], false),
+        table_id.clone().eq(lit(7u32)),
+    ] {
+        let (request, _) = series_read_request(&schema, &[&single]);
+        assert_eq!(vec![7], admitted(&request));
+    }
+
+    for residual in [
+        table_id.clone().in_list(Vec::new(), false),
+        table_id
+            .clone()
+            .in_list(vec![lit(7u32), lit(ScalarValue::UInt32(None))], false),
+    ] {
+        let (request, accepted) = series_read_request(&schema, &[&residual]);
+        assert_eq!(vec![3, 7, 9, 11], admitted(&request));
+        assert_eq!(vec![false], accepted);
+        assert!(request.filters.is_empty());
+    }
+
+    let nullable_or = table_id
+        .clone()
+        .eq(lit(7u32))
+        .or(table_id.clone().eq(lit(ScalarValue::UInt32(None))));
+    let (request, accepted) = series_read_request(&schema, &[&nullable_or]);
+    assert!(request.table_ids.is_unrestricted());
+    assert_eq!(vec![true], accepted);
+    assert!(request.filter_exprs.contains(&nullable_or));
+
+    for unrestricted in [
+        table_id.clone().in_list(vec![lit(7u32), lit(11u32)], true),
+        table_id.clone().in_list(vec![col("tag")], false),
+        col("tag").in_list(vec![lit("a")], false),
+    ] {
+        let (request, _) = series_read_request(&schema, &[&unrestricted]);
+        assert_eq!(vec![3, 7, 9, 11], admitted(&request));
+    }
+}
+
+#[test]
+fn table_id_in_list_does_not_widen_equality_in_either_order() {
+    let schema = series_schema();
+    let table_id = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let equality = table_id.clone().eq(lit(7u32));
+    let in_list = table_id
+        .clone()
+        .in_list(vec![lit(7u32), lit(9u32), lit(11u32)], false);
+    for conjuncts in [[&equality, &in_list], [&in_list, &equality]] {
+        let (request, accepted) = series_read_request(&schema, &conjuncts);
+        assert_eq!(TableIdSelection::Singleton(7), request.table_ids);
+        assert_eq!(vec![true, true], accepted);
+        assert_eq!(2, request.filters.len());
+        assert_eq!(2, request.filter_exprs.len());
+        assert!(request.filter_exprs.contains(&equality));
+        assert!(request.filter_exprs.contains(&in_list));
+    }
 }
 
 #[tokio::test]
@@ -2396,6 +2506,8 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         .flat_map(|level| level.files.values().cloned())
         .collect();
     let mut source = crate::compaction::CompactionSstReaderBuilder {
+        #[cfg(feature = "enterprise")]
+        remote_read: None,
         metadata: region.metadata(),
         sst_layer: region.access_layer.clone(),
         cache: engine.cache_manager(),
@@ -2560,7 +2672,7 @@ async fn authoritative_copy_preserves_source_order(#[case] delete: bool) {
             .unwrap()
             .version_control
             .committed_sequence(),
-        0
+        2
     );
     for reopen in [false, true] {
         if reopen {

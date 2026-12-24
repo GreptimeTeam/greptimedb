@@ -27,6 +27,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::Value;
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use itertools::Itertools;
 use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
@@ -46,11 +47,11 @@ use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
-use crate::sst::file::overlaps;
+use crate::sst::file::{FileTimeRange, overlaps};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID_COLUMN,
     DATA_SCHEMA_TSID_COLUMN_NAME as TSID_COLUMN, is_metric_engine_internal_column,
@@ -526,7 +527,7 @@ impl MetadataTagPlan {
                     input.access_layer.object_store().clone(),
                     file.clone(),
                     &input.access_layer.build_region_dir(file.region_id()),
-                    input.cache_strategy.columnar_metadata(),
+                    input.cache_strategy.narthex_cache(),
                 )
                 .await?;
                 reader.adapt_tags(input.region_metadata())?;
@@ -596,10 +597,7 @@ impl MetadataTagPlan {
                     for bytes in keys_iter.by_ref().take(1024) {
                         consumed += 1;
                         let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
-                        if request
-                            .table_id
-                            .is_some_and(|table_id| key.id().table_id != table_id)
-                        {
+                        if !request.table_ids.contains(key.id().table_id) {
                             continue;
                         }
                         keys.push(key);
@@ -699,50 +697,46 @@ pub(crate) async fn open_sources(
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
-    let mut samples = Vec::new();
-    let mut series = SeriesDiscovery::default();
     let mut indices = file_indices(context, ranges)?;
-    for file in &context.input.narthex_series_indexes {
-        let index_range = file.time_range();
-        if !indices
-            .iter()
-            .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
-        {
-            continue;
-        }
-        let mut reader = crate::series_index::columnar::reader::ColumnarReader::open_cached(
-            context.input.access_layer.object_store().clone(),
-            file.clone(),
-            &context
-                .input
-                .access_layer
-                .build_region_dir(file.region_id()),
-            context.input.cache_strategy.columnar_metadata(),
-        )
-        .await?;
-        reader.adapt_tags(context.input.region_metadata())?;
-        series.push_back((Box::new(reader), Some(index_range)));
-    }
+    let indexes = context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .positions(|file| {
+            let index_range = file.time_range();
+            indices
+                .iter()
+                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        })
+        .collect::<Vec<_>>();
     // Only the index discovers persisted series. An empty partition rebuild
     // can leave sample files behind, even when the region ID was reused.
-    if series.is_empty() {
+    if indexes.is_empty() {
         indices.clear();
     }
-    const MAX_CONCURRENT_SAMPLE_OPENS: usize = 4;
+    const MAX_CONCURRENT_OPENS: usize = 16;
     // Consume readers in input order to preserve source order during the merge.
-    let mut opened = stream::iter(indices)
-        .map(|i| async move {
-            let file = &context.input.files[i];
-            open_samples(context, file, metrics)
-                .await
-                .map(|reader| (file.file_id(), reader))
-        })
-        .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
-    while let Some((file_id, reader)) = opened.try_next().await? {
-        samples.push(PreparedSamplesSource {
-            reader: Arc::new(reader),
-            file_id: Some(file_id),
-        });
+    let (indexes, mut samples) = futures::try_join!(
+        stream::iter(indexes)
+            .map(|i| open_series_index(context, i))
+            .buffered(MAX_CONCURRENT_OPENS)
+            .try_collect::<Vec<_>>(),
+        stream::iter(indices)
+            .map(|i| async move {
+                let file = &context.input.files[i];
+                open_samples(context, file, metrics)
+                    .await
+                    .map(|reader| PreparedSamplesSource {
+                        reader: Arc::new(reader),
+                        file_id: Some(file.file_id()),
+                    })
+            })
+            .buffered(MAX_CONCURRENT_OPENS)
+            .try_collect::<Vec<_>>(),
+    )?;
+    let mut series = SeriesDiscovery::default();
+    for (reader, range) in indexes {
+        series.push_back((Box::new(reader), Some(range)));
     }
     let mut seen = BTreeSet::new();
     for range in ranges {
@@ -776,6 +770,23 @@ pub(crate) async fn open_sources(
     Ok((samples, series))
 }
 
+async fn open_series_index(
+    context: &StreamContext,
+    index: usize,
+) -> Result<(ColumnarReader, FileTimeRange)> {
+    let input = &context.input;
+    let file = &input.narthex_series_indexes[index];
+    let mut reader = ColumnarReader::open_cached(
+        input.access_layer.object_store().clone(),
+        file.clone(),
+        &input.access_layer.build_region_dir(file.region_id()),
+        input.cache_strategy.narthex_cache(),
+    )
+    .await?;
+    reader.adapt_tags(input.region_metadata())?;
+    Ok((reader, file.time_range()))
+}
+
 pub(super) async fn open_samples(
     context: &StreamContext,
     file: &crate::sst::file::FileHandle,
@@ -788,7 +799,7 @@ pub(super) async fn open_samples(
             .input
             .access_layer
             .build_region_dir(file.region_id()),
-        context.input.cache_strategy.columnar_metadata(),
+        context.input.cache_strategy.narthex_cache(),
         metrics.cloned(),
     )
     .await?;
@@ -937,7 +948,7 @@ impl FormatReader for MemtableSeriesReader {
         let mut key_filter = (!key_filters.is_empty())
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
         let mut stream = self.samples.read_series_keys(
-            request.table_id,
+            request.table_ids.clone(),
             Some(self.pool.clone()),
             request.metrics.clone(),
         )?;
@@ -1113,21 +1124,24 @@ impl NarthexMemtableReader {
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
-        table_id: Option<u32>,
+        table_ids: TableIdSelection,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
         metrics: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read(SamplesReadRequest {
             selection: crate::series_index::format::SampleSelection::LegacyKeys,
-            table_id,
+            table_id: table_ids.as_singleton(),
             memory_pool,
             metrics,
             ..Default::default()
         })?;
-        Ok(Box::pin(stream.and_then(|batch| async move {
+        let keys = stream.and_then(|batch| async move {
             batch
                 .into_key()
                 .ok_or_else(|| invalid("expected a series discovery key"))
+        });
+        Ok(Box::pin(keys.try_filter(move |key| {
+            std::future::ready(table_ids.contains(key.id().table_id))
         })))
     }
 }

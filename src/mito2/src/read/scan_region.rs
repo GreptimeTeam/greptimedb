@@ -72,6 +72,8 @@ use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -513,6 +515,15 @@ impl ScanRegion {
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
 
+    /// Returns true if the request is a row count that the term postings of
+    /// an append-mode region's files may answer.
+    fn may_split_term_count(&self) -> bool {
+        self.use_unordered_scan()
+            && self.experimental_metadata_aggr
+            && !self.ignore_fulltext_index
+            && aggr::counts_term_rows(&self.version.metadata, &self.request)
+    }
+
     /// Returns true if the region can use series scan for current request.
     fn use_series_scan(&self) -> bool {
         self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
@@ -579,9 +590,11 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
-        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
+        // Only SeqScan, and UnorderedScan for term counts, consume a split.
+        // Other scanners can still use a full count when every source is
+        // covered.
+        let allow_partial =
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
@@ -717,8 +730,26 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        // Queries share the version's storage alias and window width; each file
+        // adds its own path, size, owner and time bounds.
+        #[cfg(feature = "enterprise")]
+        let remote_read = self.cache_strategy.remote_cache().map(|_| {
+            Arc::new(RemoteReadContext {
+                storage_name: self.version.options.storage.clone(),
+                time_window_size: self
+                    .version
+                    .compaction_time_window
+                    .map(|window| window.as_secs() as i64),
+                logical_region_id: Some(self.version.metadata.region_id),
+            })
+        });
+        #[cfg(feature = "enterprise")]
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
+            .with_remote_read(remote_read);
+        #[cfg(not(feature = "enterprise"))]
+        let input = ScanInput::builder(self.access_layer, mapper).with_time_range(Some(time_range));
+        let input = input
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
@@ -1197,6 +1228,9 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Remote-cache settings of the region, absent when no shared cache exists.
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1273,6 +1307,8 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
+            remote_read: self.remote_read.clone(),
+            #[cfg(feature = "enterprise")]
             extension_ranges: Vec::new(),
         })
     }
@@ -1323,6 +1359,8 @@ impl ScanInput {
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
+                #[cfg(feature = "enterprise")]
+                remote_read: None,
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
@@ -1535,6 +1573,14 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheStrategy) -> Self {
         self.input.cache_strategy = cache;
+        self
+    }
+
+    /// Sets the shared cache a read may consult before the object store.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn with_remote_read(mut self, remote_read: Option<Arc<RemoteReadContext>>) -> Self {
+        self.input.remote_read = remote_read;
         self
     }
 
@@ -1913,7 +1959,10 @@ impl ScanInput {
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
-            .cache(self.cache_strategy.clone())
+            .cache(self.cache_strategy.clone());
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
@@ -2488,6 +2537,22 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
+/// Properties of the residual scanner of a statistics split: its rows are no
+/// longer the whole result, and it keeps the region identity of `parent`.
+pub(crate) fn residual_properties(
+    residual: ScannerProperties,
+    parent: &ScannerProperties,
+) -> ScannerProperties {
+    let mut properties = residual
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    properties.set_logical_region(parent.is_logical_region());
+    if let Some(region_id) = parent.query_load_region_id() {
+        properties.set_query_load_region_id(region_id);
+    }
+    properties
+}
+
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprints].
     ///
@@ -2647,6 +2712,30 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
+    }
+
+    /// Returns a context that reads the memtables and only the files at
+    /// `remaining_file_indices`, keeping the current grouping of their ranges.
+    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+        let input = &self.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        Some(Self::with_ranges(residual, ranges, self.query_start))
     }
 
     /// Formats a region scanner for an EXPLAIN plan.
