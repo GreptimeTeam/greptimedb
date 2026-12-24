@@ -2410,9 +2410,6 @@ impl PromPlanner {
         for (index, (compiled_input, input)) in
             compiled_inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
-            if compiled_input.source_index != index {
-                return Ok(declined("compiled_sources_out_of_order"));
-            }
             let CompiledInputOrigin::Selector { requirement, .. } = &compiled_input.origin else {
                 input_time_units.push(RawTimeUnit::Millisecond);
                 continue;
