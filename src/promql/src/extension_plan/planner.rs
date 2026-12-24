@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use common_query::series_frame::series_frame_ordering;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -38,8 +39,8 @@ use table::table::scan::{
 
 use crate::extension_plan::{
     Absent, EmptyMetric, FusedSeries, HistogramFold, InstantManipulate, RangeManipulate,
-    RawSeriesSource, RowSeriesSource, ScalarCalculate, SeriesDivide, SeriesNormalize,
-    UnionDistinctOn,
+    RawSeriesSource, RowSeriesSource, RowSeriesSourceExec, ScalarCalculate, SeriesDivide,
+    SeriesNormalize, SeriesRepartitionExec, UnionDistinctOn,
 };
 
 pub struct PromExtensionPlanner;
@@ -158,7 +159,11 @@ fn plan_fused_series(
         })
         .collect::<Option<Vec<_>>>()
     {
-        let compute_partitions = if adaptive {
+        // The budget sizes scans whose width this plan already fixes. A row source's width follows
+        // its child, which the enforcement that runs after planning re-partitions, so those inputs
+        // keep the configured width, and the routers the fused node needs are sized for it.
+        let compute_partitions = if adaptive && !explicit_inputs.iter().any(row_series_source_below)
+        {
             explicit_inputs
                 .iter()
                 .map(|input| input.properties().output_partitioning().partition_count())
@@ -213,6 +218,31 @@ fn plan_fused_series(
     fused
         .to_execution_plan_with_parallelism(series_inputs, scan_target_partitions)
         .map(Some)
+}
+
+/// Whether a [`RowSeriesSourceExec`] cuts this explicit input into series somewhere below it.
+///
+/// Such a node hands its child's width on, and that child asks the optimizer for its rows
+/// partitioned by the tag columns, so the width the node reports while this plan is built is not
+/// the width the enforcement after planning leaves it with: the plan would read one of the input's
+/// partitions, and a matching or state input would be refused when the optimizer rebuilds the node
+/// above the widened child. The walk stops at the first row source and at a router, which keeps its
+/// own width, so it never enters the rows below either of them.
+fn row_series_source_below(input: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut found = false;
+    // Visiting an execution plan has no fallible step of its own.
+    let _ = input.apply(|node| {
+        if node.is::<RowSeriesSourceExec>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(if node.is::<SeriesRepartitionExec>() {
+            TreeNodeRecursion::Jump
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
 }
 
 /// Builds the region half of a [`RawSeriesSource`]: the region's raw-series leaf for its binding.
@@ -394,6 +424,7 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::replace_children_if_necessary;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
     use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner};
@@ -415,7 +446,7 @@ mod tests {
         plan_fused_series, series_scan_width,
     };
     use crate::extension_plan::{
-        FusedSeries, FusedSeriesBinding, SeriesRepartitionExec, SeriesRouting,
+        FusedSeries, FusedSeriesBinding, RowSeriesSource, SeriesRepartitionExec, SeriesRouting,
     };
     use crate::native::plan::{
         BoundInput, BoundInstant, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
@@ -864,6 +895,75 @@ mod tests {
         assert_eq!(3, router.outputs());
         assert_eq!(&SeriesRouting::RawPrimaryKey, router.routing_policy());
         assert!(Arc::ptr_eq(router.children()[0], &input));
+    }
+
+    /// A real `RowSeriesSource` node over the rows of one table, read in `partitions` partitions.
+    ///
+    /// The node hands the scan's width on, and the scan is the child the optimizer re-partitions
+    /// by the tag columns after this node was planned.
+    fn row_source(partitions: usize) -> (Arc<dyn ExecutionPlan>, Arc<Schema>) {
+        let rows = Arc::new(Schema::new(vec![
+            Field::new(
+                "time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("job", DataType::Utf8, true),
+            Field::new("val", DataType::Float64, true),
+        ]));
+        let logical = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(
+                DFSchema::try_from(rows.as_ref().clone()).expect("the rows are a legal schema"),
+            ),
+        });
+        let source = RowSeriesSource::try_new(
+            Arc::from("cpu"),
+            vec!["job".to_string()],
+            "time".to_string(),
+            vec!["val".to_string()],
+            logical,
+        )
+        .expect("the row source binds one tag and one field");
+        let scan = Arc::new(EmptyExec::new(Arc::clone(&rows)).with_partitions(partitions))
+            as Arc<dyn ExecutionPlan>;
+        let input = source
+            .to_execution_plan(scan)
+            .expect("the row source plans over the rows it reads");
+        (input, rows)
+    }
+
+    /// A row source's width is its child's, and the rows below it are re-partitioned by the tag
+    /// columns after this plan is built. The fused node is planned at the configured width with
+    /// the router that holds it, so widening those rows changes neither what it reads nor its own
+    /// width.
+    #[test]
+    fn adaptive_fused_row_source_keeps_the_configured_width() {
+        let node = raw_instant_fused(2);
+        let (input, rows) = row_source(1);
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+            .expect("the row source frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(8, plan.properties().output_partitioning().partition_count());
+        let router = Arc::clone(plan.children()[0]);
+        let routing = router
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("the row source's width is fixed by a router");
+        assert_eq!(8, routing.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, routing.routing_policy());
+        assert!(Arc::ptr_eq(routing.children()[0], &input));
+
+        let widened = Arc::new(EmptyExec::new(rows).with_partitions(4)) as Arc<dyn ExecutionPlan>;
+        let row_source = replace_children_if_necessary(input, vec![widened])
+            .expect("the row source follows its rows");
+        let router = replace_children_if_necessary(router, vec![row_source])
+            .expect("the router keeps its own width");
+        let rebuilt = replace_children_if_necessary(plan, vec![router])
+            .expect("the fused node was planned for rows the optimizer re-partitions");
+        assert_eq!(
+            8,
+            rebuilt.properties().output_partitioning().partition_count()
+        );
     }
 
     #[test]
