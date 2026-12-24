@@ -1890,8 +1890,7 @@ fn validate_physical_tree(
 
 /// The sample kind an output field column carries.
 ///
-/// A field's samples are floats or native histograms: the raw frame keeps those two payloads apart,
-/// and a field never mixes them. The kind decides the Arrow column the conversion writes.
+/// The sample payload a typed operator consumes or a value column publishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FieldKind {
     /// One `Float64` cell per row.
@@ -3335,7 +3334,7 @@ fn samples_to_record_batch(
                         "mixed selector requires one value field".into(),
                     ));
                 };
-                columns.push(mixed_field_column(samples, *kind)?);
+                columns.push(mixed_field_column(samples, *kind));
             }
             OutputColumn::Tag(index) => {
                 // `__name__` resolves to the metric name, every other tag through the label set.
@@ -3365,25 +3364,25 @@ fn field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<ArrayRef
     }
 }
 
-fn mixed_field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<ArrayRef> {
+fn mixed_field_column(samples: &Samples, kind: FieldKind) -> ArrayRef {
     match (kind, samples.dense()) {
-        (FieldKind::Float, Some(DenseSamplesRef::Float(values))) => Ok(Arc::new(values.clone())),
+        (FieldKind::Float, Some(DenseSamplesRef::Float(values))) => Arc::new(values.clone()),
         (FieldKind::Float, Some(DenseSamplesRef::Mixed(values))) => {
-            Ok(Arc::new(values.floats().clone()))
+            Arc::new(values.floats().clone())
         }
         (FieldKind::Float, Some(DenseSamplesRef::Histogram(_))) => {
-            Ok(new_null_array(&DataType::Float64, samples.len()))
+            new_null_array(&DataType::Float64, samples.len())
         }
-        (FieldKind::Float, None) => Ok(Arc::new(Float64Array::from_iter(samples.iter().map(
+        (FieldKind::Float, None) => Arc::new(Float64Array::from_iter(samples.iter().map(
             |sample| match sample {
                 SampleRef::Float(value) => Some(value),
                 SampleRef::Missing | SampleRef::Histogram(_) => None,
             },
-        )))),
-        (FieldKind::Histogram, Some(DenseSamplesRef::Float(_))) => Ok(new_null_array(
+        ))),
+        (FieldKind::Histogram, Some(DenseSamplesRef::Float(_))) => new_null_array(
             &native_histogram_value_type().as_arrow_type(),
             samples.len(),
-        )),
+        ),
         (FieldKind::Histogram, _) => {
             let values = samples
                 .iter()
@@ -3392,7 +3391,7 @@ fn mixed_field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<Ar
                     SampleRef::Missing | SampleRef::Float(_) => None,
                 })
                 .collect::<Vec<_>>();
-            Ok(build_histogram_array(&values))
+            build_histogram_array(&values)
         }
     }
 }
