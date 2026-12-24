@@ -751,7 +751,7 @@ impl ReadGate {
 }
 
 impl ReaderState {
-    /// Reads `len` bytes at `start` without moving the file position.
+    /// Reads `len` bytes at `start` without relying on the current file position.
     ///
     /// Every read names its own offset, so concurrent tasks stay independent: none of them waits
     /// on a lock that another, possibly cancelled, task still holds, and retries cannot pile up
