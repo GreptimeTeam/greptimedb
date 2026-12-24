@@ -837,7 +837,7 @@ impl LeafRead {
 
     fn covers_all_rows(&self) -> bool {
         match self {
-            Self::Query(request) => request.ids.is_none() && request.table_id.is_none(),
+            Self::Query(request) => request.ids.is_none() && request.table_ids.is_unrestricted(),
             Self::Merge => true,
         }
     }
@@ -935,7 +935,7 @@ async fn fetch_leaf_pages(
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
     let (mut first, mut last) = (first, last);
-    if let Some(table) = request.table_id {
+    if let Some(table) = request.table_ids.as_singleton() {
         first = first.max(MetricSeriesId {
             table_id: table,
             tsid: 0,
@@ -947,6 +947,9 @@ fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesRe
         if first > last {
             return false;
         }
+    }
+    if !request.table_ids.intersects(first.table_id, last.table_id) {
+        return false;
     }
     request
         .ids
