@@ -34,7 +34,9 @@ use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::{tracing, warn};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use operator::insert::{Inserter, admit_row_insert_batches, admit_write};
+use operator::insert::{
+    Inserter, admit_row_insert_batches, admit_write, is_native_histogram_row_insert_request,
+};
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::{GreptimePipelineParams, PipelineWay};
 use servers_api::error::{self, AuthSnafu, Result as ServerResult};
@@ -516,29 +518,36 @@ impl Instance {
     ) -> ServerResult<Output> {
         let physical_table = ctx
             .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE)
-            .to_string();
-        // The bulk path converts each request's time index unit to the
-        // destination table's unit during batch alignment, so no pre-gate
-        // alignment is needed here.
-        let batcher = self
+            .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+        if !metric_ctx.with_metric_engine {
+            return self
+                .handle_row_inserts(requests, ctx, false, true)
+                .await
+                .map_err(BoxedError::new)
+                .context(error::ExecuteGrpcQuerySnafu);
+        }
+        let direct = async |requests| {
+            self.handle_metric_row_inserts(requests, ctx.clone(), physical_table.to_string())
+                .await
+                .map_err(BoxedError::new)
+                .context(error::ExecuteGrpcQuerySnafu)
+        };
+        let Some(batcher) = self
             .logical_batcher()
-            .filter(|_| ctx.logical_batching_enabled() && metric_ctx.with_metric_engine);
-        let batcher = if batcher.is_some()
-            && self
+            .filter(|_| ctx.logical_batching_enabled())
+        else {
+            return direct(requests).await;
+        };
+        let scalars = async |requests: RowInsertRequests| {
+            if !self
                 .inserter
-                .can_batch_metric_rows(&requests, &ctx, &physical_table)
+                .can_batch_metric_rows(&requests, &ctx, physical_table)
                 .await
                 .map_err(BoxedError::new)
                 .context(error::ExecuteGrpcQuerySnafu)?
-        {
-            batcher
-        } else {
-            None
-        };
-
-        // OTLP tables have one sample field in both the ordinary and physical paths.
-        if let Some(batcher) = batcher {
+            {
+                return direct(requests).await;
+            }
             let (mut output, cost) = batcher
                 .submit_output_with(requests, ctx.clone(), |mut requests| {
                     let ctx = ctx.clone();
@@ -552,17 +561,74 @@ impl Instance {
                 .await?;
             output.meta.cost = cost as _;
             Ok(output)
-        } else if !metric_ctx.with_metric_engine {
-            self.handle_row_inserts(requests, ctx.clone(), false, true)
-                .await
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)
-        } else {
-            self.handle_metric_row_inserts(requests, ctx.clone(), physical_table)
-                .await
-                .map_err(BoxedError::new)
-                .context(error::ExecuteGrpcQuerySnafu)
+        };
+        if !requests
+            .inserts
+            .iter()
+            .any(is_native_histogram_row_insert_request)
+        {
+            return scalars(requests).await;
         }
+        if requests
+            .inserts
+            .iter()
+            .all(is_native_histogram_row_insert_request)
+        {
+            return direct(requests).await;
+        }
+        let (histogram, float) = requests
+            .inserts
+            .into_iter()
+            .partition(is_native_histogram_row_insert_request);
+        let (left, right) = tokio::join!(
+            scalars(RowInsertRequests { inserts: float }),
+            direct(RowInsertRequests { inserts: histogram })
+        );
+        merge_metric_outputs(left, right).await
+    }
+}
+
+async fn merge_metric_outputs(
+    left: ServerResult<Output>,
+    right: ServerResult<Output>,
+) -> ServerResult<Output> {
+    match (left, right) {
+        (Ok(mut left), Ok(mut right)) => {
+            let left_rows = left.extract_rows_and_cost().0;
+            let right_rows = right.extract_rows_and_cost().0;
+            // Once any completion exists, write_progress counts only completions.
+            let sync_rows = match (
+                left.meta.write_completions.is_empty(),
+                right.meta.write_completions.is_empty(),
+            ) {
+                (true, false) => Some(left_rows),
+                (false, true) => Some(right_rows),
+                _ => None,
+            };
+            if let Some(affected_rows) = sync_rows {
+                left.meta
+                    .write_completions
+                    .push(common_query::WriteCompletion::with_progress(
+                        std::future::ready(common_query::WriteProgress {
+                            affected_rows,
+                            error: None,
+                        }),
+                    ));
+            }
+            let rows = left_rows + right_rows;
+            left.data = client::OutputData::AffectedRows(rows);
+            left.meta.cost += right.meta.cost;
+            left.meta
+                .write_completions
+                .append(&mut right.meta.write_completions);
+            Ok(left)
+        }
+        (Ok(out), Err(err)) | (Err(err), Ok(out)) => {
+            // Observe the accepted sibling even if dispatch failed on the other path.
+            out.write_progress().await;
+            Err(err)
+        }
+        (Err(err), Err(_)) => Err(err),
     }
 }
 
@@ -578,6 +644,56 @@ mod tests {
     use session::context::QueryContext;
 
     use super::trace_permission_targets;
+
+    #[tokio::test]
+    async fn mixed_metric_outputs_observe_both_branches() {
+        use common_query::{Output, WriteCompletion, WriteProgress};
+        let output = |rows, cost| {
+            let mut out = Output::new_with_affected_rows(rows);
+            out.meta.cost = cost;
+            out.meta
+                .write_completions
+                .push(WriteCompletion::with_progress(async move {
+                    WriteProgress {
+                        affected_rows: rows,
+                        ..Default::default()
+                    }
+                }));
+            Ok(out)
+        };
+        for (a, b) in [
+            (output(2, 3), Ok(Output::new_with_affected_rows(4))),
+            (Ok(Output::new_with_affected_rows(4)), output(2, 3)),
+        ] {
+            let merged = super::merge_metric_outputs(a, b).await.unwrap();
+            assert_eq!((6, 3), merged.extract_rows_and_cost());
+            assert_eq!(6, merged.write_progress().await.into_result().unwrap());
+        }
+        let result = super::merge_metric_outputs(output(2, 3), output(4, 5))
+            .await
+            .unwrap();
+        assert_eq!((6, 8), result.extract_rows_and_cost());
+        assert_eq!(6, result.write_progress().await.into_result().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut accepted = Output::new_with_affected_rows(1);
+        accepted
+            .meta
+            .write_completions
+            .push(WriteCompletion::new(async move {
+                tx.send(()).unwrap();
+                Ok(())
+            }));
+        let failed = Err(super::error::InternalSnafu {
+            err_msg: "histogram write failed",
+        }
+        .build());
+        assert!(
+            super::merge_metric_outputs(Ok(accepted), failed)
+                .await
+                .is_err()
+        );
+        rx.await.unwrap();
+    }
 
     #[test]
     fn test_trace_permission_targets() {
