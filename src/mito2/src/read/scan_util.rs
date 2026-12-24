@@ -2560,7 +2560,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_should_split_flat_batches_for_merge_checks_memtable_rows_per_series() {
-        let file = new_test_file(SPLIT_ROW_THRESHOLD * 2, SPLIT_ROW_THRESHOLD / 50);
+        let file = new_test_file(SPLIT_ROW_THRESHOLD * 100, SPLIT_ROW_THRESHOLD);
         for (memtables, files, expected) in [
             // The average is over all rows and series: 2,399 and 2,400 rows in 300 series.
             (vec![(1_000, 100), (1_399, 200)], vec![], None),
