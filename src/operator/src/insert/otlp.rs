@@ -37,8 +37,11 @@ use table::TableRef;
 
 use crate::error::{self, InvalidInsertRequestSnafu, Result};
 use crate::insert::{
-    AutoCreateTableType, Inserter, accommodate_existing_table_schema, convert_rows_time_unit,
-    convert_timestamp_value_data, table_time_index_unit,
+    AutoCreateTableType, Inserter, MetricPhysicalSchemaKind, MetricSampleKind,
+    PhysicalCreateTarget, accommodate_existing_table_schema, classify_metric_sample_kind,
+    convert_rows_time_unit, convert_timestamp_value_data, ensure_logical_destination,
+    ensure_narthex_physical_table, narthex_requested, resolve_metric_physical_target,
+    table_time_index_unit, validate_narthex_histogram_physical_table,
 };
 use crate::req_convert::insert::{ImpureDefaultFiller, value_matches_type};
 
@@ -50,6 +53,7 @@ pub struct MetricInsertPreflight {
 }
 
 struct PhysicalColumns {
+    narthex: bool,
     by_name: AHashMap<String, (DataColumn, SemanticType)>,
     fields: Vec<String>,
 }
@@ -65,7 +69,11 @@ impl PhysicalColumns {
             .into_iter()
             .map(|(column, semantic)| (column.name.clone(), (column, semantic)))
             .collect();
-        Self { by_name, fields }
+        Self {
+            by_name,
+            fields,
+            narthex: false,
+        }
     }
 }
 
@@ -81,18 +89,26 @@ impl Inserter {
     ) -> Result<MetricInsertPreflight> {
         let disabled = self.auto_create_disabled_reason(ctx)?;
         let mut tables = AHashMap::new();
+        let requested = narthex_requested(ctx);
+        let mut float_target = None;
+        let mut histogram_target = None;
+        let mut common_physical_checks = AHashMap::new();
+        let mut companion_physical_checks = AHashMap::new();
         let mut physical_tables = std::collections::HashMap::new();
+        let mut backings = Vec::with_capacity(batches.len());
+        let mut physical_columns = AHashMap::new();
+        let catalog = ctx.current_catalog();
+        let schema = ctx.current_schema();
         for request in batches.iter() {
             if !tables.contains_key(&request.table_name) {
                 let table = self
-                    .get_table(
-                        ctx.current_catalog(),
-                        &ctx.current_schema(),
-                        &request.table_name,
-                    )
+                    .get_table(catalog, &schema, &request.table_name)
                     .await?;
                 tables.insert(request.table_name.clone(), table);
             }
+            let mut kind = MetricPhysicalSchemaKind::ParquetBoth;
+            let mut unit = self.auto_create_physical_table_timestamp_unit;
+            let mut companion = false;
             let backing = match tables[&request.table_name].as_ref() {
                 Some(table) if table.table_info().meta.engine == METRIC_ENGINE_NAME => table
                     .table_info()
@@ -101,32 +117,79 @@ impl Inserter {
                     .extra_options
                     .get(LOGICAL_TABLE_METADATA_KEY)
                     .cloned(),
-                None if metric_engine => Some(physical_table.to_string()),
+                None if metric_engine => {
+                    if !tables.contains_key(physical_table) {
+                        tables.insert(
+                            physical_table.to_string(),
+                            self.get_table(catalog, &schema, physical_table).await?,
+                        );
+                    }
+                    let resolution = request
+                        .rows
+                        .as_ref()
+                        .context(InvalidInsertRequestSnafu {
+                            reason: "missing metric rows",
+                        })
+                        .and_then(|rows| classify_metric_sample_kind(&rows.schema))
+                        .and_then(|sample| {
+                            let slot: &mut Option<CachedResult<PhysicalCreateTarget>> = match sample
+                            {
+                                MetricSampleKind::Float => &mut float_target,
+                                MetricSampleKind::NativeHistogram => &mut histogram_target,
+                            };
+                            let target = match slot {
+                                Some(target) => target,
+                                None => slot.insert(cacheable(resolve_metric_physical_target(
+                                    physical_table,
+                                    tables[physical_table].as_ref(),
+                                    requested,
+                                    sample,
+                                ))?),
+                            };
+                            target.as_ref().map_err(|reason| invalid(reason.clone()))
+                        });
+                    let target = match resolution {
+                        Ok(target) => target,
+                        Err(err) => {
+                            backings.push(Err(err));
+                            continue;
+                        }
+                    };
+                    kind = target.kind;
+                    unit = target.time_index_unit.unwrap_or(unit);
+                    companion = target.physical_table != physical_table;
+                    Some(target.physical_table.clone())
+                }
                 _ => None,
             };
-            if let Some(backing) = backing {
-                physical_tables.insert(request.table_name.clone(), backing);
+            if let Some(name) = &backing {
+                if !tables.contains_key(name) {
+                    tables.insert(name.clone(), self.get_table(catalog, &schema, name).await?);
+                }
+                let physical = tables[name].as_ref();
+                unit = physical.and_then(table_time_index_unit).unwrap_or(unit);
+                physical_columns.entry(name.clone()).or_insert_with(|| {
+                    let mut columns = PhysicalColumns::new(
+                        physical
+                            .map(table_columns)
+                            .unwrap_or_else(|| default_physical_columns_for_kind(unit, kind)),
+                    );
+                    columns.narthex = physical
+                        .map_or(kind != MetricPhysicalSchemaKind::ParquetBoth, |table| {
+                            table.table_info().meta.options.is_narthex_physical_table()
+                        });
+                    columns
+                });
             }
-        }
-        // Shared schemas accumulate tags across logical tables; index them once per request.
-        let mut physical_columns = AHashMap::new();
-        for backing in physical_tables.values() {
-            if !tables.contains_key(backing) {
-                let table = self
-                    .get_table(ctx.current_catalog(), &ctx.current_schema(), backing)
-                    .await?;
-                tables.insert(backing.clone(), table);
-            }
-            physical_columns.entry(backing.as_str()).or_insert_with(|| {
-                PhysicalColumns::new(tables[backing].as_ref().map(table_columns).unwrap_or_else(
-                    || default_physical_columns(self.auto_create_physical_table_timestamp_unit),
-                ))
-            });
+            backings.push(Ok((backing, unit, companion)));
         }
         // Match ordinary insertion: impure defaults are evaluated once per table
         // and request, while supplied nulls remain supplied nulls.
         let mut fillers = AHashMap::new();
-        let mut build_plan = |source: &mut RowInsertRequest| {
+        type Resolution = Result<(Option<String>, TimeUnit, bool)>;
+        let mut build_plan = |source: &mut RowInsertRequest, resolution: Resolution| {
+            let (resolved, unit, companion) = resolution?;
+            let backing = resolved.as_ref();
             let rows = source.rows.as_mut().context(InvalidInsertRequestSnafu {
                 reason: "missing metric rows",
             })?;
@@ -142,20 +205,33 @@ impl Inserter {
                     &source.table_name,
                 );
             let target = tables[&source.table_name].as_ref();
-            let backing = physical_tables.get(&source.table_name);
+            if let Some(name) = backing {
+                ensure_logical_destination(name != &source.table_name)?;
+            }
             let physical = backing.and_then(|name| tables[name].as_ref());
-            if let Some(physical) = physical {
-                ensure!(
-                    physical
-                        .table_info()
-                        .meta
-                        .options
-                        .extra_options
-                        .contains_key(PHYSICAL_TABLE_METADATA_KEY),
-                    InvalidInsertRequestSnafu {
-                        reason: "selected backing table is not a physical metric table"
+            if let (Some(name), Some(physical)) = (backing, physical) {
+                // An existing logical table can use a float backing named like a companion.
+                if companion {
+                    cached_check(&mut companion_physical_checks, name, || {
+                        validate_narthex_histogram_physical_table(&physical.table_info())
+                    })?;
+                }
+                cached_check(&mut common_physical_checks, name, || {
+                    let info = physical.table_info();
+                    if requested {
+                        ensure_narthex_physical_table(&info)?;
                     }
-                );
+                    ensure!(
+                        info.meta
+                            .options
+                            .extra_options
+                            .contains_key(PHYSICAL_TABLE_METADATA_KEY),
+                        InvalidInsertRequestSnafu {
+                            reason: "selected backing table is not a physical metric table"
+                        }
+                    );
+                    Ok(())
+                })?;
             }
             if metric_engine {
                 ensure!(
@@ -167,12 +243,7 @@ impl Inserter {
                         ),
                     }
                 );
-                let unit = target
-                    .and_then(table_time_index_unit)
-                    .or_else(|| physical.and_then(table_time_index_unit))
-                    // The physical table will be auto-created in the configured
-                    // unit, so validate its rows in that unit as well.
-                    .unwrap_or(self.auto_create_physical_table_timestamp_unit);
+                let unit = target.and_then(table_time_index_unit).unwrap_or(unit);
                 convert_rows_time_unit(&mut planning_rows, unit)?;
             }
             let mut columns = if let Some(table) = target {
@@ -226,7 +297,13 @@ impl Inserter {
                     }
                 );
                 let create_type = if metric_engine {
-                    AutoCreateTableType::Logical(physical_table.to_string())
+                    AutoCreateTableType::Logical(
+                        backing
+                            .context(InvalidInsertRequestSnafu {
+                                reason: "missing metric backing",
+                            })?
+                            .clone(),
+                    )
                 } else {
                     AutoCreateTableType::Physical
                 };
@@ -280,10 +357,13 @@ impl Inserter {
                 }
                 fillers[&source.table_name].fill_rows(&mut planning_rows);
             }
-            RowValidationPlan::new(input_columns, source_timestamp, planning_rows, &columns)
+            let plan =
+                RowValidationPlan::new(input_columns, source_timestamp, planning_rows, &columns)?;
+            Ok((plan, resolved))
         };
+        let mut conflicts = HashSet::new();
         let mut rejections = Vec::with_capacity(batches.len());
-        for request in batches {
+        for (request, resolution) in batches.iter_mut().zip(backings) {
             let num_rows = request
                 .rows
                 .as_ref()
@@ -292,7 +372,7 @@ impl Inserter {
                 })?
                 .rows
                 .len();
-            let plan = match build_plan(request) {
+            let (plan, backing) = match build_plan(request, resolution) {
                 Ok(plan) => plan,
                 Err(err) if attributable(&err) => {
                     rejections.push(vec![Some(err.to_string()); num_rows]);
@@ -311,14 +391,59 @@ impl Inserter {
                     Err(err) => return Err(err),
                 }
             }
+            if errors.iter().any(Option::is_none)
+                && let Some(backing) = backing
+            {
+                let name = &request.table_name;
+                let previous = physical_tables
+                    .entry(name.clone())
+                    .or_insert_with(|| backing.clone());
+                if *previous != backing {
+                    conflicts.insert(name.clone());
+                }
+            }
             rows.schema = plan.schema;
             rejections.push(errors);
+        }
+        if !conflicts.is_empty() {
+            for (request, errors) in batches.iter().zip(&mut rejections) {
+                let name = &request.table_name;
+                if conflicts.contains(name) && errors.iter().any(Option::is_none) {
+                    physical_tables.remove(name);
+                    errors.fill(Some(format!(
+                        "Table `{name}` cannot mix native histogram and float sample fields"
+                    )));
+                }
+            }
         }
         Ok(MetricInsertPreflight {
             rejections,
             physical_tables,
         })
     }
+}
+
+type CachedResult<T> = std::result::Result<T, String>;
+
+fn cacheable<T>(result: Result<T>) -> Result<CachedResult<T>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error::Error::InvalidInsertRequest { reason, .. }) => Ok(Err(reason)),
+        Err(err) => Err(err),
+    }
+}
+
+fn cached_check(
+    checks: &mut AHashMap<String, CachedResult<()>>,
+    name: &str,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(result) = checks.get(name) {
+        return result.clone().map_err(invalid);
+    }
+    let result = cacheable(check())?;
+    checks.insert(name.to_string(), result.clone());
+    result.map_err(invalid)
 }
 
 fn attributable(err: &error::Error) -> bool {
@@ -366,31 +491,42 @@ fn table_columns(table: &TableRef) -> Vec<(DataColumn, SemanticType)> {
         .collect()
 }
 
+#[cfg(test)]
 fn default_physical_columns(unit: TimeUnit) -> Vec<(DataColumn, SemanticType)> {
+    default_physical_columns_for_kind(unit, MetricPhysicalSchemaKind::ParquetBoth)
+}
+
+fn default_physical_columns_for_kind(
+    unit: TimeUnit,
+    kind: MetricPhysicalSchemaKind,
+) -> Vec<(DataColumn, SemanticType)> {
     use datatypes::prelude::ConcreteDataType;
-    vec![
-        (
-            DataColumn::new(
-                greptime_timestamp(),
-                ConcreteDataType::timestamp_datatype(unit),
-                false,
-            )
-            .with_time_index(true),
-            SemanticType::Timestamp,
-        ),
-        (
+    let mut columns = vec![(
+        DataColumn::new(
+            greptime_timestamp(),
+            ConcreteDataType::timestamp_datatype(unit),
+            false,
+        )
+        .with_time_index(true),
+        SemanticType::Timestamp,
+    )];
+    if kind != MetricPhysicalSchemaKind::NarthexHistogram {
+        columns.push((
             DataColumn::new(greptime_value(), ConcreteDataType::float64_datatype(), true),
             SemanticType::Field,
-        ),
-        (
+        ));
+    }
+    if kind != MetricPhysicalSchemaKind::NarthexFloat {
+        columns.push((
             DataColumn::new(
                 greptime_native_histogram(),
                 native_histogram_value_type().clone(),
                 true,
             ),
             SemanticType::Field,
-        ),
-    ]
+        ));
+    }
+    columns
 }
 
 fn check_definition(
@@ -434,7 +570,8 @@ fn validate_physical_columns(
             );
             ensure!(
                 source.semantic_type == SemanticType::Tag as i32
-                    || (source.semantic_type == SemanticType::Field as i32
+                    || (!columns.narthex
+                        && source.semantic_type == SemanticType::Field as i32
                         && api::helper::is_column_type_value_eq(
                             source.datatype,
                             source.datatype_extension.clone(),
@@ -639,6 +776,105 @@ mod tests {
 
     use super::*;
 
+    use crate::insert::tests::{
+        default_ctx, logical_float, make_ddl_test_harness, metric_physical, prom_float_request,
+        prom_histogram_request,
+    };
+
+    #[tokio::test]
+    async fn repeated_target_failures_preserve_the_original_reason() {
+        let histogram = metric_physical("phy", "narthex", true);
+        let float = metric_physical("phy", "narthex", false);
+        let collision = metric_physical("phy_histograms", "narthex", false);
+        for (tables, mut batches, reason) in [
+            (
+                vec![&histogram],
+                [
+                    prom_float_request("cpu", &[]),
+                    prom_float_request("ram", &[]),
+                ],
+                "Physical table `phy` stores native histograms and cannot host float logical tables; target a float physical table instead",
+            ),
+            (
+                vec![&float, &collision],
+                [
+                    prom_histogram_request("latency"),
+                    prom_histogram_request("size"),
+                ],
+                "Physical table `phy_histograms` has no native histogram field; select another table with an explicit physical_table override",
+            ),
+        ] {
+            let (inserter, _, _, _, _) = make_ddl_test_harness(&tables, true).await;
+            let plan = inserter
+                .validate_and_normalize_otlp_metrics(&mut batches, &default_ctx(), true, "phy")
+                .await
+                .unwrap();
+            assert_eq!(
+                plan.rejections,
+                vec![vec![Some(invalid(reason).to_string())]; 2]
+            );
+            assert!(plan.physical_tables.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn companion_checks_are_independent_of_existing_float_backings() {
+        let base = metric_physical("phy", "narthex", false);
+        let backing = metric_physical("phy_histograms", "narthex", false);
+        let cpu = logical_float(51, "cpu", "phy_histograms");
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[&base, &backing, &cpu], true).await;
+        for float_index in [0, 1] {
+            let mut batches = [
+                prom_float_request("cpu", &[]),
+                prom_histogram_request("latency"),
+            ];
+            batches.swap(0, float_index);
+            let plan = inserter
+                .validate_and_normalize_otlp_metrics(&mut batches, &default_ctx(), true, "phy")
+                .await
+                .unwrap();
+            assert_eq!(plan.rejections[float_index], [None]);
+            assert!(
+                plan.rejections[1 - float_index][0]
+                    .as_ref()
+                    .unwrap()
+                    .contains("has no native histogram field")
+            );
+            assert_eq!(plan.physical_tables["cpu"], "phy_histograms");
+            assert!(!plan.physical_tables.contains_key("latency"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_surviving_batches_determine_the_backing() {
+        let base = metric_physical("phy", "narthex", false);
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[&base], true).await;
+        for invalid in [true, false] {
+            let mut batches = [prom_float_request("m", &[]), prom_histogram_request("m")];
+            if invalid {
+                batches[1].rows.as_mut().unwrap().rows[0].values[1].value_data =
+                    Some(ValueData::StringValue("bad".into()));
+            }
+            let plan = inserter
+                .validate_and_normalize_otlp_metrics(&mut batches, &default_ctx(), true, "phy")
+                .await
+                .unwrap();
+            if invalid {
+                assert!(plan.rejections[0][0].is_none());
+                assert!(plan.rejections[1][0].is_some());
+                assert_eq!("phy", plan.physical_tables["m"]);
+            } else {
+                assert!(!plan.physical_tables.contains_key("m"));
+                assert!(plan.rejections.iter().flatten().all(|error| {
+                    error
+                        .as_ref()
+                        .unwrap()
+                        .contains("cannot mix native histogram")
+                }));
+            }
+        }
+    }
+
     #[test]
     fn test_reused_plan_checks_each_value_and_timestamp() {
         let schema = vec![api::v1::helper::time_index_column_schema(
@@ -769,6 +1005,21 @@ mod tests {
         rows.schema[1].datatype = ColumnDataType::String as i32;
         assert!(validate_physical_columns(&rows, &columns, false).is_err());
         assert!(validate_physical_columns(&rows, &columns, true).is_ok());
+    }
+
+    #[test]
+    fn narthex_cannot_add_histogram_field() {
+        let rows = Rows {
+            schema: vec![common_query::native_histogram::native_histogram_column_schema().unwrap()],
+            rows: vec![],
+        };
+        let mut columns = PhysicalColumns::new(default_physical_columns_for_kind(
+            TimeUnit::Microsecond,
+            MetricPhysicalSchemaKind::NarthexFloat,
+        ));
+        validate_physical_columns(&rows, &columns, true).unwrap();
+        columns.narthex = true;
+        assert!(validate_physical_columns(&rows, &columns, true).is_err());
     }
 
     #[test]

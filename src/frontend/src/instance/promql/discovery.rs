@@ -31,7 +31,6 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
     is_metric_engine_internal_column,
 };
-use store_api::mito_engine_options::SST_FORMAT_KEY;
 use store_api::storage::TableId;
 use table::TableRef;
 use table::metadata::TableInfo;
@@ -323,9 +322,7 @@ pub(super) fn is_logical_metric_table(table: &TableRef) -> bool {
 }
 
 pub(super) fn is_narthex_physical_info(info: &TableInfo) -> bool {
-    let options = &info.meta.options.extra_options;
-    let narthex = matches!(options.get(SST_FORMAT_KEY), Some(format) if format == "narthex");
-    info.meta.engine == METRIC_ENGINE_NAME && info.is_physical_table() && narthex
+    info.meta.engine == METRIC_ENGINE_NAME && info.meta.options.is_narthex_physical_table()
 }
 
 /// Returns whether a matcher selects a table or schema rather than a label column.
