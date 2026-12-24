@@ -257,10 +257,9 @@ impl LastFieldsBuilder {
 
 /// Dedup strategy that keeps the last non-null field for the same key.
 ///
-/// It assumes that batches from files and memtables don't contain duplicate rows
-/// and the merge reader never concatenates batches from different source.
-///
-/// We might implement a new strategy if we need to process files with duplicate rows.
+/// `LastNonNullIter::next_batch_for_merge` splits batches at duplicate timestamps
+/// before calling `push_batch`, so a pushed batch overlaps the buffer only at its
+/// first row and only that row needs checking.
 pub(crate) struct LastNonNull {
     /// Buffered batch that fields in the last row may be updated.
     buffer: Option<Batch>,
@@ -323,7 +322,6 @@ impl LastNonNull {
         }
 
         metrics.num_unselected_rows += 1;
-        // We assumes each batch doesn't contain duplicate rows so we only need to check the first row.
         if batch.num_rows() == 1 {
             self.last_fields.push_first_row(&batch);
             metrics.dedup_cost += start.elapsed();
