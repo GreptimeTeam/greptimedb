@@ -708,6 +708,7 @@ class BenchmarkImagePullTest(unittest.TestCase):
         text = (SCRIPTS.parent / "workflows/general-logs.yml").read_text()
         self.assertIn("  workflow_dispatch:", text)
         self.assertNotIn("pull_request:", text)
+        self.assertIn("options: [quick, smoke, standard, large]\n        default: smoke", text)
         checkouts = [step for step in text.split("\n    - ") if "repository: GreptimeTeam/o11ybench" in step]
         self.assertEqual(len(checkouts), 2)
         for checkout in checkouts:
