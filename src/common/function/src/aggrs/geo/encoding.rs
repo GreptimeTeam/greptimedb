@@ -14,6 +14,8 @@
 
 use std::sync::Arc;
 
+use common_memory_manager::{TrackAlloc, TrackedVec};
+
 use arrow::array::AsArray;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::common::cast::as_primitive_array;
@@ -35,11 +37,22 @@ const LONGITUDE_FIELD: &str = "lng";
 const TIMESTAMP_FIELD: &str = "timestamp";
 const DEFAULT_LIST_FIELD_NAME: &str = "item";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct JsonEncodePathAccumulator {
-    lat: Vec<Option<f64>>,
-    lng: Vec<Option<f64>>,
-    timestamp: Vec<Option<i64>>,
+    lat: TrackedVec<Option<f64>>,
+    lng: TrackedVec<Option<f64>>,
+    timestamp: TrackedVec<Option<i64>>,
+}
+
+impl Default for JsonEncodePathAccumulator {
+    fn default() -> Self {
+        let allocator = TrackAlloc::default();
+        Self {
+            lat: TrackedVec::new_in(allocator.clone()),
+            lng: TrackedVec::new_in(allocator.clone()),
+            timestamp: TrackedVec::new_in(allocator),
+        }
+    }
 }
 
 impl JsonEncodePathAccumulator {
@@ -139,9 +152,9 @@ impl DfAccumulator for JsonEncodePathAccumulator {
     }
 
     fn evaluate(&mut self) -> DfResult<ScalarValue> {
-        let unordered_lng_array = Float64Array::from(self.lng.clone());
-        let unordered_lat_array = Float64Array::from(self.lat.clone());
-        let ts_array = Int64Array::from(self.timestamp.clone());
+        let unordered_lng_array = Float64Array::from_iter(self.lng.iter().copied());
+        let unordered_lat_array = Float64Array::from_iter(self.lat.iter().copied());
+        let ts_array = Int64Array::from_iter(self.timestamp.iter().copied());
 
         let ordered_indices = sort_to_indices(&ts_array, None, None)?;
         let lat_array = compute::take(&unordered_lat_array, &ordered_indices, None)?;
@@ -165,27 +178,19 @@ impl DfAccumulator for JsonEncodePathAccumulator {
     }
 
     fn size(&self) -> usize {
-        // Base size of JsonEncodePathAccumulator struct fields
-        let mut total_size = std::mem::size_of::<Self>();
-
-        // Size of vectors (approximation)
-        total_size += self.lat.capacity() * std::mem::size_of::<Option<f64>>();
-        total_size += self.lng.capacity() * std::mem::size_of::<Option<f64>>();
-        total_size += self.timestamp.capacity() * std::mem::size_of::<Option<i64>>();
-
-        total_size
+        std::mem::size_of::<Self>() + self.lat.allocator().requested_bytes()
     }
 
     fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
-        let lat_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
-            Some(self.lat.clone()),
-        ]));
-        let lng_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(vec![
-            Some(self.lng.clone()),
-        ]));
-        let ts_array = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
-            Some(self.timestamp.clone()),
-        ]));
+        let lat_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+            self.lat.iter().copied(),
+        )]));
+        let lng_array = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+            self.lng.iter().copied(),
+        )]));
+        let ts_array = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([Some(
+            self.timestamp.iter().copied(),
+        )]));
 
         let state_struct = StructArray::new(
             vec![
@@ -320,8 +325,21 @@ mod tests {
             .unwrap();
 
         // Get states
+        let expected1 = accumulator1.lat.capacity() * std::mem::size_of::<Option<f64>>()
+            + accumulator1.lng.capacity() * std::mem::size_of::<Option<f64>>()
+            + accumulator1.timestamp.capacity() * std::mem::size_of::<Option<i64>>();
+        assert_eq!(
+            accumulator1.size(),
+            std::mem::size_of::<JsonEncodePathAccumulator>() + expected1
+        );
+        let allocation1 = accumulator1.lat.allocator().clone();
+        let allocation2 = accumulator2.lat.allocator().clone();
         let state1 = accumulator1.state().unwrap();
         let state2 = accumulator2.state().unwrap();
+        drop(accumulator1);
+        drop(accumulator2);
+        assert_eq!(allocation1.requested_bytes(), 0);
+        assert_eq!(allocation2.requested_bytes(), 0);
 
         // Create a merged accumulator
         let mut merged = JsonEncodePathAccumulator::new();
