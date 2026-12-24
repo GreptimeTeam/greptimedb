@@ -1232,6 +1232,20 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
         }
     }
 
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let iter = self.part.read_narthex(
+            self.context.clone(),
+            self.sequence,
+            None,
+            crate::series_index::format::SampleSelection::SelectedIds(ids),
+        )?;
+        Some(charged(iter, &self.charges))
+    }
+
     fn record_batch_schema_hint(&self) -> Option<SchemaRef> {
         Some(self.part.schema())
     }

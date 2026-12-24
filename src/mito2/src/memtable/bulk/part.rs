@@ -1496,24 +1496,35 @@ impl EncodedBulkPart {
         })
     }
 
+    pub(super) fn read_narthex(
+        &self,
+        context: BulkIterContextRef,
+        sequence: Option<SequenceRange>,
+        mem_scan_metrics: Option<MemScanMetrics>,
+        selection: crate::series_index::format::SampleSelection,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let EncodedBulkPayload::Narthex(part) = &self.payload else {
+            return None;
+        };
+        let mut blocks = part.blocks(self.schema.clone());
+        blocks.selection = selection;
+        Some(Box::new(BulkPartBatchIter::with_source(
+            BatchSource::Narthex(blocks),
+            context,
+            sequence,
+            self.metadata.num_series as usize,
+            mem_scan_metrics,
+        )))
+    }
+
     pub(crate) fn read(
         &self,
         context: BulkIterContextRef,
         sequence: Option<SequenceRange>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
-        let parquet_part = match &self.payload {
-            EncodedBulkPayload::Parquet(part) => part,
-            EncodedBulkPayload::Narthex(part) => {
-                let iter = BulkPartBatchIter::with_source(
-                    BatchSource::Narthex(part.blocks(self.schema.clone())),
-                    context,
-                    sequence,
-                    self.metadata.num_series as usize,
-                    mem_scan_metrics,
-                );
-                return Ok(Some(Box::new(iter)));
-            }
+        let EncodedBulkPayload::Parquet(parquet_part) = &self.payload else {
+            return Ok(self.read_narthex(context, sequence, mem_scan_metrics, Default::default()));
         };
         let parquet_metadata = &parquet_part.metadata;
         // Compute skip_fields for row group pruning from the configured pre-filter mode.

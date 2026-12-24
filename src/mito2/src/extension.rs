@@ -230,6 +230,11 @@ impl MitoRegion {
             return StaleLeaderViewSnafu { region_id }.fail();
         }
         version.ensure_no_pending_tails()?;
+        // Series reads already request keys only. The metadata hint belongs
+        // to the follower's full scan, not this sequence-bounded tail.
+        if matches!(read, NarthexReadRequest::Series(_)) {
+            request.metadata_tag_scan = None;
+        }
         request.skip_sst_files = true;
         ScanRegion::new(
             version,
@@ -244,6 +249,13 @@ impl MitoRegion {
     /// Captures both file lists and the unflushed tail from one version.
     pub fn capture_narthex_sources(&self, time: TimestampRange) -> Result<NarthexSources> {
         let current = self.version_control.current();
+        // A file-only view has no later tail read to catch a demotion.
+        ensure!(
+            self.region_role() == RegionRole::Leader,
+            StaleLeaderViewSnafu {
+                region_id: self.region_id()
+            }
+        );
         let version = current.version;
         version.ensure_no_pending_tails()?;
         ensure!(

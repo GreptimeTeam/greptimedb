@@ -123,6 +123,7 @@ fn decode_nonnull_float_column(
 pub(crate) struct NarthexBlocks {
     part: NarthexBulkPart,
     schema: SchemaRef,
+    pub(crate) selection: crate::series_index::format::SampleSelection,
     next: usize,
     raw_key: Vec<u8>,
     labels: Option<crate::series_index::columnar::reader::MergeBlock>,
@@ -136,6 +137,10 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            if !self.selection.includes(block.id) {
+                self.next += 1;
+                continue;
+            }
             self.raw_key = self.part.series().raw_key(block.id, &mut self.labels)?;
             match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
@@ -162,6 +167,7 @@ impl NarthexBulkPart {
         NarthexBlocks {
             part: self.clone(),
             schema,
+            selection: Default::default(),
             next: 0,
             raw_key: Vec::new(),
             labels: None,
@@ -201,6 +207,12 @@ impl NarthexBulkPart {
     }
 }
 
+#[cfg(all(test, feature = "enterprise"))]
+std::thread_local! {
+    /// Leader-tail tests poll the in-memory decoder on the current thread.
+    pub(crate) static DECODED_MEMTABLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_block(
     part: &NarthexBulkPart,
     schema: &SchemaRef,
@@ -209,6 +221,8 @@ fn decode_block(
     key: &[u8],
 ) -> Result<RecordBatch> {
     let rows = block.rows as usize;
+    #[cfg(all(test, feature = "enterprise"))]
+    DECODED_MEMTABLE_ROWS.set(DECODED_MEMTABLE_ROWS.get() + rows);
     let columns = schema
         .fields()
         .iter()

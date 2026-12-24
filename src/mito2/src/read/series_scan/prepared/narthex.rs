@@ -876,12 +876,12 @@ fn selected_ranges(
             .map(|(index, _)| index)
             .collect(),
     );
-    let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.into());
+    let ids: Arc<[_]> = ids.into();
     let mut iters = Vec::<BoxedRecordBatchIterator>::with_capacity(ranges.len());
     for range in ranges {
-        let iter = range.build_record_batch_iter(None, None)?;
+        let iter = range.build_selected_iter(ids.clone())?;
         let columns = projection.clone();
-        let selection = selection.clone();
+        let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.clone());
         iters.push(Box::new(iter.filter_map(move |batch| {
             batch
                 .and_then(|batch| {
@@ -3021,12 +3021,91 @@ mod tests {
 
     #[cfg(feature = "enterprise")]
     #[tokio::test]
-    async fn leader_tail_reads_at_discovery_or_requests_a_new_view()
+    async fn leader_tail_selects_encoded_blocks_before_decoding()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use common_time::range::TimestampRange;
         use datatypes::arrow::datatypes::Float64Type;
         use store_api::storage::ScanRequest;
         use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+
+        use crate::read::stream::ScanBatch;
+        use crate::series_index::MetricSeriesId;
+        use crate::series_index::samples::SampleIds;
+        use crate::series_index::samples::reader::DECODED_MEMTABLE_ROWS;
+
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(10842, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.merge_threshold".into(), "4".into());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+        let region = engine.get_region(region_id).unwrap();
+        let mut ids = Vec::new();
+        for tsid in 1..=4 {
+            let key = new_sparse_primary_key(&[&tsid.to_string()], &region.metadata(), 10, tsid);
+            engine
+                .handle_request(region_id, sparse_metric_put(key, 1000, Some(tsid as f64)))
+                .await?;
+            ids.push(MetricSeriesId { table_id: 10, tsid });
+        }
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false)?;
+        }
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
+        let mut decoded = Vec::new();
+        for size in [4, 2, 1] {
+            let before = DECODED_MEMTABLE_ROWS.get();
+            let mut actual = Vec::new();
+            for chunk in ids.chunks(size) {
+                let mut stream = region
+                    .scan_leader_tail(
+                        ScanRequest {
+                            memtable_max_sequence: Some(view.committed_sequence),
+                            ..Default::default()
+                        },
+                        view.flushed_sequence,
+                        view.schema_version,
+                        NarthexReadRequest::Samples(chunk.to_vec()),
+                    )
+                    .await?;
+                while let Some(ScanBatch::RecordBatch(batch)) = stream.try_next().await? {
+                    let keys = SampleIds::new(
+                        batch
+                            .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                            .unwrap()
+                            .as_ref(),
+                    )?;
+                    let values = batch
+                        .column_by_name("field_0")
+                        .unwrap()
+                        .as_primitive::<Float64Type>();
+                    for row in 0..batch.num_rows() {
+                        let id = keys.id(row)?;
+                        assert_eq!(values.value(row), id.tsid as f64);
+                        actual.push(id);
+                    }
+                }
+            }
+            assert_eq!(actual, ids);
+            decoded.push(DECODED_MEMTABLE_ROWS.get() - before);
+        }
+        assert_eq!(decoded, [4, 4, 4]);
+        Ok(())
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn leader_tail_reads_at_discovery_or_requests_a_new_view()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use common_time::range::TimestampRange;
+        use datafusion_expr::{col, lit};
+        use datatypes::arrow::datatypes::Float64Type;
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+        use store_api::storage::{MetadataTagScan, ScanRequest};
 
         use crate::read::stream::{ScanBatch, ScanBatchStream};
         use crate::series_index::MetricSeriesId;
@@ -3095,6 +3174,29 @@ mod tests {
         ));
         let fresh = region.capture_narthex_sources(TimestampRange::min_to_max())?;
         check(scan(fresh.committed_sequence).await?, 2.0).await?;
+        let mut series = region
+            .scan_leader_tail(
+                ScanRequest {
+                    metadata_tag_scan: Some(MetadataTagScan::Logical(id.table_id)),
+                    filters: vec![col("tag_0").eq(lit("a"))],
+                    memtable_max_sequence: Some(fresh.committed_sequence),
+                    ..Default::default()
+                },
+                fresh.flushed_sequence,
+                fresh.schema_version,
+                NarthexReadRequest::Series(vec![TSID_COLUMN.to_string()]),
+            )
+            .await?;
+        let Some(ScanBatch::RecordBatch(batch)) = series.try_next().await? else {
+            panic!("expected a matching series");
+        };
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch.column(0).as_primitive::<UInt64Type>().value(0),
+            id.tsid
+        );
+        assert!(series.try_next().await?.is_none());
+
         Ok(())
     }
 
@@ -3104,6 +3206,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use common_time::Timestamp;
         use common_time::range::TimestampRange;
+        use store_api::region_engine::RegionRole;
 
         let mut env = TestEnv::new().await;
         let engine = env.create_engine(MitoConfig::default()).await;
@@ -3140,6 +3243,13 @@ mod tests {
         assert_eq!(1, after.files.len());
         // Neither index overlaps the query, but both cover the new sample file.
         assert_eq!(2, after.series_indexes.len());
+        assert!(after.tail.is_none());
+
+        engine.set_region_role(id, RegionRole::Follower)?;
+        assert!(matches!(
+            region.capture_narthex_sources(gap),
+            Err(crate::error::Error::StaleLeaderView { .. })
+        ));
         engine.stop().await?;
         Ok(())
     }

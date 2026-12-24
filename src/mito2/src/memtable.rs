@@ -942,6 +942,16 @@ pub trait IterBuilder: Send + Sync {
     /// Returns the iterator to read the range.
     fn build(&self, metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator>;
 
+    /// Optionally prune encoded blocks before decoding. Callers still filter
+    /// the output because other ranges may not support this optimization.
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        _ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        None
+    }
+
     /// Returns exact keys directly when the range has a separate key representation.
     /// Keys may repeat and may include rows excluded by query visibility.
     fn primary_keys(&self) -> Option<BoxedPrimaryKeyIterator> {
@@ -1207,6 +1217,18 @@ impl MemtableRange {
             err_msg: "Record batch iterator is not supported by this memtable",
         }
         .fail()
+    }
+
+    /// Reads a selected tail through the normal iterator when pushdown is unavailable.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn build_selected_iter(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Result<BoxedRecordBatchIterator> {
+        match self.context.builder.build_selected(ids) {
+            Some(iter) => Ok(iter),
+            None => self.build_record_batch_iter(None, None),
+        }
     }
 
     /// Returns a cheap schema hint for record batches yielded by this range.
