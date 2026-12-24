@@ -151,9 +151,8 @@ impl Instance {
     async fn discovery_table_infos(
         &self,
         names: &[TableName],
-        static_count: usize,
+        allow_missing: bool,
     ) -> server_error::Result<Vec<TableInfoRef>> {
-        // A missing or renamed binding must not turn a native aggregate into partial Flat results.
         let unresolved = || server_error::UnexpectedResultSnafu {
             reason: "could not resolve the complete set of PromQL discovery tables",
         };
@@ -161,15 +160,15 @@ impl Instance {
         if resolved.len() != names.len() {
             return unresolved().fail();
         }
-        // A missing named selector reads an empty vector. Once an ID is found,
-        // its metadata and physical binding must resolve just like a discovered ID.
+        // A missing named selector reads an empty vector. Physical owners and
+        // metadata for resolved IDs must always exist.
         let mut ids = Vec::with_capacity(names.len());
         let mut bound_names = Vec::with_capacity(names.len());
-        for (index, (name, id)) in names.iter().zip(resolved).enumerate() {
+        for (name, id) in names.iter().zip(resolved) {
             if let Some(id) = id {
                 ids.push(id);
                 bound_names.push(name);
-            } else if index >= static_count {
+            } else if !allow_missing {
                 return unresolved().fail();
             }
         }
@@ -195,19 +194,14 @@ impl Instance {
     pub(super) async fn handle_discovery_narthex_table(
         &self,
         static_targets: &[PermissionTableTarget],
-        discovered: &[PermissionTableTarget],
     ) -> server_error::Result<Option<String>> {
         let names = static_targets
             .iter()
-            .chain(discovered)
             .map(|target| TableName::new(&target.catalog, &target.schema, &target.table))
             .collect::<Vec<_>>();
         let mut owners = HashMap::new();
         let mut narthex = None;
-        for info in self
-            .discovery_table_infos(&names, static_targets.len())
-            .await?
-        {
+        for info in self.discovery_table_infos(&names, true).await? {
             if info.meta.engine != METRIC_ENGINE_NAME {
                 if info
                     .meta
@@ -246,7 +240,7 @@ impl Instance {
         }
         let (names, metrics): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
         for (owner, metric) in self
-            .discovery_table_infos(&names, 0)
+            .discovery_table_infos(&names, false)
             .await?
             .into_iter()
             .zip(metrics)

@@ -1949,9 +1949,8 @@ impl Instance {
         )
         .map_err(BoxedError::new)
         .context(ExternalSnafu)?;
-        // Default PromQL must authorize every matched name together, even when the
-        // statement cannot be expanded (for example, two discovery selectors).
-        // Explicit Native and TQL retain their grants-bounded discovery semantics.
+        // With Native disabled by default, automatic PromQL discovery still requires
+        // access to every match. Enabled Native and TQL discover only readable metrics.
         let require_all = matches!(req, PermissionReq::Action(PROMQL_QUERY)) && !native_promql;
         let native_option_stated = query_ctx
             .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
@@ -2320,10 +2319,8 @@ impl PrometheusHandler for Instance {
     async fn discovery_narthex_table(
         &self,
         static_targets: &[PermissionTableTarget],
-        discovered: &[PermissionTableTarget],
     ) -> server_error::Result<Option<String>> {
-        self.handle_discovery_narthex_table(static_targets, discovered)
-            .await
+        self.handle_discovery_narthex_table(static_targets).await
     }
 
     async fn query_metric_names_by_labels(
@@ -7149,23 +7146,18 @@ mod tests {
         )];
         assert_eq!(
             None,
-            instance
-                .discovery_narthex_table(&absent, &[])
-                .await
-                .unwrap()
+            instance.discovery_narthex_table(&absent).await.unwrap()
         );
         let missing_owner = [PermissionTableTarget::new(
             "greptime",
             "public",
             "cpu_usage",
         )];
-        for discovered in [&absent, &missing_owner] {
-            let error = instance
-                .discovery_narthex_table(&[], discovered)
-                .await
-                .unwrap_err();
-            assert_eq!(StatusCode::Unexpected, error.status_code());
-        }
+        let error = instance
+            .discovery_narthex_table(&missing_owner)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::Unexpected, error.status_code());
         Ok(())
     }
 

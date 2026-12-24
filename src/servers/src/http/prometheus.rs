@@ -815,7 +815,7 @@ async fn evaluate_promql_query(
         // An empty __name__ makes permission extraction unresolved, but names no table.
         targets.retain(|target| !target.table.is_empty());
         if let Some(table) =
-            try_call_return_response!(handler.discovery_narthex_table(&targets, &[]).await)
+            try_call_return_response!(handler.discovery_narthex_table(&targets).await)
         {
             let error = query::promql::error::NarthexTableUnsupportedSnafu { table }.build();
             return PrometheusJsonResponse::error(error.status_code(), error.output_msg());

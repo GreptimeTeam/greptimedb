@@ -265,12 +265,11 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
-    /// Returns a Narthex-backed table among the authorized inputs. Statically named
-    /// metrics may be absent, but every discovered metric must still resolve.
+    /// Checks authorized named inputs when legacy discovery matches no metrics.
+    /// Named metrics may be absent, but existing metrics must have valid bindings.
     async fn discovery_narthex_table(
         &self,
         _static_targets: &[PermissionTableTarget],
-        _discovered: &[PermissionTableTarget],
     ) -> Result<Option<String>> {
         crate::error::NotSupportedSnafu {
             feat: "discovery storage routing",

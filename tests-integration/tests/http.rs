@@ -3395,9 +3395,9 @@ async fn test_prometheus_default_discovery_empty_operands() {
     instance.guard.remove_all().await;
 }
 
-/// Native non-bare expressions with several discovery selectors are evaluated as written and
-/// authorized per discovered table, while operation, static target, legacy and bare-selector
-/// gates remain enforced.
+/// Explicit Native discovery filters both bare selectors and aggregates to readable metrics.
+/// Operation and named-target denials still fail the query. Legacy and default-off discovery
+/// require access to every match.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_prometheus_native_multi_discovery_permissions() {
     struct Checker {
