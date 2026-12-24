@@ -174,7 +174,8 @@ fn plan_fused_series(
         let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
             return Ok(None);
         };
-        let projected_tags =
+        let projected;
+        let tags: &[String] =
             if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
                 let schema = scan.schema();
                 let scan_names = schema
@@ -182,31 +183,19 @@ fn plan_fused_series(
                     .iter()
                     .map(|field| field.name().as_str())
                     .collect::<HashSet<_>>();
-                let projected: Vec<&str> = binding
+                projected = binding
                     .tags
                     .iter()
                     .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
-                    .map(String::as_str)
-                    .collect();
+                    .cloned()
+                    .collect::<Vec<_>>();
                 if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
                     return Err(DataFusionError::Plan("required labels missing".into()));
                 }
-                let full = projected.len()
-                    == binding
-                        .tags
-                        .iter()
-                        .filter(|tag| tag.as_str() != METRIC_NAME)
-                        .count();
-                (!full).then(|| {
-                    projected
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
+                &projected
             } else {
-                None
+                &binding.tags
             };
-        let tags = projected_tags.as_deref().unwrap_or(binding.tags.as_slice());
         let series_scan = series_scan(scan, metric_name, tags, &field_names, target_partitions)?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,

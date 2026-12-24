@@ -791,28 +791,24 @@ impl FusedSeries {
         Some(needed)
     }
 
-    /// Whether `projected` is the full binding or a valid ordered local `Partial` projection.
+    /// Whether `projected` is the full binding or includes labels needed by a local `Partial` projection.
     pub(crate) fn local_projection_ok(
         tree: &NativeTree,
         tags: &[String],
-        projected: &[&str],
+        projected: &[String],
     ) -> bool {
         let bound = move || {
             tags.iter()
                 .map(String::as_str)
                 .filter(|t| *t != METRIC_NAME)
         };
-        if projected.iter().copied().eq(bound()) {
+        if projected.iter().map(String::as_str).eq(bound()) {
             return true;
         }
         let Some(needed) = Self::local_partial_reads(tree, tags) else {
             return false;
         };
-        let mut binding = bound();
-        if !projected.iter().all(|tag| binding.any(|b| b == *tag)) {
-            return false;
-        }
-        let projected: HashSet<&str> = projected.iter().copied().collect();
+        let projected: HashSet<&str> = projected.iter().map(String::as_str).collect();
         bound().all(|tag| !needed.contains(tag) || projected.contains(tag))
     }
 
