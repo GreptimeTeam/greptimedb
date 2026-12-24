@@ -17,6 +17,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::ops::Range;
+use std::sync::Mutex;
 
 use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::buffer::BooleanBuffer;
@@ -51,7 +52,7 @@ use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
 use crate::error::{
-    ArrowSnafu, CollectRecordbatchSnafu, DataFusionSnafu, Result, UnexpectedResultSnafu,
+    ArrowSnafu, CollectRecordbatchSnafu, DataFusionSnafu, Error, Result, UnexpectedResultSnafu,
     status_code_to_http_status,
 };
 use crate::http::header::{GREPTIME_DB_HEADER_METRICS, collect_plan_metrics};
@@ -59,11 +60,67 @@ use crate::http::prometheus::{
     PromData, PromNativeHistogram, PromQueryResult, PromSeriesMatrix, PromSeriesVector,
     PrometheusResponse,
 };
+use crate::prometheus_handler::PrometheusRangeBatchSink;
 
 #[derive(Default)]
 struct PromSeriesSamples {
     values: Vec<(f64, PromSampleValue)>,
     histograms: Vec<(f64, PromNativeHistogram)>,
+}
+
+/// The request-private response buffer of a Prometheus range query.
+///
+/// It fills the same per-series accumulator [`PrometheusJsonResponse`] uses for
+/// a completed result, so a handler can merge the cached prefix while the tail
+/// executes and each verified tail batch as it arrives. Nothing merged here is
+/// emitted unless the caller finishes the sink, which it does only after the
+/// handler returns the request as sinked.
+pub(crate) struct PrometheusRangeSink {
+    metric_name: Option<String>,
+    state: Mutex<PrometheusRangeSinkState>,
+}
+
+#[derive(Default)]
+struct PrometheusRangeSinkState {
+    layout: Option<ColumnLayout>,
+    buffer: IndexMap<Vec<(String, String)>, PromSeriesSamples>,
+}
+
+impl PrometheusRangeSink {
+    pub(crate) fn new(metric_name: Option<String>) -> Self {
+        Self {
+            metric_name,
+            state: Mutex::new(PrometheusRangeSinkState::default()),
+        }
+    }
+
+    /// Completes the response data from the batches merged so far.
+    pub(crate) fn finish(&self) -> Result<PrometheusResponse> {
+        let state = std::mem::take(&mut *self.state.lock().unwrap());
+        if state.layout.is_none() {
+            return Ok(empty_data(ValueType::Matrix));
+        }
+        samples_to_data(state.buffer, ValueType::Matrix)
+    }
+}
+
+impl PrometheusRangeBatchSink for PrometheusRangeSink {
+    fn merge_batch(&self, batch: RecordBatch) -> Result<()> {
+        let state = &mut *self.state.lock().unwrap();
+        let PrometheusRangeSinkState { layout, buffer } = state;
+        if layout.is_none() {
+            *layout = Some(ColumnLayout::infer(&batch.schema)?);
+        }
+        let layout = layout
+            .as_ref()
+            .expect("layout inferred from the first batch");
+        merge_batch(buffer, layout, &batch, self.metric_name.as_deref())?;
+        Ok(())
+    }
+
+    fn discard(&self) {
+        *self.state.lock().unwrap() = PrometheusRangeSinkState::default();
+    }
 }
 
 /// A sample value of the Prometheus HTTP API JSON format.
@@ -276,28 +333,48 @@ impl PrometheusJsonResponse {
         }
         .await;
 
-        let result_type_string = result_type.to_string();
+        Self::finalize_response(response, result_type, collector)
+    }
 
-        let mut response = match response {
-            Ok(resp) => resp,
-            Err(err) => {
-                // Prometheus won't report error if querying nonexist label and metric
-                if err.status_code() == StatusCode::TableNotFound
-                    || err.status_code() == StatusCode::TableColumnNotFound
-                {
-                    Self::success(PrometheusResponse::PromData(PromData {
-                        result_type: result_type_string,
-                        ..Default::default()
-                    }))
-                } else {
-                    Self::error(err.status_code(), err.output_msg())
-                }
-            }
+    /// Completes a response from a range sink that received the handler's batches.
+    pub(crate) fn from_range_sink(
+        sink: &PrometheusRangeSink,
+        collector: Option<PromqlAnnotationCollector>,
+    ) -> Self {
+        Self::finalize_response(
+            sink.finish().map(Self::success),
+            ValueType::Matrix,
+            collector,
+        )
+    }
+
+    fn finalize_response(
+        result: Result<Self>,
+        result_type: ValueType,
+        collector: Option<PromqlAnnotationCollector>,
+    ) -> Self {
+        let mut response = match result {
+            Ok(response) => response,
+            Err(err) => Self::error_response(err, result_type),
         };
         if let Some(collector) = collector {
             response.append_promql_annotations(&collector);
         }
         response
+    }
+
+    fn error_response(err: Error, result_type: ValueType) -> Self {
+        // Prometheus won't report error if querying nonexist label and metric
+        if err.status_code() == StatusCode::TableNotFound
+            || err.status_code() == StatusCode::TableColumnNotFound
+        {
+            Self::success(PrometheusResponse::PromData(PromData {
+                result_type: result_type.to_string(),
+                ..Default::default()
+            }))
+        } else {
+            Self::error(err.status_code(), err.output_msg())
+        }
     }
 
     /// Convert [RecordBatches] to [PromData]

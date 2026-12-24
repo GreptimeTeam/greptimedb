@@ -86,11 +86,12 @@ use table::requests::{
 pub use super::result::prometheus_resp::{PromSampleValue, PrometheusJsonResponse};
 use crate::http::authorize::{first_non_empty, select_database};
 use crate::http::header::collect_plan_metrics;
+use crate::http::result::prometheus_resp::PrometheusRangeSink;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
-    PrometheusHandlerRef, metric_name_matches, resolve_schema_from_matchers,
+    PrometheusHandlerRef, PrometheusRangeResult, metric_name_matches, resolve_schema_from_matchers,
 };
 
 /// For [ValueType::Vector] result type
@@ -724,10 +725,19 @@ async fn do_range_query(
     let collector = query_ctx.remote_query_id().map(promql_annotation_collector);
     // Matrix serialization sorts samples and series, so execution order never
     // reaches the response.
+    let sink = Arc::new(PrometheusRangeSink::new(metric_name.clone()));
     let result = handler
-        .do_query_parsed(prom_query.with_unordered_output(), query_ctx)
+        .do_range_query_with_sink(prom_query.with_unordered_output(), query_ctx, sink.clone())
         .await;
-    PrometheusJsonResponse::from_query_result(result, metric_name, ValueType::Matrix, collector)
+    let output = match result {
+        Ok(PrometheusRangeResult::Sinked) => {
+            return PrometheusJsonResponse::from_range_sink(&sink, collector);
+        }
+        Ok(PrometheusRangeResult::Output(output)) => Ok(output),
+        Err(error) => Err(error),
+    };
+    drop(sink);
+    PrometheusJsonResponse::from_query_result(output, metric_name, ValueType::Matrix, collector)
         .await
 }
 

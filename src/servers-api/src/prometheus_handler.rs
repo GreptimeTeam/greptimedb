@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use auth::PermissionTableTargets;
 use catalog::CatalogManagerRef;
 use common_query::Output;
+use common_recordbatch::RecordBatch;
 use promql_parser::label::{MatchOp, Matcher};
 use promql_parser::parser::Expr as PromqlExpr;
 use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
@@ -75,6 +76,42 @@ pub fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
         MatchOp::Re(re) => re.is_match(table_name),
         MatchOp::NotRe(re) => !re.is_match(table_name),
     })
+}
+
+/// The request-private destination of a Prometheus range query's batches.
+///
+/// The HTTP response layer owns the per-series accumulator and hands one of these
+/// to the handler. The sink contract is:
+///
+/// - When the rollup cache admits the request and there is a nonempty rest to
+///   read, including a cold fill with no cached prefix, the handler merges the
+///   cached prefix (if any) while the tail runs and each verified tail batch as
+///   it arrives.
+/// - The caller emits the sink buffer only when the handler returns
+///   [`PrometheusRangeResult::Sinked`]. If a PromQL interceptor is installed, the
+///   cache is off, or the request bypasses the cached path, the handler returns
+///   [`PrometheusRangeResult::Output`] instead: the caller converts that ordinary
+///   result and emits no partial sink buffer.
+/// - If a request falls back to its original plan after merging into the sink,
+///   the handler calls [`Self::discard`] first, so nothing merged into the sink is
+///   emitted.
+pub trait PrometheusRangeBatchSink: Send + Sync {
+    /// Merges one batch into the request's response buffer.
+    fn merge_batch(&self, batch: RecordBatch) -> Result<()>;
+
+    /// Frees every batch merged so far before the request falls back to its own plan.
+    fn discard(&self) {}
+}
+
+pub type PrometheusRangeBatchSinkRef = Arc<dyn PrometheusRangeBatchSink>;
+
+/// What a handler did with a range query that was offered a sink, under the
+/// [`PrometheusRangeBatchSink`] contract.
+pub enum PrometheusRangeResult {
+    /// The caller emits the finished sink buffer.
+    Sinked,
+    /// The caller emits this ordinary result instead of the sink buffer.
+    Output(Output),
 }
 
 /// A Prometheus query paired with its parsed statement.
@@ -191,6 +228,22 @@ pub trait PrometheusHandler {
         query_ctx: QueryContextRef,
     ) -> Result<Output> {
         self.do_query(query.query(), query_ctx).await
+    }
+
+    /// Executes a parsed range query, reporting batches to `sink` under the
+    /// [`PrometheusRangeBatchSink`] contract.
+    ///
+    /// The default implementation runs [`Self::do_query_parsed`] and returns its
+    /// output, so only a caller that supplies a sink opts the handler in and every
+    /// other consumer keeps its ordinary path.
+    async fn do_range_query_with_sink(
+        &self,
+        query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+        _sink: PrometheusRangeBatchSinkRef,
+    ) -> Result<PrometheusRangeResult> {
+        let output = self.do_query_parsed(query, query_ctx).await?;
+        Ok(PrometheusRangeResult::Output(output))
     }
 
     /// Runs `PromQueryInterceptor::pre_execute` with no plan, for answers built without one.

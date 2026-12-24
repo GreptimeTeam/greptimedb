@@ -94,7 +94,8 @@ use servers_api::interceptor::{
 };
 use servers_api::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
-    PrometheusHandler, resolve_schema_from_matchers,
+    PrometheusHandler, PrometheusRangeBatchSinkRef, PrometheusRangeResult,
+    resolve_schema_from_matchers,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -120,6 +121,7 @@ use crate::error::{
     ExternalSnafu, InvalidSqlSnafu, ParseSqlSnafu, PermissionSnafu, PlanStatementSnafu, Result,
     SqlExecInterceptedSnafu, StatementTimeoutSnafu, TableOperationSnafu,
 };
+use crate::instance::promql_rollup_cache::RangeOutcome;
 use crate::promql_query_cache::PromqlRollupCache;
 use crate::service_config::InfluxdbMergeMode;
 use crate::stream_wrapper::CancellableStreamWrapper;
@@ -2039,35 +2041,21 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl PrometheusHandler for Instance {
-    async fn query_exemplars(
-        &self,
-        query: servers_api::exemplar::query::Query,
-        ctx: QueryContextRef,
-    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
-        self.query_exemplars_inner(query, ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query(
-        &self,
-        query: &PromQuery,
-        query_ctx: QueryContextRef,
-    ) -> server_error::Result<Output> {
-        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
-        self.do_query_parsed(query, query_ctx).await
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn do_query_parsed(
+impl Instance {
+    /// Executes a parsed Prometheus query, merging a cached range prefix into
+    /// `sink` when the HTTP range endpoint offered one.
+    async fn execute_prom_query(
         &self,
         query: ParsedPromQuery,
         query_ctx: QueryContextRef,
-    ) -> server_error::Result<Output> {
+        sink: Option<PrometheusRangeBatchSinkRef>,
+    ) -> server_error::Result<PrometheusRangeResult> {
         let interceptor = self
             .plugins
             .get::<PromQueryInterceptorRef<server_error::Error>>();
+        // `post_execute` sees the assembled output, so a request with an interceptor
+        // keeps the ordinary path instead of the sink.
+        let sink = if interceptor.is_some() { None } else { sink };
 
         self.check_prom_query_privilege(&query_ctx)?;
 
@@ -2149,17 +2137,25 @@ impl PrometheusHandler for Instance {
                 &plan,
                 &query_ctx,
                 ticket.cancellation_handle.clone(),
+                sink.as_ref(),
             )
             .await?;
 
         let output = match cached {
-            Some(rows) => Output {
-                data: OutputData::RecordBatches(rows),
-                // Every row was read into memory above, so the merged answer carries no
-                // stretches of one plan to point at.
-                meta: OutputMeta::default(),
-            },
-            None => {
+            RangeOutcome::Sinked { annotations } => {
+                Self::record_annotations(&query_ctx, &annotations);
+                return Ok(PrometheusRangeResult::Sinked);
+            }
+            RangeOutcome::Merged { rows, annotations } => {
+                Self::record_annotations(&query_ctx, &annotations);
+                Output {
+                    data: OutputData::RecordBatches(rows),
+                    // Every row was read into memory above, so the merged answer carries no
+                    // stretches of one plan to point at.
+                    meta: OutputMeta::default(),
+                }
+            }
+            RangeOutcome::Bypassed => {
                 let query_fut = self.statement_executor.exec_plan(plan, query_ctx.clone());
 
                 let output = CancellableFuture::new(query_fut, ticket.cancellation_handle.clone())
@@ -2180,7 +2176,51 @@ impl PrometheusHandler for Instance {
             other => other,
         };
         let output = Output { data, meta };
-        Ok(interceptor.post_execute(output, query_ctx)?)
+        let output = interceptor.post_execute(output, query_ctx)?;
+        Ok(PrometheusRangeResult::Output(output))
+    }
+}
+
+#[async_trait]
+impl PrometheusHandler for Instance {
+    async fn query_exemplars(
+        &self,
+        query: servers_api::exemplar::query::Query,
+        ctx: QueryContextRef,
+    ) -> server_error::Result<Vec<servers_api::exemplar::query::Series>> {
+        self.query_exemplars_inner(query, ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query(
+        &self,
+        query: &PromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        let query = ParsedPromQuery::parse(query.clone(), &query_ctx)?;
+        self.do_query_parsed(query, query_ctx).await
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_query_parsed(
+        &self,
+        query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+    ) -> server_error::Result<Output> {
+        match self.execute_prom_query(query, query_ctx, None).await? {
+            PrometheusRangeResult::Output(output) => Ok(output),
+            PrometheusRangeResult::Sinked => unreachable!("no sink was supplied"),
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn do_range_query_with_sink(
+        &self,
+        query: ParsedPromQuery,
+        query_ctx: QueryContextRef,
+        sink: PrometheusRangeBatchSinkRef,
+    ) -> server_error::Result<PrometheusRangeResult> {
+        self.execute_prom_query(query, query_ctx, Some(sink)).await
     }
 
     async fn pre_execute_unplanned(
@@ -3874,7 +3914,7 @@ mod tests {
             .plan(&statement, ctx.clone())
             .await
             .expect("the test statement plans");
-        instance
+        let cached = instance
             .cached_range_output(
                 &query,
                 eval_stmt,
@@ -3883,6 +3923,7 @@ mod tests {
                 &plan,
                 &ctx,
                 Arc::new(CancellationHandle::default()),
+                None,
             )
             .await
             .context(ExecutePromqlSnafu {
@@ -3890,7 +3931,14 @@ mod tests {
             })
             .with_context(|_| ExecuteSqlSnafu {
                 sql: query.query.clone(),
-            })
+            })?;
+        Ok(match cached {
+            crate::instance::promql_rollup_cache::RangeOutcome::Merged { rows, .. } => Some(rows),
+            crate::instance::promql_rollup_cache::RangeOutcome::Sinked { .. } => {
+                panic!("no sink was supplied")
+            }
+            crate::instance::promql_rollup_cache::RangeOutcome::Bypassed => None,
+        })
     }
 
     /// [`run_cached_range`] on a request the cache must serve.
@@ -3930,6 +3978,175 @@ mod tests {
         assert_eq!(printed(&uncached), printed(&cold));
         assert_eq!(printed(&uncached), printed(&warm));
         assert_eq!(1, cache.hit_count(), "the warm request was served the span");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_range_query_serves_the_cached_prefix_through_the_sink() -> TestResult<()> {
+        let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
+        let cache = cached.promql_rollup_cache().unwrap().clone();
+        let plain = metric_instance(None).await?;
+        let app = prom_range_query_app(&cached);
+        let plain_app = prom_range_query_app(&plain);
+        let first = "/v1/prometheus/api/v1/query_range?query=rate(cpu%5B5m%5D)&start=36000&end=39540&step=60&lookback=60";
+        // One step later the resident span answers the prefix and only the new last
+        // point reaches the tail, so the request takes the overlapping sink path.
+        let slid = "/v1/prometheus/api/v1/query_range?query=rate(cpu%5B5m%5D)&start=36060&end=39600&step=60&lookback=60";
+
+        let (status, cold) = get_prom_query(&app, first).await;
+        assert_eq!(axum::http::StatusCode::OK, status);
+        let (status, slid_warm) = get_prom_query(&app, slid).await;
+        assert_eq!(axum::http::StatusCode::OK, status);
+        let (status, slid_direct) = get_prom_query(&plain_app, slid).await;
+        assert_eq!(axum::http::StatusCode::OK, status);
+        let (status, first_direct) = get_prom_query(&plain_app, first).await;
+        assert_eq!(axum::http::StatusCode::OK, status);
+
+        assert_eq!(first_direct, cold, "the cold answer matches the direct one");
+        assert_eq!(
+            slid_direct, slid_warm,
+            "the sinked answer matches the direct one"
+        );
+        for response in [&cold, &slid_warm, &slid_direct] {
+            let results = response["data"]["result"]
+                .as_array()
+                .expect("a matrix result");
+            assert!(!results.is_empty(), "the full result is not empty");
+        }
+        assert_eq!(
+            1,
+            cache.hit_count(),
+            "the slid request was served the cached prefix"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interceptor_range_query_keeps_ordinary_output_and_posts_on_cached_slide()
+    -> TestResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::promql_query_cache::{PromqlRollupCache, PromqlRollupCacheConfig};
+
+        #[derive(Default)]
+        struct CountingPostExecute {
+            calls: AtomicUsize,
+        }
+
+        impl servers::interceptor::PromQueryInterceptor for CountingPostExecute {
+            type Error = servers::error::Error;
+
+            fn post_execute(
+                &self,
+                output: Output,
+                _query_ctx: QueryContextRef,
+            ) -> std::result::Result<Output, Self::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(output)
+            }
+        }
+
+        struct PanicOnMergeSink;
+
+        impl servers_api::prometheus_handler::PrometheusRangeBatchSink for PanicOnMergeSink {
+            fn merge_batch(&self, _batch: RecordBatch) -> servers_api::error::Result<()> {
+                panic!("an interceptor keeps the range sink empty");
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the test clock is after the epoch")
+            .as_secs() as i64;
+        let last = now - 15;
+        let rows = (0..7)
+            .map(|i| ((last - 360 + i * 60) * 1_000, i as f64))
+            .collect::<Vec<_>>();
+
+        let cache = Arc::new(PromqlRollupCache::new(
+            PromqlRollupCacheConfig::new(
+                1 << 20,
+                Duration::from_secs(300),
+                Duration::from_secs(3600),
+            )
+            .unwrap(),
+        ));
+
+        let hook = Arc::new(CountingPostExecute::default());
+        let plugins = Plugins::new();
+        plugins.insert::<servers::interceptor::PromQueryInterceptorRef<servers::error::Error>>(
+            hook.clone(),
+        );
+        let cached = test_instance_with_catalog_manager_and_cache(
+            catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
+                rows,
+            )),
+            test_table(1025, "target")?,
+            plugins,
+            None,
+            Arc::new(NoopProcedureExecutor),
+            Some(cache.clone()),
+        )
+        .await?;
+
+        let slide_query = PromQuery {
+            start: (last - 300).to_string(),
+            end: last.to_string(),
+            ..metric_range_query("abs(cpu)")
+        };
+        let prime_query = PromQuery {
+            start: (last - 360).to_string(),
+            end: (last - 60).to_string(),
+            ..slide_query.clone()
+        };
+
+        cached_rows(&cached, &prime_query).await?;
+        assert_eq!(1, cache.entry_count(), "the prime fills the cache");
+        assert_eq!(0, cache.hit_count(), "the prime served nothing");
+        assert_eq!(
+            0,
+            hook.calls.load(Ordering::SeqCst),
+            "the primed cache path is not intercepted"
+        );
+
+        let slide_ctx = test_query_ctx(2);
+        let slide = PrometheusHandler::do_range_query_with_sink(
+            &cached,
+            ParsedPromQuery::parse(slide_query.clone(), &slide_ctx)
+                .expect("the test query parses")
+                .with_unordered_output(),
+            slide_ctx,
+            Arc::new(PanicOnMergeSink),
+        )
+        .await
+        .with_context(|_| ExecutePromqlSnafu {
+            query: slide_query.query.clone(),
+        })
+        .with_context(|_| ExecuteSqlSnafu {
+            sql: slide_query.query.clone(),
+        })?;
+        let PrometheusRangeResult::Output(slide_output) = slide else {
+            panic!("an interceptor keeps the ordinary range output");
+        };
+        let OutputData::RecordBatches(slide_rows) = slide_output.data else {
+            panic!("the cached slide returns record batches");
+        };
+        assert_eq!(
+            1,
+            hook.calls.load(Ordering::SeqCst),
+            "post_execute ran for the cached slide"
+        );
+        assert_eq!(
+            1,
+            cache.hit_count(),
+            "the slide is served the cached prefix"
+        );
+        assert_eq!(6, row_count(&slide_rows), "the cached slide keeps its tail");
+
+        let uncached = promql_rows(&cached, &slide_query, test_query_ctx(3)).await?;
+        assert!(row_count(&uncached) > 0, "the compared answer is not empty");
+        assert_eq!(printed(&uncached), printed(&slide_rows));
         Ok(())
     }
 
@@ -10548,6 +10765,22 @@ mod tests {
             .route(
                 "/v1/prometheus/api/v1/query",
                 axum::routing::get(servers::http::prometheus::instant_query),
+            )
+            .with_state(handler)
+            .layer(axum::Extension(ctx))
+    }
+
+    /// The Prometheus range-query route served by `instance` itself.
+    fn prom_range_query_app(instance: &Instance) -> axum::Router {
+        let handler: servers::prometheus_handler::PrometheusHandlerRef = Arc::new(instance.clone());
+        let ctx = QueryContext::with(
+            common_catalog::consts::DEFAULT_CATALOG_NAME,
+            common_catalog::consts::DEFAULT_SCHEMA_NAME,
+        );
+        axum::Router::new()
+            .route(
+                "/v1/prometheus/api/v1/query_range",
+                axum::routing::get(servers::http::prometheus::range_query),
             )
             .with_state(handler)
             .layer(axum::Extension(ctx))
