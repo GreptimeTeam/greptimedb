@@ -725,19 +725,12 @@ mod tests {
         Ok(array)
     }
 
-    fn project_json2_root_binary_view(
+    fn project_json2_root_binary(
         array: &ArrayRef,
     ) -> std::result::Result<ArrayRef, Box<dyn std::error::Error>> {
         let field = test_json_field(array, true);
-        Ok(JsonArray::from(array).project_to_v2(field.as_ref(), &DataType::BinaryView)?)
-    }
-
-    fn test_json2_binary_view_field(array: &ArrayRef) -> Arc<Field> {
-        let field = Field::new("json", DataType::Binary, true)
-            .with_extension_type(Json2ExtensionType::default())
-            .with_data_type(array.data_type().clone());
-        assert!(is_json2_extension_type(&field));
-        Arc::new(field)
+        let target = JsonNativeType::Variant.as_arrow_type();
+        Ok(JsonArray::from(array).project_to_v2(field.as_ref(), &target)?)
     }
 
     fn invoke_json_get(
@@ -752,7 +745,7 @@ mod tests {
                 ColumnarValue::Scalar(ScalarValue::try_new_null(target)?),
             ],
             arg_fields: vec![
-                test_json2_binary_view_field(root),
+                test_json_field(root, true),
                 Arc::new(Field::new("path", DataType::Utf8, false)),
                 Arc::new(Field::new("with_type", target.clone(), true)),
             ],
@@ -763,18 +756,6 @@ mod tests {
         Ok(JsonGetWithType::default()
             .invoke_with_args(args)?
             .to_array(root.len())?)
-    }
-
-    fn extract_narrow_leaf(array: &ArrayRef, segments: &[String]) -> ArrayRef {
-        let mut current = array.clone();
-        for segment in segments {
-            current = current
-                .as_struct()
-                .column_by_name(segment)
-                .expect("narrow struct field")
-                .clone();
-        }
-        current
     }
 
     #[test]
@@ -805,8 +786,8 @@ mod tests {
             Some(json!({"n": "not-int"})),
         ];
         let v2 = build_json2_v2_remainder(&values)?;
-        let root = project_json2_root_binary_view(&v2)?;
-        assert_eq!(&DataType::BinaryView, root.data_type());
+        let root = project_json2_root_binary(&v2)?;
+        assert_eq!(&DataType::Binary, root.data_type());
 
         for path in ["$.n", r#"$."a.b""#, "$.obj", "$.arr", "$.u64"] {
             let segments = json_object_path(path)?.expect("object path");
@@ -839,7 +820,7 @@ mod tests {
             Some(json!({"f": [1, 2]})),
         ];
         let v2 = build_json2_v2_remainder(&values)?;
-        let root = project_json2_root_binary_view(&v2)?;
+        let root = project_json2_root_binary(&v2)?;
         let path = "$.f";
         let segments = json_object_path(path)?.expect("object path");
 
@@ -851,9 +832,11 @@ mod tests {
             test_json_field(&v2, true).as_ref(),
             &nested_projection_type(&segments, &DataType::Float64),
         )?;
-        let leaf = extract_narrow_leaf(&narrow, &segments);
-        assert_eq!(&DataType::Float64, leaf.data_type());
-        let via_float64 = JsonArray::from(&leaf).project_to(&DataType::Float32)?;
+        assert_eq!(
+            &DataType::Struct(vec![Arc::new(Field::new("f", DataType::Float64, true))].into()),
+            narrow.data_type()
+        );
+        let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
         assert_eq!(&udf, &via_float64);
         Ok(())
     }
@@ -864,7 +847,7 @@ mod tests {
         let input = "1.0000000596046448";
         let values = vec![Some(json!({"f": input}))];
         let v2 = build_json2_v2_remainder(&values)?;
-        let root = project_json2_root_binary_view(&v2)?;
+        let root = project_json2_root_binary(&v2)?;
         let path = "$.f";
         let segments = json_object_path(path)?.expect("object path");
 
@@ -876,8 +859,7 @@ mod tests {
             test_json_field(&v2, true).as_ref(),
             &nested_projection_type(&segments, &DataType::Float64),
         )?;
-        let leaf = extract_narrow_leaf(&narrow, &segments);
-        let via_float64 = JsonArray::from(&leaf).project_to(&DataType::Float32)?;
+        let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
 
         let udf = udf.as_primitive::<Float32Type>();
         let direct = direct.as_primitive::<Float32Type>();
