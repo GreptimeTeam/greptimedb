@@ -1758,7 +1758,7 @@ mod tests {
         primary_key_mapper_for_test,
     };
     use crate::config::MitoConfig;
-    use crate::region::options::{RegionOptions, TwcsOptions};
+    use crate::region::options::RegionOptions;
     use crate::sst::file::{FileMeta, Level};
     use crate::sst::version::SstVersion;
     use crate::test_util::memtable_util::metadata_for_test;
@@ -2112,7 +2112,7 @@ mod tests {
             (FormatType::Flat, false, MergeMode::LastRow, false),
         ] {
             region.region_options = RegionOptions {
-                compaction: CompactionOptions::Twcs(TwcsOptions {
+                compaction: CompactionOptions::Twcs(crate::region::options::TwcsOptions {
                     time_window: Some(Duration::from_secs(100)),
                     inactive_window_trigger_file_num: 2,
                     ..Default::default()
