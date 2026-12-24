@@ -116,6 +116,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   remains as inert plan metadata.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
+- **Local file cache** (`cache/local.rs`, `cache/file_cache.rs`): the directory lock must
+  cover every live reader and the initialization cleanup. A `Lease` must cover the open
+  descriptor and each blocking read that still uses it. An invalidation holds the name
+  reservation until its file and index entry are gone, so no replacement is published in
+  between.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.

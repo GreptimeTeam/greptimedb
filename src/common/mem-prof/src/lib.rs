@@ -19,7 +19,8 @@ mod jemalloc;
 #[cfg(not(windows))]
 pub use jemalloc::{
     activate_heap_profile, deactivate_heap_profile, dump_flamegraph, dump_pprof, dump_profile,
-    is_gdump_active, is_heap_profile_active, set_gdump_active, symbolicate_jeheap,
+    enable_background_threads, is_gdump_active, is_heap_profile_active, set_gdump_active,
+    symbolicate_jeheap,
 };
 
 #[cfg(windows)]
@@ -35,6 +36,11 @@ pub async fn dump_pprof() -> error::Result<Vec<u8>> {
 #[cfg(windows)]
 pub async fn dump_flamegraph() -> error::Result<Vec<u8>> {
     error::ProfilingNotSupportedSnafu.fail()
+}
+
+#[cfg(windows)]
+pub fn enable_background_threads() -> error::Result<bool> {
+    Ok(false)
 }
 
 #[cfg(windows)]
