@@ -22,26 +22,21 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_query::json_get;
 use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
 use common_telemetry::{debug, error, tracing, warn};
 use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
-use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, Operator, Volatility};
+use datafusion_expr::{Expr, Volatility};
 use datatypes::arrow::array::ArrayRef;
-use datatypes::arrow::datatypes::{
-    DataType as ArrowDataType, Field, Schema as ArrowSchema, SchemaRef,
-};
+use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::extension::json::{
-    Json2ExtensionType, Json2PhysicalLayout, is_json2_extension_type, json2_string_schema,
+    Json2ExtensionType, is_json2_extension_type, json2_string_schema,
 };
 use datatypes::prelude::DataType;
 use datatypes::types::json_type::JsonStringEncoding;
@@ -51,10 +46,8 @@ use mito_codec::row_converter::build_primary_key_codec;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
-use parquet::file::statistics::Statistics;
-use parquet::schema::types::SchemaDescriptor;
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt};
 use store_api::codec::PrimaryKeyEncoding;
@@ -95,6 +88,7 @@ use crate::sst::parquet::file_range::{
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
+use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings, bind_json_leaf_predicate};
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
@@ -104,9 +98,7 @@ use crate::sst::parquet::push_decoder::{
     PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
-use crate::sst::parquet::read_columns::{
-    ProjectionMaskPlan, build_projection_plan, find_int64_leaf_index,
-};
+use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::stats::RowGroupPruningStats;
@@ -577,8 +569,37 @@ impl ParquetReaderBuilder {
         let projection_plan =
             build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
+        let enable_json_leaf_binding = !self.compaction
+            && self.json2_rewrite_targets.is_empty()
+            && !self.pre_filter_mode.skip_fields();
+        let bound_json_leaf_predicate = if enable_json_leaf_binding {
+            self.predicate.as_ref().and_then(|predicate| {
+                bind_json_leaf_predicate(
+                    predicate,
+                    read_format.metadata(),
+                    self.expected_metadata.as_deref(),
+                    &read_format,
+                    parquet_schema_desc,
+                )
+            })
+        } else {
+            None
+        };
+        let json_leaf_bindings = bound_json_leaf_predicate
+            .as_ref()
+            .map(|bound| &bound.bindings);
+        let predicate = bound_json_leaf_predicate
+            .as_ref()
+            .map(|bound| &bound.predicate)
+            .or(self.predicate.as_ref());
         let selection = self
-            .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
+            .row_groups_to_read(
+                &read_format,
+                &parquet_meta,
+                predicate,
+                json_leaf_bindings,
+                &mut metrics.filter_metrics,
+            )
             .await;
 
         if selection.is_empty() {
@@ -592,29 +613,23 @@ impl ParquetReaderBuilder {
             .map(|meta| meta.schema.clone())
             .unwrap_or_else(|| region_meta.schema.clone());
 
-        let dyn_filters = if let Some(predicate) = &self.predicate {
-            predicate.dyn_filters().as_ref().clone()
-        } else {
-            vec![]
-        };
+        let dyn_filters = predicate
+            .map(|predicate| predicate.dyn_filters().as_ref().clone())
+            .unwrap_or_default();
 
         let codec = build_primary_key_codec(read_format.metadata());
 
-        // A JSON2 rewrite read re-encodes its JSON2 columns with `CoerceOrNull`, so a leaf of
-        // the file no longer bounds the value the predicate sees, and a compaction rewrites the
-        // rows it reads and must keep every one of them. Both keep their ordinary prefilters;
-        // only the JSON2 leaf filter is theirs to lose.
-        let enable_json_leaf_prefilter = !self.compaction && self.json2_rewrite_targets.is_empty();
         let filter_plan = build_reader_filter_plan(
-            self.predicate.as_ref(),
+            predicate,
             self.expected_metadata.as_deref(),
             self.pre_filter_mode,
             self.enable_predicate_prefilter,
-            enable_json_leaf_prefilter,
+            enable_json_leaf_binding,
             self.postpone_time_index_filter,
             &read_format,
             &codec,
             &parquet_meta,
+            json_leaf_bindings,
         );
 
         if deferred
@@ -998,6 +1013,8 @@ impl ParquetReaderBuilder {
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
+        predicate: Option<&Predicate>,
+        bindings: Option<&JsonLeafBindings>,
         metrics: &mut ReaderFilterMetrics,
     ) -> RowGroupSelection {
         let num_row_groups = parquet_meta.num_row_groups();
@@ -1027,6 +1044,8 @@ impl ParquetReaderBuilder {
                 num_rows as usize,
                 metrics,
                 skip_fields,
+                predicate,
+                bindings,
             )
             .await;
         if output.is_empty() {
@@ -1351,48 +1370,8 @@ impl ParquetReaderBuilder {
         }
     }
 
-    /// Returns the JSON2 leaf bounds that can prune this file's row groups.
-    ///
-    /// Each bound comes from a proven V2 `BIGINT` equality on a materialized leaf and is
-    /// resolved from the file alone, so it prunes the same row groups whatever the scan
-    /// projects. A scan that keeps delete markers or older row versions to merge, a compaction,
-    /// and a read that rewrites JSON2 layouts keep every row group instead.
-    fn json2_leaf_bounds(
-        &self,
-        read_format: &FlatReadFormat,
-        parquet_meta: &ParquetMetaData,
-    ) -> Vec<Json2LeafBound> {
-        if self.compaction
-            || self.pre_filter_mode.skip_fields()
-            || !self.json2_rewrite_targets.is_empty()
-        {
-            return Vec::new();
-        }
-        let Some(predicate) = &self.predicate else {
-            return Vec::new();
-        };
-        let parquet_schema = parquet_meta.file_metadata().schema_descr();
-
-        predicate
-            .exprs()
-            .iter()
-            .filter_map(|expr| {
-                let (_, leaf, value) = json_leaf_of_equality(
-                    read_format.metadata(),
-                    self.expected_metadata.as_deref(),
-                    read_format,
-                    parquet_schema,
-                    expr,
-                )?;
-                Some(Json2LeafBound {
-                    leaf_index: leaf.leaf_index(),
-                    value,
-                })
-            })
-            .collect()
-    }
-
     /// Computes row groups selection after min-max pruning.
+    #[allow(clippy::too_many_arguments)]
     async fn row_groups_by_minmax(
         &self,
         read_format: &FlatReadFormat,
@@ -1401,15 +1380,12 @@ impl ParquetReaderBuilder {
         total_row_count: usize,
         metrics: &mut ReaderFilterMetrics,
         skip_fields: bool,
+        predicate: Option<&Predicate>,
+        bindings: Option<&JsonLeafBindings>,
     ) -> RowGroupSelection {
-        let Some(predicate) = &self.predicate else {
+        let Some(predicate) = predicate else {
             return RowGroupSelection::new(row_group_size, total_row_count);
         };
-
-        // Computed before the cache key: a run that prunes by a JSON2 leaf must never share an
-        // entry with one that keeps every row group (a merge-dedup scan, a compaction, or a
-        // JSON2 rewrite read).
-        let json2_bounds = self.json2_leaf_bounds(read_format, parquet_meta);
 
         let file_id = self.file_handle.file_id().file_id();
         let index_result_cache = self.cache_strategy.index_result_cache();
@@ -1423,7 +1399,9 @@ impl ParquetReaderBuilder {
                     .map(|expr| format!("{expr:?}"))
                     .collect::<Vec<_>>();
                 exprs.sort();
-                exprs.extend(json2_bounds.iter().map(Json2LeafBound::cache_key));
+                if let Some(bindings) = bindings {
+                    bindings.extend_cache_key(&mut exprs);
+                }
                 let schema_version = self
                     .expected_metadata
                     .as_ref()
@@ -1460,28 +1438,39 @@ impl ParquetReaderBuilder {
             self.expected_metadata.clone(),
             skip_fields,
         );
+        let stats = match bindings {
+            Some(bindings) if !bindings.is_empty() => stats.with_bindings(bindings),
+            _ => stats,
+        };
         let prune_schema = self
             .expected_metadata
             .as_ref()
             .map(|meta| meta.schema.arrow_schema())
             .unwrap_or_else(|| region_meta.schema.arrow_schema());
+        let prune_schema = match bindings {
+            Some(bindings) if !bindings.is_empty() => {
+                let fields = prune_schema
+                    .fields()
+                    .iter()
+                    .cloned()
+                    .chain(bindings.schema_fields().into_iter().map(Arc::new))
+                    .collect::<Vec<_>>();
+                Arc::new(ArrowSchema::new_with_metadata(
+                    fields,
+                    prune_schema.metadata().clone(),
+                ))
+            }
+            _ => prune_schema.clone(),
+        };
 
         // Here we use the schema of the SST to build the physical expression. If the column
         // in the SST doesn't have the same column id as the column in the expected metadata,
         // we will get a None statistics for that column.
-        let mask = predicate.prune_with_stats(&stats, prune_schema);
-        // A row group whose leaf range excludes the literal cannot hold a matching row. The
-        // predicate above the scan still re-applies, so this only drops row groups it rejects.
+        let mask = predicate.prune_with_stats(&stats, &prune_schema);
         let output = RowGroupSelection::from_full_row_group_ids(
-            mask.iter().enumerate().filter_map(|(row_group, keep)| {
-                (*keep
-                    && !json2_bounds.iter().any(|bound| {
-                        row_groups
-                            .get(row_group)
-                            .is_some_and(|group| bound.prunes(group))
-                    }))
-                .then_some(row_group)
-            }),
+            mask.iter()
+                .enumerate()
+                .filter_map(|(row_group, keep)| keep.then_some(row_group)),
             row_group_size,
             total_row_count,
         );
@@ -2148,6 +2137,8 @@ pub(crate) struct SimpleFilterContext {
     column_id: ColumnId,
     /// Semantic type of the column.
     semantic_type: SemanticType,
+    /// File-local JSON2 leaf binding this filter reads, if rewritten.
+    leaf: Option<JsonLeafBinding>,
 }
 
 impl SimpleFilterContext {
@@ -2160,13 +2151,40 @@ impl SimpleFilterContext {
         expected_meta: Option<&RegionMetadata>,
         expr: &Expr,
     ) -> Option<Self> {
+        Self::new_opt_with_bindings(sst_meta, expected_meta, expr, None)
+    }
+
+    /// Creates a context for the `expr`, resolving bound JSON2 leaf columns.
+    pub(crate) fn new_opt_with_bindings(
+        sst_meta: &RegionMetadataRef,
+        expected_meta: Option<&RegionMetadata>,
+        expr: &Expr,
+        bindings: Option<&JsonLeafBindings>,
+    ) -> Option<Self> {
         let filter = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
-            expected_meta
-                .unwrap_or(sst_meta)
-                .column_by_name(name)
-                .map(|column| column.column_schema.data_type.as_arrow_type())
+            if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(name)) {
+                Some(binding.leaf_type().clone())
+            } else {
+                expected_meta
+                    .unwrap_or(sst_meta)
+                    .column_by_name(name)
+                    .map(|column| column.column_schema.data_type.as_arrow_type())
+            }
         })?;
         let expr_str = format!("{expr:?}");
+        if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(filter.column_name()))
+        {
+            if !binding.validate_root(sst_meta, expected_meta) {
+                return None;
+            }
+            return Some(Self {
+                filter: MaybeFilter::Filter(filter),
+                expr_str,
+                column_id: binding.root_column_id(),
+                semantic_type: SemanticType::Field,
+                leaf: Some(binding.clone()),
+            });
+        }
         let (column_metadata, maybe_filter) = match expected_meta {
             Some(meta) => {
                 // Gets the column metadata from the expected metadata.
@@ -2232,7 +2250,13 @@ impl SimpleFilterContext {
             expr_str,
             column_id: column_metadata.column_id,
             semantic_type: column_metadata.semantic_type,
+            leaf: None,
         })
+    }
+
+    /// Returns the JSON2 leaf binding this filter reads, if rewritten.
+    pub(crate) fn leaf_binding(&self) -> Option<&JsonLeafBinding> {
+        self.leaf.as_ref()
     }
 
     /// Returns the filter to evaluate.
@@ -2278,6 +2302,8 @@ pub(crate) struct PhysicalFilterContext {
     schema: SchemaRef,
     /// Whether the filter is immutable across queries.
     immutable: bool,
+    /// File-local JSON2 leaf binding this filter reads, if rewritten.
+    leaf: Option<JsonLeafBinding>,
 }
 
 /// A stable snapshot of the expression a producer published for a dynamic filter.
@@ -2299,17 +2325,53 @@ impl PhysicalFilterContext {
     ///
     /// Returns None if the expression doesn't reference exactly one column or the
     /// column to filter doesn't exist in the SST metadata or the expected metadata.
+    #[allow(dead_code)]
     pub(crate) fn new_opt(
         sst_meta: &RegionMetadataRef,
         expected_meta: Option<&RegionMetadata>,
         read_format: &FlatReadFormat,
         expr: &Expr,
     ) -> Option<Self> {
+        Self::new_opt_with_bindings(sst_meta, expected_meta, read_format, expr, None)
+    }
+
+    /// Creates a context for the `expr`, resolving bound JSON2 leaf columns.
+    pub(crate) fn new_opt_with_bindings(
+        sst_meta: &RegionMetadataRef,
+        expected_meta: Option<&RegionMetadata>,
+        read_format: &FlatReadFormat,
+        expr: &Expr,
+        bindings: Option<&JsonLeafBindings>,
+    ) -> Option<Self> {
         if !Self::is_prefilter_candidate(expr) {
             return None;
         }
         let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
+        if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(&column_name)) {
+            if !binding.validate_root(sst_meta, expected_meta) {
+                return None;
+            }
+            let field = Arc::new(Field::new(&column_name, binding.leaf_type().clone(), true));
+            let schema = Arc::new(ArrowSchema::new(vec![field]));
+            let physical_expr = Predicate::to_physical_expr(expr, &schema)
+                .inspect_err(|e| {
+                    error!(e; "Unable to build physical filter for {expr}, schema: {schema:?}");
+                })
+                .ok()?;
+            let immutable = expr_is_immutable(expr);
+            return Some(Self {
+                filter: Some(physical_expr),
+                dynamic: None,
+                expr_str,
+                column_id: binding.root_column_id(),
+                column_name,
+                semantic_type: SemanticType::Field,
+                schema,
+                immutable,
+                leaf: Some(binding.clone()),
+            });
+        }
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
         // The column must be present in the projected arrow schema for the
@@ -2333,7 +2395,13 @@ impl PhysicalFilterContext {
             semantic_type: column_metadata.semantic_type,
             schema,
             immutable,
+            leaf: None,
         })
+    }
+
+    /// Returns the JSON2 leaf binding this filter reads, if rewritten.
+    pub(crate) fn leaf_binding(&self) -> Option<&JsonLeafBinding> {
+        self.leaf.as_ref()
     }
 
     /// Creates a context for a producer-owned dynamic filter.
@@ -2382,6 +2450,7 @@ impl PhysicalFilterContext {
             schema,
             // The producer republishes the expression while the scan runs.
             immutable: false,
+            leaf: None,
         })
     }
 
@@ -2564,323 +2633,6 @@ impl PhysicalFilterContext {
     /// Returns true if the original logical expression is immutable across queries.
     pub(crate) fn is_immutable(&self) -> bool {
         self.immutable
-    }
-}
-
-/// The parts of `json_get(column, 'object.path', NULL::BIGINT) = <integer literal>`.
-struct JsonLeafEquality {
-    /// Name of the JSON2 root column.
-    column_name: String,
-    /// Object path below the root column.
-    path: Vec<String>,
-    /// Literal the leaf is compared against.
-    value: i64,
-}
-
-/// A JSON2 V2 object path this file materializes as one plain `BIGINT` leaf.
-///
-/// Resolved from the file alone — its Arrow root field and its parquet schema — so the same
-/// file yields the same leaf for every scan. The read projection is not consulted: a scan
-/// appends the columns its filters reference to its read columns anyway, and the projection
-/// has no say in whether the leaf proves the comparison.
-#[derive(Clone)]
-pub(crate) struct JsonInt64Leaf {
-    /// Name of the JSON2 root column.
-    column_name: String,
-    /// Object path below the root column.
-    path: Vec<String>,
-    /// Index of the leaf in the parquet schema.
-    leaf_index: usize,
-}
-
-impl JsonInt64Leaf {
-    /// Resolves `path` under `column_name`, or `None` when this file cannot prove the leaf.
-    ///
-    /// Requires the JSON2 **V2** root layout and one exact plain `INT64` leaf for the whole
-    /// path. `is_json2_extension_type` alone also accepts V1, whose same-named field is not
-    /// covered by the V2 rule this proof needs.
-    fn resolve(
-        arrow_schema: &SchemaRef,
-        parquet_schema: &SchemaDescriptor,
-        column_name: &str,
-        path: &[String],
-    ) -> Option<Self> {
-        let (root_index, field) = arrow_schema.column_with_name(column_name)?;
-        // `arrow_schema` and the parquet roots share their order.
-        if parquet_schema
-            .root_schema()
-            .get_fields()
-            .get(root_index)?
-            .name()
-            != column_name
-        {
-            return None;
-        }
-        if !Json2PhysicalLayout::try_from_root(field)
-            .ok()?
-            .is_version_2()
-        {
-            return None;
-        }
-        if !json2_leaf_is_int64(field, path) {
-            return None;
-        }
-        let mut full_path = Vec::with_capacity(path.len() + 1);
-        full_path.push(column_name.to_string());
-        full_path.extend(path.iter().cloned());
-        let leaf_index = find_int64_leaf_index(parquet_schema, &full_path)?;
-
-        Some(Self {
-            column_name: column_name.to_string(),
-            path: path.to_vec(),
-            leaf_index,
-        })
-    }
-
-    /// Returns the name of the JSON2 root column.
-    pub(crate) fn column_name(&self) -> &str {
-        &self.column_name
-    }
-
-    /// Returns the object path below the root column.
-    pub(crate) fn path(&self) -> &[String] {
-        &self.path
-    }
-
-    /// Returns the parquet leaf index.
-    pub(crate) fn leaf_index(&self) -> usize {
-        self.leaf_index
-    }
-}
-
-/// Resolves the leaf a proven JSON2 `BIGINT` equality reads, from the file alone.
-///
-/// The row-level prefilter and the row-group statistics pruning share it so both accept exactly
-/// the same shapes and reject the same ones.
-fn json_leaf_of_equality(
-    sst_meta: &RegionMetadataRef,
-    expected_meta: Option<&RegionMetadata>,
-    read_format: &FlatReadFormat,
-    parquet_schema: &SchemaDescriptor,
-    expr: &Expr,
-) -> Option<(ColumnId, JsonInt64Leaf, i64)> {
-    // Only the flat layout reads one parquet root per JSON2 column.
-    if !read_format.batch_has_raw_pk_columns() {
-        return None;
-    }
-    let leaf_eq = parse_json_leaf_equality(expr)?;
-    let column =
-        PhysicalFilterContext::validated_column(sst_meta, expected_meta, &leaf_eq.column_name)?;
-    if !column.column_schema.data_type.is_json2() {
-        return None;
-    }
-    let leaf = JsonInt64Leaf::resolve(
-        read_format.arrow_schema(),
-        parquet_schema,
-        &leaf_eq.column_name,
-        &leaf_eq.path,
-    )?;
-
-    Some((column.column_id, leaf, leaf_eq.value))
-}
-
-/// Context to prune a row group by an equality on one leaf of a JSON2 object.
-///
-/// `h.status = 500` reaches the reader as `json_get(h, '$.status', NULL::BIGINT) = 500`, which
-/// [`SimpleFilterEvaluator`] and [`PhysicalFilterContext`] both reject, so the prefilter reads
-/// nothing at all and the whole JSON2 root — including a remainder that holds every
-/// unmaterialized path — is decoded for the full projection.
-///
-/// A file that materializes `h.status` as its own `BIGINT` leaf lets the prefilter read that
-/// leaf alone and compare it with the literal. That is exact for a JSON2 V2 file: its writer
-/// moves the value at a materialized path out of the remainder, and only an explicit JSON null
-/// stays in both places as a null. A non-null leaf is therefore the value the path holds, and a
-/// null leaf means the path is missing or a JSON null, which `json_get` also returns as NULL.
-/// So `leaf = literal` is necessary for `json_get(...) = literal` to be true, whether `json_get`
-/// reads the leaf itself (a hinted read) or the value rebuilt from the leaves and the remainder
-/// (a whole-column read). The output projection is unchanged and the filter above the scan
-/// still re-applies the predicate.
-///
-/// Every other shape keeps the predicate on the normal path: a missing leaf, another leaf or
-/// literal type, a V1 or otherwise unexpected layout, a Variant ancestor, a path below a
-/// repeated node, and any comparison other than `=`.
-#[derive(Clone)]
-pub(crate) struct JsonLeafFilterContext {
-    /// The leaf this file materializes for the compared path.
-    leaf: JsonInt64Leaf,
-    /// Id of the root column.
-    column_id: ColumnId,
-    /// Literal the leaf must equal.
-    value: i64,
-}
-
-impl JsonLeafFilterContext {
-    /// Creates a context for `expr`, or `None` if this file cannot prune it.
-    pub(crate) fn new_opt(
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-        read_format: &FlatReadFormat,
-        parquet_schema: &SchemaDescriptor,
-        expr: &Expr,
-    ) -> Option<Self> {
-        let (column_id, leaf, value) =
-            json_leaf_of_equality(sst_meta, expected_meta, read_format, parquet_schema, expr)?;
-
-        Some(Self {
-            leaf,
-            column_id,
-            value,
-        })
-    }
-
-    /// Returns the name of the JSON2 root column.
-    pub(crate) fn column_name(&self) -> &str {
-        self.leaf.column_name()
-    }
-
-    /// Returns the object path below the root column.
-    pub(crate) fn path(&self) -> &[String] {
-        self.leaf.path()
-    }
-
-    /// Returns the parquet leaf index the prefilter pass reads.
-    pub(crate) fn leaf_index(&self) -> usize {
-        self.leaf.leaf_index()
-    }
-
-    /// Returns the column id.
-    pub(crate) fn column_id(&self) -> ColumnId {
-        self.column_id
-    }
-
-    /// Returns the literal the leaf must equal.
-    pub(crate) fn value(&self) -> i64 {
-        self.value
-    }
-}
-
-/// One proven JSON2 leaf equality that can prune row groups by the leaf's statistics.
-struct Json2LeafBound {
-    /// Index of the leaf column in the parquet schema.
-    leaf_index: usize,
-    /// Literal the leaf must equal.
-    value: i64,
-}
-
-impl Json2LeafBound {
-    /// Returns true when `row_group` cannot hold a row whose leaf equals `value`.
-    fn prunes(&self, row_group: &RowGroupMetaData) -> bool {
-        self.prunes_statistics(
-            row_group
-                .columns()
-                .get(self.leaf_index)
-                .and_then(|column| column.statistics()),
-        )
-    }
-
-    /// Returns true when `statistics` prove that no row of the group equals `value`.
-    ///
-    /// Only exact, ordered `INT64` statistics prove that: the leaf stores a plain signed
-    /// integer, so a recorded `[min, max]` bounds every value of the row group. Missing,
-    /// inexact and legacy-ordered statistics keep the row group, and so does an inverted
-    /// range, which bounds nothing at all.
-    fn prunes_statistics(&self, statistics: Option<&Statistics>) -> bool {
-        let Some(statistics) = statistics else {
-            return false;
-        };
-        let Statistics::Int64(stats) = statistics else {
-            return false;
-        };
-        if statistics.is_min_max_deprecated()
-            || !statistics.min_is_exact()
-            || !statistics.max_is_exact()
-        {
-            return false;
-        }
-        let (Some(min), Some(max)) = (stats.min_opt(), stats.max_opt()) else {
-            return false;
-        };
-        // Corrupt statistics can record an inverted range, which would put every value outside
-        // it; such a bound proves nothing.
-        if min > max {
-            return false;
-        }
-
-        self.value < *min || *max < self.value
-    }
-
-    /// Returns the marker that keeps a run applying this bound out of caches of runs without it.
-    fn cache_key(&self) -> String {
-        format!("json2-leaf-minmax:{}", self.leaf_index)
-    }
-}
-
-/// Returns true if `field`'s JSON2 physical layout stores `path` as a `BIGINT` leaf.
-fn json2_leaf_is_int64(field: &Field, path: &[String]) -> bool {
-    let mut data_type = field.data_type();
-    for segment in path {
-        let ArrowDataType::Struct(fields) = data_type else {
-            return false;
-        };
-        let Some(child) = fields.iter().find(|child| child.name() == segment.as_str()) else {
-            return false;
-        };
-        data_type = child.data_type();
-    }
-    matches!(data_type, ArrowDataType::Int64)
-}
-
-/// Parses the equality of a typed JSON2 object access and an integer literal.
-///
-/// Only the shape the JSON2 type hint rewriter emits is accepted; see
-/// [`JsonLeafFilterContext`] for why every other comparison stays on the normal path.
-fn parse_json_leaf_equality(expr: &Expr) -> Option<JsonLeafEquality> {
-    let Expr::BinaryExpr(binary) = expr else {
-        return None;
-    };
-    if binary.op != Operator::Eq {
-        return None;
-    }
-    let (func, literal) = match (
-        json_get_call(binary.left.as_ref()),
-        json_get_call(binary.right.as_ref()),
-    ) {
-        (Some(func), None) => (func, binary.right.as_literal()?),
-        (None, Some(func)) => (func, binary.left.as_literal()?),
-        _ => return None,
-    };
-    // Without the rewriter's third argument `json_get` returns text, so the comparison would
-    // convert the leaf instead of reading it as stored.
-    let [column, path, type_arg] = func.args.as_slice() else {
-        return None;
-    };
-    let Expr::Column(column) = column else {
-        return None;
-    };
-    if !matches!(type_arg, Expr::Literal(ScalarValue::Int64(None), _)) {
-        return None;
-    }
-    let ScalarValue::Int64(Some(value)) = literal else {
-        return None;
-    };
-    let path_literal = path.as_literal()?.try_as_str()??;
-    let path = json_get::json_object_path(path_literal).ok().flatten()?;
-    if path.is_empty() {
-        return None;
-    }
-
-    Some(JsonLeafEquality {
-        column_name: column.name.clone(),
-        path,
-        value: *value,
-    })
-}
-
-/// Returns the `json_get` call `expr` is, if any.
-fn json_get_call(expr: &Expr) -> Option<&ScalarFunction> {
-    match expr {
-        Expr::ScalarFunction(func) if func.func.name() == json_get::NAME => Some(func),
-        _ => None,
     }
 }
 
@@ -3105,16 +2857,15 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        Array, ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        Array, ArrayRef, AsArray, BinaryDictionaryBuilder, BooleanArray, Float64Array, Int64Array,
+        StringArray, StructArray, TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
+    use datatypes::arrow::buffer::NullBuffer;
     use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
-    use datatypes::extension::json::{
-        JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, JsonMetadata,
-    };
-    use datatypes::json::{JsonSettings, JsonTypeHint};
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint, TypeHintMismatchPolicy};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
@@ -3137,10 +2888,12 @@ mod tests {
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
-        build_reader_filter_plan, evaluate_physical_mask, execute_prefilter, json_leaf_filter_mask,
+        build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
         prefilter_read_projection,
     };
-    use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
+    use crate::sst::parquet::read_columns::{
+        ParquetReadColumn, ParquetReadColumns, find_json_leaf_index,
+    };
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
         new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
@@ -3729,6 +3482,7 @@ mod tests {
             &read_format,
             &codec,
             &parquet_meta,
+            None,
         );
         assert!(filter_plan.prefilter_builder.is_some());
 
@@ -4437,292 +4191,6 @@ mod tests {
         Ok(())
     }
 
-    /// Builds `json_get(column, 'path', NULL::BIGINT)`.
-    fn json_leaf_access(column: &str, path: &str) -> Expr {
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            JsonGetWithType::udf(),
-            vec![col(column), lit(path), lit(ScalarValue::Int64(None))],
-        ))
-    }
-
-    /// Builds `json_get(column, 'path', NULL::BIGINT) = value`.
-    fn json_leaf_eq_expr(column: &str, path: &str, value: i64) -> Expr {
-        json_leaf_access(column, path).eq(lit(value))
-    }
-
-    /// How to write the row groups of a JSON2 test SST.
-    #[derive(Default)]
-    struct Json2SstWrite {
-        /// Rows per row group; `0` writes a single row group.
-        rows_per_group: usize,
-        writer_props: Option<WriterProperties>,
-    }
-
-    /// One flat JSON2 SST whose column `j` materializes `settings`' hints.
-    struct Json2LeafSst {
-        object_store: ObjectStore,
-        file_handle: FileHandle,
-        file_path: String,
-        metadata: Arc<RegionMetadata>,
-        parquet_meta: Arc<ParquetMetaData>,
-        read_format: FlatReadFormat,
-    }
-
-    impl Json2LeafSst {
-        /// Writes `legacy` as the JSON2 column `j` in the V2 layout of `settings`.
-        async fn new(object_store: ObjectStore, settings: JsonSettings, legacy: ArrayRef) -> Self {
-            Self::new_with(object_store, settings, legacy, Json2SstWrite::default()).await
-        }
-
-        /// Writes `legacy` as the JSON2 column `j` in the V2 layout of `settings`.
-        async fn new_with(
-            object_store: ObjectStore,
-            settings: JsonSettings,
-            legacy: ArrayRef,
-            write: Json2SstWrite,
-        ) -> Self {
-            let extension = Field::new("j", legacy.data_type().clone(), true)
-                .with_extension_type(Json2ExtensionType::default());
-            let physical = JsonArray::from(&legacy)
-                .rewrite_to_v2(&extension, &settings, &settings)
-                .unwrap();
-            let extension_type = Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings)));
-            Self::from_column(object_store, physical, extension_type, write).await
-        }
-
-        /// Writes `legacy` as a JSON2 V1 column `j`: the legacy structured layout, without
-        /// layout-version metadata and without a remainder.
-        async fn new_v1(object_store: ObjectStore, legacy: ArrayRef) -> Self {
-            Self::new_v1_with(object_store, legacy, Json2SstWrite::default()).await
-        }
-
-        /// Writes `legacy` as a JSON2 V1 column `j` with the given row groups.
-        async fn new_v1_with(
-            object_store: ObjectStore,
-            legacy: ArrayRef,
-            write: Json2SstWrite,
-        ) -> Self {
-            let extension_type =
-                Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(JsonSettings::default())));
-            Self::from_column(object_store, legacy, extension_type, write).await
-        }
-
-        async fn from_column(
-            object_store: ObjectStore,
-            physical: ArrayRef,
-            extension_type: Json2ExtensionType,
-            write: Json2SstWrite,
-        ) -> Self {
-            let rows = physical.len();
-            let mut column_schema =
-                ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
-            column_schema.with_extension_type(&extension_type);
-            let mut metadata = RegionMetadataBuilder::new(RegionId::new(1024, 0));
-            metadata
-                .push_column_metadata(ColumnMetadata {
-                    column_schema,
-                    semantic_type: SemanticType::Field,
-                    column_id: 0,
-                })
-                .push_column_metadata(ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "ts",
-                        ConcreteDataType::timestamp_millisecond_datatype(),
-                        false,
-                    ),
-                    semantic_type: SemanticType::Timestamp,
-                    column_id: 1,
-                });
-            let metadata = Arc::new(metadata.build().unwrap());
-
-            let mut options = crate::sst::FlatSchemaOptions::default();
-            options
-                .concretized_json_types
-                .insert("j".to_string(), physical.data_type().clone());
-            let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
-            for _ in 0..rows {
-                keys.append(b"series").unwrap();
-            }
-            let batch = RecordBatch::try_new(
-                crate::sst::to_flat_sst_arrow_schema(&metadata, &options),
-                vec![
-                    physical,
-                    Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64)),
-                    Arc::new(keys.finish()),
-                    Arc::new(UInt64Array::from_value(1, rows)),
-                    Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
-                ],
-            )
-            .unwrap();
-
-            let file_handle = sst_file_handle(0, rows as i64);
-            let file_path = file_handle.file_path("json2_leaf_prefilter", PathType::Bare);
-            let rows_per_group = if write.rows_per_group == 0 {
-                rows
-            } else {
-                write.rows_per_group
-            };
-            let mut bytes = Vec::new();
-            let mut writer =
-                ArrowWriter::try_new(&mut bytes, batch.schema(), write.writer_props).unwrap();
-            let mut offset = 0;
-            while offset < rows {
-                let len = rows_per_group.min(rows - offset);
-                writer.write(&batch.slice(offset, len)).unwrap();
-                writer.flush().unwrap();
-                offset += len;
-            }
-            writer.close().unwrap();
-            let file_size = bytes.len() as u64;
-            object_store.write(&file_path, bytes).await.unwrap();
-
-            let mut cache_metrics = MetadataCacheMetrics::default();
-            let loader = MetadataLoader::new(object_store.clone(), &file_path, file_size);
-            let parquet_meta = Arc::new(loader.load(&mut cache_metrics).await.unwrap());
-            let read_format = FlatReadFormat::new(
-                metadata.clone(),
-                ReadColumns::new(vec![0]),
-                Some(batch.schema()),
-                &file_path,
-                false,
-            )
-            .unwrap();
-
-            Self {
-                object_store,
-                file_handle,
-                file_path,
-                metadata,
-                parquet_meta,
-                read_format,
-            }
-        }
-
-        fn parquet_schema(&self) -> &SchemaDescriptor {
-            self.parquet_meta.file_metadata().schema_descr()
-        }
-
-        /// Returns a read format for an explicit projection of this file.
-        fn read_format_with(&self, col_ids: Vec<ColumnId>) -> FlatReadFormat {
-            FlatReadFormat::new(
-                self.metadata.clone(),
-                ReadColumns::new(col_ids),
-                Some(self.read_format.arrow_schema().clone()),
-                &self.file_path,
-                false,
-            )
-            .unwrap()
-        }
-
-        /// Builds a row-group pruning builder for `predicate` over this file.
-        fn pruning_builder(
-            &self,
-            predicate: Predicate,
-            read_cols: ReadColumns,
-            pre_filter_mode: PreFilterMode,
-        ) -> ParquetReaderBuilder {
-            ParquetReaderBuilder::new(
-                "json2_leaf_minmax".to_string(),
-                PathType::Bare,
-                self.file_handle.clone(),
-                self.object_store.clone(),
-            )
-            .predicate(Some(predicate))
-            .projection(Some(read_cols))
-            .pre_filter_mode(pre_filter_mode)
-            .cache(CacheStrategy::Disabled)
-        }
-
-        /// Returns the row groups the min-max stage keeps for `builder`'s predicate.
-        async fn minmax_row_groups(
-            &self,
-            builder: &ParquetReaderBuilder,
-            read_format: &FlatReadFormat,
-        ) -> Vec<usize> {
-            let row_group_size = self.parquet_meta.row_group(0).num_rows() as usize;
-            let total_row_count = self.parquet_meta.file_metadata().num_rows() as usize;
-            let mut metrics = ReaderFilterMetrics::default();
-            builder
-                .row_groups_by_minmax(
-                    read_format,
-                    &self.parquet_meta,
-                    row_group_size,
-                    total_row_count,
-                    &mut metrics,
-                    builder.pre_filter_mode.skip_fields(),
-                )
-                .await
-                .iter()
-                .map(|(row_group, _)| *row_group)
-                .collect()
-        }
-
-        /// Builds the leaf filter for `expr` against this file.
-        fn leaf_filter(
-            &self,
-            read_format: &FlatReadFormat,
-            expr: &Expr,
-        ) -> Option<JsonLeafFilterContext> {
-            JsonLeafFilterContext::new_opt(
-                &self.metadata,
-                None,
-                read_format,
-                self.parquet_schema(),
-                expr,
-            )
-        }
-
-        /// Builds a reader over this file with `predicate` pushed down.
-        fn reader(&self, predicate: Predicate) -> RowGroupReaderBuilder {
-            let codec = build_primary_key_codec(self.metadata.as_ref());
-            let filter_plan = build_reader_filter_plan(
-                Some(&predicate),
-                None,
-                PreFilterMode::All,
-                true,
-                true,
-                false,
-                &self.read_format,
-                &codec,
-                &self.parquet_meta,
-            );
-            let parquet_schema = self.parquet_schema();
-            let source_schema = parquet_to_arrow_schema(
-                parquet_schema,
-                self.parquet_meta.file_metadata().key_value_metadata(),
-            )
-            .unwrap();
-            let projection = build_projection_plan(
-                self.read_format.parquet_read_columns(),
-                parquet_schema,
-                &source_schema,
-            )
-            .unwrap();
-            let arrow_metadata =
-                ArrowReaderMetadata::try_new(self.parquet_meta.clone(), ArrowReaderOptions::new())
-                    .unwrap();
-
-            RowGroupReaderBuilder {
-                memory_tracker: None,
-                file_handle: self.file_handle.clone(),
-                file_path: self.file_path.clone(),
-                parquet_meta: self.parquet_meta.clone(),
-                parquet_metadata_size: 0,
-                arrow_metadata,
-                output_schema: self.read_format.arrow_schema().clone(),
-                json2_rewrite_targets: HashMap::new(),
-                object_store: self.object_store.clone(),
-                projection,
-                has_nested_projection: false,
-                cache_strategy: CacheStrategy::Disabled,
-                prefilter_builder: filter_plan.prefilter_builder,
-                batch_size: DEFAULT_READ_BATCH_SIZE,
-                #[cfg(feature = "enterprise")]
-                remote_read: None,
-            }
-        }
-    }
-
     fn json_type_hint(path: &[&str], data_type: ConcreteDataType) -> JsonTypeHint {
         JsonTypeHint {
             path: path.iter().map(|segment| segment.to_string()).collect(),
@@ -4733,679 +4201,1306 @@ mod tests {
         }
     }
 
-    /// A JSON2 `BIGINT` hint materializes one leaf per file: the prefilter pass reads that
-    /// leaf instead of the whole root with its remainder, and keeps only the rows whose leaf
-    /// equals the literal.
-    #[tokio::test]
-    async fn test_json2_leaf_prefilter_reads_only_the_filter_leaf() {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let settings = JsonSettings::try_new(
-            vec![json_type_hint(
-                &["status"],
-                ConcreteDataType::int64_datatype(),
-            )],
-            Some(0),
-        )
-        .unwrap();
-        let statuses: ArrayRef = Arc::new(Int64Array::from(vec![
-            Some(500),
-            Some(404),
-            None,
-            Some(500),
-            Some(200),
-            None,
-        ]));
-        let payloads: ArrayRef = Arc::new(StringArray::from(
-            (0..6)
-                .map(|i| format!("{i}:{}", "x".repeat(4096)))
-                .collect::<Vec<_>>(),
-        ));
-        let legacy = StructArray::from(vec![
-            (
-                Arc::new(Field::new("payload", DataType::Utf8, true)),
-                payloads,
-            ),
-            (
-                Arc::new(Field::new("status", DataType::Int64, true)),
-                statuses,
-            ),
-        ]);
-        let legacy: ArrayRef = Arc::new(legacy);
-        let sst = Json2LeafSst::new(object_store, settings, legacy).await;
-
-        let parquet_schema = sst.parquet_schema();
-        let status_leaf = (0..parquet_schema.num_columns())
-            .find(|leaf| parquet_schema.column(*leaf).path().string() == "j.status")
-            .expect("materialized j.status leaf");
-        // The root also stores a Variant remainder, which the filter pass must not read.
-        assert!((0..parquet_schema.num_columns()).any(|leaf| {
-            parquet_schema.column(leaf).path().string()
-                == format!("j.{JSON2_REMAINDER_FIELD_NAME}.value")
-        }));
-
-        let reader = sst.reader(Predicate::new(vec![json_leaf_eq_expr("j", "status", 500)]));
-        let builder = reader
-            .prefilter_builder
-            .as_ref()
-            .expect("json2 leaf prefilter");
-        let prefilter_ctx = builder.build(0);
-        let projection = prefilter_read_projection(&prefilter_ctx, parquet_schema).unwrap();
-        for leaf in 0..parquet_schema.num_columns() {
-            assert_eq!(
-                leaf == status_leaf,
-                projection.leaf_included(leaf),
-                "leaf {} of the prefilter pass",
-                parquet_schema.column(leaf).path().string()
-            );
+    fn json_get_typed(column: &str, path: &str, type_null: Option<ScalarValue>) -> Expr {
+        let mut args = vec![col(column), lit(path)];
+        if let Some(type_null) = type_null {
+            args.push(lit(type_null));
         }
-
-        let mut prefilter_ctx = builder.build(0);
-        let result = execute_prefilter(
-            &mut prefilter_ctx,
-            &reader,
-            &RowGroupBuildContext {
-                row_group_idx: 0,
-                row_selection: None,
-                fetch_metrics: None,
-                prefetched: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(4, result.filtered_rows);
-        assert_eq!(
-            RowSelection::from(vec![
-                RowSelector::select(1),
-                RowSelector::skip(2),
-                RowSelector::select(1),
-                RowSelector::skip(2),
-            ]),
-            result.refined_selection
-        );
+        Expr::ScalarFunction(ScalarFunction::new_udf(JsonGetWithType::udf(), args))
     }
 
-    fn json_leaf_test_batch(fields: Fields, columns: Vec<ArrayRef>) -> RecordBatch {
-        let root = StructArray::new(fields, columns, None);
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new(
-                "j",
-                root.data_type().clone(),
-                true,
-            )])),
-            vec![Arc::new(root) as ArrayRef],
+    fn json_i64_eq(column: &str, path: &str, value: i64) -> Expr {
+        json_get_typed(column, path, Some(ScalarValue::Int64(None)))
+            .eq(lit(ScalarValue::Int64(Some(value))))
+    }
+
+    fn json_u64_eq(column: &str, path: &str, value: u64) -> Expr {
+        json_get_typed(column, path, Some(ScalarValue::UInt64(None)))
+            .eq(lit(ScalarValue::UInt64(Some(value))))
+    }
+
+    fn json_f64_eq(column: &str, path: &str, value: f64) -> Expr {
+        json_get_typed(column, path, Some(ScalarValue::Float64(None)))
+            .eq(lit(ScalarValue::Float64(Some(value))))
+    }
+
+    fn json_bool_eq(column: &str, path: &str, value: bool) -> Expr {
+        json_get_typed(column, path, Some(ScalarValue::Boolean(None)))
+            .eq(lit(ScalarValue::Boolean(Some(value))))
+    }
+
+    fn json_str_eq(column: &str, path: &str, value: &str) -> Expr {
+        json_get_typed(column, path, None).eq(lit(ScalarValue::Utf8View(Some(value.to_string()))))
+    }
+
+    fn json_str_typed_eq(column: &str, path: &str, value: &str) -> Expr {
+        json_get_typed(column, path, Some(ScalarValue::Utf8(None)))
+            .eq(lit(ScalarValue::Utf8View(Some(value.to_string()))))
+    }
+
+    fn json_i64_cmp(column: &str, path: &str, op: Operator, value: i64) -> Expr {
+        Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+            Box::new(json_get_typed(column, path, Some(ScalarValue::Int64(None)))),
+            op,
+            Box::new(lit(ScalarValue::Int64(Some(value)))),
+        ))
+    }
+
+    fn json_u64_cmp(column: &str, path: &str, op: Operator, value: u64) -> Expr {
+        Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+            Box::new(json_get_typed(
+                column,
+                path,
+                Some(ScalarValue::UInt64(None)),
+            )),
+            op,
+            Box::new(lit(ScalarValue::UInt64(Some(value)))),
+        ))
+    }
+
+    fn json_f64_cmp(column: &str, path: &str, op: Operator, value: f64) -> Expr {
+        Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+            Box::new(json_get_typed(
+                column,
+                path,
+                Some(ScalarValue::Float64(None)),
+            )),
+            op,
+            Box::new(lit(ScalarValue::Float64(Some(value)))),
+        ))
+    }
+
+    fn json_str_cmp(column: &str, path: &str, op: Operator, value: &str) -> Expr {
+        Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+            Box::new(json_get_typed(column, path, None)),
+            op,
+            Box::new(lit(ScalarValue::Utf8View(Some(value.to_string())))),
+        ))
+    }
+
+    fn json_leaf_behavior_settings() -> JsonSettings {
+        JsonSettings::try_new(
+            vec![
+                json_type_hint(&["i"], ConcreteDataType::int64_datatype()),
+                json_type_hint(&["u"], ConcreteDataType::uint64_datatype()),
+                json_type_hint(&["f"], ConcreteDataType::float64_datatype()),
+                json_type_hint(&["s"], ConcreteDataType::string_datatype()),
+                json_type_hint(&["b"], ConcreteDataType::boolean_datatype()),
+                json_type_hint(&["a", "b"], ConcreteDataType::int64_datatype()),
+                json_type_hint(&["a.b"], ConcreteDataType::int64_datatype()),
+                json_type_hint(&["code"], ConcreteDataType::int64_datatype()),
+            ],
+            Some(0),
         )
         .unwrap()
     }
 
-    fn json_leaf_test_filter(path: &[&str]) -> JsonLeafFilterContext {
-        JsonLeafFilterContext {
-            leaf: JsonInt64Leaf {
-                column_name: "j".to_string(),
-                path: path.iter().map(|segment| segment.to_string()).collect(),
-                leaf_index: 1,
-            },
-            column_id: 0,
-            value: 500,
+    fn full_json_target_type() -> JsonNativeType {
+        JsonNativeType::Object(JsonObjectType::from([
+            ("i".to_string(), JsonNativeType::i64()),
+            ("u".to_string(), JsonNativeType::u64()),
+            ("f".to_string(), JsonNativeType::f64()),
+            ("s".to_string(), JsonNativeType::String),
+            ("b".to_string(), JsonNativeType::Bool),
+            (
+                "a".to_string(),
+                JsonNativeType::Object(JsonObjectType::from([(
+                    "b".to_string(),
+                    JsonNativeType::i64(),
+                )])),
+            ),
+            ("a.b".to_string(), JsonNativeType::i64()),
+            ("code".to_string(), JsonNativeType::i64()),
+        ]))
+    }
+
+    fn dictionary_pk(rows: usize) -> ArrayRef {
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in 0..rows {
+            keys.append(b"series").unwrap();
+        }
+        Arc::new(keys.finish())
+    }
+
+    /// One flat SST written to an in-memory store.
+    struct WrittenJsonSst {
+        object_store: ObjectStore,
+        file_handle: FileHandle,
+        table_dir: String,
+        metadata: Arc<RegionMetadata>,
+        parquet_meta: Arc<ParquetMetaData>,
+    }
+
+    impl WrittenJsonSst {
+        fn parquet_schema(&self) -> &parquet::schema::types::SchemaDescriptor {
+            self.parquet_meta.file_metadata().schema_descr()
         }
     }
 
-    /// A null leaf never equals the literal, so it is pruned like any other miss.
-    #[test]
-    fn test_json_leaf_filter_mask_prunes_null_leaves() {
-        let batch = json_leaf_test_batch(
-            Fields::from(vec![Field::new("status", DataType::Int64, true)]),
-            vec![Arc::new(Int64Array::from(vec![
-                Some(500),
-                None,
-                Some(500),
-                Some(404),
-            ]))],
-        );
-
-        let mask =
-            json_leaf_filter_mask(&batch, &json_leaf_test_filter(&["status"]), "test").unwrap();
-
-        assert_eq!(
-            vec![true, false, true, false],
-            mask.iter().collect::<Vec<_>>()
-        );
-    }
-
-    /// A batch that does not carry the leaf keeps every row: an unexpected physical layout
-    /// only costs the pruning.
-    #[test]
-    fn test_json_leaf_filter_mask_keeps_rows_without_the_leaf() {
-        let filter = json_leaf_test_filter(&["status"]);
-
-        let without_leaf = json_leaf_test_batch(
-            Fields::from(vec![Field::new("payload", DataType::Utf8, true)]),
-            vec![Arc::new(StringArray::from(vec!["a", "b"]))],
-        );
-        let mask = json_leaf_filter_mask(&without_leaf, &filter, "test").unwrap();
-        assert_eq!(vec![true, true], mask.iter().collect::<Vec<_>>());
-
-        let another_type = json_leaf_test_batch(
-            Fields::from(vec![Field::new("status", DataType::Utf8, true)]),
-            vec![Arc::new(StringArray::from(vec!["500", "500"]))],
-        );
-        let mask = json_leaf_filter_mask(&another_type, &filter, "test").unwrap();
-        assert_eq!(vec![true, true], mask.iter().collect::<Vec<_>>());
-    }
-
-    /// Only the shape and the file layout that make the comparison exact are admitted.
-    #[tokio::test]
-    async fn test_json2_leaf_prefilter_keeps_unprovable_shapes_on_the_normal_path() {
+    async fn write_json_sst(
+        metadata: Arc<RegionMetadata>,
+        batch: RecordBatch,
+        rows_per_group: usize,
+        dir: &str,
+    ) -> WrittenJsonSst {
+        let rows = batch.num_rows();
+        let file_handle = sst_file_handle(0, rows as i64);
+        let file_path = file_handle.file_path(dir, PathType::Bare);
         let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let settings = JsonSettings::try_new(
-            vec![json_type_hint(
-                &["status"],
-                ConcreteDataType::int64_datatype(),
-            )],
-            Some(0),
-        )
-        .unwrap();
-        let statuses: ArrayRef = Arc::new(Int64Array::from(vec![Some(500), Some(404)]));
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("status", DataType::Int64, true)),
-            statuses,
-        )]));
-        let sst = Json2LeafSst::new(object_store, settings, legacy).await;
-        let format = &sst.read_format;
-
-        assert!(
-            sst.leaf_filter(format, &json_leaf_eq_expr("j", "status", 500))
-                .is_some()
-        );
-        // A missing leaf, a path through an array, another operator, an untyped read, and a
-        // non-integer comparison all stay on the normal path.
-        assert!(
-            sst.leaf_filter(format, &json_leaf_eq_expr("j", "missing", 500))
-                .is_none()
-        );
-        assert!(
-            sst.leaf_filter(format, &json_leaf_eq_expr("j", "status[0]", 500))
-                .is_none()
-        );
-        assert!(
-            sst.leaf_filter(
-                format,
-                &json_leaf_access("j", "status").not_eq(lit(500_i64))
-            )
-            .is_none()
-        );
-        let untyped = Expr::ScalarFunction(ScalarFunction::new_udf(
-            JsonGetWithType::udf(),
-            vec![col("j"), lit("status")],
-        ))
-        .eq(lit(500_i64));
-        assert!(sst.leaf_filter(format, &untyped).is_none());
-        let string_literal = Expr::ScalarFunction(ScalarFunction::new_udf(
-            JsonGetWithType::udf(),
-            vec![col("j"), lit("status"), lit(ScalarValue::Utf8View(None))],
-        ))
-        .eq(lit("500"));
-        assert!(sst.leaf_filter(format, &string_literal).is_none());
-
-        // A whole-root read asks for the root path only, so the leaf filter still applies.
-        let whole_root = FlatReadFormat::new(
-            sst.metadata.clone(),
-            ReadColumns::new(vec![0])
-                .with_json_target_types(BTreeMap::from([(0, JsonNativeType::Variant)])),
-            Some(format.arrow_schema().clone()),
-            &sst.file_path,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            vec![vec!["j".to_string()]],
-            whole_root.parquet_read_columns().columns()[0].nested_paths()
-        );
-        assert!(
-            sst.leaf_filter(&whole_root, &json_leaf_eq_expr("j", "status", 500))
-                .is_some()
-        );
-
-        // A narrow projection of this leaf still admits the filter: whether the pass is worth
-        // its second read of the leaf is the prefilter's cost decision, not a layout question.
-        let narrow = FlatReadFormat::new(
-            sst.metadata.clone(),
-            ReadColumns::new(vec![0]).with_json_target_types(BTreeMap::from([(
-                0,
-                JsonNativeType::Object(JsonObjectType::from([(
-                    "status".to_string(),
-                    JsonNativeType::i64(),
-                )])),
-            )])),
-            Some(format.arrow_schema().clone()),
-            &sst.file_path,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            vec![vec!["j".to_string(), "status".to_string()]],
-            narrow.parquet_read_columns().columns()[0].nested_paths()
-        );
-        assert!(
-            sst.leaf_filter(&narrow, &json_leaf_eq_expr("j", "status", 500))
-                .is_some()
-        );
-
-        // Projecting another column does not matter either: a scan appends the columns its
-        // filters read, and the leaf is resolved from the file alone.
-        let other_column = sst.read_format_with(vec![1]);
-        assert!(
-            other_column
-                .parquet_read_columns()
-                .columns()
-                .iter()
-                .all(|column| column.root_index() != 0)
-        );
-        assert!(
-            sst.leaf_filter(&other_column, &json_leaf_eq_expr("j", "status", 500))
-                .is_some()
-        );
-    }
-
-    /// A materialized leaf of another type is not comparable to the integer literal: the
-    /// expression would convert the leaf, so the prefilter keeps the predicate.
-    #[tokio::test]
-    async fn test_json2_leaf_prefilter_skips_a_leaf_of_another_type() {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let settings = JsonSettings::try_new(
-            vec![json_type_hint(
-                &["status"],
-                ConcreteDataType::string_datatype(),
-            )],
-            Some(0),
-        )
-        .unwrap();
-        let statuses: ArrayRef = Arc::new(StringArray::from(vec!["500", "404"]));
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("status", DataType::Utf8, true)),
-            statuses,
-        )]));
-        let sst = Json2LeafSst::new(object_store, settings, legacy).await;
-
-        assert!(
-            sst.leaf_filter(&sst.read_format, &json_leaf_eq_expr("j", "status", 500))
-                .is_none()
-        );
-        // The reader keeps the predicate: the plan has no prefilter pass at all.
-        let reader = sst.reader(Predicate::new(vec![json_leaf_eq_expr("j", "status", 500)]));
-        assert!(reader.prefilter_builder.is_none());
-    }
-
-    /// The legacy V1 layout can materialize a `BIGINT` field with the same name, but only V2
-    /// keeps a materialized path in that leaf and nowhere else, so a V1 file never prefilters
-    /// the equality.
-    #[tokio::test]
-    async fn test_json2_leaf_prefilter_skips_a_v1_layout_with_the_same_leaf() {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let statuses: ArrayRef = Arc::new(Int64Array::from(vec![Some(500), Some(404)]));
-        let payloads: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("payload", DataType::Utf8, true)),
-                payloads,
-            ),
-            (
-                Arc::new(Field::new("status", DataType::Int64, true)),
-                statuses,
-            ),
-        ]));
-        let sst = Json2LeafSst::new_v1(object_store, legacy).await;
-
-        // The file stores `j.status` as a plain BIGINT leaf, so the layout version is the only
-        // reason to reject it.
-        assert!(
-            find_int64_leaf_index(
-                sst.parquet_schema(),
-                &["j".to_string(), "status".to_string()],
-            )
-            .is_some()
-        );
-        assert!(
-            sst.leaf_filter(&sst.read_format, &json_leaf_eq_expr("j", "status", 500))
-                .is_none()
-        );
-
-        // The reader keeps the predicate on the normal path.
-        let reader = sst.reader(Predicate::new(vec![json_leaf_eq_expr("j", "status", 500)]));
-        assert!(reader.prefilter_builder.is_none());
-    }
-
-    /// Writes a four-row-group JSON2 SST whose `status` leaf values are `[404, 700]`,
-    /// `[200, 300]`, `[500, 500]` and `[501, 900]`.
-    async fn json2_leaf_minmax_sst(write: Json2SstWrite) -> Json2LeafSst {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let settings = JsonSettings::try_new(
-            vec![json_type_hint(
-                &["status"],
-                ConcreteDataType::int64_datatype(),
-            )],
-            Some(0),
-        )
-        .unwrap();
-        let statuses: ArrayRef = Arc::new(Int64Array::from(vec![
-            Some(404),
-            Some(700),
-            Some(200),
-            Some(300),
-            Some(500),
-            Some(500),
-            Some(501),
-            Some(900),
-        ]));
-        let payloads: ArrayRef = Arc::new(StringArray::from(
-            (0..8).map(|i| format!("r{i}")).collect::<Vec<_>>(),
-        ));
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![
-            (
-                Arc::new(Field::new("payload", DataType::Utf8, true)),
-                payloads,
-            ),
-            (
-                Arc::new(Field::new("status", DataType::Int64, true)),
-                statuses,
-            ),
-        ]));
-
-        Json2LeafSst::new_with(
-            object_store,
-            settings,
-            legacy,
-            Json2SstWrite {
-                rows_per_group: 2,
-                ..write
-            },
-        )
-        .await
-    }
-
-    /// Builds the row-group pruning builder for the `j.status = 500` equality.
-    fn json2_leaf_minmax_builder(
-        sst: &Json2LeafSst,
-        pre_filter_mode: PreFilterMode,
-    ) -> ParquetReaderBuilder {
-        sst.pruning_builder(
-            Predicate::new(vec![json_leaf_eq_expr("j", "status", 500)]),
-            ReadColumns::new(vec![1]),
-            pre_filter_mode,
-        )
-    }
-
-    /// A row group whose `status` range excludes the literal cannot match, while a group whose
-    /// range contains it is kept even without an exact hit.
-    #[tokio::test]
-    async fn test_json2_leaf_minmax_prunes_row_groups_outside_the_leaf_range() {
-        let sst = json2_leaf_minmax_sst(Json2SstWrite::default()).await;
-        assert_eq!(4, sst.parquet_meta.num_row_groups());
-
-        // The scan projects the time index only; the bound comes from the file's own leaf.
-        let read_format = sst.read_format_with(vec![1]);
-        let builder = json2_leaf_minmax_builder(&sst, PreFilterMode::All);
-
-        assert_eq!(
-            vec![0, 2],
-            sst.minmax_row_groups(&builder, &read_format).await
-        );
-    }
-
-    /// The bound comes from statistics alone, so a file without them keeps every row group.
-    #[tokio::test]
-    async fn test_json2_leaf_minmax_keeps_row_groups_without_statistics() {
-        use parquet::file::properties::EnabledStatistics;
-
-        let sst = json2_leaf_minmax_sst(Json2SstWrite {
-            writer_props: Some(
-                WriterProperties::builder()
-                    .set_statistics_enabled(EnabledStatistics::None)
-                    .build(),
-            ),
-            ..Default::default()
-        })
-        .await;
-        assert_eq!(4, sst.parquet_meta.num_row_groups());
-
-        let read_format = sst.read_format_with(vec![1]);
-        let builder = json2_leaf_minmax_builder(&sst, PreFilterMode::All);
-
-        assert_eq!(
-            vec![0, 1, 2, 3],
-            sst.minmax_row_groups(&builder, &read_format).await
-        );
-    }
-
-    /// A `SkipFields` scan keeps delete markers and older row versions to merge, so it keeps
-    /// every row group.
-    #[tokio::test]
-    async fn test_json2_leaf_minmax_keeps_row_groups_when_skip_fields() {
-        let sst = json2_leaf_minmax_sst(Json2SstWrite::default()).await;
-        let read_format = sst.read_format_with(vec![1]);
-        let builder = json2_leaf_minmax_builder(&sst, PreFilterMode::SkipFields);
-
-        assert_eq!(
-            vec![0, 1, 2, 3],
-            sst.minmax_row_groups(&builder, &read_format).await
-        );
-    }
-
-    /// A rewrite read re-encodes its JSON2 values with `CoerceOrNull` and a compaction must
-    /// keep every row, so neither prunes row groups by the source leaf.
-    #[tokio::test]
-    async fn test_json2_leaf_minmax_keeps_row_groups_for_rewrite_and_compaction() {
-        let sst = json2_leaf_minmax_sst(Json2SstWrite::default()).await;
-        let read_format = sst.read_format_with(vec![1]);
-
-        let compaction = json2_leaf_minmax_builder(&sst, PreFilterMode::All).compaction(true);
-        assert_eq!(
-            vec![0, 1, 2, 3],
-            sst.minmax_row_groups(&compaction, &read_format).await
-        );
-
-        let rewrite = json2_leaf_minmax_builder(&sst, PreFilterMode::All).json2_rewrite_targets(
-            Arc::new(BTreeMap::from([(
-                0,
-                Json2TargetLayout {
-                    extension_metadata: String::new(),
-                    target_layout: JsonSettings::default(),
-                },
-            )])),
-        );
-        assert_eq!(
-            vec![0, 1, 2, 3],
-            sst.minmax_row_groups(&rewrite, &read_format).await
-        );
-    }
-
-    /// An inverted `[min, max]` bounds nothing: every value would look outside it, so the bound
-    /// must keep the row group instead of pruning it.
-    #[test]
-    fn test_json2_leaf_bound_ignores_inverted_statistics() {
-        let bound = Json2LeafBound {
-            leaf_index: 0,
-            value: 500,
+        let rows_per_group = if rows_per_group == 0 {
+            rows
+        } else {
+            rows_per_group
         };
-        let stats =
-            |min: Option<i64>, max: Option<i64>| Statistics::int64(min, max, None, None, false);
+        let mut bytes = Vec::new();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json().unwrap(),
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        let mut offset = 0;
+        while offset < rows {
+            let len = rows_per_group.min(rows - offset);
+            writer.write(&batch.slice(offset, len)).unwrap();
+            writer.flush().unwrap();
+            offset += len;
+        }
+        writer.close().unwrap();
+        let file_size = bytes.len() as u64;
+        object_store.write(&file_path, bytes).await.unwrap();
+        let mut cache_metrics = MetadataCacheMetrics::default();
+        let loader = MetadataLoader::new(object_store.clone(), &file_path, file_size);
+        let parquet_meta = Arc::new(loader.load(&mut cache_metrics).await.unwrap());
+        WrittenJsonSst {
+            object_store,
+            file_handle,
+            table_dir: dir.to_string(),
+            metadata,
+            parquet_meta,
+        }
+    }
 
-        // An exact range keeps the groups that may hold the literal and prunes the ones above
-        // and below it.
-        assert!(!bound.prunes_statistics(Some(&stats(Some(404), Some(700)))));
-        assert!(bound.prunes_statistics(Some(&stats(Some(501), Some(900)))));
-        assert!(bound.prunes_statistics(Some(&stats(Some(200), Some(300)))));
+    fn behavior_metadata(settings: &JsonSettings) -> Arc<RegionMetadata> {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        let mut json_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: json_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 0,
+        });
+        for (id, name, data_type) in [
+            (1, "ord_i", ConcreteDataType::int64_datatype()),
+            (2, "ord_u", ConcreteDataType::uint64_datatype()),
+            (3, "ord_f", ConcreteDataType::float64_datatype()),
+            (4, "ord_s", ConcreteDataType::string_datatype()),
+            (5, "ord_b", ConcreteDataType::boolean_datatype()),
+            (6, "ord_n", ConcreteDataType::int64_datatype()),
+            (7, "ord_code", ConcreteDataType::int64_datatype()),
+            (8, "ord_dot", ConcreteDataType::int64_datatype()),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, data_type, true),
+                semantic_type: SemanticType::Field,
+                column_id: id,
+            });
+        }
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 9,
+        });
+        Arc::new(builder.build().unwrap())
+    }
 
-        // A corrupt range must not prune anything.
-        assert!(!bound.prunes_statistics(Some(&stats(Some(700), Some(500)))));
-        assert!(!bound.prunes_statistics(Some(&stats(Some(500), Some(404)))));
-
-        // Missing statistics, missing bounds and another physical type keep the group too.
-        assert!(!bound.prunes_statistics(None));
-        assert!(!bound.prunes_statistics(Some(&stats(None, None))));
-        assert!(!bound.prunes_statistics(Some(&Statistics::boolean(
+    async fn behavior_json_sst() -> WrittenJsonSst {
+        let settings = json_leaf_behavior_settings();
+        let nested_fields = Fields::from(vec![Arc::new(Field::new("b", DataType::Int64, true))]);
+        let nested = StructArray::new(
+            nested_fields,
+            vec![Arc::new(Int64Array::from(vec![
+                Some(7),
+                Some(8),
+                Some(99),
+                None,
+                Some(9),
+                Some(10),
+                Some(99),
+                Some(11),
+            ])) as ArrayRef],
+            Some(NullBuffer::from(vec![
+                true, true, false, true, true, true, false, true,
+            ])),
+        );
+        let legacy_fields = Fields::from(vec![
+            Arc::new(Field::new("i", DataType::Int64, true)),
+            Arc::new(Field::new("u", DataType::UInt64, true)),
+            Arc::new(Field::new("f", DataType::Float64, true)),
+            Arc::new(Field::new("s", DataType::Utf8, true)),
+            Arc::new(Field::new("b", DataType::Boolean, true)),
+            Arc::new(Field::new("a", nested.data_type().clone(), true)),
+            Arc::new(Field::new("a.b", DataType::Int64, true)),
+            Arc::new(Field::new("code", DataType::Int64, true)),
+        ]);
+        let legacy = Arc::new(StructArray::new(
+            legacy_fields,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(30),
+                    None,
+                    Some(50),
+                    Some(60),
+                    Some(70),
+                    Some(80),
+                ])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![
+                    Some(u64::MAX - 10),
+                    Some(u64::MAX - 5),
+                    Some(u64::MAX - 20),
+                    None,
+                    Some(u64::MAX - 1),
+                    Some(u64::MAX),
+                    Some(5),
+                    Some(10),
+                ])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![
+                    Some(1.5),
+                    Some(2.5),
+                    Some(-3.0),
+                    Some(-2.0),
+                    Some(10.0),
+                    Some(10.5),
+                    Some(4.0),
+                    Some(4.5),
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![
+                    "a", "b", "m", "n", "x", "y", "z", "zz",
+                ])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])) as ArrayRef,
+                Arc::new(nested) as ArrayRef,
+                Arc::new(Int64Array::from(vec![
+                    100, 100, 200, 300, 400, 500, 600, 700,
+                ])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![
+                    200, 200, 300, 300, 400, 400, 500, 500,
+                ])) as ArrayRef,
+            ],
+            None,
+        ));
+        let extension = Field::new("j", legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let legacy: ArrayRef = legacy;
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2_with_type_hint_mismatch_policy(
+                &extension,
+                &settings,
+                &settings,
+                TypeHintMismatchPolicy::CoerceOrNull,
+            )
+            .unwrap();
+        let metadata = behavior_metadata(&settings);
+        let mut options = crate::sst::FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+        let rows = 8;
+        let ord_i: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(10),
+            Some(20),
+            Some(30),
+            None,
+            Some(50),
+            Some(60),
+            Some(70),
+            Some(80),
+        ]));
+        let ord_u: ArrayRef = Arc::new(UInt64Array::from(vec![
+            Some(u64::MAX - 10),
+            Some(u64::MAX - 5),
+            Some(u64::MAX - 20),
+            None,
+            Some(u64::MAX - 1),
+            Some(u64::MAX),
+            Some(5),
+            Some(10),
+        ]));
+        let ord_f: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(1.5),
+            Some(2.5),
+            Some(-3.0),
+            Some(-2.0),
+            Some(10.0),
+            Some(10.5),
+            Some(4.0),
+            Some(4.5),
+        ]));
+        let ord_s: ArrayRef = Arc::new(StringArray::from(vec![
+            "a", "b", "m", "n", "x", "y", "z", "zz",
+        ]));
+        let ord_b: ArrayRef = Arc::new(BooleanArray::from(vec![
+            Some(false),
+            Some(false),
             Some(false),
             Some(true),
-            None,
-            None,
-            false,
-        ))));
-    }
-
-    /// A compaction or a JSON2 rewrite read keeps the ordinary prefilter pass — a compaction
-    /// still prefilters tags and fields — and loses only the JSON2 leaf filter.
-    #[tokio::test]
-    async fn test_json2_leaf_prefilter_gate_leaves_the_ordinary_prefilter_alone() {
-        let sst = json2_leaf_minmax_sst(Json2SstWrite::default()).await;
-        let parquet_schema = sst.parquet_schema();
-        let status_leaf =
-            find_int64_leaf_index(parquet_schema, &["j".to_string(), "status".to_string()])
-                .expect("materialized j.status leaf");
-        let codec = build_primary_key_codec(sst.metadata.as_ref());
-        // An ordinary time index filter rides along with the JSON2 equality.
-        let predicate = Predicate::new(vec![
-            col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(4), None))),
-            json_leaf_eq_expr("j", "status", 500),
-        ]);
-
-        let leaves_read = |enable_json_leaf_prefilter: bool| {
-            let plan = build_reader_filter_plan(
-                Some(&predicate),
-                None,
-                PreFilterMode::All,
-                // The ordinary prefilter pass stays enabled for every read, a compaction
-                // included.
-                true,
-                enable_json_leaf_prefilter,
-                false,
-                &sst.read_format,
-                &codec,
-                &sst.parquet_meta,
-            );
-            let builder = plan
-                .prefilter_builder
-                .as_ref()
-                .expect("the ordinary prefilter pass");
-            let context = builder.build(0);
-            let projection =
-                prefilter_read_projection(&context, parquet_schema).expect("prefilter projection");
-            (0..parquet_schema.num_columns())
-                .filter(|leaf| projection.leaf_included(*leaf))
-                .collect::<Vec<_>>()
-        };
-
-        // The gate keeps the pass the compaction test expects and drops only the leaf read.
-        let gated = leaves_read(false);
-        assert!(!gated.contains(&status_leaf), "{gated:?}");
-
-        // A scan adds the leaf to the same pass.
-        let scanned = leaves_read(true);
-        assert!(scanned.contains(&status_leaf), "{scanned:?}");
-    }
-
-    /// A V1 layout keeps every row group: a same-named leaf does not prove what the path holds.
-    #[tokio::test]
-    async fn test_json2_leaf_minmax_keeps_row_groups_for_a_v1_layout() {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let statuses: ArrayRef = Arc::new(Int64Array::from(vec![
-            Some(404),
-            Some(700),
-            Some(200),
-            Some(300),
-            Some(500),
-            Some(500),
-            Some(501),
-            Some(900),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(true),
         ]));
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("status", DataType::Int64, true)),
-            statuses,
-        )]));
-        let sst = Json2LeafSst::new_v1_with(
-            object_store,
-            legacy,
-            Json2SstWrite {
-                rows_per_group: 2,
-                ..Default::default()
-            },
+        let ord_n: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(7),
+            Some(8),
+            None,
+            None,
+            Some(9),
+            Some(10),
+            None,
+            Some(11),
+        ]));
+        let ord_code: ArrayRef = Arc::new(Int64Array::from(vec![
+            200, 200, 300, 300, 400, 400, 500, 500,
+        ]));
+        let ord_dot: ArrayRef = Arc::new(Int64Array::from(vec![
+            100, 100, 200, 300, 400, 500, 600, 700,
+        ]));
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "j" => physical.clone(),
+                "ord_i" => ord_i.clone(),
+                "ord_u" => ord_u.clone(),
+                "ord_f" => ord_f.clone(),
+                "ord_s" => ord_s.clone(),
+                "ord_b" => ord_b.clone(),
+                "ord_n" => ord_n.clone(),
+                "ord_code" => ord_code.clone(),
+                "ord_dot" => ord_dot.clone(),
+                "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                    as ArrayRef,
+                "__primary_key" => dictionary_pk(rows),
+                "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                "__op_type" => {
+                    Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                }
+                other => panic!("unexpected column {other}"),
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        write_json_sst(metadata, batch, 2, "json2_leaf_behavior").await
+    }
+
+    async fn v1_json_sst() -> WrittenJsonSst {
+        let rows = 4;
+        let extension_type =
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new_v1(JsonSettings::default())));
+        let mut column_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column_schema.with_extension_type(&extension_type);
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(builder.build().unwrap());
+        let root = StructArray::from(vec![
+            (
+                Arc::new(Field::new("status", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![
+                    Some(500),
+                    Some(404),
+                    Some(500),
+                    Some(200),
+                ])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("payload", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+            ),
+        ]);
+        let physical: ArrayRef = Arc::new(root);
+        let mut options = crate::sst::FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "j" => physical.clone(),
+                "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                    as ArrayRef,
+                "__primary_key" => dictionary_pk(rows),
+                "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                "__op_type" => {
+                    Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                }
+                other => panic!("unexpected column {other}"),
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        write_json_sst(metadata, batch, 2, "json2_leaf_v1").await
+    }
+
+    fn behavior_read_columns(sst: &WrittenJsonSst) -> ReadColumns {
+        let ids = sst
+            .metadata
+            .column_metadatas
+            .iter()
+            .map(|column| column.column_id)
+            .collect::<Vec<_>>();
+        ReadColumns::new(ids).with_json_target_types(BTreeMap::from([(0, full_json_target_type())]))
+    }
+
+    fn json_projection(sst: &WrittenJsonSst, target: JsonNativeType) -> ReadColumns {
+        let ts = sst.metadata.time_index_column().column_id;
+        ReadColumns::new(vec![0, ts]).with_json_target_types(BTreeMap::from([(0, target)]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn behavior_builder(
+        sst: &WrittenJsonSst,
+        predicate: Option<Predicate>,
+        read_cols: Option<ReadColumns>,
+        pre_filter_mode: PreFilterMode,
+        compaction: bool,
+        json2_rewrite_targets: Json2RewriteTargets,
+        cache: CacheStrategy,
+    ) -> ParquetReaderBuilder {
+        ParquetReaderBuilder::new(
+            sst.table_dir.clone(),
+            PathType::Bare,
+            sst.file_handle.clone(),
+            sst.object_store.clone(),
+        )
+        .expected_metadata(Some(sst.metadata.clone()))
+        .predicate(predicate)
+        .projection(read_cols)
+        .pre_filter_mode(pre_filter_mode)
+        .compaction(compaction)
+        .json2_rewrite_targets(json2_rewrite_targets)
+        .cache(cache)
+    }
+
+    async fn build_reader_input_for(
+        builder: ParquetReaderBuilder,
+    ) -> Option<(FileRangeContextRef, RowGroupSelection, ReaderMetrics)> {
+        let mut metrics = ReaderMetrics::default();
+        let (context, selection) = builder.build_reader_input(&mut metrics).await.unwrap()?;
+        Some((Arc::new(context), selection, metrics))
+    }
+
+    fn row_timestamps(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let idx = batch.schema().index_of("ts").unwrap();
+                batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    async fn read_with_builder(builder: ParquetReaderBuilder) -> (Vec<usize>, Vec<i64>) {
+        let Some((context, selection, _)) = build_reader_input_for(builder).await else {
+            return (Vec::new(), Vec::new());
+        };
+        let groups = selection
+            .iter()
+            .map(|(group, _)| *group)
+            .collect::<Vec<_>>();
+        let mut reader = ParquetReader::new(context, selection).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        (groups, row_timestamps(&batches))
+    }
+
+    async fn run_behavior(sst: &WrittenJsonSst, predicate: Predicate) -> (Vec<usize>, Vec<i64>) {
+        read_with_builder(behavior_builder(
+            sst,
+            Some(predicate),
+            Some(behavior_read_columns(sst)),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+    }
+
+    async fn assert_json_matches_ordinary(
+        sst: &WrittenJsonSst,
+        json_predicate: Predicate,
+        ordinary_predicate: Predicate,
+        expected_groups: &[usize],
+        expected_rows: &[i64],
+    ) {
+        let (json_groups, json_rows) = run_behavior(sst, json_predicate).await;
+        let (ordinary_groups, ordinary_rows) = run_behavior(sst, ordinary_predicate).await;
+        assert_eq!(ordinary_groups, json_groups, "row groups");
+        assert_eq!(ordinary_rows, json_rows, "rows");
+        assert_eq!(expected_groups, json_groups.as_slice(), "row groups");
+        assert_eq!(expected_rows, json_rows.as_slice(), "rows");
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_matches_ordinary_columns() {
+        let sst = behavior_json_sst().await;
+        let max_minus_one = u64::MAX - 1;
+
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_i64_eq("j", "i", 50)]),
+            Predicate::new(vec![col("ord_i").eq(lit(ScalarValue::Int64(Some(50))))]),
+            &[2],
+            &[4],
         )
         .await;
-        assert_eq!(4, sst.parquet_meta.num_row_groups());
-
-        // The file stores `j.status` as a plain BIGINT leaf in every row group.
-        assert!(
-            find_int64_leaf_index(
-                sst.parquet_schema(),
-                &["j".to_string(), "status".to_string()],
-            )
-            .is_some()
-        );
-
-        let read_format = sst.read_format_with(vec![1]);
-        let builder = json2_leaf_minmax_builder(&sst, PreFilterMode::All);
-
-        assert_eq!(
-            vec![0, 1, 2, 3],
-            sst.minmax_row_groups(&builder, &read_format).await
-        );
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_u64_eq("j", "u", max_minus_one)]),
+            Predicate::new(vec![
+                col("ord_u").eq(lit(ScalarValue::UInt64(Some(max_minus_one)))),
+            ]),
+            &[2],
+            &[4],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_f64_eq("j", "f", 10.5)]),
+            Predicate::new(vec![col("ord_f").eq(lit(ScalarValue::Float64(Some(10.5))))]),
+            &[2],
+            &[5],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_str_eq("j", "s", "m")]),
+            Predicate::new(vec![
+                col("ord_s").eq(lit(ScalarValue::Utf8(Some("m".to_string())))),
+            ]),
+            &[1],
+            &[2],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_str_typed_eq("j", "s", "x")]),
+            Predicate::new(vec![
+                col("ord_s").eq(lit(ScalarValue::Utf8(Some("x".to_string())))),
+            ]),
+            &[2],
+            &[4],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_bool_eq("j", "b", true)]),
+            Predicate::new(vec![col("ord_b").eq(lit(ScalarValue::Boolean(Some(true))))]),
+            &[1, 2, 3],
+            &[3, 4, 5, 7],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_i64_cmp("j", "i", Operator::Lt, 30)]),
+            Predicate::new(vec![col("ord_i").lt(lit(ScalarValue::Int64(Some(30))))]),
+            &[0],
+            &[0, 1],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_u64_cmp("j", "u", Operator::Lt, 20)]),
+            Predicate::new(vec![col("ord_u").lt(lit(ScalarValue::UInt64(Some(20))))]),
+            &[3],
+            &[6, 7],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_f64_cmp("j", "f", Operator::Gt, 4.2)]),
+            Predicate::new(vec![col("ord_f").gt(lit(ScalarValue::Float64(Some(4.2))))]),
+            &[2, 3],
+            &[4, 5, 7],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_str_cmp("j", "s", Operator::GtEq, "n")]),
+            Predicate::new(vec![
+                col("ord_s").gt_eq(lit(ScalarValue::Utf8(Some("n".to_string())))),
+            ]),
+            &[1, 2, 3],
+            &[3, 4, 5, 6, 7],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_get_typed("j", "i", Some(ScalarValue::Int64(None))).in_list(
+                    vec![
+                        lit(ScalarValue::Int64(Some(20))),
+                        lit(ScalarValue::Int64(Some(50))),
+                    ],
+                    false,
+                ),
+            ]),
+            Predicate::new(vec![col("ord_i").in_list(
+                vec![
+                    lit(ScalarValue::Int64(Some(20))),
+                    lit(ScalarValue::Int64(Some(50))),
+                ],
+                false,
+            )]),
+            &[0, 2],
+            &[1, 4],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_get_typed("j", "i", Some(ScalarValue::Int64(None))).is_null(),
+            ]),
+            Predicate::new(vec![col("ord_i").is_null()]),
+            &[1],
+            &[3],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_get_typed("j", "i", Some(ScalarValue::Int64(None))).between(
+                    lit(ScalarValue::Int64(Some(20))),
+                    lit(ScalarValue::Int64(Some(50))),
+                ),
+            ]),
+            Predicate::new(vec![col("ord_i").between(
+                lit(ScalarValue::Int64(Some(20))),
+                lit(ScalarValue::Int64(Some(50))),
+            )]),
+            &[0, 1, 2],
+            &[1, 2, 4],
+        )
+        .await;
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_i64_eq("j", "i", 20).or(json_i64_eq("j", "i", 50)),
+            ]),
+            Predicate::new(vec![
+                col("ord_i")
+                    .eq(lit(ScalarValue::Int64(Some(20))))
+                    .or(col("ord_i").eq(lit(ScalarValue::Int64(Some(50))))),
+            ]),
+            &[0, 2],
+            &[1, 4],
+        )
+        .await;
     }
 
-    /// Nested object paths are resolved leaf by leaf, and only the matching rows survive.
     #[tokio::test]
-    async fn test_json2_leaf_prefilter_supports_nested_object_paths() {
-        let object_store = ObjectStore::new(Memory::default()).unwrap();
-        let settings = JsonSettings::try_new(
-            vec![json_type_hint(
-                &["a", "b"],
-                ConcreteDataType::int64_datatype(),
-            )],
-            Some(0),
-        )
-        .unwrap();
-        let inner = StructArray::from(vec![(
-            Arc::new(Field::new("b", DataType::Int64, true)),
-            Arc::new(Int64Array::from(vec![Some(7), Some(8), None])) as ArrayRef,
-        )]);
-        let legacy: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("a", inner.data_type().clone(), true)),
-            Arc::new(inner) as ArrayRef,
-        )]));
-        let sst = Json2LeafSst::new(object_store, settings, legacy).await;
+    async fn test_json_leaf_pushdown_nested_and_dotted_paths() {
+        let sst = behavior_json_sst().await;
 
-        let filter = sst
-            .leaf_filter(&sst.read_format, &json_leaf_eq_expr("j", "a.b", 7))
-            .expect("nested int64 leaf");
-        assert_eq!(vec!["a".to_string(), "b".to_string()], filter.path());
-        assert_eq!(
-            "j.a.b",
-            sst.parquet_schema()
-                .column(filter.leaf_index())
-                .path()
-                .string()
-        );
-
-        let reader = sst.reader(Predicate::new(vec![json_leaf_eq_expr("j", "a.b", 7)]));
-        let builder = reader
-            .prefilter_builder
-            .as_ref()
-            .expect("nested json2 leaf prefilter");
-        let mut prefilter_ctx = builder.build(0);
-        let result = execute_prefilter(
-            &mut prefilter_ctx,
-            &reader,
-            &RowGroupBuildContext {
-                row_group_idx: 0,
-                row_selection: None,
-                fetch_metrics: None,
-                prefetched: None,
-            },
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_i64_eq("j", "a.b", 7)]),
+            Predicate::new(vec![col("ord_n").eq(lit(ScalarValue::Int64(Some(7))))]),
+            &[0, 1],
+            &[0],
         )
+        .await;
+
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_get_typed("j", "a.b", Some(ScalarValue::Int64(None))).is_null(),
+            ]),
+            Predicate::new(vec![col("ord_n").is_null()]),
+            &[1, 3],
+            &[2, 3, 6],
+        )
+        .await;
+
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![json_i64_eq("j", r#"$."a.b""#, 500)]),
+            Predicate::new(vec![col("ord_dot").eq(lit(ScalarValue::Int64(Some(500))))]),
+            &[2],
+            &[5],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_same_root_leaves_and_or() {
+        let sst = behavior_json_sst().await;
+        let read_cols = behavior_read_columns(&sst);
+
+        assert_json_matches_ordinary(
+            &sst,
+            Predicate::new(vec![
+                json_i64_eq("j", "i", 50),
+                json_i64_eq("j", "code", 400),
+            ]),
+            Predicate::new(vec![
+                col("ord_i").eq(lit(ScalarValue::Int64(Some(50)))),
+                col("ord_code").eq(lit(ScalarValue::Int64(Some(400)))),
+            ]),
+            &[2],
+            &[4],
+        )
+        .await;
+
+        let (_, selection, _) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![
+                json_i64_eq("j", "i", 50),
+                json_i64_eq("j", "code", 400),
+            ])),
+            Some(read_cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
         .await
         .unwrap();
-        assert_eq!(2, result.filtered_rows);
         assert_eq!(
-            RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)]),
-            result.refined_selection
+            vec![2],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
         );
+
+        let context = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![
+                json_i64_eq("j", "i", 50),
+                json_i64_eq("j", "code", 400),
+            ])),
+            Some(read_cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap()
+        .0;
+        let prefilter = context
+            .reader_builder()
+            .prefilter_builder
+            .as_ref()
+            .unwrap()
+            .build(2);
+        let projection = prefilter_read_projection(&prefilter, sst.parquet_schema()).unwrap();
+        let i_leaf = find_json_leaf_index(sst.parquet_schema(), &["j".into(), "i".into()]).unwrap();
+        let code_leaf =
+            find_json_leaf_index(sst.parquet_schema(), &["j".into(), "code".into()]).unwrap();
+        let remainder_leaf = (0..sst.parquet_schema().num_columns())
+            .find(|leaf| {
+                sst.parquet_schema()
+                    .column(*leaf)
+                    .path()
+                    .string()
+                    .starts_with(&format!(
+                        "j.{}",
+                        datatypes::json::JSON2_REMAINDER_FIELD_NAME
+                    ))
+            })
+            .unwrap();
+        assert!(projection.leaf_included(i_leaf));
+        assert!(projection.leaf_included(code_leaf));
+        assert!(!projection.leaf_included(remainder_leaf));
+
+        let reuse_predicate =
+            Predicate::new(vec![json_i64_eq("j", "i", 50), json_i64_eq("j", "i", 50)]);
+        let reuse_context = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(reuse_predicate),
+            Some(read_cols),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap()
+        .0;
+        let reuse_prefilter = reuse_context
+            .reader_builder()
+            .prefilter_builder
+            .as_ref()
+            .unwrap()
+            .build(2);
+        let reuse_projection =
+            prefilter_read_projection(&reuse_prefilter, sst.parquet_schema()).unwrap();
+        let included = (0..sst.parquet_schema().num_columns())
+            .filter(|leaf| reuse_projection.leaf_included(*leaf))
+            .collect::<Vec<_>>();
+        assert_eq!(vec![i_leaf], included);
+
+        let (groups, rows) = run_behavior(
+            &sst,
+            Predicate::new(vec![
+                json_i64_eq("j", "i", 50).or(json_i64_eq("j", "code", 400)),
+            ]),
+        )
+        .await;
+        assert_eq!(vec![2], groups);
+        assert!(rows.contains(&4));
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_cross_column_or_keeps_matching_groups() {
+        let sst = behavior_json_sst().await;
+        let json_predicate = Predicate::new(vec![
+            json_i64_eq("j", "i", 50).or(col("ord_dot").eq(lit(ScalarValue::Int64(Some(100))))),
+        ]);
+        let ord_predicate = Predicate::new(vec![
+            col("ord_i")
+                .eq(lit(ScalarValue::Int64(Some(50))))
+                .or(col("ord_dot").eq(lit(ScalarValue::Int64(Some(100))))),
+        ]);
+        let (json_groups, json_rows) = run_behavior(&sst, json_predicate).await;
+        let (ord_groups, ord_rows) = run_behavior(&sst, ord_predicate).await;
+        assert_eq!(vec![0, 2], json_groups);
+        assert_eq!(ord_groups, json_groups);
+        assert_eq!(ord_rows, json_rows);
+        assert!(json_rows.contains(&0));
+        assert!(json_rows.contains(&4));
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_rejects_unprovable_layouts_and_targets() {
+        let sst = behavior_json_sst().await;
+
+        let (groups, rows) =
+            run_behavior(&sst, Predicate::new(vec![json_i64_eq("j", "missing", 1)])).await;
+        assert_eq!(vec![0, 1, 2, 3], groups);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7], rows);
+
+        let mismatched_type = Predicate::new(vec![
+            json_get_typed("j", "i", Some(ScalarValue::Float64(None)))
+                .eq(lit(ScalarValue::Float64(Some(50.0)))),
+        ]);
+        let (groups, rows) = run_behavior(&sst, mismatched_type).await;
+        assert_eq!(vec![0, 1, 2, 3], groups);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7], rows);
+
+        let target_mismatch = json_projection(
+            &sst,
+            JsonNativeType::Object(JsonObjectType::from([(
+                "i".to_string(),
+                JsonNativeType::String,
+            )])),
+        );
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![json_i64_eq("j", "i", 50)])),
+            Some(target_mismatch),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![0, 1, 2, 3], groups);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7], rows);
+
+        let narrow_target = json_projection(
+            &sst,
+            JsonNativeType::Object(JsonObjectType::from([(
+                "i".to_string(),
+                JsonNativeType::i64(),
+            )])),
+        );
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![json_i64_eq("j", "i", 50)])),
+            Some(narrow_target),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![2], groups);
+        assert_eq!(vec![4], rows);
+
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![json_i64_eq("j", "i", 50)])),
+            Some(json_projection(&sst, JsonNativeType::Variant)),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![2], groups);
+        assert_eq!(vec![4], rows);
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![json_u64_eq("j", "u", u64::MAX - 1)])),
+            Some(json_projection(&sst, JsonNativeType::Variant)),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![2], groups);
+        assert_eq!(vec![4], rows);
+
+        let v1 = v1_json_sst().await;
+        let v1_cols = ReadColumns::new(
+            v1.metadata
+                .column_metadatas
+                .iter()
+                .map(|column| column.column_id),
+        );
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &v1,
+            Some(Predicate::new(vec![json_i64_eq("j", "status", 500)])),
+            Some(v1_cols),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![0, 1], groups);
+        assert_eq!(vec![0, 1, 2, 3], rows);
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_gates_skip_fields_compaction_and_rewrite() {
+        let sst = behavior_json_sst().await;
+        let predicate = || Predicate::new(vec![json_i64_eq("j", "i", 50)]);
+        let cols = behavior_read_columns(&sst);
+
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(predicate()),
+            Some(cols.clone()),
+            PreFilterMode::SkipFields,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![0, 1, 2, 3], groups);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7], rows);
+
+        let (groups, rows) = read_with_builder(behavior_builder(
+            &sst,
+            Some(predicate()),
+            Some(cols.clone()),
+            PreFilterMode::All,
+            true,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await;
+        assert_eq!(vec![0, 1, 2, 3], groups);
+        assert_eq!(vec![0, 1, 2, 3, 4, 5, 6, 7], rows);
+
+        let rewrite = Arc::new(BTreeMap::from([(
+            0,
+            Json2TargetLayout {
+                extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                    JsonSettings::default(),
+                ))
+                .unwrap(),
+                target_layout: JsonSettings::default(),
+            },
+        )]));
+        let (_, selection, _) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate()),
+            Some(cols.clone()),
+            PreFilterMode::All,
+            false,
+            rewrite,
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![0, 1, 2, 3],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+
+        let mixed = Predicate::new(vec![
+            col("ts").lt(lit(ScalarValue::TimestampMillisecond(Some(6), None))),
+            json_i64_eq("j", "i", 50),
+        ]);
+        for (compaction, expected_groups) in [(false, vec![2]), (true, vec![0, 1, 2])] {
+            let (context, selection, _) = build_reader_input_for(behavior_builder(
+                &sst,
+                Some(mixed.clone()),
+                Some(cols.clone()),
+                PreFilterMode::All,
+                compaction,
+                Arc::default(),
+                CacheStrategy::Disabled,
+            ))
+            .await
+            .unwrap();
+            let builder = context.reader_builder();
+            assert!(builder.prefilter_builder.is_some());
+            assert_eq!(
+                expected_groups,
+                selection
+                    .iter()
+                    .map(|(group, _)| *group)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_prefilter_cache_keeps_leaf_uncached() {
+        let sst = behavior_json_sst().await;
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .prefilter_result_cache_size(1024)
+                .build(),
+        ));
+        let predicate = Predicate::new(vec![
+            col("ord_s").gt_eq(lit(ScalarValue::Utf8(Some("a".to_string())))),
+            json_i64_eq("j", "i", 50),
+        ]);
+        let (context, selection, _) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate),
+            Some(behavior_read_columns(&sst)),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            cache,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![2],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        let reader_builder = context.reader_builder();
+        let prefilter_builder = reader_builder.prefilter_builder.as_ref().unwrap();
+        for pass in 0..2 {
+            let mut prefilter = prefilter_builder.build(2);
+            let fetch_metrics = ParquetFetchMetrics::default();
+            let result = execute_prefilter(
+                &mut prefilter,
+                reader_builder,
+                &RowGroupBuildContext {
+                    row_group_idx: 2,
+                    row_selection: None,
+                    fetch_metrics: Some(&fetch_metrics),
+                    prefetched: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(1)]),
+                result.refined_selection,
+                "pass {pass}"
+            );
+            assert_eq!(1, result.filtered_rows, "pass {pass}");
+            if pass == 1 {
+                assert!(
+                    fetch_metrics.data.lock().unwrap().pages_to_fetch_store > 0,
+                    "the uncached leaf still reads after the ordinary filter cache hit"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_minmax_cache_is_isolated_from_unbound_runs() {
+        let sst = behavior_json_sst().await;
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(4096)
+                .build(),
+        ));
+        let predicate = Predicate::new(vec![json_i64_eq("j", "i", 50)]);
+        let cols = behavior_read_columns(&sst);
+
+        let (_, selection, first_metrics) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate.clone()),
+            Some(cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            cache.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![2],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(1, first_metrics.filter_metrics.minmax_cache_miss);
+
+        let (_, selection, second_metrics) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate.clone()),
+            Some(cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            cache.clone(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![2],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(1, second_metrics.filter_metrics.minmax_cache_hit);
+        assert_eq!(0, second_metrics.filter_metrics.minmax_cache_miss);
+
+        let rewrite = Arc::new(BTreeMap::from([(
+            0,
+            Json2TargetLayout {
+                extension_metadata: serde_json::to_string(&JsonMetadata::new(
+                    JsonSettings::default(),
+                ))
+                .unwrap(),
+                target_layout: JsonSettings::default(),
+            },
+        )]));
+        let (_, selection, rewrite_metrics) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate),
+            Some(cols),
+            PreFilterMode::All,
+            false,
+            rewrite,
+            cache,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![0, 1, 2, 3],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(1, rewrite_metrics.filter_metrics.minmax_cache_miss);
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_prefilter_budget_drops_leaf_first() {
+        let sst = behavior_json_sst().await;
+        let predicate = Predicate::new(vec![
+            col("ord_i").gt(lit(ScalarValue::Int64(Some(0)))),
+            col("ord_u").gt(lit(ScalarValue::UInt64(Some(0)))),
+            col("ord_f").gt(lit(ScalarValue::Float64(Some(-100.0)))),
+            col("ord_s").gt_eq(lit(ScalarValue::Utf8(Some("a".to_string())))),
+            col("ord_b").eq(lit(ScalarValue::Boolean(Some(true)))),
+            col("ord_n").gt(lit(ScalarValue::Int64(Some(0)))),
+            json_i64_eq("j", "i", 50),
+        ]);
+        let (context, selection, _) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(predicate),
+            Some(behavior_read_columns(&sst)),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![2],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            context
+                .filters()
+                .iter()
+                .all(|filter| filter.leaf_binding().is_none())
+        );
+        let reader_builder = context.reader_builder();
+        let prefilter_builder = reader_builder.prefilter_builder.as_ref().unwrap();
+        let prefilter = prefilter_builder.build(2);
+        let projection = prefilter_read_projection(&prefilter, sst.parquet_schema()).unwrap();
+        let i_leaf = find_json_leaf_index(sst.parquet_schema(), &["j".into(), "i".into()]).unwrap();
+        assert!(!projection.leaf_included(i_leaf));
+
+        let mut reader = ParquetReader::new(context, selection).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        assert_eq!(vec![4, 5], row_timestamps(&batches));
     }
 
     /// A physical prefilter expr must be dropped when the column's file type
@@ -5702,6 +5797,8 @@ mod tests {
                 total_row_count,
                 &mut metrics,
                 false,
+                builder.predicate.as_ref(),
+                None,
             )
             .await;
 

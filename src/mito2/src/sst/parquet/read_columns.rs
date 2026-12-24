@@ -245,15 +245,12 @@ pub(crate) fn build_projection_plan(
     })
 }
 
-/// Resolves the leaf column that stores the exact object path `path` (root column name
-/// first) as a plain 64-bit integer.
+/// Resolves the unique non-repeated parquet leaf at the exact segmented `path`
+/// (root column name first).
 ///
-/// Returns `None` unless this file materializes the whole path as a single required-shape
-/// leaf: exactly one leaf has the path, a path inside a group only, no repeated ancestor (so
-/// leaf rows are row-group rows), no logical/converted type (so the value is not a date, time
-/// or decimal), and the plain `INT64` physical type. That is the layout a JSON2 `BIGINT`
-/// type hint writes.
-pub(crate) fn find_int64_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
+/// Returns `None` unless exactly one leaf has that path and no ancestor is repeated, so
+/// the leaf's encoded rows are row-group rows. The caller proves the Arrow leaf type.
+pub(crate) fn find_json_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
     if path.len() < 2 {
         return None;
     }
@@ -268,11 +265,7 @@ pub(crate) fn find_int64_leaf_index(schema: &SchemaDescriptor, path: &[String]) 
         return None;
     }
     // A repeated ancestor would make the leaf array a list whose entries are not rows.
-    if column.max_rep_level() != 0
-        || column.physical_type() != PhysicalType::INT64
-        || column.converted_type() != ConvertedType::NONE
-        || column.logical_type_ref().is_some()
-    {
+    if column.max_rep_level() != 0 {
         return None;
     }
     Some(leaf)
@@ -734,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_int64_leaf_index_rejects_duplicate_paths() {
+    fn test_find_json_leaf_index_rejects_duplicate_paths() {
         let leaf_a = Arc::new(
             Type::primitive_type_builder("a", parquet::basic::Type::INT64)
                 .with_repetition(Repetition::REQUIRED)
@@ -769,11 +762,11 @@ mod tests {
 
         assert_eq!(
             None,
-            find_int64_leaf_index(&schema, &["j".to_string(), "a".to_string()])
+            find_json_leaf_index(&schema, &["j".to_string(), "a".to_string()])
         );
         assert_eq!(
             Some(2),
-            find_int64_leaf_index(&schema, &["j".to_string(), "k".to_string()])
+            find_json_leaf_index(&schema, &["j".to_string(), "k".to_string()])
         );
     }
 
