@@ -494,13 +494,7 @@ pub fn equal_split_breakpoints(name: &str, buckets: i64) -> datafusion_common::R
         )));
     }
 
-    Ok((1..buckets)
-        .map(|i| {
-            let offset = ((i as i128) << 32) / buckets as i128;
-            i32::MIN as i64 + offset as i64
-        })
-        .map(|bound| bound as i32)
-        .collect())
+    Ok(IcebergHash::split_points(i32::MIN..=i32::MAX, buckets as usize).collect())
 }
 
 #[cfg(test)]
