@@ -1904,7 +1904,8 @@ mod sidecar_tests {
                         events: Arc::clone(&events),
                     })),
                     cancellation: None,
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write: None,
                 },
                 cache: None,
             },

@@ -108,6 +108,8 @@ impl TableIdSelection {
 pub(crate) struct SeriesReadRequest {
     pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
+    /// Direct-label discovery accepts dictionary-encoded UTF-8 tags as well as plain strings.
+    pub(crate) dictionary_labels: bool,
     pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
     /// Already selected IDs in numeric order. Memtable discovery can skip their label decoding.
