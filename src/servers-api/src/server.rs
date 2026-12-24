@@ -33,11 +33,12 @@ use crate::error::{self, Result};
 
 pub type AbortableStream = Abortable<TcpListenerStream>;
 
-/// How long a server's shutdown waits for its in-flight requests. Client-held
-/// streams, such as gRPC streaming inserts or Flight `DoPut`, do not end on their
-/// own, and the components stopped after the servers (regions, WAL) need the rest
-/// of the termination grace period.
-const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a server's shutdown waits for its in-flight requests. A draining
+/// datanode refuses new requests while its regions stay open, and the frontend's
+/// default write retries back off for about 10.5s in total, so a long query must not
+/// hold the restart for most of that. Client-held streams, such as gRPC streaming
+/// inserts or Flight `DoPut`, do not end on their own either.
+const SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Waits for a serving task that has been signalled to shut down gracefully, so
 /// the requests it is still handling finish before the regions behind them close.
