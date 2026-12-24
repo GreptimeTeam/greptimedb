@@ -1807,8 +1807,9 @@ fn subtracted_scaled_tree() -> NativeTree {
     .expect("the bound tree is legal")
 }
 
-/// The same tree grouped by a field name; only an actual series label can supply that key.
-fn ungroupable_aggregate_tree() -> NativeTree {
+/// The same tree grouped by a field name: no series label supplies that key, so the group is every
+/// series and the output carries no such label.
+fn field_named_grouped_aggregate_tree() -> NativeTree {
     let complete = aggregate_tree();
     let root = complete.root();
     let NativeExpr::Aggregate { input, .. } = &root.expr else {
@@ -4508,7 +4509,7 @@ async fn a_series_spanning_chunks_keeps_absolute_positions_and_closes_once() {
 /// A grouping field that is absent from the series label set remains absent in its output.
 #[tokio::test]
 async fn a_grouping_field_name_absent_from_labels_does_not_create_a_label() {
-    let node = fused(ungroupable_aggregate_tree());
+    let node = fused(field_named_grouped_aggregate_tree());
     let exec = plan_of(node, memory_exec(one_series_frames())).expect("the grouping is executable");
     let batches = collect(exec, SessionContext::default().task_ctx())
         .await
@@ -4519,6 +4520,38 @@ async fn a_grouping_field_name_absent_from_labels_does_not_create_a_label() {
         rows.iter()
             .all(|(_, value, host, _)| *value == Some(1.0) && host.is_none()),
         "the absent grouping label is not created, and values are aggregated: {rows:?}"
+    );
+}
+
+/// A `count_values` whose destination label is empty binds, and is refused when the node is built.
+///
+/// The destination is a label name the runtime's vector kernel checks rather than one the bound
+/// tree does, so building the execution - not reading the first batch - is where the empty name is
+/// refused.
+#[test]
+fn a_count_values_with_an_empty_destination_label_is_rejected_when_the_plan_is_built() {
+    let vector = instant_of(0, &grid());
+    let output = vector.output.clone();
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(vector),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from(""),
+                group: Grouping::By(Arc::from([])),
+            },
+        },
+        output,
+    })
+    .expect("the bound tree leaves the destination label to the runtime");
+    let error = plan_of(fused(tree), memory_exec(one_series_frames()))
+        .expect_err("the runtime refuses a count_values with no destination label");
+    assert!(
+        matches!(error, DataFusionError::Execution(_)),
+        "refused by the planner rather than the runtime: {error}"
+    );
+    assert!(
+        error.to_string().contains("invalid label name"),
+        "refused for another reason: {error}"
     );
 }
 

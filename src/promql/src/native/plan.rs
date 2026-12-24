@@ -1786,11 +1786,11 @@ pub fn native_tree_supported(tree: &NativeTree) -> bool {
     native_tree_failure(tree).is_none()
 }
 
-/// Returns the first runtime admission failure in the tree.
+/// Returns the stable snake_case code of the first runtime admission failure in the tree.
 pub fn native_tree_failure(tree: &NativeTree) -> Option<&'static str> {
     let root = tree.root();
     if matches!(root.output, NativeType::Samples(ref schema) if schema.eval_grid.is_none()) {
-        return Some("native root requires evaluated samples");
+        return Some("root_requires_evaluated_samples");
     }
     node_admission(root).err()
 }
@@ -1807,7 +1807,7 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
     };
     match &node.expr {
         NativeExpr::Input(bound) if bound.ordering == SeriesOrdering::Interleaved => {
-            Err("input requires non-interleaved series ordering")
+            Err("input_requires_non_interleaved_ordering")
         }
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => Ok(()),
         NativeExpr::VectorOf { input }
@@ -1818,10 +1818,10 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
         NativeExpr::Window { input, op } => {
             node_admission(input)?;
             if !window_modifier_supported(input, op) {
-                return Err("anchored/smoothed window requires a supported raw input function");
+                return Err("window_modifier_requires_supported_raw_input");
             }
             if !window_fold_offset_fits(op) {
-                return Err("window @ modifier requires a fold offset fitting i64");
+                return Err("window_fold_offset_overflows_i64");
             }
             Ok(())
         }
@@ -1832,16 +1832,16 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
         } => {
             node_admission(input)?;
             if !window_modifier_supported(input, op) {
-                return Err("anchored/smoothed window requires a supported raw input function");
+                return Err("window_modifier_requires_supported_raw_input");
             }
             if !window_fold_offset_fits(op) {
-                return Err("window @ modifier requires a fold offset fitting i64");
+                return Err("window_fold_offset_overflows_i64");
             }
             if !matches!(op.function, RangeFunction::QuantileOverTime(_)) {
-                return Err("parameterized window requires quantile_over_time()");
+                return Err("parameterized_window_requires_quantile_over_time");
             }
             if matches!(parameter.expr, NativeExpr::Scalar(_)) {
-                return Err("quantile_over_time() requires a non-literal parameter series");
+                return Err("quantile_over_time_requires_non_literal_parameter");
             }
             node_admission(parameter)
         }
@@ -1869,14 +1869,14 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
             node_admission(input)?;
             node_admission(parameter)?;
             if matches!(parameter.expr, NativeExpr::Scalar(_)) {
-                return Err("quantile() requires a non-literal parameter series");
+                return Err("quantile_requires_non_literal_parameter");
             }
             aggregate_admission(op)
         }
         NativeExpr::Vector { input, op } => {
             node_admission(input)?;
             vector_admission(
-                require_samples("vector operation requires sample output")?,
+                require_samples("vector_operation_requires_sample_output")?,
                 op,
             )
         }
@@ -1887,10 +1887,7 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
         } => {
             node_admission(input)?;
             node_admission(parameter)?;
-            vector_admission(
-                require_samples("topk()/limitk() requires sample output")?,
-                op,
-            )
+            vector_admission(require_samples("topk_limitk_requires_sample_output")?, op)
         }
         NativeExpr::ScalarOf { input } => {
             node_admission(input)?;
@@ -1899,7 +1896,7 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
                 .samples()
                 .is_none_or(|schema| schema.fields.len() != 1)
             {
-                return Err("scalar() requires exactly one value field");
+                return Err("scalar_requires_one_field");
             }
             Ok(())
         }
@@ -1911,9 +1908,7 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
             node_admission(left)?;
             node_admission(right)?;
             if !binary_supported(left, right, matching) {
-                return Err(
-                    "binary operation requires supported vector matching; scalar broadcasts cannot use modifiers or arithmetic bool",
-                );
+                return Err("binary_requires_supported_vector_matching");
             }
             Ok(())
         }
@@ -1930,7 +1925,7 @@ fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'s
 
 fn aggregate_admission(op: &BoundAggregate) -> std::result::Result<(), &'static str> {
     if matches!(op.kind, AggregateKind::Quantile { .. }) && op.stage != AggregateStage::Complete {
-        return Err("quantile() aggregate requires Complete stage");
+        return Err("quantile_aggregate_requires_complete_stage");
     }
     Ok(())
 }
@@ -1947,13 +1942,13 @@ fn vector_admission(
     );
     if one_field && schema.fields.len() != 1 {
         return Err(match op {
-            BoundVectorOp::Sort(_) => "sort()/sort_desc() requires exactly one value field",
-            _ => "topk()/limitk() requires exactly one value field",
+            BoundVectorOp::Sort(_) => "sort_requires_one_field",
+            _ => "topk_limitk_requires_one_field",
         });
     }
     if let BoundVectorOp::CountValues { label, .. } = op {
         crate::aggregate::validate_count_values(schema, label.as_ref())
-            .map_err(|_| "count_values() requires a non-empty label")?;
+            .map_err(|_| "count_values_requires_non_empty_label")?;
     }
     Ok(())
 }

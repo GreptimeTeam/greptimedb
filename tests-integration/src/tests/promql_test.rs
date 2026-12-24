@@ -15635,15 +15635,14 @@ async fn native_promql_answers_mito_cross_table_grouping_by_metric_name() {
     );
 }
 
-/// `count_values` over a union: a grouping by metric name answers, an outer fold over one refuses.
+/// `count_values` over a union answers natively for a grouping by metric name and by an absent
+/// label.
 ///
 /// `by (__name__)` folds the two inputs into two groups that differ only in their metric name;
-/// `by (val)` names a label no series carries, so both inputs fall into one group and the outer
-/// `sum` folds what `count_values` wrote there - that fold over a two-input tree is the shape the
-/// runtime does not execute, so the route refuses it and the existing planner's label set for it is
-/// what this test pins.
+/// `by (val)` names a label no series carries, so both inputs fall into one group, which
+/// `count_values` and an outer `sum` over it both run on the native route.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_declines_count_values_groupings_over_a_union() {
+async fn native_promql_answers_count_values_groupings_over_a_union() {
     common_telemetry::init_default_ut_logging();
     let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
         "native_promql_count_values_groups",
@@ -19480,13 +19479,7 @@ async fn native_promql_scalar_multi_field_is_declined() {
     )
     .await;
     let sql = "TQL EVAL (0, 0, '1s') scalar(native_scalar_multi)";
-    assert_native_decline(
-        &instance,
-        sql,
-        "scalar() requires exactly one value field",
-        sql,
-    )
-    .await;
+    assert_native_decline(&instance, sql, "scalar_requires_one_field", sql).await;
 }
 
 /// A dynamic classic histogram quantile matches each equivalent constant-phi evaluation.

@@ -5233,7 +5233,8 @@ async fn native_fused_plans_dynamic_scalars() {
 
 /// An aggregate's parameter is part of the tree a data-free statement names its value field from.
 ///
-/// A grouping label name does not rewrite the synthetic value field of a data-free vector.
+/// The grouping label `value` in the parameter makes the synthetic value field of the data-free
+/// vectors step aside to `native_value_0`, so the field name does not collide with the label.
 #[tokio::test]
 async fn native_fused_plans_a_dynamic_topk_parameter_grouped_by_the_value_field() {
     let query = "topk(scalar(sum by (value) (vector(1))), vector(2))";
@@ -9879,21 +9880,10 @@ async fn native_fused_binary_inside_scalar_and_quantile() {
     }
 }
 
-/// `sum(m) / m` and `m + sum(m)` are not on this list. The fold and the plain selector are two
-/// occurrences, so each reads its own source and the operation above them answers over both; the
-/// split is only the optimization the one-input shapes keep.
-///
-/// `timestamp(sum(m))` and `sum(timestamp(abs(m)))` are not on this list. `timestamp` over a
-/// computed vector reports the evaluation time, which is what Prometheus reports too - an aggregate
-/// makes a new sample at the evaluation instant rather than inheriting a stored one's time - and
-/// `instant_eval.rs` says so where it projects the grid's own timestamps. The segmentation route
-/// answers those, and `native_promql_timestamp_over_a_computed_vector` pins the values.
-///
-/// `quantile` is not on this list either: it has no mergeable state, so it cannot be split, but a
-/// `Complete` one is a node this runtime computes - the names in this list are the shapes even that
-/// node cannot answer.
+/// An aggregate grouped by a value field still splits: the partial and final state rows keep the
+/// grouping label named like the folded field.
 #[tokio::test]
-async fn native_fused_unsplittable_aggregate_is_declined() {
+async fn native_fused_aggregate_grouped_by_a_value_field_splits() {
     let query = "sum by (field_0) (some_metric)";
     let plan = build_native_fused_plan(query, true).await;
     assert!(
@@ -9908,14 +9898,6 @@ async fn native_fused_unsplittable_aggregate_is_declined() {
     );
 }
 
-fn native_group_labels(group: &Grouping) -> Vec<String> {
-    match group {
-        Grouping::By(labels) | Grouping::Without(labels) => {
-            labels.iter().map(ToString::to_string).collect()
-        }
-    }
-}
-
 fn assert_native_split_grouping(plan: &LogicalPlan, query: &str, expected: &[&str]) {
     let final_node = find_final_split(plan).unwrap_or_else(|| {
         panic!(
@@ -9924,6 +9906,12 @@ fn assert_native_split_grouping(plan: &LogicalPlan, query: &str, expected: &[&st
         )
     });
     let partial = partial_below(final_node).expect("the split has a partial producer");
+    let expected = Grouping::By(
+        expected
+            .iter()
+            .map(|label| Arc::<str>::from(*label))
+            .collect(),
+    );
     for (stage, node) in [("final", final_node), ("partial", partial)] {
         let NativeExpr::Aggregate { op, .. } = &node.tree().root().expr else {
             panic!(
@@ -9931,14 +9919,7 @@ fn assert_native_split_grouping(plan: &LogicalPlan, query: &str, expected: &[&st
                 node.tree()
             );
         };
-        assert_eq!(
-            expected
-                .iter()
-                .map(|label| (*label).to_string())
-                .collect::<Vec<_>>(),
-            native_group_labels(&op.group),
-            "`{query}`: {stage} grouping"
-        );
+        assert_eq!(expected, op.group, "`{query}`: {stage} grouping");
     }
 }
 
