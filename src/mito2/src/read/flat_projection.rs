@@ -398,11 +398,6 @@ impl FlatProjectionMapper {
                 }
             }
 
-            // Schema evolution can supply an unencoded default for a missing field.
-            if field.data_type() == &*STRING_DICTIONARY_TYPE && array.data_type().is_string() {
-                array = datatypes::arrow::compute::cast(&array, field.data_type())
-                    .context(ArrowComputeSnafu)?;
-            }
             ensure_column_type(field, array.data_type())?;
             arrays.push(array);
         }

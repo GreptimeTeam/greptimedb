@@ -217,3 +217,35 @@ EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, 
 FROM json2_seq_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
 
 DROP TABLE json2_seq_count;
+
+-- One SST predates both fields. Defaults must match the dictionary scan schema.
+CREATE TABLE low_cardinality_defaults (
+    val INT,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+INSERT INTO low_cardinality_defaults VALUES (1, 1), (2, 2);
+ADMIN FLUSH_TABLE('low_cardinality_defaults');
+
+ALTER TABLE low_cardinality_defaults ADD COLUMN host STRING;
+ALTER TABLE low_cardinality_defaults ADD COLUMN zone STRING DEFAULT 'west';
+
+INSERT INTO low_cardinality_defaults (val, ts, host, zone) VALUES
+    (3, 3, 'node', 'west'), (4, 4, '', 'east');
+ADMIN FLUSH_TABLE('low_cardinality_defaults');
+
+SELECT k IS NULL AS is_null, k, n FROM (
+    SELECT to_low_cardinality(host) AS k, count(*) AS n
+    FROM low_cardinality_defaults GROUP BY k
+) ORDER BY k ASC NULLS LAST;
+
+SELECT to_low_cardinality(zone) AS k, count(*) AS n
+FROM low_cardinality_defaults GROUP BY k ORDER BY k;
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(zone) AS k, count(*) AS n
+FROM low_cardinality_defaults GROUP BY k ORDER BY k;
+
+DROP TABLE low_cardinality_defaults;
