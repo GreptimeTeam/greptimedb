@@ -3037,7 +3037,10 @@ impl FusedSeriesExec {
         window: GridSpec,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         self.check_partition(partition)?;
-        let inputs = self.input_streams(partition, context)?;
+        let streams = self.input_streams(partition, context)?;
+        let [stream]: [FusedFeedStream; 1] = streams.try_into().map_err(|_| {
+            DataFusionError::Execution("matrix rows require exactly one input".into())
+        })?;
         let root = NodeMetrics::default();
         let input = NodeMetrics::default();
         root.register("root", &self.metric, partition);
@@ -3045,8 +3048,7 @@ impl FusedSeriesExec {
         let classification = Arc::clone(&self.classification);
         let tags = Arc::clone(&self.tags);
         let schema = Arc::clone(&self.output_schema);
-        let batches = futures::stream::select_all(inputs).map(move |feed| {
-            let feed = feed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+        let convert = move |feed: FusedFeed| {
             // Borrow the chunk so the producer's charge covers the entire conversion.
             let FusedChunk::Raw(chunk) = &feed.chunk else {
                 return Err(DataFusionError::Execution(
@@ -3091,6 +3093,7 @@ impl FusedSeriesExec {
                 )?;
             }
             if chunk.is_last {
+                input.record_completed_series(1);
                 root.record_completed_series(1);
             }
             let values = classification
@@ -3101,10 +3104,15 @@ impl FusedSeriesExec {
                 .sum();
             root.record_output(1, values);
             Ok::<_, DataFusionError>(batch)
-        });
-        let batches = futures::stream::try_unfold(batches, |mut batches| async move {
-            Ok(batches.try_next().await?.map(|batch| (batch, batches)))
-        });
+        };
+        let batches =
+            futures::stream::try_unfold((stream, convert), |(mut stream, convert)| async move {
+                let Some(feed) = stream.next().await else {
+                    return Ok(None);
+                };
+                let feed = feed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+                Ok(Some((convert(feed)?, (stream, convert))))
+            });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.output_schema.clone(),
             batches,

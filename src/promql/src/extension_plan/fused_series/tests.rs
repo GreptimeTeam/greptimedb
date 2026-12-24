@@ -4029,14 +4029,13 @@ async fn raw_matrix_rows_preserve_submillisecond_samples_without_materializing_g
     )
     .unwrap();
     let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
-    let chunk = chunk_of(
+    let first = series_chunk("web", &[(1000, 0.0), (1001, 1.0)], false);
+    let last = chunk_of(
         &raw_schema(),
         "web",
         metric(&[(HOST, "web")], Some(METRIC)),
-        &[1000, 1001, 1999, 2000, 2500, 3000, 3001],
+        &[1999, 2000, 2500, 3000, 3001],
         vec![vec![
-            Some(0.0),
-            Some(1.0),
             None,
             Some(stale),
             Some(f64::NAN),
@@ -4045,10 +4044,13 @@ async fn raw_matrix_rows_preserve_submillisecond_samples_without_materializing_g
         ]],
         true,
     );
-    let exec = plan(tree, memory_exec(frames(&[chunk]))).unwrap();
-    let batches = collect(exec, SessionContext::default().task_ctx())
+    let exec = plan(tree, memory_exec(frames(&[first, last]))).unwrap();
+    let batches = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
         .await
         .unwrap();
+    let metrics = node_metric_set(&exec);
+    assert_eq!(1, count(&metrics, "native.root.input.completed_series"));
+    assert_eq!(1, count(&metrics, "native.root.completed_series"));
     let result = rows(&batches);
     assert_eq!(
         result.iter().map(|row| row.0).collect::<Vec<_>>(),
