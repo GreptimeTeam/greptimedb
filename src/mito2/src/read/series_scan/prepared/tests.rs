@@ -349,6 +349,21 @@ fn narthex_bytes(reported: &[serde_json::Value], name: &str) -> u64 {
     narthex_metric(reported, "bytes", name)
 }
 
+/// Rows the verbose scan reported for one sample file.
+fn narthex_file_rows(reported: &[serde_json::Value], file: &crate::sst::file::RegionFileId) -> u64 {
+    let key = file.to_string();
+    reported
+        .iter()
+        .map(|partition| {
+            partition["metrics"]["top_file_metrics"]
+                .get(&key)
+                .and_then(|metrics| metrics.get("num_rows"))
+                .and_then(|rows| rows.as_u64())
+                .unwrap_or_default()
+        })
+        .sum()
+}
+
 async fn scan_rows(
     engine: &MitoEngine,
     region_id: store_api::storage::RegionId,
@@ -720,9 +735,9 @@ async fn last_row_overlapping_soft_cap_reads_remaining_blocks_once() {
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     write(&engine, &region, 1, 100, Some(1.0)).await;
-    // B alone exceeds the witness cap: each flat row retains at least its
-    // Float64 value, timestamp and sequence. Write all six blocks in one request.
-    let rows = 6 * 8192;
+    // B alone exceeds the witness cap: each flat row retains at least its Float64 value,
+    // timestamp and sequence, so 49152 rows are more than 1 MiB of that accounting.
+    let rows = 49_152;
     let key = new_sparse_primary_key(&["b", "y"], &region.metadata(), 10, 2);
     let RegionRequest::Put(mut put) =
         crate::test_util::sparse_metric_put(key.clone(), 0, Some(0.0))
@@ -776,7 +791,14 @@ async fn last_row_overlapping_soft_cap_reads_remaining_blocks_once() {
         }
         blocks.push(narthex_count(&reported, "blocks"));
     }
-    assert_eq!(blocks, [8, 7]);
+    // The samples writer starts a new block every `block_rows` rows of one series, so the
+    // older file holds `rows / block_rows` blocks of series B beside A's single block and
+    // the newest file holds one block.
+    let block_rows = crate::series_index::samples::ColumnarSamplesFormat::default().block_rows;
+    let older_blocks = 1 + (rows as usize).div_ceil(block_rows) as u64;
+    assert_eq!(blocks[0], older_blocks + 1);
+    // The newest file's witness of A prunes exactly A's block in the older file.
+    assert_eq!(blocks[0] - blocks[1], 1);
     engine.stop().await.unwrap();
 }
 
@@ -4152,22 +4174,48 @@ fn candidate_runs_match_a_set_across_many_readers() {
     }
 }
 
-#[tokio::test]
-async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
+/// Denies one consumer of the cross-source witness path while buffered tail inputs are live.
+mod witness_denial {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use datafusion::execution::memory_pool::{
         MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
     };
 
-    #[derive(Debug, Default)]
-    struct WitnessDenialPool {
-        inner: UnboundedMemoryPool,
-        tail_bytes: AtomicUsize,
-        denied_samples_read: AtomicUsize,
+    #[derive(Debug, Clone, Copy)]
+    pub(super) enum Target {
+        /// Deny a sample read while the witness buffers another source's tail.
+        SamplesRead,
+        /// Admit the witness map's first table and deny its next growth.
+        Witnesses,
     }
 
-    impl WitnessDenialPool {
+    #[derive(Debug)]
+    pub(super) struct Pool {
+        target: Target,
+        inner: UnboundedMemoryPool,
+        tail_bytes: AtomicUsize,
+        denied: AtomicUsize,
+    }
+
+    impl Pool {
+        pub(super) fn new(target: Target) -> Self {
+            Self {
+                target,
+                inner: UnboundedMemoryPool::default(),
+                tail_bytes: AtomicUsize::default(),
+                denied: AtomicUsize::default(),
+            }
+        }
+
+        pub(super) fn denied(&self) -> usize {
+            self.denied.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn tail_bytes(&self) -> usize {
+            self.tail_bytes.load(Ordering::Relaxed)
+        }
+
         fn update_tail(&self, name: &str, additional: usize, grow: bool) {
             if name != "ColumnarCrossSourceTail" {
                 return;
@@ -4183,13 +4231,13 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
         }
     }
 
-    impl std::fmt::Display for WitnessDenialPool {
+    impl std::fmt::Display for Pool {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(f, "witness-denial")
         }
     }
 
-    impl MemoryPool for WitnessDenialPool {
+    impl MemoryPool for Pool {
         fn name(&self) -> &str {
             "witness-denial"
         }
@@ -4210,11 +4258,21 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
             additional: usize,
         ) -> datafusion::common::Result<()> {
             let name = reservation.consumer().name();
-            if name == "ColumnarSamplesRead" && self.tail_bytes.load(Ordering::Relaxed) > 0 {
-                self.denied_samples_read.fetch_add(1, Ordering::Relaxed);
+            let deny = self.tail_bytes.load(Ordering::Relaxed) > 0
+                && match self.target {
+                    Target::SamplesRead => name == "ColumnarSamplesRead",
+                    // A held first admission is what proves the map is live, and a later
+                    // growth must then fail instead of silently widening it.
+                    Target::Witnesses => {
+                        name == "ColumnarSamplesWitnesses"
+                            && additional > 0
+                            && reservation.size() > 0
+                    }
+                };
+            if deny {
+                self.denied.fetch_add(1, Ordering::Relaxed);
                 return Err(datafusion::common::DataFusionError::ResourcesExhausted(
-                    "injected ColumnarSamplesRead denial while witness batches are retained"
-                        .to_string(),
+                    format!("injected {name} denial while witness batches are retained"),
                 ));
             }
             self.inner.try_grow(reservation, additional)?;
@@ -4230,6 +4288,11 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
             self.inner.memory_limit()
         }
     }
+}
+
+#[tokio::test]
+async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
+    use datafusion::execution::memory_pool::MemoryPool;
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     for (tsid, tags, base) in [(1u64, ["a", "x"], 1_000.0), (3u64, ["c", "z"], 3_000.0)] {
@@ -4276,7 +4339,9 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
         ..Default::default()
     };
 
-    let pool = Arc::new(WitnessDenialPool::default());
+    let pool = Arc::new(witness_denial::Pool::new(
+        witness_denial::Target::SamplesRead,
+    ));
     let ordinary_ctx = QueryScanContext {
         explain_verbose: true,
         memory_pool: pool.clone(),
@@ -4288,8 +4353,8 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
         expected,
         "ordinary merge on the same files must resolve common series from newest and keep old-only series"
     );
-    assert_eq!(pool.denied_samples_read.load(Ordering::Relaxed), 0);
-    assert_eq!(pool.tail_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.denied(), 0);
+    assert_eq!(pool.tail_bytes(), 0);
     assert_eq!(pool.reserved(), 0);
 
     let witness_ctx = QueryScanContext {
@@ -4304,10 +4369,10 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
         "witness LastRow scan must restart and return every series"
     );
     assert!(
-        pool.denied_samples_read.load(Ordering::Relaxed) > 0,
+        pool.denied() > 0,
         "the injected ColumnarSamplesRead denial must be observed"
     );
-    assert_eq!(pool.tail_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.tail_bytes(), 0);
     assert_eq!(pool.reserved(), 0);
 
     engine.stop().await.unwrap();
@@ -4315,118 +4380,14 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
 
 #[tokio::test]
 async fn last_row_high_cardinality_witness_map_denial_restarts_cleanly() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use datafusion::execution::memory_pool::{
-        MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-    };
+    use datafusion::execution::memory_pool::MemoryPool;
 
     const SERIES: u64 = 512;
-
-    #[derive(Debug, Default)]
-    struct WitnessMapDenialPool {
-        inner: UnboundedMemoryPool,
-        witness_bytes: AtomicUsize,
-        witness_peak: AtomicUsize,
-        tail_bytes: AtomicUsize,
-        tail_peak: AtomicUsize,
-        denied_witness: AtomicUsize,
-        denied_inputs: AtomicUsize,
-    }
-
-    impl WitnessMapDenialPool {
-        fn track_witness(&self, additional: usize) {
-            let bytes = self.witness_bytes.fetch_add(additional, Ordering::Relaxed) + additional;
-            self.witness_peak.fetch_max(bytes, Ordering::Relaxed);
-        }
-
-        fn track(&self, name: &str, additional: usize, grow: bool) {
-            if name != "ColumnarCrossSourceTail" {
-                return;
-            }
-            if grow {
-                let bytes = self.tail_bytes.fetch_add(additional, Ordering::Relaxed) + additional;
-                self.tail_peak.fetch_max(bytes, Ordering::Relaxed);
-            } else {
-                assert!(
-                    self.tail_bytes.fetch_sub(additional, Ordering::Relaxed) >= additional,
-                    "tail reservation released more than charged"
-                );
-            }
-        }
-    }
-
-    impl std::fmt::Display for WitnessMapDenialPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "witness-map-denial")
-        }
-    }
-
-    impl MemoryPool for WitnessMapDenialPool {
-        fn name(&self) -> &str {
-            "witness-map-denial"
-        }
-
-        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-            let name = reservation.consumer().name();
-            if name == "ColumnarSamplesWitnesses" {
-                self.track_witness(additional);
-            }
-            self.inner.grow(reservation, additional);
-            self.track(name, additional, true);
-        }
-
-        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-            let name = reservation.consumer().name();
-            if name == "ColumnarSamplesWitnesses" {
-                assert!(
-                    self.witness_bytes.fetch_sub(shrink, Ordering::Relaxed) >= shrink,
-                    "witness map reservation released more than charged"
-                );
-            }
-            self.track(name, shrink, false);
-            self.inner.shrink(reservation, shrink);
-        }
-
-        fn try_grow(
-            &self,
-            reservation: &MemoryReservation,
-            additional: usize,
-        ) -> datafusion::common::Result<()> {
-            let name = reservation.consumer().name();
-            if name == "ColumnarSamplesWitnesses" {
-                // The first allocation succeeds; a later growth while it is held is denied.
-                if additional > 0 && self.witness_bytes.load(Ordering::Relaxed) > 0 {
-                    self.denied_witness.fetch_add(1, Ordering::Relaxed);
-                    return Err(datafusion::common::DataFusionError::ResourcesExhausted(
-                        "injected ColumnarSamplesWitnesses denial while the map is live"
-                            .to_string(),
-                    ));
-                }
-                self.track_witness(additional);
-                self.inner.try_grow(reservation, additional)
-            } else {
-                match self.inner.try_grow(reservation, additional) {
-                    Ok(()) => {
-                        self.track(name, additional, true);
-                        Ok(())
-                    }
-                    Err(error) => {
-                        self.denied_inputs.fetch_add(1, Ordering::Relaxed);
-                        Err(error)
-                    }
-                }
-            }
-        }
-
-        fn reserved(&self) -> usize {
-            self.inner.reserved()
-        }
-
-        fn memory_limit(&self) -> MemoryLimit {
-            self.inner.memory_limit()
-        }
-    }
+    // More points per series than the IPC layout accepts, so both files keep one sample
+    // block per series and the witness map has to hold every series.
+    const POINTS: i64 = 32;
+    const OLDER_START: i64 = 1000;
+    const NEWER_START: i64 = 2000;
 
     async fn put_batch(engine: &MitoEngine, region: &MitoRegionRef, rows: Vec<api::v1::Row>) {
         let metadata = region.version().metadata.clone();
@@ -4453,28 +4414,31 @@ async fn last_row_high_cardinality_witness_map_denial_restarts_cleanly() {
             ValueData::F64Value(value),
         ])
     };
-    put_batch(
-        &engine,
-        &region,
-        (0..SERIES)
-            .map(|tsid| series_row(tsid, 1000, 1.0))
-            .collect(),
-    )
-    .await;
+    let source = |series: u64, start: i64, value: f64| {
+        (0..series)
+            .flat_map(|tsid| (0..POINTS).map(move |offset| (tsid, start + offset)))
+            .map(|(tsid, time)| series_row(tsid, time, value))
+            .collect::<Vec<_>>()
+    };
+    put_batch(&engine, &region, source(SERIES, OLDER_START, 1.0)).await;
     flush_region(&engine, region.region_id, None).await;
     // Series 511 exists only in the older source.
-    put_batch(
-        &engine,
-        &region,
-        (0..SERIES - 1)
-            .map(|tsid| series_row(tsid, 2000, 2.0))
-            .collect(),
-    )
-    .await;
+    put_batch(&engine, &region, source(SERIES - 1, NEWER_START, 2.0)).await;
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
-    let pool = Arc::new(WitnessMapDenialPool::default());
+    let mut files: Vec<_> = region
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect();
+    files.sort_unstable_by_key(|file| file.time_range().0);
+    let older_file = files[0].file_id();
+
+    let pool = Arc::new(witness_denial::Pool::new(witness_denial::Target::Witnesses));
     let ctx = QueryScanContext {
         explain_verbose: true,
         memory_pool: pool.clone(),
@@ -4487,16 +4451,14 @@ async fn last_row_high_cardinality_witness_map_denial_restarts_cleanly() {
         rows.sort_unstable_by_key(|(table_id, tsid, time, _)| (*table_id, *tsid, *time));
         rows
     };
-    let older_only = (10, SERIES - 1, 1000, 1.0);
+    let older_only = (10, SERIES - 1, OLDER_START + POINTS - 1, 1.0);
 
-    let (ordinary, _) =
+    let (ordinary, ordinary_reported) =
         scan_rows_with_context(&engine, region.region_id, request(false), &ctx).await;
     assert_eq!(ordinary.len(), SERIES as usize);
     assert!(ordinary.contains(&older_only));
-    assert_eq!(pool.denied_witness.load(Ordering::Relaxed), 0);
-    assert_eq!(pool.denied_inputs.load(Ordering::Relaxed), 0);
-    assert_eq!(pool.witness_peak.load(Ordering::Relaxed), 0);
-    assert_eq!(pool.tail_peak.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.denied(), 0);
+    assert_eq!(pool.tail_bytes(), 0);
     assert_eq!(pool.reserved(), 0);
 
     let (witness, reported) =
@@ -4508,28 +4470,20 @@ async fn last_row_high_cardinality_witness_map_denial_restarts_cleanly() {
     );
     assert!(witness.contains(&older_only));
     assert!(
-        pool.denied_witness.load(Ordering::Relaxed) > 0,
-        "the held ColumnarSamplesWitnesses allocation must deny a later growth"
+        pool.denied() > 0,
+        "a growth of the held ColumnarSamplesWitnesses map must be denied"
     );
     assert!(
-        pool.witness_peak.load(Ordering::Relaxed) > 0,
-        "the first witness map allocation must succeed before a later growth is denied"
+        narthex_file_rows(&reported, &older_file) >= SERIES,
+        "the restart must read every series of the older file"
     );
-    assert_eq!(
-        pool.denied_inputs.load(Ordering::Relaxed),
-        0,
-        "buffered inputs must not be denied"
-    );
-    assert!(
-        pool.tail_peak.load(Ordering::Relaxed) > 0,
-        "the witness map must be charged while buffered inputs are live"
-    );
-    assert!(
-        narthex_count(&reported, "output_rows") > SERIES,
-        "the retry must read both sources instead of narrowing the older one"
-    );
-    assert_eq!(pool.witness_bytes.load(Ordering::Relaxed), 0);
-    assert_eq!(pool.tail_bytes.load(Ordering::Relaxed), 0);
+    // The denied attempt decoded newest-source blocks the restart then read again, so the
+    // retry reports more blocks than the ordinary run. Its `output_rows` is not comparable:
+    // the retry reads block tails the ordinary run does not.
+    let ordinary_blocks = narthex_count(&ordinary_reported, "blocks");
+    assert_eq!(ordinary_blocks, 2 * SERIES - 1);
+    assert!(narthex_count(&reported, "blocks") > ordinary_blocks);
+    assert_eq!(pool.tail_bytes(), 0);
     assert_eq!(pool.reserved(), 0);
 
     engine.stop().await.unwrap();
