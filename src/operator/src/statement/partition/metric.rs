@@ -14,7 +14,6 @@
 
 //! CREATE and SHOW CREATE handling for physical metric table hash partitions.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use api::v1::CreateTableExpr;
@@ -89,7 +88,7 @@ pub(crate) fn reject_tsid_split(
     if table.meta.engine != METRIC_ENGINE_NAME || !table.is_physical_table() {
         return Ok(());
     }
-    let mut columns = HashSet::new();
+    let mut columns = std::collections::HashSet::new();
     if targets.len() > 1 {
         for target in targets {
             target.collect_column_names(&mut columns);
