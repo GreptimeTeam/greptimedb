@@ -2424,6 +2424,162 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::ordinary(1, true)]
+#[case::large(2 * 1024 * 1024, false)]
+#[case::large_minus_one(2 * 1024 * 1024 - 1, true)]
+#[tokio::test]
+async fn explicit_ipc_pages_keep_label_rows(#[case] tag_length: usize, #[case] expect_pages: bool) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    let tag_1 = "a".repeat(tag_length);
+    write_with_tags(&engine, &region, 1, 1000, Some(1.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 1, 2000, Some(2.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 2, 1000, Some(3.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 2, 2000, Some(4.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 3, 1000, Some(5.0), &["a"]).await;
+    write_with_tags(&engine, &region, 3, 2000, Some(6.0), &["a"]).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    for (dictionary, pool, expect_pages) in [
+        (true, QueryScanContext::default().memory_pool, expect_pages),
+        (
+            true,
+            Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)),
+            false,
+        ),
+        (false, QueryScanContext::default().memory_pool, false),
+    ] {
+        let projection = (0..region.metadata().column_metadatas.len()).collect::<Vec<_>>();
+        let mut input = scan_input(&region, projection.clone());
+        if dictionary {
+            input.mapper = Arc::new(
+                FlatProjectionMapper::new(&region.metadata(), projection)
+                    .unwrap()
+                    .with_pk_dictionary_encoding(),
+            );
+        }
+        let scan = SeriesScan::new(input);
+        let prepare_set = ExecutionPlanMetricsSet::new();
+        let prepare_metrics = crate::read::series_scan::new_partition_metrics(
+            &scan.stream_ctx,
+            true,
+            &prepare_set,
+            0,
+            &scan.metrics_list,
+        );
+        let ranges = scan
+            .properties()
+            .partitions
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let source = scan
+            .prepared
+            .prepare_batches(
+                scan.stream_ctx.clone(),
+                ranges,
+                prepare_metrics,
+                pool.clone(),
+            )
+            .await
+            .unwrap();
+        let batches = source
+            .read_batches(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        drop(source);
+        let reported = verbose_metrics(&scan);
+        let counts = &reported[0]["metrics"]["narthex_metrics"]["counts"];
+        assert!(counts["batches"].as_u64().unwrap() > 0);
+        let pages = counts["ipc_flat_batches"].as_u64().unwrap_or_default();
+        assert_eq!(expect_pages, pages > 0);
+        let schema = batches.first().expect("rows").schema();
+        assert_eq!(
+            schema.field_with_name("tag_1").unwrap().data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        let mut rows = Vec::new();
+        for batch in batches {
+            let tsid = batch
+                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let time = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            let value = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                .unwrap();
+            let tag_0 = batch.column_by_name("tag_0").unwrap();
+            let tag_1 = batch.column_by_name("tag_1").unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    tsid.value(row),
+                    time.value(row),
+                    value.value(row),
+                    string_array_value_at_index(tag_0, row).map(str::to_owned),
+                    tag_1.is_null(row),
+                    string_array_value_at_index(tag_1, row).map(str::to_owned),
+                ));
+            }
+        }
+        let expected = vec![
+            (
+                1,
+                1000,
+                1.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                1,
+                2000,
+                2.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                2,
+                1000,
+                3.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (
+                2,
+                2000,
+                4.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (3, 1000, 5.0, Some("a".to_string()), true, None),
+            (3, 2000, 6.0, Some("a".to_string()), true, None),
+        ];
+        assert!(rows == expected);
+        drop(scan);
+        assert_eq!(0, pool.reserved());
+    }
+    engine.stop().await.unwrap();
+}
+
 async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRef) {
     let mut env = TestEnv::with_prefix("narthex-review").await;
     let engine = env

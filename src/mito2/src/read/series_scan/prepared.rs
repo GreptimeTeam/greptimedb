@@ -27,11 +27,13 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
+    StringDictionaryBuilder, UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -52,7 +54,7 @@ use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
 use store_api::storage::SequenceRange;
-use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -76,7 +78,7 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
-use crate::series_index::samples::{SampleIds, encode_metric_prefix};
+use crate::series_index::samples::{SampleIds, encode_metric_prefix, series_id};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
 
@@ -341,6 +343,7 @@ struct PreparedData {
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
+    has_large_tag: bool,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
@@ -446,6 +449,7 @@ impl PreparedData {
         let needs_tag_values =
             batch_output || sample_schema.is_none() || sample_partition.is_some();
         let mut retained_rows = 0_usize;
+        let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
@@ -721,10 +725,15 @@ impl PreparedData {
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
-                            values.insert(
-                                *column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
+                            let value = (!strings.is_null(row)).then(|| strings.value(row));
+                            // Arrow Binary page offsets cover up to PAGE_ROWS keys.
+                            if value.is_some_and(|s| {
+                                s.len()
+                                    > i32::MAX as usize / crate::series_index::samples::PAGE_ROWS
+                            }) {
+                                has_large_tag = true;
+                            }
+                            values.insert(*column_id, value.map(str::to_owned));
                         }
                     } else if let Some(filter) = &sample_partition {
                         for column_id in filter.tag_ids() {
@@ -788,6 +797,7 @@ impl PreparedData {
             merge_field_start,
             dedup_append_raw,
             sample_partition: sample_partition.map(Arc::new),
+            has_large_tag,
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
             scan_pool,
@@ -926,6 +936,8 @@ impl PreparedData {
             .sample_schema
             .clone()
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
+        let explicit_labels = matches!(self.labels, RawLabelSource::Explicit);
+        let has_large_tag = self.has_large_tag;
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -951,6 +963,16 @@ impl PreparedData {
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let metadata = context.input.region_metadata();
+            let allow_pages = sample_partition.is_none()
+                && (sample_schema.fields().iter().all(|field| {
+                    metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
+                }) || (explicit_labels
+                    // Tagged pages can reserve more memory than the per-series path.
+                    // A wrapper may report an infinite limit but enforce a parent budget.
+                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && output_keeps_tag_dictionary(&context)
+                    && !has_large_tag));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -969,13 +991,9 @@ impl PreparedData {
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
-                    let metadata = context.input.region_metadata();
                     let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
                     let time_range_applied = file_id.is_some() && exact_bounds;
-                    let page_batches = reader.supports_page_batches() && sample_partition.is_none()
-                        && sample_schema.fields().iter().all(|field| {
-                            metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                        });
+                    let page_batches = allow_pages && reader.supports_page_batches();
                     let mut projection = sample_projection(&schema, &context);
                     if page_batches {
                         projection.retain(|name| sample_schema.index_of(name).is_ok());
@@ -1064,10 +1082,13 @@ impl PreparedData {
                         };
                         let started = std::time::Instant::now();
                         let flat = match samples {
-                            SamplesBatch::Page(batch) => sample_page_to_flat(
-                                batch,
-                                &sample_schema,
-                            )?,
+                            SamplesBatch::Page(batch) => {
+                                let labels = explicit_labels.then(|| (
+                                    &candidates[range.clone()],
+                                    context.input.region_metadata().as_ref(),
+                                ));
+                                page_to_flat(batch, &sample_schema, labels)?
+                            }
                             SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
                             SamplesBatch::Metric { batch, id: key } => {
                                 let ordinal = candidates[range.clone()]
@@ -1423,7 +1444,7 @@ pub(crate) async fn compact_samples(
             let tags = HashMap::new();
             while let Some(batch) = batches.try_next().await? {
                 let flat = match batch {
-                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Page(batch) => page_to_flat(batch, &schema, None)?,
                     SamplesBatch::Metric { batch, id } => {
                         let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
                         match &partition {
@@ -1444,28 +1465,155 @@ pub(crate) async fn compact_samples(
     SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
 }
 
-fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let columns = schema
+/// Tagged pages share one dictionary per page. Expanding that dictionary to plain
+/// UTF-8 for the output can overflow Arrow string offsets, so pages are only safe
+/// when every projected string tag keeps its dictionary encoding.
+fn output_keeps_tag_dictionary(context: &StreamContext) -> bool {
+    let metadata = context.input.region_metadata();
+    context
+        .input
+        .mapper
+        .output_schema()
+        .arrow_schema()
         .fields()
         .iter()
-        .map(|field| {
-            let Some(array) = batch.column_by_name(field.name()) else {
-                if field.is_nullable() {
-                    return Ok(datatypes::arrow::array::new_null_array(
-                        field.data_type(),
-                        batch.num_rows(),
-                    ));
-                }
-                return Err(invalid(format!("missing sample column {}", field.name())));
-            };
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                cast(array, field.data_type()).context(ComputeArrowSnafu)
+        .all(|field| {
+            metadata.column_by_name(field.name()).is_none_or(|column| {
+                column.semantic_type != SemanticType::Tag
+                    || !column.column_schema.data_type.is_string()
+                    || matches!(field.data_type(), DataType::Dictionary(_, _))
+            })
+        })
+}
+
+fn page_to_flat(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    labels: Option<(&[Candidate], &store_api::metadata::RegionMetadata)>,
+) -> Result<RecordBatch> {
+    let mut resolved: Option<(UInt32Array, Vec<usize>)> = None;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let array = if let Some((candidates, metadata)) = labels
+            && let Some(column) = metadata.column_by_name(field.name())
+            && column.semantic_type == SemanticType::Tag
+        {
+            if resolved.is_none() {
+                resolved = Some(resolve_page_labels(&batch, candidates)?);
             }
+            let (row_keys, entries) = resolved.as_ref().unwrap();
+            page_tag_column(row_keys, entries, candidates, column.column_id)?
+        } else if let Some(array) = batch.column_by_name(field.name()) {
+            array.clone()
+        } else if field.is_nullable() {
+            datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
+        } else {
+            return Err(invalid(format!("missing sample column {}", field.name())));
+        };
+        columns.push(if array.data_type() == field.data_type() {
+            array
+        } else {
+            cast(&array, field.data_type()).context(ComputeArrowSnafu)?
+        });
+    }
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+}
+
+/// Resolves the page's canonical sparse ID prefixes to candidate ordinals.
+fn resolve_page_labels(
+    batch: &RecordBatch,
+    candidates: &[Candidate],
+) -> Result<(UInt32Array, Vec<usize>)> {
+    let primary_key = batch
+        .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+        .ok_or_else(|| invalid(format!("missing sample column {PRIMARY_KEY_COLUMN_NAME}")))?;
+    let dictionary = primary_key
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .ok_or_else(|| invalid("invalid sample primary key column"))?;
+    let row_keys = dictionary.keys();
+    if row_keys.null_count() != 0 {
+        return Err(invalid("null sample series identity"));
+    }
+    let key_values = dictionary
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("invalid sample primary key dictionary"))?;
+    let mut entries = Vec::with_capacity(key_values.len());
+    for index in 0..key_values.len() {
+        if key_values.is_null(index) {
+            return Err(invalid("null sample series identity"));
+        }
+        let bytes = key_values.value(index);
+        let id = series_id(bytes)?;
+        if bytes != &encode_metric_prefix(id)[..] {
+            return Err(invalid("invalid sample series identity"));
+        }
+        let ordinal = candidates
+            .binary_search_by(|candidate| candidate.key.cmp(&id))
+            .map_err(|_| invalid("sample contains an unselected series"))?;
+        entries.push(ordinal);
+    }
+    if row_keys
+        .values()
+        .iter()
+        .any(|&key| key as usize >= entries.len())
+    {
+        return Err(invalid("invalid sample series identity"));
+    }
+    Ok((row_keys.clone(), entries))
+}
+
+fn page_tag_column(
+    row_keys: &UInt32Array,
+    entries: &[usize],
+    candidates: &[Candidate],
+    column_id: u32,
+) -> Result<ArrayRef> {
+    if column_id == ReservedColumnId::table_id() {
+        return Ok(Arc::new(UInt32Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.table_id),
+        )));
+    }
+    if column_id == ReservedColumnId::tsid() {
+        return Ok(Arc::new(UInt64Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.tsid),
+        )));
+    }
+    let entry_tags = entries
+        .iter()
+        .map(|&ordinal| {
+            candidates[ordinal]
+                .tags
+                .get(&column_id)
+                .map(|value| value.as_deref())
+                .ok_or_else(|| invalid("missing series tag"))
         })
         .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    tag_page_array(&entry_tags, row_keys)
+}
+
+fn tag_page_array(entry_tags: &[Option<&str>], row_keys: &UInt32Array) -> Result<ArrayRef> {
+    // Dictionary values share one i32 offset buffer; the builder panics if it overflows.
+    let bytes = entry_tags
+        .iter()
+        .flatten()
+        .fold(0_usize, |bytes, tag| bytes.saturating_add(tag.len()));
+    if bytes > i32::MAX as usize {
+        return Err(invalid("sample tag values exceed i32::MAX bytes"));
+    }
+    let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+    for run in row_keys.values().chunk_by(|a, b| a == b) {
+        builder.append_options(entry_tags[run[0] as usize], run.len());
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Materializes a tag column that holds one value for the whole block: one dictionary value and an

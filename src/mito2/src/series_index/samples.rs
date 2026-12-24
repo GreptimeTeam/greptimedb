@@ -18,6 +18,7 @@ pub(crate) mod bulk;
 mod codec;
 mod histogram;
 mod ipc_pages;
+pub(crate) use ipc_pages::PAGE_ROWS;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
