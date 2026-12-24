@@ -19,6 +19,7 @@ use common_telemetry::debug;
 use datafusion::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -182,8 +183,14 @@ pub(crate) fn single_input_region_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<
         if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
             return Some(scan);
         }
+        let is_grouped_aggregate = node
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|aggregate| {
+                !aggregate.group_expr().is_empty() && !aggregate.group_expr().has_grouping_set()
+            });
         if !node.is::<FilterExec>()
             && !node.is::<ProjectionExec>()
+            && !is_grouped_aggregate
             && !node.is::<SortExec>()
             && !node.is::<LocalLimitExec>()
             && !node.is::<GlobalLimitExec>()
@@ -471,6 +478,7 @@ fn assign_ranges_to_partitions_with_min_rows(
 mod test {
     use common_time::Timestamp;
     use common_time::timestamp::TimeUnit;
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::union::UnionExec;
     use datafusion_physical_expr::expressions::Column;
     use store_api::region_engine::PartitionRange;
@@ -561,6 +569,58 @@ mod test {
             .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
             .collect();
         assert_eq!(big_per_partition, vec![1, 1]);
+    }
+
+    #[test]
+    fn single_input_region_scan_allows_filtered_ordinary_grouped_aggregate() {
+        let filter = body_is_not_null(unassigned_log_region_scan(
+            time_ranges(&[1]),
+            ScanReadPolicy::Default,
+        ));
+        let aggregate = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![(
+                    Arc::new(Column::new("ts", 1)) as _,
+                    "ts".to_string(),
+                )]),
+                vec![],
+                vec![],
+                filter,
+                unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default).schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        assert!(single_input_region_scan(&aggregate).is_some());
+    }
+
+    #[test]
+    fn single_input_region_scan_rejects_global_and_grouping_set_aggregates() {
+        let make_aggregate = |group_by| {
+            let input = unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default);
+            Arc::new(
+                AggregateExec::try_new(
+                    AggregateMode::Single,
+                    group_by,
+                    vec![],
+                    vec![],
+                    input.clone(),
+                    input.schema(),
+                )
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let global = make_aggregate(PhysicalGroupBy::new_single(vec![]));
+        let grouping_set = make_aggregate(PhysicalGroupBy::new(
+            vec![(Arc::new(Column::new("ts", 1)) as _, "ts".to_string())],
+            vec![],
+            vec![vec![false]],
+            true,
+        ));
+
+        assert!(single_input_region_scan(&global).is_none());
+        assert!(single_input_region_scan(&grouping_set).is_none());
     }
 
     #[test]

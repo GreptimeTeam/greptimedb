@@ -30,7 +30,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
-use store_api::region_engine::{PartitionRange, RawLabelSource};
+use store_api::region_engine::RawLabelSource;
 use table::table::scan::{
     AdaptiveScanParallelism, RegionScanExec, SeriesScanExec, assign_partition_ranges,
     series_scan_partitions,
@@ -184,20 +184,15 @@ fn plan_fused_series(
             "FusedSeries physical plan source count mismatch".into(),
         ));
     }
-    let scan_plans = scans
-        .iter()
-        .map(|scan| series_scan_plan(scan, target_partitions, adaptive))
-        .collect::<Vec<_>>();
-    let scan_target_partitions = fused_scan_width(&scan_plans, target_partitions);
+    let scan_target_partitions = fused_scan_width(&scans, target_partitions, adaptive);
     let mut series_inputs = Vec::with_capacity(scans.len());
-    for ((scan, field_names), (_, ranges)) in scans.into_iter().zip(source_fields).zip(scan_plans) {
+    for (scan, field_names) in scans.into_iter().zip(source_fields) {
         let series_scan = series_scan(
             scan,
             metric_name,
             &binding.tags,
             &field_names,
             scan_target_partitions,
-            ranges,
         )?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
@@ -232,41 +227,36 @@ fn plan_raw_series_source(
             input.name()
         )));
     };
-    let (partition_count, ranges) = series_scan_plan(scan, target_partitions, adaptive);
+    let partition_count = series_scan_width(scan, target_partitions, adaptive);
     let series_scan = series_scan(
         scan,
         source.metric_name(),
         source.tags(),
         source.fields(),
         partition_count,
-        ranges,
     )?;
     source.merged_by_label_set(source.to_per_series_execution_plan(series_scan)?)
 }
 
-/// The width and ranges used to prepare an unassigned raw-series scan.
-fn series_scan_plan(
-    scan: &RegionScanExec,
-    target_partitions: usize,
-    adaptive: bool,
-) -> (usize, Option<Vec<PartitionRange>>) {
+/// The width used to prepare an unassigned raw-series scan.
+fn series_scan_width(scan: &RegionScanExec, target_partitions: usize, adaptive: bool) -> usize {
     let target_partitions = target_partitions.max(1);
-    let ranges = (adaptive && !scan.is_partition_set()).then(|| scan.get_partition_ranges());
-    let width = ranges
-        .as_deref()
-        .map(|ranges| series_scan_partitions(ranges, scan.num_sst_files(), target_partitions))
-        .unwrap_or(target_partitions);
-    (width, ranges)
+    if adaptive && !scan.is_partition_set() {
+        series_scan_partitions(
+            &scan.get_partition_ranges(),
+            scan.num_sst_files(),
+            target_partitions,
+        )
+    } else {
+        target_partitions
+    }
 }
 
 /// The width shared by every direct source of a fused node.
-fn fused_scan_width(
-    plans: &[(usize, Option<Vec<PartitionRange>>)],
-    target_partitions: usize,
-) -> usize {
-    plans
+fn fused_scan_width(scans: &[&RegionScanExec], target_partitions: usize, adaptive: bool) -> usize {
+    scans
         .iter()
-        .map(|(width, _)| *width)
+        .map(|scan| series_scan_width(scan, target_partitions, adaptive))
         .max()
         .unwrap_or_else(|| target_partitions.max(1))
 }
@@ -282,14 +272,12 @@ fn series_scan(
     tags: &[String],
     fields: &[String],
     partition_count: usize,
-    ranges: Option<Vec<PartitionRange>>,
 ) -> DfResult<Arc<SeriesScanExec>> {
     let partition_count = partition_count.max(1);
     let scan = if scan.is_partition_set() {
         Arc::new(scan.clone())
     } else {
-        let ranges = ranges.unwrap_or_else(|| scan.get_partition_ranges());
-        let partitions = assign_partition_ranges(ranges, partition_count);
+        let partitions = assign_partition_ranges(scan.get_partition_ranges(), partition_count);
         Arc::new(
             scan.with_new_partitions(partitions, partition_count)
                 .map_err(|error| DataFusionError::External(error.into_inner()))?,
@@ -413,7 +401,7 @@ mod tests {
 
     use super::{
         METRIC_NAME, PromExtensionPlanner, SeriesScanExec, fused_scan_width, normalize_raw_union,
-        plan_fused_series, series_scan_plan,
+        plan_fused_series, series_scan_width,
     };
     use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
     use crate::native::plan::{BoundInput, NativeExpr, NativeNode, NativeTree, NativeType};
@@ -758,47 +746,29 @@ mod tests {
 
     #[test]
     fn adaptive_width_only_changes_unassigned_series_scans() {
-        let ranges = vec![range(64)];
-        let scan = region_scan_with(ranges.clone(), 1);
-        assert_eq!((8, None), series_scan_plan(&scan, 8, false));
-        assert_eq!((3, Some(ranges)), series_scan_plan(&scan, 8, true));
+        let scan = region_scan_with(vec![range(64)], 1);
+        assert_eq!(8, series_scan_width(&scan, 8, false));
+        assert_eq!(3, series_scan_width(&scan, 8, true));
 
         let assigned = assigned_region_scan(2);
-        assert_eq!((8, None), series_scan_plan(&assigned, 8, true));
+        assert_eq!(8, series_scan_width(&assigned, 8, true));
 
         let mut unknown = range(64);
         unknown.num_rows_unknown = true;
         let unknown_scan = region_scan_with(vec![unknown], 1);
-        assert_eq!(
-            (8, Some(vec![unknown])),
-            series_scan_plan(&unknown_scan, 8, true)
-        );
+        assert_eq!(8, series_scan_width(&unknown_scan, 8, true));
     }
 
     #[test]
     fn adaptive_fused_width_is_the_widest_budget_and_keeps_assigned_scans() {
         let small = region_scan_with(vec![range(8)], 1);
         let wider = region_scan_with(vec![range(64)], 2);
-        let small_budget = series_scan_plan(&small, 8, true).0;
-        let wider_budget = series_scan_plan(&wider, 8, true).0;
-        assert_eq!(1, small_budget);
-        assert_eq!(3, wider_budget);
-        let plans = [
-            series_scan_plan(&small, 8, true),
-            series_scan_plan(&wider, 8, true),
-        ];
-        assert_eq!(3, fused_scan_width(&plans, 8));
-        let plans = [
-            series_scan_plan(&small, 8, false),
-            series_scan_plan(&wider, 8, false),
-        ];
-        assert_eq!(8, fused_scan_width(&plans, 8));
+        assert_eq!(1, series_scan_width(&small, 8, true));
+        assert_eq!(3, series_scan_width(&wider, 8, true));
+        assert_eq!(3, fused_scan_width(&[&small, &wider], 8, true));
+        assert_eq!(8, fused_scan_width(&[&small, &wider], 8, false));
 
         let assigned = assigned_region_scan(2);
-        let plans = [
-            series_scan_plan(&small, 8, true),
-            series_scan_plan(&assigned, 8, true),
-        ];
-        assert_eq!(8, fused_scan_width(&plans, 8));
+        assert_eq!(8, fused_scan_width(&[&small, &assigned], 8, true));
     }
 }
