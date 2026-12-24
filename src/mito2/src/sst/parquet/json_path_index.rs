@@ -743,8 +743,7 @@ mod tests {
     fn test_json_path_directory_matches_may_contain_and_layout() {
         let schema = materialized_schema();
         let metadata = json2_metadata("data");
-        let long = "k".repeat(300);
-        let opaque_json = format!(r#"{{"z":{{"{long}":1,"k":1}},"ok":2}}"#);
+        let opaque_body = r#"{"version":1,"nodes":[{"parent":null,"segment":""},{"parent":0,"segment":"data"},{"parent":1,"segment":"ok"},{"parent":1,"segment":"z"},{"parent":1,"segment":"q"}],"roots":[1],"groups":[{"rows":1,"nodes":[1,2,3],"opaque":[3]},{"rows":1,"nodes":[1,4],"opaque":[]}]}"#;
         let files = vec![
             file_stats(
                 &[
@@ -761,7 +760,10 @@ mod tests {
                 2,
             ),
             file_stats(&[None, None], 1),
-            file_stats(&[Some(opaque_json.as_str()), Some(r#"{"q":2}"#)], 1),
+            FileStats {
+                stats: PathStats::decode_for_test(&checksummed(opaque_body)).unwrap(),
+                row_groups: 2,
+            },
         ];
         let ids = file_ids(files.len());
         let directory = JsonPathDirectory::for_test(ids.iter().map(|id| (*id, 0)));
@@ -982,9 +984,11 @@ mod tests {
     fn test_json_path_directory_keeps_opaque_root_and_ignores_unknown_file_fills() {
         let schema = remainder_schema();
         let metadata = json2_metadata("data");
-        let long = "k".repeat(300);
-        let opaque_root = format!(r#"{{"{long}":1,"a":1}}"#);
-        let stats = file_stats(&[Some(opaque_root.as_str())], 1);
+        let opaque_root_body = r#"{"version":1,"nodes":[{"parent":null,"segment":""},{"parent":0,"segment":"data"}],"roots":[1],"groups":[{"rows":1,"nodes":[1],"opaque":[1]}]}"#;
+        let stats = FileStats {
+            stats: PathStats::decode_for_test(&checksummed(opaque_root_body)).unwrap(),
+            row_groups: 1,
+        };
         let ids = file_ids(2);
         let directory = JsonPathDirectory::for_test(ids.iter().map(|id| (*id, 0)));
 

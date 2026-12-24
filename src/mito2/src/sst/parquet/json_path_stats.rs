@@ -36,11 +36,9 @@
 //! version 1 payloads have no element marker, so their opaque array nodes keep every path below
 //! them possible. Only object keys and single fixed numeric indices are queried below.
 //!
-//! Both the builder and the payload are bounded ([`MAX_NODES`], [`MAX_ROOTS`],
-//! [`MAX_SEGMENT_BYTES`], [`MAX_ROW_GROUPS`], [`MAX_GROUP_ENTRIES`], [`MAX_ENCODED_BYTES`]).
-//! Exceeding a structural bound drops the whole payload, and a payload whose checksum does not
-//! match, that cannot be decoded, or that does not describe the row groups of the file is ignored.
-//! A missing or rejected payload only costs pruning, never correctness.
+//! A payload whose checksum does not match, that cannot be decoded, or that does not describe the
+//! row groups of the file is ignored. A missing or rejected payload only costs pruning, never
+//! correctness.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -107,24 +105,6 @@ const VARIANT_METADATA_FIELD: &str = "metadata";
 /// Child name of the Variant value part.
 const VARIANT_VALUE_FIELD: &str = "value";
 
-/// Maximum number of trie nodes, shared by every JSON2 column of the file.
-const MAX_NODES: usize = 4096;
-
-/// Maximum number of JSON2 root columns described by the payload.
-const MAX_ROOTS: usize = 256;
-
-/// Maximum bytes of one path segment.
-const MAX_SEGMENT_BYTES: usize = 256;
-
-/// Maximum number of described row groups.
-const MAX_ROW_GROUPS: usize = 16 * 1024;
-
-/// Maximum number of node ids recorded over all row groups of one file.
-const MAX_GROUP_ENTRIES: usize = 256 * 1024;
-
-/// Maximum bytes of the encoded payload, checksum prefix included.
-const MAX_ENCODED_BYTES: usize = 256 * 1024;
-
 /// Builds the JSON2 remainder path statistics of one SST while its writer appends batches.
 ///
 /// The builder must be created per file and receive every batch of that file, in file order, with
@@ -145,12 +125,11 @@ pub(crate) struct PathStatsBuilder {
     current: GroupPaths,
     /// Completed row groups, in file order.
     groups: Vec<GroupPaths>,
-    /// Node ids recorded in the completed row groups.
-    finished_entries: usize,
     /// Set when the first batch has no JSON2 column, which no later batch can change.
     disabled: bool,
-    /// Set when a structural bound is exceeded or the schema changed.
-    overflow: bool,
+    /// Set when the statistics must be dropped: the schema changed, or a root column could not be
+    /// registered.
+    dropped: bool,
 }
 
 impl PathStatsBuilder {
@@ -164,16 +143,15 @@ impl PathStatsBuilder {
             columns: Vec::new(),
             current: GroupPaths::default(),
             groups: Vec::new(),
-            finished_entries: 0,
             disabled: false,
-            overflow: false,
+            dropped: false,
         }
     }
 
     /// Adds the next batch written to the file.
     pub(crate) fn update(&mut self, batch: &RecordBatch) {
         let rows = batch.num_rows();
-        if self.disabled || self.overflow || rows == 0 {
+        if self.disabled || self.dropped || rows == 0 {
             return;
         }
         if !self.detect(batch) {
@@ -186,28 +164,21 @@ impl PathStatsBuilder {
             let len = (self.row_group_rows - self.current.rows).min(rows - offset);
             self.record_slice(&columns, offset, len);
             offset += len;
-            if self.over_entries() || self.trie.exhausted {
-                self.overflow = true;
-                return;
-            }
             if self.current.rows == self.row_group_rows {
                 self.close_group();
-                if self.overflow {
-                    return;
-                }
             }
         }
     }
 
     /// Returns the footer entry of the file, or nothing when the file has no describable paths.
     pub(crate) fn finish(mut self) -> Option<KeyValue> {
-        if self.overflow || self.trie.exhausted || self.roots.is_empty() {
+        if self.dropped || self.roots.is_empty() {
             return None;
         }
         if self.current.rows > 0 {
             self.close_group();
         }
-        if self.overflow || self.groups.is_empty() {
+        if self.groups.is_empty() {
             return None;
         }
 
@@ -219,14 +190,6 @@ impl PathStatsBuilder {
                     group.mark_opaque(*root);
                 }
             }
-        }
-        let entries = self
-            .groups
-            .iter()
-            .map(|group| group.nodes.len() + group.opaque.len())
-            .sum::<usize>();
-        if entries > MAX_GROUP_ENTRIES {
-            return None;
         }
 
         let payload = self.encode()?;
@@ -244,7 +207,7 @@ impl PathStatsBuilder {
         let schema = batch.schema();
         if let Some(detected) = &self.schema {
             if detected.as_ref() != schema.as_ref() {
-                self.overflow = true;
+                self.dropped = true;
                 return false;
             }
             return true;
@@ -260,7 +223,7 @@ impl PathStatsBuilder {
                 continue;
             }
             let Some(root) = self.register_root(field.name()) else {
-                self.overflow = true;
+                self.dropped = true;
                 return false;
             };
             self.columns.push((index, root));
@@ -277,9 +240,6 @@ impl PathStatsBuilder {
 
     /// Returns the trie node of the root column `name`.
     fn register_root(&mut self, name: &str) -> Option<u32> {
-        if self.roots.len() >= MAX_ROOTS {
-            return None;
-        }
         let root = self.trie.intern(ROOT, name)?;
         self.roots.insert(name.to_string(), root);
         Some(root)
@@ -312,9 +272,6 @@ impl PathStatsBuilder {
                 group: &mut self.current,
             };
             for column in columns {
-                if recorder.trie.exhausted {
-                    break;
-                }
                 match &column.variants {
                     Some(variants) => recorder.record_column(column.root, variants, offset, len),
                     None => recorder.group.mark_opaque(column.root),
@@ -338,33 +295,20 @@ impl PathStatsBuilder {
 
     /// Closes the row group being built.
     fn close_group(&mut self) {
-        if self.groups.len() >= MAX_ROW_GROUPS {
-            self.overflow = true;
-            return;
-        }
-        self.finished_entries += self.current.nodes.len() + self.current.opaque.len();
         self.groups.push(mem::take(&mut self.current));
     }
 
-    /// Returns whether the recorded node ids exceed [`MAX_GROUP_ENTRIES`].
-    fn over_entries(&self) -> bool {
-        self.finished_entries + self.current.nodes.len() + self.current.opaque.len()
-            > MAX_GROUP_ENTRIES
-    }
-
-    /// Encodes the payload, or nothing when it exceeds [`MAX_ENCODED_BYTES`].
+    /// Encodes the payload.
     fn encode(self) -> Option<String> {
-        let nodes = self
-            .trie
-            .nodes
-            .into_iter()
-            .enumerate()
-            .map(|(id, node)| EncodedNode {
-                parent: (id as u32 != ROOT).then_some(node.parent),
+        let mut nodes = Vec::with_capacity(self.trie.nodes.len());
+        for (id, node) in self.trie.nodes.into_iter().enumerate() {
+            let id = u32::try_from(id).ok()?;
+            nodes.push(EncodedNode {
+                parent: (id != ROOT).then_some(node.parent),
                 segment: node.segment,
                 array: node.array,
-            })
-            .collect();
+            });
+        }
         let roots = self.roots.into_values().collect();
         let groups = self
             .groups
@@ -384,9 +328,6 @@ impl PathStatsBuilder {
         };
         // The checksum prefix covers bit flips that leave a well-formed payload behind.
         let body = serde_json::to_string(&encoded).ok()?;
-        if body.len() + CHECKSUM_CHARS > MAX_ENCODED_BYTES {
-            return None;
-        }
         Some(format!("{:08x}{body}", crc32fast::hash(body.as_bytes())))
     }
 }
@@ -438,9 +379,6 @@ impl Recorder<'_> {
         let metadata = variants.metadata_column();
         let value = variants.value_column();
         for index in offset..offset + len {
-            if self.trie.exhausted {
-                return;
-            }
             // A null Variant cell, or a null part, describes no path.
             if variants.is_null(index) || value.is_null(index) || metadata.is_null(index) {
                 continue;
@@ -504,7 +442,7 @@ impl Recorder<'_> {
                 };
                 self.group.add(elements);
                 for element in list.iter() {
-                    if self.trie.exhausted || !self.record_children(elements, element) {
+                    if !self.record_children(elements, element) {
                         self.group.mark_opaque(elements);
                         break;
                     }
@@ -524,8 +462,6 @@ struct PathTrie {
     children: HashMap<u32, HashMap<String, u32>>,
     /// Element marker of an array-valued node.
     array_children: HashMap<u32, u32>,
-    /// Set when a path was dropped because the node budget is exhausted.
-    exhausted: bool,
 }
 
 impl PathTrie {
@@ -538,28 +474,19 @@ impl PathTrie {
             }],
             children: HashMap::new(),
             array_children: HashMap::new(),
-            exhausted: false,
         }
     }
 
     /// Returns the node of `segment` under `parent`, creating it on demand.
     ///
-    /// Returns `None` when the segment cannot be recorded, either because it is longer than
-    /// [`MAX_SEGMENT_BYTES`] or because the trie is full. The caller must treat `parent` as opaque
-    /// then.
+    /// Returns `None` when the new node id does not fit a [`u32`]. The caller must treat `parent`
+    /// as opaque then.
     fn intern(&mut self, parent: u32, segment: &str) -> Option<u32> {
         if let Some(node) = self.children.get(&parent).and_then(|x| x.get(segment)) {
             return Some(*node);
         }
-        if segment.len() > MAX_SEGMENT_BYTES {
-            return None;
-        }
-        if self.nodes.len() >= MAX_NODES {
-            self.exhausted = true;
-            return None;
-        }
 
-        let node = self.nodes.len() as u32;
+        let node = u32::try_from(self.nodes.len()).ok()?;
         self.nodes.push(Node {
             parent,
             segment: segment.to_string(),
@@ -577,12 +504,8 @@ impl PathTrie {
         if let Some(node) = self.array_children.get(&parent) {
             return Some(*node);
         }
-        if self.nodes.len() >= MAX_NODES {
-            self.exhausted = true;
-            return None;
-        }
 
-        let node = self.nodes.len() as u32;
+        let node = u32::try_from(self.nodes.len()).ok()?;
         self.nodes.push(Node {
             parent,
             segment: String::new(),
@@ -812,9 +735,6 @@ impl PathStats {
 
     /// Restores the statistics from the footer payload.
     fn decode(payload: &str) -> Option<Self> {
-        if payload.len() > MAX_ENCODED_BYTES {
-            return None;
-        }
         let checksum = u32::from_str_radix(payload.get(..CHECKSUM_CHARS)?, 16).ok()?;
         let body = payload.get(CHECKSUM_CHARS..)?;
         if checksum != crc32fast::hash(body.as_bytes()) {
@@ -823,10 +743,7 @@ impl PathStats {
 
         let encoded = serde_json::from_str::<EncodedStats>(body).ok()?;
         let legacy = encoded.version == LEGACY_FORMAT_VERSION;
-        if (encoded.version != FORMAT_VERSION && !legacy)
-            || encoded.nodes.is_empty()
-            || encoded.nodes.len() > MAX_NODES
-        {
+        if (encoded.version != FORMAT_VERSION && !legacy) || encoded.nodes.is_empty() {
             return None;
         }
 
@@ -837,7 +754,7 @@ impl PathStats {
         // Column-level nodes by id, so the roots need not repeat the column names.
         let mut column_nodes: HashMap<u32, String> = HashMap::new();
         for (id, node) in encoded.nodes.iter().enumerate() {
-            let id = id as u32;
+            let id = u32::try_from(id).ok()?;
             if id == ROOT {
                 if node.parent.is_some() || !node.segment.is_empty() || node.array {
                     return None;
@@ -856,9 +773,7 @@ impl PathStats {
                 }
             } else {
                 // A column name is never empty, while an empty object key is legal.
-                if node.segment.len() > MAX_SEGMENT_BYTES
-                    || (parent == ROOT && node.segment.is_empty())
-                {
+                if parent == ROOT && node.segment.is_empty() {
                     return None;
                 }
                 let siblings = children.entry(parent).or_default();
@@ -872,7 +787,7 @@ impl PathStats {
             parents[id as usize] = parent;
         }
 
-        if encoded.roots.is_empty() || encoded.roots.len() > MAX_ROOTS {
+        if encoded.roots.is_empty() {
             return None;
         }
         let mut roots = HashMap::with_capacity(encoded.roots.len());
@@ -888,20 +803,12 @@ impl PathStats {
             return None;
         }
 
-        if encoded.groups.len() > MAX_ROW_GROUPS {
-            return None;
-        }
-        let mut entries = 0;
         let mut groups = Vec::with_capacity(encoded.groups.len());
         let mut reachable = vec![false; node_count];
         for group in encoded.groups {
             let nodes = sorted_node_ids(group.nodes, node_count)?;
             let opaque = sorted_node_ids(group.opaque, node_count)?;
             if !opaque.iter().all(|node| nodes.binary_search(node).is_ok()) {
-                return None;
-            }
-            entries += nodes.len() + opaque.len();
-            if entries > MAX_GROUP_ENTRIES {
                 return None;
             }
 
@@ -1448,57 +1355,66 @@ mod tests {
     }
 
     #[test]
-    fn test_overlong_segment_makes_the_parent_opaque() {
-        let long = "k".repeat(MAX_SEGMENT_BYTES + 1);
+    fn test_long_segment_prunes_exactly() {
+        let long = "k".repeat(1024);
         let json = format!(r#"{{"p": {{"{long}": 1, "k": 1}}, "short": 2}}"#);
         let batch = one_column(&[Some(json.as_str())]);
         let stats = PathStats::decode(&footer_value(&[batch], 1)).expect("decode");
 
+        assert!(stats.may_contain("data", 0, &path(&["p"])));
         assert!(stats.may_contain("data", 0, &path(&["p", long.as_str()])));
         assert!(stats.may_contain("data", 0, &path(&["p", "k"])));
-        // The dropped segment makes only its own object opaque.
+        assert!(!stats.may_contain("data", 0, &path(&["p", "missing"])));
         assert!(stats.may_contain("data", 0, &path(&["short"])));
         assert!(!stats.may_contain("data", 0, &path(&["missing"])));
     }
 
     #[test]
-    fn test_overlong_segment_before_other_keys_is_conservative() {
-        let long = "k".repeat(MAX_SEGMENT_BYTES + 1);
-        // The first row cannot enumerate the keys after `long`, which come later in key order.
+    fn test_long_segment_before_other_keys_stays_precise() {
+        let long = "k".repeat(1024);
         let first = format!(r#"{{"{long}": 1, "z": {{"actual": 1}}}}"#);
         let batch = one_column(&[Some(first.as_str()), Some(r#"{"z": {"other": 1}}"#)]);
         let stats = PathStats::decode(&footer_value(&[batch], 2)).expect("decode");
 
-        // The root of the row group is opaque, so no path below it can be pruned.
-        assert!(stats.may_contain("data", 0, &path(&["z", "actual"])));
-        assert!(stats.may_contain("data", 0, &path(&["z", "missing"])));
         assert!(stats.may_contain("data", 0, &path(&["z"])));
+        assert!(stats.may_contain("data", 0, &path(&["z", "actual"])));
+        assert!(stats.may_contain("data", 0, &path(&["z", "other"])));
+        assert!(!stats.may_contain("data", 0, &path(&["z", "missing"])));
+        assert!(stats.may_contain("data", 0, &path(&[long.as_str()])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
     }
 
     #[test]
-    fn test_node_budget_overflow_drops_the_payload() {
-        // The shared trie holds at most `MAX_NODES` nodes, so many rows are needed to fill it.
-        let keys_per_row = 64;
-        let object = |row: usize| {
-            let keys = (0..keys_per_row)
-                .map(|column| format!(r#""k{row}_{column}": 1"#))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("{{{keys}}}")
-        };
-
-        let batches = (0..MAX_NODES / keys_per_row + 2)
-            .map(|row| {
-                let json = object(row);
-                one_column(&[Some(json.as_str())])
+    fn test_many_keys_multi_subfields_keep_the_payload() {
+        let keys = (0..2000)
+            .map(|key| {
+                let subfields = ["a", "b", "c"]
+                    .iter()
+                    .map(|suffix| format!(r#""subfield_{suffix}": 1"#))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(r#""key_{key:04}": {{{subfields}}}"#)
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!("{{{keys}}}");
+        let batch = one_column(&[Some(json.as_str())]);
+        let payload = footer_value(&[batch], 1);
+        let body = payload.get(CHECKSUM_CHARS..).expect("checksum prefix");
+        let encoded: serde_json::Value = serde_json::from_str(body).expect("payload json");
 
-        let mut builder = PathStatsBuilder::new(usize::MAX);
-        for batch in &batches {
-            builder.update(batch);
-        }
-        assert!(builder.finish().is_none());
+        let old_max_nodes = 4096;
+        let old_max_encoded_bytes = 256 * 1024;
+        assert!(encoded["nodes"].as_array().expect("nodes").len() > old_max_nodes);
+        assert!(payload.len() > old_max_encoded_bytes);
+
+        let stats = PathStats::decode(&payload).expect("decode");
+        assert!(stats.may_contain("data", 0, &path(&["key_0000"])));
+        assert!(stats.may_contain("data", 0, &path(&["key_0000", "subfield_a"])));
+        assert!(stats.may_contain("data", 0, &path(&["key_1999", "subfield_c"])));
+        assert!(!stats.may_contain("data", 0, &path(&["key_0000", "missing"])));
+        assert!(!stats.may_contain("data", 0, &path(&["key_2000"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
     }
 
     #[test]
