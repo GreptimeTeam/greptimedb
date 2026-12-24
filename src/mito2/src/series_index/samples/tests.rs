@@ -3146,7 +3146,7 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
 
     // Pools that admit the prefetch but not the decoded block fall back to reading it again.
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    let mut read_counts = std::collections::BTreeSet::new();
+    let mut refetched = false;
     for capacity in (256..16 * 1024).step_by(64) {
         reads.clear();
         let pool = Arc::new(GreedyMemoryPool::new(capacity));
@@ -3158,10 +3158,15 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         assert_eq!(0, pool.reserved());
         if let Ok(batches) = result {
             assert_eq!(input[1..5], collect_rows(&batches));
-            read_counts.insert(reads.take().len());
+            let mut payloads = HashSet::new();
+            refetched |= reads
+                .take()
+                .iter()
+                .filter(|(_, range)| range.offset() == HEADER_SIZE)
+                .any(|(path, _)| !payloads.insert(path.clone()));
         }
     }
-    assert!(read_counts.len() > 1, "{read_counts:?}");
+    assert!(refetched);
 }
 
 #[tokio::test]
