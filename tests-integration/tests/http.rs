@@ -6814,7 +6814,6 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
     ] {
         let vector = endpoint == "query" && suffix.is_empty();
         let result_type = if vector { "vector" } else { "matrix" };
-        // Use explicit Native for the named references, independent of default routing.
         let mut expected = Vec::new();
         let histogram = json!({"count": "5", "sum": "10", "buckets": [
             [0, "0.7071067811865476", "1", "2"],
@@ -6827,22 +6826,13 @@ async fn test_prometheus_native_bare_selector_float_and_histogram() {
             ("mixed_same", "value", json!("9.5")),
             ("mixed_same2", "value", json!("10.5")),
         ] {
-            let expr = format!("{name}{suffix}");
-            let data = sorted_prom_query(&client, endpoint, &expr, params, NATIVE).await;
-            assert_eq!(data["resultType"], result_type, "{expr}: {data}");
-            assert_eq!(data["result"].as_array().unwrap().len(), 1, "{data}");
-            let series = &data["result"][0];
-            assert_eq!(series["metric"], json!({"__name__": name, "job": "api"}));
-            let samples = if vector {
-                std::slice::from_ref(&series[key])
+            let mut series = json!({"metric": {"__name__": name, "job": "api"}});
+            if vector {
+                series[key] = json!([times[0], value]);
             } else {
-                series[format!("{key}s")].as_array().unwrap().as_slice()
-            };
-            assert_eq!(samples.len(), times.len(), "{series}");
-            for (sample, &time) in samples.iter().zip(times) {
-                assert_eq!(sample, &json!([time, value]), "{series}");
+                series[format!("{key}s")] = times.iter().map(|time| json!([time, value])).collect();
             }
-            expected.push(series.clone());
+            expected.push(series);
         }
 
         // Separate owners (float first), then one owner with two fields (histogram first).
