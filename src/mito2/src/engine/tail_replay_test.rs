@@ -5377,7 +5377,7 @@ async fn test_handover_of_region_awaiting_another_promotion(
 #[case::rows_written_while_awaiting(Some(CANDIDATE_LEASE_ID), Some(CANDIDATE_LEASE_ID + 1), true)]
 #[tokio::test]
 async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
-    #[case] promoted_by: Option<u64>,
+    #[case] promotion_candidate_lease_id: Option<u64>,
     #[case] request_id: Option<u64>,
     #[case] write: bool,
 ) {
@@ -5387,7 +5387,7 @@ async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
     let manifest_ctx = &mito_region.manifest_ctx;
     manifest_ctx
         .leadership
-        .start_leader_lease_wait_for_test(promoted_by);
+        .start_leader_lease_wait_for_test(promotion_candidate_lease_id);
     region
         .engine
         .renew_node_lease(Instant::now() + Duration::from_secs(60));
@@ -5407,7 +5407,7 @@ async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
         .await
         .unwrap();
 
-    let repeat = request_id.is_some() && request_id == promoted_by;
+    let repeat = request_id.is_some() && request_id == promotion_candidate_lease_id;
     assert_eq!(repeat || write, is_replaced(&region.engine, &mito_region));
     let current = region.engine.get_region(region.region_id).unwrap();
     assert!(current.is_writable());
@@ -5416,7 +5416,7 @@ async fn test_catchup_of_unconditional_region_awaiting_another_promotion(
     if !write {
         let catchup = RegionRequest::Catchup(RegionCatchupRequest {
             set_writable: true,
-            candidate_lease_id: promoted_by,
+            candidate_lease_id: promotion_candidate_lease_id,
             ..Default::default()
         });
         let handled = region.engine.handle_request(region.region_id, catchup);

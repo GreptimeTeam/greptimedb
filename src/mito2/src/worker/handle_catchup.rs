@@ -111,7 +111,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // A Leader lease may have ended the region's wait since the check above.
-        let Some(awaited) = region
+        let Some(awaited_promotion) = region
             .leadership()
             .begin_catchup(request.candidate_lease_id)
         else {
@@ -130,7 +130,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
-        match awaited {
+        match awaited_promotion {
             AwaitedPromotion::NoPendingPromotion => {}
             AwaitedPromotion::OtherOrUnknownMigration if request.set_writable => {
                 if !region.is_follower() {

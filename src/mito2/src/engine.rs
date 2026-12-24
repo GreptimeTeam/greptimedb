@@ -2042,14 +2042,14 @@ impl EngineInner {
         let region = self.find_region(region_id)?;
         let was_leader = region.region_role() == RegionRole::Leader;
         let previous = region.set_role(role);
-        let mut ended_wait = None;
+        let mut wait_duration = None;
         if role == RegionRole::Leader && !was_leader {
             // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            ended_wait = region.leadership().record_leader_lease(Instant::now());
+            wait_duration = region.leadership().record_leader_lease(Instant::now());
         }
         self.notify_if_can_no_longer_replay(&region, previous);
         self.notify_if_became_writable(&region, previous);
-        self.notify_if_leader_lease_wait_ended(&region, ended_wait);
+        self.notify_if_leader_lease_wait_ended(&region, wait_duration);
         Ok(())
     }
 
@@ -2085,13 +2085,19 @@ impl EngineInner {
     }
 
     /// Tells the worker that a role change outside it made `region` a writable leader from the
-    /// state `replaced`, so it replays the pending tails and runs the work due once the region is
+    /// state `replaced_state`, so it replays the pending tails and runs the work due once the region is
     /// a writable leader with its Leader lease. The worker may already have started an ALTER or
     /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
     /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
     /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
-        if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
+    fn notify_if_became_writable(
+        &self,
+        region: &MitoRegionRef,
+        replaced_state: Option<RegionState>,
+    ) {
+        if replaced_state.is_some_and(|state| !state.can_replay_tails())
+            && region.can_replay_tails()
+        {
             self.workers.notify_writable(region);
         }
     }
@@ -2461,13 +2467,13 @@ impl RegionEngine for MitoEngine {
             .apply_lease(role, sent_at, deadline, candidate_lease_id);
         if role == RegionRole::Leader {
             self.inner
-                .notify_if_became_writable(&region, outcome.replaced);
+                .notify_if_became_writable(&region, outcome.replaced_state);
         }
         self.inner
-            .notify_if_leader_lease_wait_ended(&region, outcome.ended_wait);
+            .notify_if_leader_lease_wait_ended(&region, outcome.wait_duration);
         if role != RegionRole::Leader {
             self.inner
-                .notify_if_can_no_longer_replay(&region, outcome.replaced);
+                .notify_if_can_no_longer_replay(&region, outcome.replaced_state);
         }
         Ok(outcome.applied)
     }
