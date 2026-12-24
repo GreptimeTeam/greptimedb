@@ -46,11 +46,7 @@ pub(crate) fn prepare_table_partitions(
     partitions: Option<Partitions>,
     ctx: &QueryContextRef,
 ) -> Result<(Vec<PartitionExpr>, TableInfo)> {
-    if let Some(metric) = metric::expand(
-        create,
-        partitions.as_ref(),
-        metric::DEFAULT_METRIC_TABLE_PARTITIONS,
-    )? {
+    if let Some(metric) = metric::expand(create, partitions.as_ref())? {
         return Ok((metric.expressions, create_table_info(create, metric.keys)?));
     }
     let (exprs, columns) = parse_partitions(create, partitions, ctx)?;

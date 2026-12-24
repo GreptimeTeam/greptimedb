@@ -26041,6 +26041,7 @@ async fn fresh_rows_until_split(
     instance: &Arc<Instance>,
     statement: &QueryStatement,
     query_ctx: Arc<QueryContext>,
+    region_count: usize,
 ) -> Vec<(i64, String, f64)> {
     let mut last = None;
     for _ in 0..20 {
@@ -26056,7 +26057,7 @@ async fn fresh_rows_until_split(
                     .clone()
                     .expect("the engine reports its physical plan");
                 let regions = merge_scan_region_counts(&physical);
-                if !regions.is_empty() && regions.iter().all(|count| *count == 2) {
+                if !regions.is_empty() && regions.iter().all(|count| *count == region_count) {
                     return native_rows(output, Some("host")).await;
                 }
                 last = Some(format!("the scan read regions {regions:?}"));
@@ -26066,7 +26067,7 @@ async fn fresh_rows_until_split(
         // The frontend's route cache is invalidated asynchronously after the DDL.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("a fresh plan never saw both regions: {last:?}");
+    panic!("a fresh plan never saw the new regions: {last:?}");
 }
 
 /// The regions each merge scan in `plan` dispatches its region plan to.
@@ -26082,14 +26083,12 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// series identity through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
-/// while fresh SQL and native plans answer both regions.
+/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table
+/// through the repartition DDL, and checks every held plan is refused as `RequestOutdated` while
+/// fresh SQL and native plans answer from the new regions. Enterprise splits the series of the
+/// logical table across two regions. Open source can only split by table ID, which leaves the
+/// logical table in one region.
 #[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(
-    not(feature = "enterprise"),
-    ignore = "partitioning by __tsid requires enterprise"
-)]
 async fn distributed_narthex_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _store_guard) =
@@ -26130,7 +26129,7 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         &instance,
         "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
          WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
-         'sst_format' = 'narthex', 'append_mode' = 'true'); \
+         'metric_table_partitions' = '1', 'sst_format' = 'narthex', 'append_mode' = 'true'); \
          CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
          ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
          INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
@@ -26186,14 +26185,21 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
     let root = common_error::root_source(&error).unwrap_or(&error);
     assert!(root.to_string().contains("Narthex requires"), "{root}");
 
+    let (split, region_count) = if cfg!(feature = "enterprise") {
+        ("(__table_id, __tsid) (__tsid < 100, __tsid >= 100)", 2)
+    } else {
+        // User table IDs start at 1024.
+        ("(__table_id) (__table_id < 1024, __table_id >= 1024)", 1)
+    };
     execute_all(
         &instance,
-        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (__table_id, __tsid) (__tsid < 100, __tsid >= 100)",
+        &format!("ALTER TABLE nx_route_phy PARTITION ON COLUMNS {split}"),
         QueryContext::arc(),
     )
     .await;
 
-    let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
+    let fresh_sql =
+        fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone(), region_count).await;
     assert_eq!(
         vec![
             (60_000, "h0".to_string(), 60.0),
@@ -26202,7 +26208,8 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         fresh_sql,
         "a fresh SQL plan reads both rows after repartition"
     );
-    let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
+    let fresh_native =
+        fresh_rows_until_split(&instance, &native_topk, native_ctx.clone(), region_count).await;
     assert_eq!(
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,

@@ -38,9 +38,7 @@ use table::requests::{
 use crate::error::{InvalidPartitionSnafu, InvalidSqlSnafu, NotSupportedSnafu, Result};
 
 /// Partition count of a physical metric table created without partition settings.
-/// Enterprise keeps one partition because Auto Repartition cannot split hash partitions.
-pub(crate) const DEFAULT_METRIC_TABLE_PARTITIONS: u32 =
-    if cfg!(feature = "enterprise") { 1 } else { 16 };
+const DEFAULT_METRIC_TABLE_PARTITIONS: u32 = 16;
 
 const PHYSICAL_TABLE_REQUIRED: &str = "metric_table_partitions requires a physical metric table";
 
@@ -105,11 +103,10 @@ pub(crate) fn reject_tsid_split(
 }
 
 /// Consumes the CREATE-only option. The region request retains the user schema.
-/// Without any partition setting, a physical metric table gets `default_count` partitions.
+/// Without any partition setting, a physical metric table gets the default count.
 pub(crate) fn expand(
     create: &mut CreateTableExpr,
     partitions: Option<&Partitions>,
-    default_count: u32,
 ) -> Result<Option<MetricPartitions>> {
     let Some(value) = create.table_options.remove(METRIC_TABLE_PARTITIONS_KEY) else {
         // The column hint is only valid on an unpartitioned table.
@@ -119,7 +116,7 @@ pub(crate) fn expand(
                 .table_options
                 .contains_key(REPARTITION_COLUMN_HINT_KEY);
         return if use_default {
-            metric_partitions(default_count)
+            metric_partitions(DEFAULT_METRIC_TABLE_PARTITIONS)
         } else {
             Ok(None)
         };
@@ -265,14 +262,11 @@ fn matching_count(partitions: &[PartitionInfoWithVersion]) -> Option<u32> {
 mod tests {
     use partition::expr::col;
     use session::context::QueryContext;
-    use sql::dialect::GreptimeDbDialect;
-    use sql::parser::{ParseOptions, ParserContext};
-    use sql::statements::statement::Statement;
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::expr_helper;
-    use crate::statement::ddl::create_table_info;
+    use crate::statement::ddl::test::create_expr_from_sql;
+    use crate::statement::partition::prepare_table_partitions;
 
     #[test]
     fn test_metric_table_partitions_match_live_rules() {
@@ -298,28 +292,14 @@ mod tests {
         assert_eq!(matching_count(&routes), None);
     }
 
-    fn physical_table(options: &str, default_count: u32) -> (Vec<PartitionExpr>, TableInfoRef) {
-        let mut create = create_expr(&format!(
+    fn physical_table(options: &str) -> (Vec<PartitionExpr>, TableInfoRef) {
+        let mut create = create_expr_from_sql(&format!(
             "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
              ENGINE=metric WITH (physical_metric_table=''{options})"
         ));
-        let (exprs, keys) = expand(&mut create, None, default_count)
-            .unwrap()
-            .map(|metric| (metric.expressions, metric.keys))
-            .unwrap_or_default();
-        let info = create_table_info(&create, keys).unwrap();
+        let (exprs, info) =
+            prepare_table_partitions(&mut create, None, &QueryContext::arc()).unwrap();
         (exprs, Arc::new(info))
-    }
-
-    fn create_expr(sql: &str) -> CreateTableExpr {
-        let stmt =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap()
-                .remove(0);
-        let Statement::CreateTable(stmt) = stmt else {
-            unreachable!()
-        };
-        expr_helper::create_to_expr(&stmt, &QueryContext::arc()).unwrap()
     }
 
     #[test]
@@ -331,35 +311,40 @@ mod tests {
             (", metric_table_partitions='4'", 4),
             (", 'repartition.column.hint'='host'", 0),
         ] {
-            assert_eq!(physical_table(options, 16).0.len(), expected, "{options}");
+            let (exprs, table) = physical_table(options);
+            assert_eq!(exprs.len(), expected, "{options}");
+            assert_eq!(table.has_metric_partition_keys(), expected > 0, "{options}");
         }
-        assert!(physical_table("", 1).0.is_empty());
 
+        let ctx = QueryContext::arc();
         for sql in [
             "CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)",
             "CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)
              ENGINE=metric WITH (on_physical_table='phy')",
         ] {
-            assert!(expand(&mut create_expr(sql), None, 16).unwrap().is_none());
+            let mut create = create_expr_from_sql(sql);
+            let (exprs, _) = prepare_table_partitions(&mut create, None, &ctx).unwrap();
+            assert!(exprs.is_empty(), "{sql}");
         }
         let explicit = Partitions {
             column_list: vec!["host".into()],
             exprs: vec![],
         };
-        let mut create = create_expr(
-            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        let mut create = create_expr_from_sql(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
              ENGINE=metric WITH (physical_metric_table='')",
         );
-        assert!(expand(&mut create, Some(&explicit), 16).unwrap().is_none());
+        let (exprs, _) = prepare_table_partitions(&mut create, Some(explicit), &ctx).unwrap();
+        assert!(exprs.is_empty());
     }
 
     #[test]
     fn test_unpartitioned_table_replays_as_one_partition() {
         for (options, expected) in [
-            ("", Some("1")),
+            (", metric_table_partitions='1'", Some("1")),
             (", 'repartition.column.hint'='host'", None),
         ] {
-            let (_, mut table) = physical_table(options, 1);
+            let (_, mut table) = physical_table(options);
             assert_eq!(restore_shorthand(&mut table, &[]), expected.is_some());
             assert_eq!(
                 table
@@ -375,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_reject_tsid_split() {
-        let (_, table) = physical_table("", 16);
+        let (_, table) = physical_table("");
         let id = || col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
         let tsid = || col(DATA_SCHEMA_TSID_COLUMN_NAME);
         let by_id = [id().lt(Value::UInt32(10)), id().gt_eq(Value::UInt32(10))];

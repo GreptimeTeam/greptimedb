@@ -3403,7 +3403,7 @@ async fn execute_undrop_table(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -4449,7 +4449,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(err.to_string().contains("device_id"));
     }
 
-    fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
+    pub(crate) fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap();

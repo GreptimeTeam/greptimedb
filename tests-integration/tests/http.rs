@@ -6111,6 +6111,13 @@ pub async fn test_prometheus_remote_write(store_type: StorageType) {
 
     let expected = "[[\"demo\"],[\"demo_metrics\"],[\"demo_metrics_with_nanos\"],[\"greptime_physical_table\"],[\"metric1\"],[\"metric2\"],[\"metric3\"],[\"mito\"],[\"multi_labels\"],[\"numbers\"],[\"phy\"],[\"phy2\"],[\"phy_ns\"]]";
     validate_data("prometheus_remote_write", &client, "show tables;", expected).await;
+    validate_data(
+        "prometheus_remote_write_default_partitions",
+        &client,
+        "select count(*) from information_schema.partitions where table_name = 'greptime_physical_table'",
+        "[[16]]",
+    )
+    .await;
 
     let table_val = "[[1000,3.0,\"z001\",\"test_host1\"],[2000,4.0,\"z001\",\"test_host1\"]]";
     validate_data(
