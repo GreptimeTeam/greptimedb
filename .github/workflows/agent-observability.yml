@@ -564,6 +564,12 @@ jobs:
             | tee -a "$ARTIFACT_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
           python3 greptimedb/.github/scripts/o11ybench-storage.py audit --root "$ARTIFACT_ROOT" \
             --report "$ARTIFACT_ROOT-query-report.json" --targets "$TARGETS"
+      - name: Report query failures
+        if: always()
+        run: |
+          if [[ -d "$ARTIFACT_ROOT" && -f o11ybench/scripts/query_failures.py ]]; then
+            python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT" | tee -a "$ARTIFACT_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload results (no dataset)
         if: always()
         uses: actions/upload-artifact@v4

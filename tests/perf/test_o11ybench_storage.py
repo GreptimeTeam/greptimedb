@@ -140,11 +140,24 @@ class StorageTests(unittest.TestCase):
         self.assertIn("'.targets[].name'", cleanup)
         self.assertIn('label=o11ybench.run-id=$run_id', cleanup)
         generate = text.split('    - name: Generate shared dataset and split target plans', 1)[1].split('    - name:', 1)[0]
-        self.assertIn('metrics-run --target prometheus', generate)
+        self.assertNotIn('metrics-run', generate)
+        reference = text.split('    - name: Record Prometheus reference and benchmark it', 1)[1].split('    - name:', 1)[0]
+        self.assertIn("env.EXTENDED_METRICS == 'true'", reference)
+        self.assertIn('metrics-run --target prometheus', reference)
+        self.assertLess(text.index('Record Prometheus reference'), text.index('Load and benchmark Baseline GreptimeDB'))
         self.assertIn("env.EXTENDED_METRICS != 'true'", step)
         for target in ('clickhouse', 'openobserve', 'm3db'):
             self.assertIn('metrics-run --target ' + target, text)
             self.assertIn(f'{target}:name={target},image=', text)
+
+    def test_failure_summary_survives_an_incomplete_benchmark(self):
+        for name, root in (('vmbench-long-range', '$ARTIFACT_ROOT-warm'), ('tracesbench', '$RUN_ROOT'),
+                           ('general-logs', '$ARTIFACT_ROOT'), ('agent-observability', '$ARTIFACT_ROOT')):
+            with self.subTest(name=name):
+                text = (ROOT / '.github/workflows' / (name + '.yml')).read_text()
+                step = text.split('- name: Report query failures', 1)[1].split('- name:', 1)[0]
+                self.assertIn('if: always()', step)
+                self.assertIn(f'query_failures.py "{root}" | tee -a "{root}/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"', step)
 
     def test_metrics_oracle_exclusions_require_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:

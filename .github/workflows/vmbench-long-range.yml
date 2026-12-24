@@ -402,11 +402,12 @@ jobs:
       run: |
         python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-prepare \
           --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
-        # Every split target must read the same reference, including baseline and S3 arms.
-        if [[ "$EXTENDED_METRICS" == true ]]; then
-          python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
-            --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
-        fi
+    # A timing failure can leave a valid reference. Check it independently in each split target.
+    - name: Record Prometheus reference and benchmark it
+      if: env.EXTENDED_METRICS == 'true'
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
     - name: Load and benchmark Baseline GreptimeDB File
       if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.compare_greptimedb && inputs.greptimedb_storage != 's3' }}
       run: |
@@ -503,6 +504,12 @@ jobs:
           | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
         python3 greptimedb/.github/scripts/o11ybench-storage.py audit --root "$ARTIFACT_ROOT-warm" \
           --report "$ARTIFACT_ROOT-warm-query-report.json" --targets "$(jq -r '[.targets[].kind] | unique | join(",")' "$METADATA_ROOT/warm.json")"
+    - name: Report query failures
+      if: always()
+      run: |
+        if [[ -d "$ARTIFACT_ROOT-warm" && -f o11ybench/scripts/query_failures.py ]]; then
+          python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT-warm" | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
     - name: Stage benchmark artifacts
       if: always()
       run: |
