@@ -1534,8 +1534,8 @@ impl PromPlanner {
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
         // A matrix root is planned only as an instant-query subquery, on its child grid. A range
-        // selector root is planned as the one-millisecond subquery over its window, whose bare
-        // selector, read with no lookback, finds exactly the window's samples.
+        // selector root uses the one-millisecond child grid to describe its window. For finer
+        // sources the row sink reads the raw ticks, not one selected sample per grid point.
         let sample_window = root_matrix_selector(prom_expr).map(|selector| SubqueryExpr {
             expr: Box::new(PromExpr::VectorSelector(VectorSelector {
                 offset: None,
@@ -2416,9 +2416,13 @@ impl PromPlanner {
         }) {
             return Ok(declined("histogram_over_a_sub_millisecond_time_index"));
         }
-        // A range selector root reads its window on a one-millisecond grid with no lookback, which
-        // selects only the samples exactly on a grid point and would drop those between two.
-        if sample_window.is_some() && input_time_units.iter().any(|unit| !unit.is_whole_millis()) {
+        // Only the final row sink can preserve multiple samples in one millisecond. A frame
+        // must still carry strictly increasing grid positions.
+        let raw_matrix_rows = FusedSeries::raw_matrix_window(&compiled.tree, format).is_some();
+        if sample_window.is_some()
+            && !raw_matrix_rows
+            && input_time_units.iter().any(|unit| !unit.is_whole_millis())
+        {
             return Ok(declined(
                 "range_selector_root_over_a_sub_millisecond_time_index",
             ));
@@ -2536,6 +2540,7 @@ impl PromPlanner {
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
         let placement = if spans_regions
+            && !raw_matrix_rows
             && !partial_candidate
             && statement_kind == Some(FieldKind::Float)
         {

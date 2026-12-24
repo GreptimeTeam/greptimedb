@@ -3045,8 +3045,17 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
     let plugins = Plugins::default();
     let observer = Arc::new(PromRouteObserver::default());
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
-    let mut instance =
-        native_promql_standalone("promql_native_bare_mixed_units", store_type, 0, plugins).await;
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "promql_native_bare_mixed_units",
+    )
+    .with_default_store_type(store_type)
+    .with_query_options(QueryOptions {
+        experimental_native_promql: false,
+        ..Default::default()
+    })
+    .with_plugin(plugins)
+    .build()
+    .await;
     let client = prom_client(&instance).await;
 
     for sql in [
@@ -3057,7 +3066,7 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         "CREATE TABLE bare_c (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
         "INSERT INTO bare_c (host, ts, v) VALUES ('c', 1250, 30)",
         "INSERT INTO bare_a (host, ts, v) VALUES ('a', 1000, 2)",
-        "INSERT INTO bare_b (host, ts, w) VALUES ('b', 1001999, 20)",
+        "INSERT INTO bare_b (host, ts, w) VALUES ('b', 500000, 17), ('b', 500001, 18), ('b', 500999, 19), ('b', 1001999, 20), ('b', 3000000, 21)",
     ] {
         let res = client
             .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
@@ -3121,31 +3130,48 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         "instant bare selector did not execute the native route"
     );
 
-    // The root matrix grid cannot represent sub-millisecond samples. Discovery must
-    // reject the whole query rather than returning only the millisecond metric.
+    // Filter (0.5s, 3s] in source ticks before publishing millisecond timestamps.
+    // Both samples just after the open edge must survive, even with the same output time.
     let native = "query.experimental_native_promql=true";
-    for expr in ["bare_b[5m]", r#"{__name__=~"bare_a|bare_b"}[5m]"#] {
-        let res = client
-            .get(&format!(
-                "/v1/prometheus/api/v1/query?query={}&time=2",
-                encode(expr)
-            ))
-            .header("x-greptime-hints", native)
-            .send()
-            .await;
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{expr}");
-        let body: Value = res.json().await;
-        assert_eq!(body["status"], "error", "{expr}: {body}");
-        assert_eq!(body["errorType"], "Unsupported", "{expr}: {body}");
+    let expr = r#"{__name__=~"bare_a|bare_b|bare_c"}[2500ms]"#;
+    let path = format!("/v1/prometheus/api/v1/query?query={}&time=3", encode(expr));
+    observer.take_promql_executions();
+    for hint in [None, Some(native)] {
+        let mut request = client.get(&path);
+        if let Some(hint) = hint {
+            request = request.header("x-greptime-hints", hint);
+        }
+        let res = request.send().await;
+        let status = res.status();
+        let mut body: Value = res.json().await;
+        assert_eq!(status, StatusCode::OK, "{hint:?}: {body}");
+        assert_eq!(body["status"], "success", "{hint:?}: {body}");
+        body["data"]["result"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|series| series["metric"]["__name__"].to_string());
         assert_eq!(
-            body["error"],
-            "Native PromQL route declined this expression: range_selector_root_over_a_sub_millisecond_time_index",
-            "{expr}: {body}"
+            body["data"],
+            json!({
+                "resultType": "matrix",
+                "result": [
+                    {"metric": {"__name__": "bare_a", "host": "a"}, "values": [[1.0, "2.0"]]},
+                    {"metric": {"__name__": "bare_b", "host": "b"},
+                     "values": [[0.5, "18.0"], [0.5, "19.0"], [1.001, "20.0"], [3.0, "21.0"]]},
+                    {"metric": {"__name__": "bare_c", "host": "c"}, "values": [[1.25, "30.0"]]}
+                ]
+            }),
+            "{hint:?}"
         );
-        assert!(body.get("data").is_none(), "{expr}: {body}");
+        assert_eq!(observer.take_promql_executions(), 1, "{hint:?}");
+        let plan = observer.take_plan();
+        assert_eq!(
+            plan_nodes_named(&plan, "SeriesScanExec").len(),
+            2,
+            "{hint:?}"
+        );
     }
 
-    observer.take_promql_executions();
     let matrix = sorted_prom_query(
         &client,
         "query",

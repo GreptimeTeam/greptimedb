@@ -4019,6 +4019,48 @@ fn is_node_figure(name: &str) -> bool {
     })
 }
 
+#[tokio::test]
+async fn raw_matrix_rows_preserve_submillisecond_samples_without_materializing_grid() {
+    // Window (1ms, 3ms]. The first two retained ticks have the same payload timestamp.
+    let grid = Arc::new(EvalGrid::try_deferred(GridSpec::try_new(2, 1, 2).unwrap()).unwrap());
+    let tree = NativeTree::try_new(
+        instant_selecting(0, &grid, 0, InstantValue::MatrixRows)
+            .with_input_time_units(&[RawTimeUnit::Microsecond]),
+    )
+    .unwrap();
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let chunk = chunk_of(
+        &raw_schema(),
+        "web",
+        metric(&[(HOST, "web")], Some(METRIC)),
+        &[1000, 1001, 1999, 2000, 2500, 3000, 3001],
+        vec![vec![
+            Some(0.0),
+            Some(1.0),
+            None,
+            Some(stale),
+            Some(f64::NAN),
+            Some(3.0),
+            Some(4.0),
+        ]],
+        true,
+    );
+    let exec = plan(tree, memory_exec(frames(&[chunk]))).unwrap();
+    let batches = collect(exec, SessionContext::default().task_ctx())
+        .await
+        .unwrap();
+    let result = rows(&batches);
+    assert_eq!(
+        result.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [1, 1, 2, 3]
+    );
+    assert_eq!(result[0].1, Some(1.0));
+    assert_eq!(result[1].1, None);
+    assert!(result[2].1.unwrap().is_nan());
+    assert_eq!(result[3].1, Some(3.0));
+    assert!(!grid.is_materialized());
+}
+
 /// An instant selection over `source_index` that reads `lookback_ms` back and reports `value`.
 fn instant_selecting(
     source_index: usize,

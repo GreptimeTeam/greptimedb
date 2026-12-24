@@ -4051,7 +4051,8 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
          CREATE TABLE range_root_null (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
          INSERT INTO range_root_null VALUES (20000, NULL, 'a'), (30000, 4.0, 'a'), (20000, NULL, 'b'); \
          CREATE TABLE range_root_us (ts TIMESTAMP(6) TIME INDEX, val DOUBLE, host STRING PRIMARY KEY); \
-         INSERT INTO range_root_us VALUES (20000000, 2.5, 'a'), (29999500, 3.5, 'a')",
+         INSERT INTO range_root_us VALUES (15000000, 1.0, 'a'), (15000001, 1.5, 'a'), \
+         (15000999, 2.5, 'a'), (29999500, 3.5, 'a'), (30000000, 4.5, 'a')",
         QueryContext::arc(),
     )
     .await;
@@ -4092,16 +4093,32 @@ async fn native_promql_range_selector_root_answers_like_legacy() {
         sql,
     )
     .await;
-    // The one-millisecond grid with no lookback selects only samples on a millisecond, so a window
-    // over a microsecond table, here with a sample at 29.9995s, is declined.
-    let sql = "TQL EVAL (30, 30, '1s') range_root_us[15s]";
-    assert_native_decline(
-        &instance,
-        sql,
-        "range_selector_root_over_a_sub_millisecond_time_index",
-        sql,
-    )
-    .await;
+    // Both modifiers anchor the same (15s, 30s] window without shifting sample times.
+    for sql in [
+        "TQL EVAL (30, 30, '1s') range_root_us[15s]",
+        "TQL EVAL (40, 40, '1s') range_root_us[15s] offset 10s",
+        "TQL EVAL (40, 40, '1s') range_root_us[15s] @ 30",
+    ] {
+        observer.clear();
+        let output = native_tql_output(&instance, sql, true).await;
+        let (rows, names) = native_rows_and_names(output, Some("host")).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(
+            names,
+            Some(vec![Some("range_root_us".to_string()); 4]),
+            "{sql}"
+        );
+        assert_eq!(
+            rows,
+            [
+                (15_000, "a".to_string(), 1.5),
+                (15_000, "a".to_string(), 2.5),
+                (29_999, "a".to_string(), 3.5),
+                (30_000, "a".to_string(), 4.5),
+            ],
+            "{sql}"
+        );
+    }
 
     // A range query of a range vector is refused by both routes, as Prometheus refuses it.
     let sql = "TQL EVAL (0, 30, '10s') range_root[20s]";
