@@ -206,7 +206,7 @@ impl LastFieldsBuilder {
     /// Merges last non-null fields, builds a new batch and resets the builder.
     /// It may overwrites the last row of the `buffer`. The `buffer` is the batch
     /// that initialized the builder.
-    fn merge_last_non_null(&mut self, buffer: Batch) -> Result<Option<Batch>> {
+    fn merge_last_non_null(&mut self, buffer: Batch) -> Result<Batch> {
         debug_assert!(self.initialized);
 
         let output = if self.last_fields.is_empty() {
@@ -243,11 +243,7 @@ impl LastFieldsBuilder {
         // Resets itself. `self.builders` is already reset in `to_vector()`.
         self.clear();
 
-        if output.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(output))
-        }
+        Ok(output)
     }
 
     /// Clears the builder.
@@ -302,7 +298,7 @@ impl LastNonNull {
             let buffer = std::mem::replace(buffer, batch);
             let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
-            return Ok(merged);
+            return Ok(Some(merged));
         }
 
         if buffer.last_timestamp() != batch.first_timestamp() {
@@ -310,7 +306,7 @@ impl LastNonNull {
             let buffer = std::mem::replace(buffer, batch);
             let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
-            return Ok(merged);
+            return Ok(Some(merged));
         }
 
         // The next batch has the same key and timestamp.
@@ -323,7 +319,7 @@ impl LastNonNull {
             let buffer = std::mem::replace(buffer, batch);
             let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
-            return Ok(merged);
+            return Ok(Some(merged));
         }
 
         metrics.num_unselected_rows += 1;
@@ -345,7 +341,7 @@ impl LastNonNull {
 
         metrics.dedup_cost += start.elapsed();
 
-        Ok(merged)
+        Ok(Some(merged))
     }
 
     /// Flushes the buffered batch. Callers must push all batches before.
@@ -363,7 +359,7 @@ impl LastNonNull {
 
         metrics.dedup_cost += start.elapsed();
 
-        Ok(merged)
+        Ok(Some(merged))
     }
 }
 
