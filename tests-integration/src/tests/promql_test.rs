@@ -12226,6 +12226,18 @@ async fn native_promql_discovery_names_each_metric_it_reads_dense() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_discovery_restores_shared_metric_names() {
+    use api::greptime_proto::io::prometheus::write::v2::Histogram;
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use axum::body::Body;
+    use http::Request;
+    use prost::Message;
+    use serde_json::json;
+    use servers::http::prometheus::PrometheusJsonResponse;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use servers::prometheus_handler::ParsedPromQuery;
+    use tower::ServiceExt;
+
     common_telemetry::init_default_ut_logging();
     let cluster = GreptimeDbClusterBuilder::new("dist_native_shared_names")
         .await
@@ -12305,6 +12317,72 @@ async fn distributed_native_promql_discovery_restores_shared_metric_names() {
             query,
         );
     }
+
+    let request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "shared_time_hist"), ("job", "api")],
+        vec![Histogram {
+            timestamp: 0,
+            count: Some(Count::CountInt(4)),
+            zero_count: Some(ZeroCount::ZeroCountInt(4)),
+            sum: 8.0,
+            ..Default::default()
+        }],
+    );
+    let response = prometheus_http_app(&instance)
+        .oneshot(
+            Request::post("/v1/prometheus/write")
+                .header("Content-Encoding", "snappy")
+                .header(
+                    "Content-Type",
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                )
+                .body(Body::from(
+                    snappy_compress(&request.encode_to_vec()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+
+    let query = r#"{__name__=~"shared_time_.+", job="api"}"#;
+    cluster.reset_network_do_get_peak();
+    let output = discovery_query(&instance, query).await;
+    let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+    let mut shape = native_plan_shape(plan);
+    assert!(shape.fused > 0, "{plan:?}");
+    shape.regions_per_scan.sort_unstable();
+    assert_eq!(shape.regions_per_scan, [1, 2], "{plan:?}");
+    let parsed = ParsedPromQuery::parse(
+        PromQuery {
+            query: query.to_string(),
+            ..Default::default()
+        },
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let response = PrometheusJsonResponse::from_query_result(
+        Ok(output),
+        None,
+        parsed.expr().value_type(),
+        None,
+    )
+    .await;
+    assert!(cluster.network_do_get_peak_active() > 0, "{query}");
+    assert_eq!(response.status, "success", "{response:?}");
+    let data = serde_json::to_value(response.data).unwrap();
+    let rows = data["result"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{data}");
+    let by_name = rows
+        .iter()
+        .map(|row| (row["metric"]["__name__"].as_str().unwrap(), row))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(by_name["shared_time_alpha"]["value"], json!([0.0, "2.0"]));
+    assert_eq!(by_name["shared_time_beta"]["value"], json!([0.0, "3.0"]));
+    let histogram = &by_name["shared_time_hist"]["histogram"];
+    assert_eq!(histogram[0], 0.0);
+    assert_eq!(histogram[1]["count"], "4");
+    assert_eq!(histogram[1]["sum"], "8");
 }
 
 /// Covers `metric_count` logical metrics on one explicit Narthex physical table: every logical

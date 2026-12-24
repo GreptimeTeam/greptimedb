@@ -592,6 +592,7 @@ impl PromPlanner {
 
     /// Plans a discovered selector's logical metrics, grouping compatible metrics on one physical
     /// table before building one scan for their group.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_discovered_metrics(
         &mut self,
         metrics: Vec<table::TableRef>,
@@ -600,12 +601,15 @@ impl PromPlanner {
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
+        allow_mixed: bool,
     ) -> Result<Option<(PreparedInput, Option<DiscoveredScanGroup>)>> {
+        let mut mixed = false;
+        let mut single_field = true;
         let schema_name = self.ctx.schema_name.clone();
         let field_column_matcher = self.ctx.field_column_matcher.clone();
         let single_metric = metrics.len() == 1;
         let mut groups: Vec<DiscoveredScanGroup> = Vec::new();
-        let mut shared_groups: std::collections::HashMap<u32, usize> =
+        let mut shared_groups: std::collections::HashMap<(u32, Vec<String>), usize> =
             std::collections::HashMap::new();
         let mut physical_cache: std::collections::HashMap<String, Option<DiscoveredPhysical>> =
             std::collections::HashMap::new();
@@ -792,10 +796,12 @@ impl PromPlanner {
             else {
                 return Ok(declined("mixed_field_kinds"));
             };
-            if statement_kind.is_some_and(|kind| kind != field_kind) {
+            single_field &= fields.len() == 1;
+            mixed |= statement_kind.is_some_and(|kind| kind != field_kind);
+            if mixed && !(allow_mixed && single_field) {
                 return Ok(declined("selectors_disagree_on_field_kind"));
             }
-            *statement_kind = Some(field_kind);
+            *statement_kind = (!mixed).then_some(field_kind);
             let metric: Arc<str> = Arc::from(logical_name);
             layout.get_or_insert_with(|| DiscoveredLayout {
                 schema: Arc::new(SeriesSchema {
@@ -819,16 +825,16 @@ impl PromPlanner {
             let key = (physical_info.meta.engine == METRIC_ENGINE_NAME
                 && physical_info.is_physical_table()
                 && !reads_non_nullable_string_tag)
-                .then_some(physical_info.ident.table_id);
+                .then(|| (physical_info.ident.table_id, fields.clone()));
             let member = DiscoveredMember {
                 metric,
                 logical_id,
                 tags,
                 projected_names,
             };
-            if let Some(key) = key
+            if let Some(key) = &key
                 && let Some(group) = shared_groups
-                    .get(&key)
+                    .get(key)
                     .and_then(|&index| groups.get_mut(index))
             {
                 group.members.push(member);
@@ -845,7 +851,7 @@ impl PromPlanner {
             }
             groups.push(DiscoveredScanGroup {
                 physical,
-                fields: fields.clone(),
+                fields,
                 members: vec![member],
             });
         }
@@ -1719,12 +1725,23 @@ impl PromPlanner {
             )));
         }
         let original_context = self.ctx.clone();
+        let mut root = prom_expr;
+        while let PromExpr::Paren(paren) = root {
+            root = &paren.expr;
+        }
+        let allow_mixed = format == FusedOutputFormat::PlainRows
+            && selectors.len() == 1
+            && matches!(
+                root,
+                PromExpr::VectorSelector(_) | PromExpr::MatrixSelector(_)
+            );
+        let mut mixed_rows = false;
         let mut regional_groups = HashMap::new();
         let preparation = async {
             let mut prepared: Vec<PreparedInput> = Vec::new();
             let mut logical_scan_id: Option<u32> = None;
             let mut logical_ids_differ = false;
-            // Selectors must agree on one field kind.
+            // Only a bare discovery can publish both kinds without a typed consumer.
             let mut statement_kind: Option<FieldKind> = None;
             for selector in &selectors {
                 self.ctx = original_context.clone();
@@ -1917,11 +1934,14 @@ impl PromPlanner {
                             &mut logical_scan_id,
                             &mut logical_ids_differ,
                             &mut statement_kind,
+                            allow_mixed,
                         )
                         .await?
                     else {
                         return Ok(None);
                     };
+                    // Nonempty discovery without a uniform kind needs two nullable row columns.
+                    mixed_rows = statement_kind.is_none();
                     if let Some(group) = regional {
                         regional_groups
                             .insert(prepared.len(), (group, matchers, alternatives.groups));
@@ -2227,6 +2247,15 @@ impl PromPlanner {
             },
             Some(FieldKind::Float) | None => FieldKind::Float,
         };
+        let plain_schema = |fields: &[String], tags: &[String], time: &str| {
+            if mixed_rows {
+                segment::mixed_selector_schema(&expression, tags, time)
+                    .map(Some)
+                    .context(DataFusionPlanningSnafu)
+            } else {
+                fused_output_schema(&expression, fields, tags, time, root_kind)
+            }
+        };
         // Before any placement or scan work, the answer is the statement's own layout without rows.
         if reads_nothing {
             let Some((_, row_tags, root_fields, rows_time)) = rows_layout(
@@ -2239,9 +2268,7 @@ impl PromPlanner {
             ) else {
                 return Ok(None);
             };
-            let Some(schema) =
-                fused_output_schema(&expression, &root_fields, &row_tags, &rows_time, root_kind)?
-            else {
+            let Some(schema) = plain_schema(&root_fields, &row_tags, &rows_time)? else {
                 return Ok(declined("output_column_names_collide"));
             };
             return Ok(Some(NativePlanned::Rows(LogicalPlan::EmptyRelation(
@@ -2858,9 +2885,10 @@ impl PromPlanner {
                 grid,
             )));
         }
-        if required_placement
-            || matches!(locality, InputLocality::SinglePartition)
-            || placed_operands
+        if !mixed_rows
+            && (required_placement
+                || matches!(locality, InputLocality::SinglePartition)
+                || placed_operands)
         {
             let segment_metric = if cross_table { None } else { metric.clone() };
             // Once placement has produced its operands, or a scan may hold only a fragment of a
@@ -2910,9 +2938,7 @@ impl PromPlanner {
         }
         let output_schema = match format {
             FusedOutputFormat::PlainRows => {
-                let Some(schema) =
-                    fused_output_schema(&expression, &root_fields, &row_tags, &time, root_kind)?
-                else {
+                let Some(schema) = plain_schema(&root_fields, &row_tags, &time)? else {
                     return Ok(declined("output_column_names_collide"));
                 };
                 schema

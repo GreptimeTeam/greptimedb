@@ -63,7 +63,7 @@ use common_query::series_frame::{
 };
 use common_recordbatch::adapter::{NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics};
 use datafusion::arrow::array::{
-    ArrayRef, BooleanArray, Float64Array, StringArray, TimestampMillisecondArray,
+    ArrayRef, BooleanArray, Float64Array, StringArray, TimestampMillisecondArray, new_null_array,
 };
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
@@ -1822,7 +1822,30 @@ fn classify_plain_output(
     promql: &str,
 ) -> DataFusionResult<Vec<OutputColumn>> {
     match &tree.root().output {
-        NativeType::Samples(series) => classify_output(schema, &series.fields, tags, time, promql),
+        NativeType::Samples(series) => {
+            if series.fields.len() == 1
+                && schema.fields().len() == tags.len() + 3
+                && tags.iter().any(|tag| tag == METRIC_NAME)
+                && let NativeExpr::Instant { input, op } = &tree.root().expr
+                && matches!(op.value, InstantValue::Row | InstantValue::MatrixRows)
+                && let NativeExpr::Input(bound) = &input.expr
+                && bound
+                    .output
+                    .samples()
+                    .is_some_and(|s| s.eval_grid.is_none())
+                && crate::native::segment::mixed_selector_schema(promql, tags, time)?.inner()
+                    == schema
+            {
+                let mut columns = vec![
+                    OutputColumn::Time,
+                    OutputColumn::MixedField(FieldKind::Float),
+                    OutputColumn::MixedField(FieldKind::Histogram),
+                ];
+                columns.extend((0..tags.len()).map(OutputColumn::Tag));
+                return Ok(columns);
+            }
+            classify_output(schema, &series.fields, tags, time, promql)
+        }
         NativeType::Scalar(_) => {
             let fields = scalar_root_fields(schema, tags, time)?;
             classify_output(schema, &fields, tags, time, promql)
@@ -1884,6 +1907,8 @@ pub(crate) enum OutputColumn {
     Time,
     /// Series field by index in the bound series schema.
     Field { index: usize, kind: FieldKind },
+    /// One of the two mutually exclusive projections of a bare selector's single field.
+    MixedField(FieldKind),
     /// Declared logical tag by index in the caller-supplied tag list.
     Tag(usize),
 }
@@ -3099,7 +3124,12 @@ impl FusedSeriesExec {
             let values = classification
                 .iter()
                 .zip(batch.columns())
-                .filter(|(column, _)| matches!(column, OutputColumn::Field { .. }))
+                .filter(|(column, _)| {
+                    matches!(
+                        column,
+                        OutputColumn::Field { .. } | OutputColumn::MixedField(_)
+                    )
+                })
                 .map(|(_, array)| array.len() - array.null_count())
                 .sum();
             root.record_output(1, values);
@@ -3299,6 +3329,14 @@ fn samples_to_record_batch(
                 }
                 columns.push(field_column(samples, *kind)?);
             }
+            OutputColumn::MixedField(kind) => {
+                let [samples] = fields.as_slice() else {
+                    return Err(DataFusionError::Execution(
+                        "mixed selector requires one value field".into(),
+                    ));
+                };
+                columns.push(mixed_field_column(samples, *kind)?);
+            }
             OutputColumn::Tag(index) => {
                 // `__name__` resolves to the metric name, every other tag through the label set.
                 let name = tags.get(*index).ok_or_else(|| {
@@ -3324,6 +3362,38 @@ fn field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<ArrayRef
     match kind {
         FieldKind::Float => float_column(samples),
         FieldKind::Histogram => histogram_column(samples),
+    }
+}
+
+fn mixed_field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<ArrayRef> {
+    match (kind, samples.dense()) {
+        (FieldKind::Float, Some(DenseSamplesRef::Float(values))) => Ok(Arc::new(values.clone())),
+        (FieldKind::Float, Some(DenseSamplesRef::Mixed(values))) => {
+            Ok(Arc::new(values.floats().clone()))
+        }
+        (FieldKind::Float, Some(DenseSamplesRef::Histogram(_))) => {
+            Ok(new_null_array(&DataType::Float64, samples.len()))
+        }
+        (FieldKind::Float, None) => Ok(Arc::new(Float64Array::from_iter(samples.iter().map(
+            |sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                SampleRef::Missing | SampleRef::Histogram(_) => None,
+            },
+        )))),
+        (FieldKind::Histogram, Some(DenseSamplesRef::Float(_))) => Ok(new_null_array(
+            &native_histogram_value_type().as_arrow_type(),
+            samples.len(),
+        )),
+        (FieldKind::Histogram, _) => {
+            let values = samples
+                .iter()
+                .map(|sample| match sample {
+                    SampleRef::Histogram(view) => Some(canonical_histogram(&view)),
+                    SampleRef::Missing | SampleRef::Float(_) => None,
+                })
+                .collect::<Vec<_>>();
+            Ok(build_histogram_array(&values))
+        }
     }
 }
 

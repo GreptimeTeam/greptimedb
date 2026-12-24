@@ -4094,6 +4094,51 @@ fn instant_selecting(
     }
 }
 
+#[test]
+fn mixed_selector_rows_split_one_field_only_at_the_plain_sink() {
+    let expr = r#"{__name__=~"a|b"}"#;
+    let tags = vec![NAME.to_string()];
+    let schema = crate::native::segment::mixed_selector_schema(expr, &tags, TIME).unwrap();
+    let samples = Samples::try_from_chunks(vec![
+        Samples::from_float(Float64Array::from(vec![Some(2.0), None])),
+        Samples::try_from_histogram(UInt32Array::from(vec![0]), histogram_batch(&[10.5])).unwrap(),
+    ])
+    .unwrap();
+    let fields = SeriesFields::one(samples);
+    for value in [
+        InstantValue::Row,
+        InstantValue::MatrixRows,
+        InstantValue::Sample,
+    ] {
+        let tree = NativeTree::try_new(instant_selecting(0, &grid(), 0, value)).unwrap();
+        let output = super::classify_plain_output(schema.inner(), &tree, &tags, TIME, expr);
+        if value == InstantValue::Sample {
+            assert!(output.is_err());
+            continue;
+        }
+        assert!(super::classify_plain_output(schema.inner(), &tree, &tags, TIME, "wrong").is_err());
+        let batch = super::samples_to_record_batch(
+            &output.unwrap(),
+            &tags,
+            schema.inner(),
+            ScalarBuffer::from(vec![0, 1, 2]),
+            &metric(&[], Some(METRIC)),
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(
+            &Float64Array::from(vec![Some(2.0), None, None]),
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+        );
+        assert_eq!(batch.column(2).null_count(), 2);
+        assert!(batch.column(2).is_valid(2));
+    }
+}
+
 /// `info(up, {version}) + clamp_min(up, scalar(threshold))`.
 ///
 /// The sum's two sides are an info join and a parameterized map, so the tree holds every segment

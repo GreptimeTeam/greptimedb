@@ -6737,6 +6737,157 @@ async fn write_native_histogram(
     assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_native_bare_selector_float_and_histogram() {
+    const NATIVE: &str = "query.experimental_native_promql=true";
+    let observer = Arc::new(PromRouteObserver::default());
+    let plugins = Plugins::default();
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_native_bare_mixed_samples",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_query_options(QueryOptions {
+        experimental_native_promql: false,
+        ..Default::default()
+    })
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=float_phy",
+        vec![
+            prom_series("mixed_float", &[("job", "api")], 7.5, 3000),
+            prom_series("mixed_float2", &[("job", "api")], 8.5, 3000),
+        ],
+    )
+    .await;
+    write_native_histogram(
+        &client,
+        &[
+            (prom_store::METRIC_NAME_LABEL, "mixed_hist"),
+            ("job", "api"),
+        ],
+        3000,
+        5,
+        10.0,
+    )
+    .await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write",
+        vec![
+            prom_series("mixed_same", &[("job", "api")], 9.5, 3000),
+            prom_series("mixed_same2", &[("job", "api")], 10.5, 3000),
+        ],
+    )
+    .await;
+    let frontend = instance.fe_instance();
+    let table_id = |name: &'static str| async move {
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+            .table_id()
+    };
+    let owner = table_id("greptime_physical_table").await;
+    for name in ["mixed_hist", "mixed_same", "mixed_same2"] {
+        let binding = frontend
+            .table_metadata_manager()
+            .table_route_manager()
+            .get_physical_table_id(table_id(name).await)
+            .await
+            .unwrap();
+        assert_eq!(binding, owner, "{name}");
+    }
+
+    for (endpoint, suffix, params, times) in [
+        ("query", "", "time=3", &[3.0][..]),
+        ("query_range", "", "start=3&end=4&step=1s", &[3.0, 4.0][..]),
+        ("query", "[5m]", "time=4", &[3.0][..]),
+    ] {
+        let vector = endpoint == "query" && suffix.is_empty();
+        let result_type = if vector { "vector" } else { "matrix" };
+        // Use explicit Native for the named references, independent of default routing.
+        let mut expected = Vec::new();
+        let histogram = json!({"count": "5", "sum": "10", "buckets": [
+            [0, "0.7071067811865476", "1", "2"],
+            [0, "1", "1.4142135623730951", "3"]
+        ]});
+        for (name, key, value) in [
+            ("mixed_float", "value", json!("7.5")),
+            ("mixed_float2", "value", json!("8.5")),
+            ("mixed_hist", "histogram", histogram),
+            ("mixed_same", "value", json!("9.5")),
+            ("mixed_same2", "value", json!("10.5")),
+        ] {
+            let expr = format!("{name}{suffix}");
+            let data = sorted_prom_query(&client, endpoint, &expr, params, NATIVE).await;
+            assert_eq!(data["resultType"], result_type, "{expr}: {data}");
+            assert_eq!(data["result"].as_array().unwrap().len(), 1, "{data}");
+            let series = &data["result"][0];
+            assert_eq!(series["metric"], json!({"__name__": name, "job": "api"}));
+            let samples = if vector {
+                std::slice::from_ref(&series[key])
+            } else {
+                series[format!("{key}s")].as_array().unwrap().as_slice()
+            };
+            assert_eq!(samples.len(), times.len(), "{series}");
+            for (sample, &time) in samples.iter().zip(times) {
+                assert_eq!(sample, &json!([time, value]), "{series}");
+            }
+            expected.push(series.clone());
+        }
+
+        // Separate owners (float first), then one owner with two fields (histogram first).
+        for (pattern, expected) in [
+            ("mixed_float2?|mixed_hist", &expected[..3]),
+            ("mixed_hist|mixed_same2?", &expected[2..]),
+        ] {
+            let expr = format!(r#"{{__name__=~"{pattern}"}}{suffix}"#);
+            let path = format!(
+                "/v1/prometheus/api/v1/{endpoint}?query={}&{params}",
+                encode(&expr)
+            );
+            observer.take_promql_executions();
+            for hint in [None, Some(NATIVE)] {
+                let mut request = client.get(&path);
+                if let Some(hint) = hint {
+                    request = request.header("x-greptime-hints", hint);
+                }
+                let res = request.send().await;
+                let status = res.status();
+                let mut body: Value = res.json().await;
+                assert_eq!(status, StatusCode::OK, "{path} {hint:?}: {body}");
+                assert_eq!(body["status"], "success", "{body}");
+                body["data"]["result"]
+                    .as_array_mut()
+                    .unwrap()
+                    .sort_by_key(|s| s["metric"]["__name__"].to_string());
+                assert_eq!(
+                    body["data"],
+                    json!({"resultType": result_type, "result": expected}),
+                    "{path} {hint:?}"
+                );
+                let plan = observer.take_plan();
+                assert_eq!(observer.take_promql_executions(), 1, "{path} {hint:?}");
+                assert_eq!(
+                    plan_nodes_named(&plan, "SeriesScanExec").len(),
+                    2,
+                    "{path} {hint:?}"
+                );
+            }
+        }
+    }
+    instance.guard.remove_all().await;
+}
+
 pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type: StorageType) {
     let (observer, plugins) = NativeFusedObserver::install();
     let instance = native_promql_standalone(
