@@ -3054,6 +3054,8 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         "CREATE TABLE bare_phy_us (ts TIMESTAMP(6) TIME INDEX, w DOUBLE) ENGINE=metric WITH ('physical_metric_table' = '')",
         "CREATE TABLE bare_a (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
         "CREATE TABLE bare_b (host STRING NULL, ts TIMESTAMP(6) NOT NULL, w DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_us')",
+        "CREATE TABLE bare_c (host STRING NULL, ts TIMESTAMP(3) NOT NULL, v DOUBLE NULL, TIME INDEX (ts), PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'bare_phy_ms')",
+        "INSERT INTO bare_c (host, ts, v) VALUES ('c', 1250, 30)",
         "INSERT INTO bare_a (host, ts, v) VALUES ('a', 1000, 2)",
         "INSERT INTO bare_b (host, ts, w) VALUES ('b', 1001999, 20)",
     ] {
@@ -3119,37 +3121,52 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
         "instant bare selector did not execute the native route"
     );
 
-    let matrix_query = r#"{__name__=~"bare_a|bare_b"}[5m]"#;
-    let res = client
-        .get(&format!(
-            "/v1/prometheus/api/v1/query?query={}&time=2",
-            encode(matrix_query)
-        ))
-        .header("x-greptime-hints", "query.experimental_native_promql=true")
-        .send()
-        .await;
-    let status = res.status();
-    let text = res.text().await;
-    assert_eq!(status, StatusCode::OK, "instant matrix selector: {text}");
-    let body = serde_json::from_str::<PrometheusJsonResponse>(&text).unwrap();
-    assert_eq!(body.status, "success", "instant matrix: {:?}", body.error);
+    // The root matrix grid cannot represent sub-millisecond samples. Discovery must
+    // reject the whole query rather than returning only the millisecond metric.
+    let native = "query.experimental_native_promql=true";
+    for expr in ["bare_b[5m]", r#"{__name__=~"bare_a|bare_b"}[5m]"#] {
+        let res = client
+            .get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=2",
+                encode(expr)
+            ))
+            .header("x-greptime-hints", native)
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{expr}");
+        let body: Value = res.json().await;
+        assert_eq!(body["status"], "error", "{expr}: {body}");
+        assert_eq!(body["errorType"], "Unsupported", "{expr}: {body}");
+        assert_eq!(
+            body["error"],
+            "Native PromQL route declined this expression: range_selector_root_over_a_sub_millisecond_time_index",
+            "{expr}: {body}"
+        );
+        assert!(body.get("data").is_none(), "{expr}: {body}");
+    }
+
+    observer.take_promql_executions();
+    let matrix = sorted_prom_query(
+        &client,
+        "query",
+        r#"{__name__=~"bare_a|bare_c"}[5m]"#,
+        "time=2",
+        native,
+    )
+    .await;
     assert_eq!(
-        serde_json::to_value(&body.data).unwrap(),
+        matrix,
         json!({
             "resultType": "matrix",
             "result": [
-                {
-                    "metric": {"__name__": "bare_a", "host": "a"},
-                    "values": [[1.0, "2.0"]]
-                },
-                {
-                    "metric": {"__name__": "bare_b", "host": "b"},
-                    "values": [[1.001999, "20.0"]]
-                }
+                {"metric": {"__name__": "bare_a", "host": "a"}, "values": [[1.0, "2.0"]]},
+                {"metric": {"__name__": "bare_c", "host": "c"}, "values": [[1.25, "30.0"]]}
             ]
-        }),
-        "instant matrix selector"
+        })
     );
+    let plan = observer.take_plan();
+    assert_eq!(observer.take_promql_executions(), 1);
+    assert_eq!(plan_nodes_named(&plan, "SeriesScanExec").len(), 1);
 
     let res = client
         .get(&format!(
