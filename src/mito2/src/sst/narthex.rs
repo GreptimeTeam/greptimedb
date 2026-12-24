@@ -32,7 +32,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::DataType as _;
 use futures::TryStreamExt;
 use object_store::{ErrorKind, ObjectStore};
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{FileId, SequenceNumber};
@@ -40,8 +40,11 @@ use store_api::storage::{FileId, SequenceNumber};
 use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
+use crate::cache::columnar::NarthexCache;
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
+use crate::error::{
+    ComputeArrowSnafu, InvalidRecordBatchSnafu, InvalidRequestSnafu, NewRecordBatchSnafu, Result,
+};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::MetricSeriesId;
@@ -363,7 +366,7 @@ pub async fn write_narthex_samples(
     let output = write_samples_inner(target, metadata, source, options).await?;
     let mut files = output.samples;
     let Some(info) = files.pop() else {
-        return crate::error::InvalidRequestSnafu {
+        return InvalidRequestSnafu {
             region_id,
             reason: "empty Narthex sample file",
         }
@@ -455,7 +458,7 @@ impl NarthexSeriesWriter {
         let Some(bounds) = self.bounds else {
             let region_id = self.inner.file.region_id;
             self.abort().await?;
-            return crate::error::InvalidRequestSnafu {
+            return InvalidRequestSnafu {
                 region_id,
                 reason: "empty Narthex index",
             }
@@ -466,9 +469,13 @@ impl NarthexSeriesWriter {
 }
 
 /// Writes one nonempty, sorted flat source directly to the destination region directory.
-/// `region_dir` is the full region path, not the table directory. Set `use_file_sequence`
-/// to read every row at the destination's admission sequence. On success the caller owns
+/// `region_dir` is the full region path, not the table directory. On success the caller owns
 /// both artifacts and must publish them together.
+///
+/// `use_file_sequence` must be true, otherwise the call fails before writing anything, so that
+/// every row is read at the destination's admission sequence. Flush and compaction can give all
+/// rows of a file its largest sequence, so rows admitted later with their own lower sequences would
+/// lose to older versions.
 pub async fn write_narthex_pair(
     store: &ObjectStore,
     region_dir: &str,
@@ -481,6 +488,7 @@ pub async fn write_narthex_pair(
 }
 
 /// Writes one nonempty, sorted flat source with a caller-owned row observer.
+/// `use_file_sequence` must be true, see [`write_narthex_pair`].
 ///
 /// The enterprise bulk Remote Write frontend calls this API directly or via
 /// [`write_narthex_pair`]. The frontend exports `greptime_mito_narthex_pair_stage_seconds`.
@@ -512,7 +520,7 @@ pub async fn write_narthex_pair_with_observer(
     .await?;
     match output.series {
         Some(index) => Ok((output.samples, index)),
-        None => crate::error::InvalidRequestSnafu {
+        None => InvalidRequestSnafu {
             region_id,
             reason: "expected a nonempty Narthex sample/index pair",
         }
@@ -548,7 +556,7 @@ pub async fn write_narthex_pair_with_observer_and_cache(
     )
     .await?;
     if output.samples.len() != 1 {
-        return crate::error::InvalidRequestSnafu {
+        return InvalidRequestSnafu {
             region_id,
             reason: "expected a single Narthex sample file",
         }
@@ -600,6 +608,13 @@ async fn write_pair(
     cache: Option<NarthexSeriesCacheOptions>,
 ) -> Result<NarthexSamplesOutput> {
     let region_id = metadata.region_id;
+    ensure!(
+        use_file_sequence,
+        InvalidRequestSnafu {
+            region_id,
+            reason: "imported Narthex samples must use the admission sequence",
+        }
+    );
     let samples_id = FileId::random();
     let series_id = FileId::random();
     let target = NarthexTarget {
@@ -637,7 +652,7 @@ async fn write_pair(
         Ok(output) if output.samples.len() == 1 => Ok(output),
         Ok(_) => {
             cleanup.await;
-            crate::error::InvalidRequestSnafu {
+            InvalidRequestSnafu {
                 region_id,
                 reason: "expected a nonempty Narthex sample/index pair",
             }
@@ -1006,7 +1021,7 @@ fn batch_time_range(batch: &RecordBatch, column: &str) -> Option<FileTimeRange> 
 /// Open an index and adapt its tags to the region's current schema.
 pub(crate) async fn open_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     source: &FileHandle,
     metadata: &RegionMetadata,
 ) -> Result<ColumnarReader> {
@@ -1014,7 +1029,7 @@ pub(crate) async fn open_series(
         layer.object_store().clone(),
         source.clone(),
         &layer.build_region_dir(source.region_id()),
-        crate::cache::columnar::MetadataCache::maintenance(cache),
+        cache.cloned(),
     )
     .await?;
     reader.adapt_tags(metadata)?;
@@ -1267,7 +1282,7 @@ async fn rebuild_bulk_series(
 #[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
 ) -> Result<FileMeta> {
@@ -1287,7 +1302,7 @@ pub(crate) async fn write_series(
 
 pub(crate) async fn merge_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
     id: FileId,
@@ -1309,7 +1324,7 @@ pub(crate) async fn merge_series(
         NarthexTarget {
             store: layer.object_store(),
             region_dir: &layer.build_region_dir(metadata.region_id),
-            cache,
+            cache: cache.and_then(NarthexCache::write_cache),
         },
         id,
         metadata.clone(),
@@ -1889,7 +1904,8 @@ mod sidecar_tests {
                         events: Arc::clone(&events),
                     })),
                     cancellation: None,
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write: None,
                 },
                 cache: None,
             },

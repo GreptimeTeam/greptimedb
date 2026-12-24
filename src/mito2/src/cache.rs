@@ -19,8 +19,8 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+mod local;
 pub(crate) mod manifest_cache;
-pub(crate) mod parquet_page;
 pub(crate) mod preload;
 pub(crate) mod range_cache;
 /// Optional shared cache for immutable physical objects.
@@ -28,6 +28,7 @@ pub(crate) mod range_cache;
 pub mod remote_cache;
 #[cfg(feature = "enterprise")]
 pub(crate) mod remote_write;
+pub(crate) mod sst_page;
 #[cfg(test)]
 pub(crate) mod test_util;
 pub(crate) mod window;
@@ -69,12 +70,11 @@ pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapper
 
 use crate::cache::cache_size::parquet_meta_size;
 use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
-use crate::cache::parquet_page::ParquetPageCache;
 use crate::cache::range_cache::RangeScanCacheValue;
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::RemoteCacheRef;
+use crate::cache::sst_page::SstPageCache;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::error::{
     CompressObjectSnafu, DecompressObjectSnafu, InvalidMetadataSnafu, InvalidParquetSnafu,
@@ -89,6 +89,12 @@ use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use file_cache::IndexKey;
+pub use file_cache::{FileType, IndexKey as FileCacheKey};
+pub use local::{
+    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
+    LocalFileUsage, LocalFileWriter,
+};
 
 /// Finds a typed shared error through the range-reader I/O wrappers.
 pub(crate) fn find_shared_page_source<E: std::error::Error + Send + Sync + 'static>(
@@ -1085,8 +1091,8 @@ impl CacheStrategy {
         }
     }
 
-    /// Returns the Parquet byte cache for normal query reads.
-    pub(crate) fn parquet_page_cache(&self) -> Option<&Arc<ParquetPageCache>> {
+    /// Returns the shared SST byte cache for normal query reads.
+    pub(crate) fn sst_page_cache(&self) -> Option<&SstPageCache> {
         match self {
             Self::EnableAll(manager) => manager.page_cache.as_ref(),
             Self::Compaction(_) | Self::BulkOnce(_) | Self::Disabled => None,
@@ -1287,7 +1293,7 @@ pub struct CacheManager {
     /// Cache for vectors.
     vector_cache: Option<VectorCache>,
     /// Cache for SST byte ranges.
-    page_cache: Option<Arc<ParquetPageCache>>,
+    page_cache: Option<SstPageCache>,
     /// A Cache for writing files to object stores.
     write_cache: Option<WriteCacheRef>,
     /// Cache for inverted index.
@@ -1314,6 +1320,9 @@ pub struct CacheManager {
 
 pub type CacheManagerRef = Arc<CacheManager>;
 
+/// Default number of Narthex cache loads that run at once.
+const DEFAULT_NARTHEX_LOAD_WORKERS: NonZeroUsize = NonZeroUsize::new(384).unwrap();
+
 /// Internal override, read once when the engine starts its Narthex load pool.
 const NARTHEX_LOAD_WORKERS_ENV: &str = "GREPTIME_NARTHEX_CACHE_LOAD_WORKERS";
 
@@ -1324,9 +1333,9 @@ fn narthex_load_workers(value: Option<&str>) -> NonZeroUsize {
         {
             return workers;
         }
-        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using the scan I/O default");
+        warn!("Invalid {NARTHEX_LOAD_WORKERS_ENV}={value:?}; using {DEFAULT_NARTHEX_LOAD_WORKERS}");
     }
-    NonZeroUsize::new(crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES).unwrap_or(NonZeroUsize::MIN)
+    DEFAULT_NARTHEX_LOAD_WORKERS
 }
 
 impl CacheManager {
@@ -1932,6 +1941,15 @@ impl CacheManagerBuilder {
         self.build_with_sst_meta_size_metric(CACHE_BYTES.bind(&[SST_META_TYPE]))
     }
 
+    /// Builds a manager with a fixed SST page size independent of the environment.
+    #[cfg(test)]
+    pub(crate) fn build_with_page_cache(self, capacity: u64, page_size: u64) -> CacheManager {
+        CacheManager {
+            page_cache: Some(SstPageCache::new(capacity, page_size)),
+            ..self.build()
+        }
+    }
+
     fn build_with_sst_meta_size_metric(
         self,
         sst_meta_size_metric: CacheSizeMetric,
@@ -1990,7 +2008,7 @@ impl CacheManagerBuilder {
                 .build()
         });
         let page_cache =
-            (self.page_cache_size != 0).then(|| ParquetPageCache::from_env(self.page_cache_size));
+            (self.page_cache_size != 0).then(|| SstPageCache::from_env(self.page_cache_size));
         let inverted_index_cache = InvertedIndexCache::new(
             self.index_metadata_size,
             self.index_content_size,
@@ -2298,11 +2316,11 @@ mod tests {
 
     #[test]
     fn test_narthex_load_workers() {
-        let default = crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
-        assert_eq!(narthex_load_workers(None).get(), default);
+        let default = DEFAULT_NARTHEX_LOAD_WORKERS;
+        assert_eq!(narthex_load_workers(None), default);
         assert_eq!(narthex_load_workers(Some("3")).get(), 3);
         for invalid in ["0", "-1", "many", &usize::MAX.to_string()] {
-            assert_eq!(narthex_load_workers(Some(invalid)).get(), default);
+            assert_eq!(narthex_load_workers(Some(invalid)), default);
         }
     }
 
@@ -3407,7 +3425,7 @@ mod tests {
             .unwrap();
         assert_eq!(region_metadata, cached.region_metadata());
 
-        assert!(bulk.parquet_page_cache().is_none());
+        assert!(bulk.sst_page_cache().is_none());
         assert!(bulk.range_result_cache().is_none());
         assert!(!bulk.has_range_result_cache());
         assert!(!bulk.has_prefilter_result_cache());

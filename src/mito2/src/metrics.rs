@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod compaction_progress;
 pub(crate) mod file_metadata;
 pub(crate) mod manifest_size;
 

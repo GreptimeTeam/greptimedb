@@ -1987,7 +1987,7 @@ impl RowGroupReaderBuilder {
         let charge = PrefetchedRanges::charge_of(
             &ranges,
             self.cache_strategy
-                .parquet_page_cache()
+                .sst_page_cache()
                 .map(|cache| cache.page_size()),
         );
         if charge > max_len {
@@ -2908,14 +2908,7 @@ mod tests {
             .write(&file_cache.cache_file_path(key), bytes.clone())
             .await
             .unwrap();
-        file_cache
-            .put(
-                key,
-                IndexValue {
-                    file_size: bytes.len() as _,
-                },
-            )
-            .await;
+        file_cache.put(key, IndexValue::new(bytes.len() as _)).await;
         let cache = Arc::new(
             CacheManager::builder()
                 .sst_meta_cache_size(1024 * 1024)
