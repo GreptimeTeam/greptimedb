@@ -2352,6 +2352,35 @@ async fn native_result_rows(output: Output) -> Vec<(i64, String, f64)> {
     native_rows(output, Some("host")).await
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_histogram_quantile_missing_table_returns_no_rows() {
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_histogram_quantile_missing_table",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+
+    for expression in [
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value=~"foo"}[2m] offset 2m))) > 5"#,
+        r#"histogram_quantile(0.95, sum by(le, value) (avg_over_time(absent_fixture_bucket{job="x",env=~"y",value="foo"}[2m] offset 2m))) > 0.5"#,
+    ] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {expression}");
+        observer.clear();
+        let output = native_tql_output(&instance, &sql, true).await;
+        let batches = rows_batches(output).await;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0,
+            "{sql}"
+        );
+        assert_eq!(
+            observer.answering_node().as_deref(),
+            Some("FusedSeriesExec"),
+            "{sql}"
+        );
+    }
+}
+
 /// An append-mode table writes one series and timestamp twice - `(a, 1000)` as both `1` and `5` -
 /// and both routes answer `5`: the merge order puts the row written last first, so the raw stream
 /// and the existing plan collapse the tie to it.
