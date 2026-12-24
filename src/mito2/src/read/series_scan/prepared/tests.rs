@@ -331,6 +331,15 @@ fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
     serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
 }
 
+fn plan_metric(metrics: &ExecutionPlanMetricsSet, name: &str) -> usize {
+    metrics
+        .clone_inner()
+        .iter()
+        .find(|metric| metric.value().name() == name)
+        .map(|metric| metric.value().as_usize())
+        .unwrap_or_else(|| panic!("plan metric {name} is not registered"))
+}
+
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
     SeriesScan::new(scan_input(
         region,
@@ -684,6 +693,21 @@ async fn narthex_single_partition_streams_windows_and_cancels_after_first_chunk(
     );
     drop(stream);
     drop(scan);
+    // Streamed-window metrics land in the plan set before the stream reaches EOF.
+    let cancelled_early_windows = plan_metric(&window_metrics, "narthex_prepare_early_windows");
+    assert!(
+        cancelled_early_windows >= 1,
+        "a streamed scan cancelled after one chunk must report its early windows, got {cancelled_early_windows}"
+    );
+    assert!(
+        plan_metric(&window_metrics, "narthex_prepare_first_chunk_ns") > 0,
+        "a streamed scan cancelled after one chunk must report a positive first chunk time"
+    );
+    let cancelled_max_series = plan_metric(&window_metrics, "narthex_prepare_window_max_series");
+    assert!(
+        (1..=4096).contains(&cancelled_max_series),
+        "streamed window series gauge {cancelled_max_series} must be positive and within one window"
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while pool.current.load(Ordering::Relaxed) != 0 {
             pool.released.notified().await;
@@ -748,6 +772,22 @@ async fn narthex_single_partition_streams_windows_and_cancels_after_first_chunk(
     let mut actual = vec![actual_first];
     actual.extend(actual_stream.try_collect::<Vec<_>>().await.unwrap());
     let actual_eof = actual_started.elapsed();
+    // The plan metrics set itself, not rendered text, must report the streamed windows.
+    let actual_early_windows = plan_metric(&actual_metrics, "narthex_prepare_early_windows");
+    assert!(
+        actual_early_windows >= 1,
+        "a streamed 20k-series scan must report early windows, got {actual_early_windows}"
+    );
+    let actual_first_chunk_ns = plan_metric(&actual_metrics, "narthex_prepare_first_chunk_ns");
+    assert!(
+        actual_first_chunk_ns > 0,
+        "the streamed scan must report a positive first chunk time"
+    );
+    let actual_max_series = plan_metric(&actual_metrics, "narthex_prepare_window_max_series");
+    assert!(
+        (1..=4096).contains(&actual_max_series),
+        "streamed window series gauge {actual_max_series} must be positive and within one window"
+    );
     let actual_reported = verbose_metrics(scan.as_ref());
     assert_eq!(1, scan.properties().num_partitions());
     assert_eq!(expected_rows, rows(&actual));
@@ -784,6 +824,9 @@ async fn narthex_single_partition_streams_windows_and_cancels_after_first_chunk(
                 "candidate_growth_at_cancelled_first": candidate_growth_at_first,
                 "candidate_peak_at_cancelled_first": candidate_peak_at_first,
                 "eof_ms": actual_eof.as_secs_f64() * 1000.0,
+                "plan_early_windows": actual_early_windows,
+                "plan_first_chunk_ns": actual_first_chunk_ns,
+                "plan_window_max_series": actual_max_series,
             },
             "limitation": "sample counts describe selected sample payload operations; fetched bytes are cache-sensitive, not physical object-store bytes"
         })

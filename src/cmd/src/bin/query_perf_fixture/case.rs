@@ -657,6 +657,46 @@ ttl = "1h"
             plan_cache_json(&case)
         );
     }
+
+    #[test]
+    fn plan_json_preserves_every_query_setting_the_runner_reads() {
+        // The runner reads its queries out of the normalized plan, not out of the case
+        // file, so a per-query setting has to survive the plan serialization even though
+        // this generator never interprets it.
+        let case: CaseFile = toml::from_str(
+            r#"
+[scenario]
+kind = "prom_remote_write_then_query"
+
+[scenario.remote_write]
+metric = "metric"
+
+[[scenario.queries]]
+name = "parallel_native"
+kind = "sql"
+query = "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])"
+require_native = true
+query_parallelism = 1
+warmup = 3
+iterations = 15
+"#,
+        )
+        .unwrap();
+
+        let plan = serde_json::to_value(&case).unwrap();
+        assert_eq!(
+            json!({
+                "name": "parallel_native",
+                "kind": "sql",
+                "query": "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])",
+                "require_native": true,
+                "query_parallelism": 1,
+                "warmup": 3,
+                "iterations": 15,
+            }),
+            plan["scenario"]["queries"][0]
+        );
+    }
 }
 
 impl Scenario {

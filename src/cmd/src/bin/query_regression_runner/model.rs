@@ -273,11 +273,17 @@ pub(super) struct Query {
     /// The runner states `query.experimental_native_promql=true` in the request
     /// hints of every request it makes for the query, on every target, and proves
     /// the plan tree of the statement names a `FusedSeries`/`FusedSeriesExec` node
-    /// before it records a timing sample. Only a `TQL ANALYZE ... FORMAT JSON`
-    /// statement answers that plan tree, so any other statement is a configuration
-    /// error.
+    /// before it records a timing sample. For `TQL EVAL`, an untimed `TQL ANALYZE
+    /// FORMAT JSON` of the same expression and evaluation grid supplies the plan.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) require_native: bool,
+    /// Parallelism the frontend plans and runs this query with.
+    ///
+    /// The runner states `query.parallelism=<n>` in the request hints of every request it makes
+    /// for the query, on every target. Defaults to none, which states no parallelism hint and
+    /// sends the request the case sent before this setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) query_parallelism: Option<u16>,
 }
 
 impl Query {
@@ -319,6 +325,26 @@ impl Query {
             .join(";\n");
         format!("{prefix};\n{statement}")
     }
+}
+
+/// One query as the runner reads it out of the normalized fixture plan, with the
+/// per-query settings the caller states.
+#[cfg(test)]
+pub(super) fn planned_query(settings: Value) -> Query {
+    let mut query = serde_json::json!({
+        "name": "planned",
+        "kind": "sql",
+        "query": "TQL EVAL (0, 10, '5s') some_metric",
+    });
+    let settings = settings
+        .as_object()
+        .expect("settings are an object")
+        .clone();
+    query
+        .as_object_mut()
+        .expect("queries are objects")
+        .extend(settings);
+    serde_json::from_value(query).expect("query must deserialize")
 }
 
 const fn one() -> usize {
@@ -372,6 +398,7 @@ mod tests {
             iterations: 1,
             thresholds: Map::new(),
             require_native: false,
+            query_parallelism: None,
         }
     }
 

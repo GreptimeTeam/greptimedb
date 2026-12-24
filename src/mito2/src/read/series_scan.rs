@@ -32,7 +32,7 @@ use common_recordbatch::util::ChainedRecordBatchStream;
 use common_recordbatch::{RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::{self, Instrument};
 use common_telemetry::{debug, warn};
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, Volatility};
@@ -880,11 +880,20 @@ impl RegionScanner for SeriesScan {
                     partition,
                     &self.metrics_list,
                 );
+                let early_windows = MetricBuilder::new(metrics_set)
+                    .counter("narthex_prepare_early_windows", partition);
+                let first_chunk_ns = MetricBuilder::new(metrics_set)
+                    .subset_time("narthex_prepare_first_chunk_ns", partition);
+                let window_max_series = MetricBuilder::new(metrics_set)
+                    .gauge("narthex_prepare_window_max_series", partition);
                 let stream_ctx = self.stream_ctx.clone();
                 let labels = label_source.clone();
                 let raw = preparation;
                 let scan_pool = ctx.memory_pool.clone();
                 let stream = try_stream! {
+                    // Starts on the first poll, before the producer spawns, and the first chunk
+                    // clears it, so no later chunk pays for a clock read.
+                    let mut first_chunk_started = Some(Instant::now());
                     scan_limit?;
                     let (sender, mut receiver) = mpsc::channel(1);
                     let producer = common_runtime::spawn_query(prepared::prepare_windows(
@@ -899,8 +908,13 @@ impl RegionScanner for SeriesScan {
                     let _abort = crate::read::stream::AbortOnDrop(producer.abort_handle());
                     let mut output_metrics = prepared::OutputMetrics::start(metrics.clone());
                     while let Some(source) = receiver.recv().await {
+                        early_windows.add(1);
+                        window_max_series.set_max(source.num_series());
                         let mut reader = source.read_series(0..source.num_series())?;
                         while let Some(chunk) = reader.try_next().await? {
+                            if let Some(started) = first_chunk_started.take() {
+                                first_chunk_ns.add_duration(started.elapsed());
+                            }
                             yield chunk;
                         }
                     }
@@ -909,8 +923,12 @@ impl RegionScanner for SeriesScan {
                         .context(JoinSnafu)
                         .map_err(BoxedError::new)?
                         .map_err(BoxedError::new)?;
+                    window_max_series.set_max(final_source.num_series());
                     let mut reader = final_source.read_series(0..final_source.num_series())?;
                     while let Some(chunk) = reader.try_next().await? {
+                        if let Some(started) = first_chunk_started.take() {
+                            first_chunk_ns.add_duration(started.elapsed());
+                        }
                         yield chunk;
                     }
                     output_metrics.mark_eof();
