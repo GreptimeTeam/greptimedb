@@ -191,7 +191,7 @@ fn expand_closure(
     seed_by_file: &HashMap<RegionFileId, usize>,
     remaining_files: &mut FileOverlapIndex<'_>,
 ) -> CompactionOutput {
-    // They would cover the seed's inputs only.
+    // Ranges would cover only the seed's inputs, not the closure.
     debug_assert!(output.unselected_ranges.is_none());
     let mut selected = HashSet::new();
     let inputs = std::mem::take(&mut output.inputs);

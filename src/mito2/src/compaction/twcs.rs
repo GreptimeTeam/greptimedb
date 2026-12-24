@@ -1118,32 +1118,38 @@ fn selected_overlaps_unselected(
     window: &Window,
     mapper: &PrimaryKeyRangeMapper,
 ) -> bool {
-    let Some(span) = time_span(selected) else {
-        return false;
-    };
+    overlapping_unselected_files(selected, std::iter::once(window), mapper)
+        .next()
+        .is_some()
+}
+
+/// Returns the SSTs in `windows` outside `selected` that overlap at least one selected file.
+fn overlapping_unselected_files<'a>(
+    selected: &'a [FileHandle],
+    windows: impl Iterator<Item = &'a Window> + 'a,
+    mapper: &'a PrimaryKeyRangeMapper,
+) -> impl Iterator<Item = &'a FileHandle> + 'a {
+    // The overall time span of the selection: a file outside it cannot overlap any
+    // selected file (ranges are inclusive), so it needs no precise overlap check.
+    let span = selected
+        .iter()
+        .map(Ranged::range)
+        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)));
+    let in_span = move |range| span.is_some_and(|span| overlaps(&range, &span));
     let selected_file_ids = selected
         .iter()
         .map(FileHandle::file_id)
         .collect::<HashSet<_>>();
-    window
-        .files()
-        .chain(&window.unavailable_files)
-        .filter(|file| overlaps(&file.range(), &span))
-        .filter(|file| !selected_file_ids.contains(&file.file_id()))
-        .any(|unselected| {
+    windows
+        .filter(move |window| in_span(window.range()))
+        .flat_map(|window| window.files().chain(&window.unavailable_files))
+        .filter(move |file| in_span(file.range()))
+        .filter(move |file| !selected_file_ids.contains(&file.file_id()))
+        .filter(move |file| {
             selected
                 .iter()
-                .any(|selected| files_overlap_inclusive(selected, unselected, mapper))
+                .any(|selected| files_overlap_inclusive(selected, file, mapper))
         })
-}
-
-/// The overall time span of the selection: a file outside it cannot overlap any
-/// selected file (ranges are inclusive), so it needs no precise overlap check.
-fn time_span(selected: &[FileHandle]) -> Option<FileTimeRange> {
-    selected
-        .iter()
-        .map(Ranged::range)
-        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)))
 }
 
 /// Returns the coalesced time ranges of the SSTs outside `selected`, in any window, that overlap
@@ -1153,24 +1159,7 @@ fn overlapping_unselected_ranges(
     windows: &BTreeMap<i64, Window>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<FileTimeRange> {
-    let Some(span) = time_span(selected) else {
-        return Vec::new();
-    };
-    let selected_file_ids = selected
-        .iter()
-        .map(FileHandle::file_id)
-        .collect::<HashSet<_>>();
-    let mut ranges = windows
-        .values()
-        .filter(|window| overlaps(&window.range(), &span))
-        .flat_map(|window| window.files().chain(&window.unavailable_files))
-        .filter(|file| overlaps(&file.range(), &span))
-        .filter(|file| !selected_file_ids.contains(&file.file_id()))
-        .filter(|file| {
-            selected
-                .iter()
-                .any(|selected| files_overlap_inclusive(selected, file, mapper))
-        })
+    let mut ranges = overlapping_unselected_files(selected, windows.values(), mapper)
         .map(Ranged::range)
         .collect::<Vec<_>>();
     ranges.sort_unstable();

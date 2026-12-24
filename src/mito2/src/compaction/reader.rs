@@ -411,7 +411,7 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 mod tests {
     use api::v1::Rows;
     use common_recordbatch::RecordBatches;
-    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::array::{ArrayRef, AsArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::TimestampMillisecondType;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
@@ -1008,5 +1008,41 @@ mod tests {
             );
         }
         assert_eq!(vec![1_000], timestamps);
+    }
+
+    #[tokio::test]
+    async fn test_replace_sequences_outside_several_ranges() {
+        let times = [1999, 2000, 2500, 3000, 3001, 4000, 5500, 5501, 5502];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+            ("key", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+            (
+                "sequence",
+                Arc::new(UInt64Array::from_iter_values(1..=times.len() as u64)),
+            ),
+            ("op", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+        ])
+        .unwrap();
+        // The bounds have other units than the column; the last one rounds up to 5501 ms.
+        let ranges = [
+            (Timestamp::new_second(2), Timestamp::new_second(3)),
+            (
+                Timestamp::new_millisecond(5500),
+                Timestamp::new_microsecond(5_500_001),
+            ),
+        ];
+        let source = FlatSource::new_iter(batch.schema(), Box::new([Ok(batch)].into_iter()));
+        let replaced = replace_sequences_outside(source, TimeUnit::Millisecond, 100, &ranges)
+            .next_batch()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [100, 2, 3, 4, 100, 100, 7, 8, 100],
+            replaced.column(2).as_primitive::<UInt64Type>().values()[..]
+        );
     }
 }
