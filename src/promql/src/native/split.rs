@@ -27,7 +27,7 @@ use std::sync::Arc;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
-use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datatypes::series::samples::SeriesSchema;
 
 use crate::map::MathOp;
 use crate::native::plan::{
@@ -67,15 +67,11 @@ pub(crate) fn histogram_group_is_single(group: &Grouping) -> bool {
 /// the cut's answer as a whole - `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))` - so ranking
 /// the merged groups once is the query's ranking. Anything answered above the cut (a histogram
 /// parameter, a ranking's `k`) must read no series.
-pub(crate) fn split(
-    node: &NativeNode,
-    fields: &[FieldSpec],
-    time_index: &str,
-) -> DfResult<Option<Split>> {
+pub(crate) fn split(node: &NativeNode) -> DfResult<Option<Split>> {
     match &node.expr {
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => Ok(None),
         NativeExpr::Map { input, op } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             let changes_key = op.ops.iter().any(|op| {
@@ -105,8 +101,8 @@ pub(crate) fn split(
             Ok(Some(inner))
         }
         NativeExpr::Aggregate { input, op } => {
-            let (kind, components) = check_cut(op, fields, time_index)?;
-            match split(input, fields, time_index)? {
+            let (kind, components) = check_cut(op)?;
+            match split(input)? {
                 Some(_) => Err(declined("an aggregate above a split aggregate")),
                 None => {
                     admit_prefix(input)?;
@@ -148,7 +144,7 @@ pub(crate) fn split(
             input,
             op: BoundVectorOp::Histogram(function),
         } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             // Two histogram calls may drop different labels at successive levels (in particular,
@@ -176,7 +172,7 @@ pub(crate) fn split(
             op,
             parameters,
         } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             if inner.histogram {
@@ -212,7 +208,7 @@ pub(crate) fn split(
             input,
             op: ranking @ BoundVectorOp::TopK { .. },
         } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             inner.suffix = NativeNode {
@@ -230,7 +226,7 @@ pub(crate) fn split(
             op,
             parameter,
         } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             if !suffix_carries(parameter) {
@@ -262,7 +258,7 @@ pub(crate) fn split(
         NativeExpr::Merge { .. } => Err(declined("an aggregate split across a canonical merge")),
         // Only a subquery window, whose input is evaluated, can sit above the cut.
         NativeExpr::Window { input, op } => {
-            let Some(mut inner) = split(input, fields, time_index)? else {
+            let Some(mut inner) = split(input)? else {
                 return Ok(None);
             };
             let input_grid = input
@@ -287,7 +283,7 @@ pub(crate) fn split(
         | NativeExpr::Vector { input, .. }
         | NativeExpr::VectorOf { input }
         | NativeExpr::ScalarOf { input }
-        | NativeExpr::ParameterizedMap { input, .. } => match split(input, fields, time_index)? {
+        | NativeExpr::ParameterizedMap { input, .. } => match split(input)? {
             Some(_) => Err(declined(
                 "an aggregate under an operation that reads evaluated values",
             )),
@@ -298,10 +294,7 @@ pub(crate) fn split(
             right,
             matching,
         } => {
-            let (left_split, right_split) = (
-                split(left, fields, time_index)?,
-                split(right, fields, time_index)?,
-            );
+            let (left_split, right_split) = (split(left)?, split(right)?);
             // Only a broadcast against a literal applies unchanged to the merged values.
             let (mut inner, constant_on_the_left) = match (left_split, right_split) {
                 (None, None) => return Ok(None),
@@ -330,49 +323,21 @@ pub(crate) fn split(
             };
             Ok(Some(inner))
         }
-        NativeExpr::Set { left, right, .. } => {
-            match (
-                split(left, fields, time_index)?,
-                split(right, fields, time_index)?,
-            ) {
-                (None, None) => Ok(None),
-                _ => Err(declined("an aggregate under a set operation")),
-            }
-        }
-        NativeExpr::Info { base, info, .. } => {
-            match (
-                split(base, fields, time_index)?,
-                split(info, fields, time_index)?,
-            ) {
-                (None, None) => Ok(None),
-                _ => Err(declined("an aggregate under info")),
-            }
-        }
+        NativeExpr::Set { left, right, .. } => match (split(left)?, split(right)?) {
+            (None, None) => Ok(None),
+            _ => Err(declined("an aggregate under a set operation")),
+        },
+        NativeExpr::Info { base, info, .. } => match (split(base)?, split(info)?) {
+            (None, None) => Ok(None),
+            _ => Err(declined("an aggregate under info")),
+        },
     }
 }
 
-/// The fields of the first raw input in `tree`, which a `by(...)` naming a value field would name.
-/// The split tree reads exactly one source.
-pub(crate) fn prefix_fields(tree: &NativeTree) -> DfResult<Vec<FieldSpec>> {
-    tree.root()
-        .inputs()
-        .into_iter()
-        .find_map(|input| {
-            input
-                .output
-                .samples()
-                .filter(|schema| schema.eval_grid.is_none())
-                .map(|schema| schema.fields.to_vec())
-        })
-        .ok_or_else(|| declined("a tree that reads no raw series"))
-}
-
 /// The state `op` exports when it is cut. Refuses a non-`Complete` aggregate, a `quantile` (no
-/// fixed-width state), and a `by(...)` naming a value field or the time index.
+/// fixed-width state).
 pub(crate) fn check_cut(
     op: &BoundAggregate,
-    fields: &[FieldSpec],
-    time_index: &str,
 ) -> DfResult<(AggregateStateKind, Vec<StateComponent>)> {
     if op.stage != AggregateStage::Complete {
         return Err(declined("an aggregate that is not `Complete`"));
@@ -380,16 +345,6 @@ pub(crate) fn check_cut(
     let Some(state) = aggregate_state_binding(op.kind, op.field_kind) else {
         return Err(declined("a `quantile` aggregate"));
     };
-    if let Grouping::By(labels) = &op.group
-        && labels.iter().any(|label| {
-            label.as_ref() == time_index
-                || fields
-                    .iter()
-                    .any(|field| field.name.as_ref() == label.as_ref())
-        })
-    {
-        return Err(declined("an aggregate grouped by a value field"));
-    }
     Ok(state)
 }
 

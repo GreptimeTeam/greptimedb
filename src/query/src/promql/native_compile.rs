@@ -44,7 +44,7 @@ use promql::map_time::DateFunction;
 use promql::native::plan::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundSetOp, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode,
-    NativeTree, NativeType, ParameterizedOp, fused_output_tags, pointwise_input,
+    NativeTree, NativeType, ParameterizedOp, fused_output_tags,
 };
 use promql::range_eval::{RangeFunction, RangeWindow, subquery_grid};
 use promql::select::{LabelMatcher, MatchOp, SortOrder, absent_labels};
@@ -836,7 +836,7 @@ fn aggregate_expr(context: &Context, aggregate: &AggregateExpr) -> Result<Native
     let output = input.output.clone();
     let op = BoundAggregate {
         kind,
-        group: normalized_grouping(context, &input, field_kind, grouping(modifier.as_ref())),
+        group: grouping(modifier.as_ref()),
         stage: AggregateStage::Complete,
         field_kind,
     };
@@ -919,95 +919,6 @@ fn vector_aggregate(context: &Context, aggregate: &AggregateExpr) -> Result<Nati
         }
     };
     vector_call(context, &name, bound, expr)
-}
-
-/// Drops `by(...)` labels that name a selected raw value field of the aggregate's input.
-fn normalized_grouping(
-    context: &Context,
-    input: &NativeNode,
-    field_kind: FieldKind,
-    group: Grouping,
-) -> Grouping {
-    if field_kind != FieldKind::Float {
-        return group;
-    }
-    let labels = match group {
-        Grouping::By(labels) => labels,
-        without @ Grouping::Without(_) => return without,
-    };
-    let Some(selector) = averaged_raw_selector(input) else {
-        return Grouping::By(labels);
-    };
-    let NativeExpr::Input(bound) = &selector.expr else {
-        return Grouping::By(labels);
-    };
-    let inputs = context.inputs.borrow();
-    let Some(CompiledInputOrigin::Selector { binding_index, .. }) =
-        inputs.get(bound.source_index).map(|input| &input.origin)
-    else {
-        return Grouping::By(labels);
-    };
-    let Some(tags) = context.selector_tags.get(*binding_index) else {
-        return Grouping::By(labels);
-    };
-    let Some(schema) = selector.output.samples() else {
-        return Grouping::By(labels);
-    };
-    let is_value_field = |label: &str| {
-        schema
-            .fields
-            .iter()
-            .any(|field| field.name.as_ref() == label)
-            && !tags.iter().any(|tag| tag == label)
-    };
-    let kept: Arc<[Arc<str>]> = labels
-        .iter()
-        .filter(|label| !is_value_field(label.as_ref()))
-        .cloned()
-        .collect();
-    if kept.len() == labels.len() {
-        Grouping::By(labels)
-    } else {
-        Grouping::By(kept)
-    }
-}
-
-/// The raw selector input of an `avg_over_time` window, or of a non-bool scalar filtering
-/// comparison whose selector reads one raw field.
-fn averaged_raw_selector(node: &NativeNode) -> Option<&NativeNode> {
-    if let Some(input) = raw_avg_over_time_window(node) {
-        return Some(input);
-    }
-    let NativeExpr::Binary { matching, .. } = &node.expr else {
-        return None;
-    };
-    if !matching.op.is_comparison()
-        || matching.return_bool
-        || matching.cardinality != Cardinality::OneToOne
-    {
-        return None;
-    }
-    let (_, vector) = pointwise_input(&node.expr, |_, child| child.is_data_free())?;
-    let selector = raw_avg_over_time_window(vector)?;
-    selector
-        .output
-        .samples()
-        .is_some_and(|schema| schema.fields.len() == 1)
-        .then_some(selector)
-}
-
-fn raw_avg_over_time_window(node: &NativeNode) -> Option<&NativeNode> {
-    let NativeExpr::Window { input, op } = &node.expr else {
-        return None;
-    };
-    (op.function == RangeFunction::AvgOverTime
-        && op.input_grid.is_none()
-        && matches!(input.expr, NativeExpr::Input(_))
-        && input
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_none()))
-    .then_some(input.as_ref())
 }
 
 /// How a `by` or `without` modifier identifies a group, in the tree's own terms.

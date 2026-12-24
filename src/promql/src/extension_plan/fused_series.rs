@@ -596,13 +596,11 @@ impl FusedSeries {
     ///
     /// The first runs where the series are read and answers the state each partition folded; the
     /// second runs where every partition's state has arrived and answers the statement's series.
-    /// `time_index` is the column the tree's grid points are reported under.
     pub fn split_aggregate(
         tree: &NativeTree,
-        time_index: &str,
+        _time_index: &str,
     ) -> DataFusionResult<Option<(NativeTree, NativeTree)>> {
-        let fields = crate::native::split::prefix_fields(tree)?;
-        let split = match crate::native::split::split(tree.root(), &fields, time_index) {
+        let split = match crate::native::split::split(tree.root()) {
             Ok(Some(split)) => split,
             Ok(None) => return Ok(None),
             // A shape the split cannot carry is not a failure: the caller keeps the plan it would

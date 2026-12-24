@@ -1776,120 +1776,188 @@ impl<'de> serde::Deserialize<'de> for NativeTree {
 /// - a binary of two literals, a scalar broadcast with vector-matching modifiers, or `bool` on
 ///   arithmetic;
 /// - a `quantile` aggregate at any stage but `Complete`;
-/// - an aggregate below `Final`, or a `topk`/`bottomk`/`limitk`/`count_values`, whose grouping names
-///   a value field, and a `count_values` with an empty label;
+/// - a `count_values` with an empty label;
 /// - an `anchored` or `smoothed` window over evaluated input, over a function its kernel does not
 ///   correct, or with a negative lookback;
 /// - a window whose `@` fold offset overflows `i64`.
 ///
 /// A memory reservation refusal is left to the runtime.
 pub fn native_tree_supported(tree: &NativeTree) -> bool {
-    let root_supported = match &tree.root().output {
-        NativeType::Scalar(_) | NativeType::AggregateState(_) => true,
-        NativeType::Samples(schema) => schema.eval_grid.is_some(),
-    };
-    root_supported && native_node_supported(tree.root())
+    native_tree_failure(tree).is_none()
 }
 
-fn native_node_supported(node: &NativeNode) -> bool {
+/// Returns the first runtime admission failure in the tree.
+pub fn native_tree_failure(tree: &NativeTree) -> Option<&'static str> {
+    let root = tree.root();
+    if matches!(root.output, NativeType::Samples(ref schema) if schema.eval_grid.is_none()) {
+        return Some("native root requires evaluated samples");
+    }
+    node_admission(root).err()
+}
+
+fn node_admission(node: &NativeNode) -> std::result::Result<(), &'static str> {
     stacker::maybe_grow(VALIDATE_STACK_RED_ZONE, VALIDATE_STACK_GROWTH, || {
-        native_node_supported_within_stack(node)
+        node_admission_within_stack(node)
     })
 }
 
-fn native_node_supported_within_stack(node: &NativeNode) -> bool {
+fn node_admission_within_stack(node: &NativeNode) -> std::result::Result<(), &'static str> {
+    let require_samples = |name: &'static str| -> std::result::Result<&SeriesSchema, &'static str> {
+        node.output.samples().map(Arc::as_ref).ok_or(name)
+    };
     match &node.expr {
-        NativeExpr::Input(bound) => bound.ordering != SeriesOrdering::Interleaved,
-        NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => true,
-        NativeExpr::VectorOf { input } | NativeExpr::Instant { input, .. } => {
-            native_node_supported(input)
+        NativeExpr::Input(bound) if bound.ordering == SeriesOrdering::Interleaved => {
+            Err("input requires non-interleaved series ordering")
         }
-        NativeExpr::Merge { input } | NativeExpr::Map { input, .. } => native_node_supported(input),
-        NativeExpr::Timestamp { input } => native_node_supported(input),
+        NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => Ok(()),
+        NativeExpr::VectorOf { input }
+        | NativeExpr::Instant { input, .. }
+        | NativeExpr::Merge { input }
+        | NativeExpr::Map { input, .. }
+        | NativeExpr::Timestamp { input } => node_admission(input),
         NativeExpr::Window { input, op } => {
-            native_node_supported(input)
-                && window_modifier_supported(input, op)
-                && window_fold_offset_fits(op)
+            node_admission(input)?;
+            if !window_modifier_supported(input, op) {
+                return Err("anchored/smoothed window requires a supported raw input function");
+            }
+            if !window_fold_offset_fits(op) {
+                return Err("window @ modifier requires a fold offset fitting i64");
+            }
+            Ok(())
         }
         NativeExpr::ParameterizedWindow {
             input,
             op,
             parameter,
         } => {
-            native_node_supported(input)
-                && window_modifier_supported(input, op)
-                && window_fold_offset_fits(op)
-                // Only a fold that reads a parameter per point is bound this way, and a literal
-                // hands over no chunk to read one from.
-                && matches!(op.function, RangeFunction::QuantileOverTime(_))
-                && !matches!(parameter.expr, NativeExpr::Scalar(_))
-                && native_node_supported(parameter)
+            node_admission(input)?;
+            if !window_modifier_supported(input, op) {
+                return Err("anchored/smoothed window requires a supported raw input function");
+            }
+            if !window_fold_offset_fits(op) {
+                return Err("window @ modifier requires a fold offset fitting i64");
+            }
+            if !matches!(op.function, RangeFunction::QuantileOverTime(_)) {
+                return Err("parameterized window requires quantile_over_time()");
+            }
+            if matches!(parameter.expr, NativeExpr::Scalar(_)) {
+                return Err("quantile_over_time() requires a non-literal parameter series");
+            }
+            node_admission(parameter)
         }
         NativeExpr::ParameterizedMap {
             input, parameters, ..
-        } => native_node_supported(input) && parameters.iter().all(native_node_supported),
-        NativeExpr::ParameterizedHistogram {
+        }
+        | NativeExpr::ParameterizedHistogram {
             input, parameters, ..
-        } => native_node_supported(input) && parameters.iter().all(native_node_supported),
+        } => {
+            node_admission(input)?;
+            for parameter in parameters.iter() {
+                node_admission(parameter)?;
+            }
+            Ok(())
+        }
         NativeExpr::Aggregate { input, op } => {
-            native_node_supported(input) && aggregate_supported(node, input, op)
+            node_admission(input)?;
+            aggregate_admission(op)
         }
         NativeExpr::ParameterizedAggregate {
             input,
             op,
             parameter,
         } => {
-            native_node_supported(input)
-                && native_node_supported(parameter)
-                // A literal hands over no chunk to read φ from; `validate` refuses it too.
-                && !matches!(parameter.expr, NativeExpr::Scalar(_))
-                && aggregate_supported(node, input, op)
+            node_admission(input)?;
+            node_admission(parameter)?;
+            if matches!(parameter.expr, NativeExpr::Scalar(_)) {
+                return Err("quantile() requires a non-literal parameter series");
+            }
+            aggregate_admission(op)
         }
         NativeExpr::Vector { input, op } => {
-            native_node_supported(input)
-                && node
-                    .output
-                    .samples()
-                    .is_some_and(|schema| vector_op_supported(schema, op))
+            node_admission(input)?;
+            vector_admission(
+                require_samples("vector operation requires sample output")?,
+                op,
+            )
         }
         NativeExpr::ParameterizedTopK {
             input,
             op,
             parameter,
         } => {
-            native_node_supported(input)
-                && native_node_supported(parameter)
-                && node.output.samples().is_some_and(|schema| {
-                    schema.fields.len() == 1 && vector_op_supported(schema, op)
-                })
+            node_admission(input)?;
+            node_admission(parameter)?;
+            vector_admission(
+                require_samples("topk()/limitk() requires sample output")?,
+                op,
+            )
         }
         NativeExpr::ScalarOf { input } => {
-            native_node_supported(input)
-                && input
-                    .output
-                    .samples()
-                    .is_some_and(|schema| schema.fields.len() == 1)
+            node_admission(input)?;
+            if input
+                .output
+                .samples()
+                .is_none_or(|schema| schema.fields.len() != 1)
+            {
+                return Err("scalar() requires exactly one value field");
+            }
+            Ok(())
         }
         NativeExpr::Binary {
             left,
             right,
             matching,
         } => {
-            native_node_supported(left)
-                && native_node_supported(right)
-                && binary_supported(left, right, matching)
+            node_admission(left)?;
+            node_admission(right)?;
+            if !binary_supported(left, right, matching) {
+                return Err(
+                    "binary operation requires supported vector matching; scalar broadcasts cannot use modifiers or arithmetic bool",
+                );
+            }
+            Ok(())
         }
         NativeExpr::Set { left, right, .. } => {
-            native_node_supported(left) && native_node_supported(right)
+            node_admission(left)?;
+            node_admission(right)
         }
         NativeExpr::Info { base, info, .. } => {
-            native_node_supported(base) && native_node_supported(info)
+            node_admission(base)?;
+            node_admission(info)
         }
     }
 }
 
-/// Two evaluated vectors are always supported. A broadcast must have default matching and no `bool`
-/// on arithmetic, and two scalars must not both be literals.
+fn aggregate_admission(op: &BoundAggregate) -> std::result::Result<(), &'static str> {
+    if matches!(op.kind, AggregateKind::Quantile { .. }) && op.stage != AggregateStage::Complete {
+        return Err("quantile() aggregate requires Complete stage");
+    }
+    Ok(())
+}
+
+fn vector_admission(
+    schema: &SeriesSchema,
+    op: &BoundVectorOp,
+) -> std::result::Result<(), &'static str> {
+    let one_field = matches!(
+        op,
+        BoundVectorOp::TopK { .. }
+            | BoundVectorOp::LimitK { .. }
+            | BoundVectorOp::Sort(SortOrder::Asc | SortOrder::Desc)
+    );
+    if one_field && schema.fields.len() != 1 {
+        return Err(match op {
+            BoundVectorOp::Sort(_) => "sort()/sort_desc() requires exactly one value field",
+            _ => "topk()/limitk() requires exactly one value field",
+        });
+    }
+    if let BoundVectorOp::CountValues { label, .. } = op {
+        crate::aggregate::validate_count_values(schema, label.as_ref())
+            .map_err(|_| "count_values() requires a non-empty label")?;
+    }
+    Ok(())
+}
+
 fn binary_supported(left: &NativeNode, right: &NativeNode, matching: &BinaryMatching) -> bool {
     let evaluated = |node: &NativeNode| {
         node.output
@@ -1911,66 +1979,6 @@ fn binary_supported(left: &NativeNode, right: &NativeNode, matching: &BinaryMatc
         && matching.cardinality == Cardinality::OneToOne
         && matching.fill == FillValues::default()
         && !(!matching.op.is_comparison() && matching.return_bool)
-}
-
-/// Only `Complete` and `Partial` are checked against the schema; `Final` merges state that was
-/// already grouped.
-fn aggregate_supported(node: &NativeNode, input: &NativeNode, op: &BoundAggregate) -> bool {
-    match op.kind {
-        AggregateKind::Sum
-        | AggregateKind::Count
-        | AggregateKind::Avg
-        | AggregateKind::Min
-        | AggregateKind::Max
-        | AggregateKind::Group
-        | AggregateKind::Stddev
-        | AggregateKind::Stdvar => {}
-        AggregateKind::Quantile { .. } => {
-            // A quantile keeps no partial state.
-            if op.stage != AggregateStage::Complete {
-                return false;
-            }
-        }
-    }
-    if op.stage == AggregateStage::Final {
-        return true;
-    }
-    node.output
-        .samples()
-        .or_else(|| input.output.samples())
-        .is_some_and(|schema| grouping_supported(schema, &op.group))
-}
-
-fn vector_op_supported(schema: &SeriesSchema, op: &BoundVectorOp) -> bool {
-    let one_field = matches!(
-        op,
-        BoundVectorOp::TopK { .. }
-            | BoundVectorOp::LimitK { .. }
-            | BoundVectorOp::Sort(SortOrder::Asc | SortOrder::Desc)
-    );
-    if one_field && schema.fields.len() != 1 {
-        return false;
-    }
-    match op {
-        BoundVectorOp::TopK { group, .. } | BoundVectorOp::LimitK { group, .. } => {
-            grouping_supported(schema, group)
-        }
-        BoundVectorOp::CountValues { label, group } => {
-            let names = group.names();
-            crate::aggregate::validate_count_values(schema, label.as_ref(), group.kernel(&names))
-                .is_ok()
-        }
-        BoundVectorOp::LimitRatio { .. }
-        | BoundVectorOp::Sort(_)
-        | BoundVectorOp::Absent { .. }
-        | BoundVectorOp::Histogram(_) => true,
-    }
-}
-
-/// The grouping check `FloatAggregator::try_new_budgeted` and `VectorRuntime::try_new` run.
-fn grouping_supported(schema: &SeriesSchema, group: &Grouping) -> bool {
-    let names = group.names();
-    crate::aggregate::validate_vector_grouping(schema, group.kernel(&names)).is_ok()
 }
 
 /// The [`check_modifier`](crate::range_eval::check_modifier) rule
