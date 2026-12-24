@@ -1545,7 +1545,11 @@ async fn last_row_tail_compacts_two_row_outputs() {
     let meta = metadata();
     const ROWS: usize = 5760;
     const COMPACT_BYTES: usize = 32;
-    let format = ColumnarSamplesFormat::default();
+    // A legacy-sized block: readers accept up to MAX_ROWS, writers now stop at WRITE_BLOCK_ROWS.
+    let format = ColumnarSamplesFormat {
+        block_rows: ROWS,
+        ..Default::default()
+    };
     let rows: Vec<Sample> = (0..ROWS)
         .map(|index| {
             (
