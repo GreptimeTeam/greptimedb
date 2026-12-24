@@ -701,62 +701,69 @@ impl DistExtensionPlanner {
                 PredicateExtractor::extract_scan_equalities(logical_plan, &partition_columns)
             };
 
-            let regions = if let Some(regions) = exact_metric_physical_table_scan_regions(
-                table_info.as_ref(),
-                physical_table_id,
-                physical_table_route.as_ref(),
-                logical_plan,
-                &scan_equalities,
-                partitions,
-            ) {
-                regions
+            let logical_metric_id = if partitioned_by_table_id {
+                Some(table_info.table_id())
             } else {
-                let mut simplified_regions = Vec::new();
-                let mut residual_partitions = None;
+                validated_physical_metric_logical_table_id(
+                    table_info.as_ref(),
+                    physical_table_id,
+                    physical_table_route.as_ref(),
+                    logical_plan,
+                    &scan_equalities,
+                    partitions,
+                )
+            };
+            let mut simplified_regions = Vec::new();
+            let mut residual_partitions = None;
+            if let Some(logical_metric_id) = logical_metric_id {
+                let simplified = simplify_metric_partitions(logical_metric_id, partitions);
                 if partitioned_by_table_id {
-                    let Some((regions, residual)) =
-                        simplify_metric_partitions(table_info.table_id(), partitions)
-                    else {
+                    let Some((regions, residual)) = simplified else {
                         debug!("Could not simplify partition rules for table {table_name}");
                         break 'pruning all_regions;
                     };
                     simplified_regions = regions;
                     residual_partitions = Some(residual);
-                }
-
-                // Rules that simplify to true impose no constraints on the SQL predicates.
-                // Send only the residual rules to the constraint pruner.
-                let partitions = residual_partitions.as_deref().unwrap_or(partitions);
-
-                let mut regions = simplified_regions;
-                if !partitions.is_empty()
-                    && !partition_expressions.is_empty()
-                    && let Some(column_types) = self
-                        .partition_column_types_for_pruning(
-                            table_name,
-                            table_info.as_ref(),
-                            physical_table_id,
-                            partition_expressions.iter().chain(&scan_equalities),
-                        )
-                        .await
+                } else if let Some((regions, residual)) = simplified
+                    && residual.is_empty()
+                    && regions.len() == 1
                 {
-                    match ConstraintPruner::prune_regions_with_scan_equalities(
-                        &partition_expressions,
-                        partitions,
-                        column_types,
-                        &scan_equalities,
-                    ) {
-                        Ok(pruned) => regions.extend(pruned),
-                        Err(err) => {
-                            debug!("Failed to prune partitions for table {table_name}: {err}");
-                            regions.extend(partitions.iter().map(|partition| partition.id));
-                        }
-                    }
-                } else {
-                    regions.extend(partitions.iter().map(|partition| partition.id));
+                    simplified_regions = regions;
+                    residual_partitions = Some(residual);
                 }
-                regions
-            };
+            }
+
+            // Rules that simplify to true impose no constraints on the SQL predicates.
+            // Send only the residual rules to the constraint pruner.
+            let partitions = residual_partitions.as_deref().unwrap_or(partitions);
+
+            let mut regions = simplified_regions;
+            if !partitions.is_empty()
+                && !partition_expressions.is_empty()
+                && let Some(column_types) = self
+                    .partition_column_types_for_pruning(
+                        table_name,
+                        table_info.as_ref(),
+                        physical_table_id,
+                        partition_expressions.iter().chain(&scan_equalities),
+                    )
+                    .await
+            {
+                match ConstraintPruner::prune_regions_with_scan_equalities(
+                    &partition_expressions,
+                    partitions,
+                    column_types,
+                    &scan_equalities,
+                ) {
+                    Ok(pruned) => regions.extend(pruned),
+                    Err(err) => {
+                        debug!("Failed to prune partitions for table {table_name}: {err}");
+                        regions.extend(partitions.iter().map(|partition| partition.id));
+                    }
+                }
+            } else {
+                regions.extend(partitions.iter().map(|partition| partition.id));
+            }
 
             debug!(
                 "Region pruning for table {table_name}: {} -> {} regions",
@@ -935,18 +942,19 @@ impl DistExtensionPlanner {
     }
 }
 
-/// Returns the exact region of a physical metric table scan whose single scan requires
-/// one exact `UInt32` `__table_id`, or `None` to keep the conservative pruning path.
-///
-/// Version 0 is required: versionless writes can arrive at region 0 after the first repartition.
-fn exact_metric_physical_table_scan_regions(
+/// Returns the exact logical table ID of a physical metric table scan whose single scan
+/// requires one exact `UInt32` `__table_id`, or `None` to keep the conservative path.
+fn validated_physical_metric_logical_table_id(
     table_info: &TableInfo,
     physical_table_id: TableId,
     route: &PhysicalTableRouteValue,
     logical_plan: &LogicalPlan,
     scan_equalities: &[PartitionExpr],
     partitions: &[PartitionInfo],
-) -> Option<Vec<RegionId>> {
+) -> Option<TableId> {
+    // Version 0 is only an initial-route guard: the route version counts route updates,
+    // not partition history, and no stronger history source exists to rule out versionless
+    // stale writes reaching region 0 after a repartition.
     if table_info.meta.engine != METRIC_ENGINE_NAME
         || !table_info.is_physical_table()
         || physical_table_id != table_info.table_id()
@@ -970,11 +978,7 @@ fn exact_metric_physical_table_scan_regions(
     if !metric_partitions_match_route(physical_table_id, &route.region_routes, partitions) {
         return None;
     }
-    let (unconditional, residual) = simplify_metric_partitions(logical_table_id, partitions)?;
-    if !residual.is_empty() || unconditional.len() != 1 {
-        return None;
-    }
-    Some(unconditional)
+    Some(logical_table_id)
 }
 
 fn metric_partitions_match_route(
