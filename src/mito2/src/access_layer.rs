@@ -1380,7 +1380,8 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write: None,
                 },
             )
             .await;

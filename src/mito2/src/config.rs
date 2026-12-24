@@ -46,6 +46,9 @@ pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 const GLOBAL_WRITE_BUFFER_SIZE_FACTOR: u64 = 8;
 /// Use `1/SST_META_CACHE_SIZE_FACTOR` of OS memory size as SST meta cache size in default mode
 const SST_META_CACHE_SIZE_FACTOR: u64 = 8;
+/// SST meta cache sizes above 512MB are limited to `1/LARGE_SST_META_CACHE_SIZE_FACTOR` of OS memory
+/// in default mode
+const LARGE_SST_META_CACHE_SIZE_FACTOR: u64 = 64;
 /// Use `1/PREFILTER_RESULT_CACHE_SIZE_FACTOR` of OS memory size as prefilter result cache size in default mode
 const PREFILTER_RESULT_CACHE_SIZE_FACTOR: u64 = 32;
 /// Use `1/INDEX_METADATA_CACHE_SIZE_FACTOR` of OS memory size as index metadata cache size in default mode
@@ -457,10 +460,13 @@ impl MitoConfig {
         // Use 2x of global write buffer size as global write buffer reject size.
         let global_write_buffer_reject_size = global_write_buffer_size * 2;
         // Page-index-bearing SST metadata can be much larger than footers alone.
-        // Keep the auto-sized default bounded, but allow a larger warm working set.
+        // Keep the auto-sized default bounded, but let the bound grow on large machines.
         let sst_meta_cache_size = cmp::min(
             sys_memory / SST_META_CACHE_SIZE_FACTOR,
-            ReadableSize::mb(512),
+            cmp::max(
+                ReadableSize::mb(512),
+                sys_memory / LARGE_SST_META_CACHE_SIZE_FACTOR,
+            ),
         );
         let prefilter_result_cache_size = cmp::min(
             sys_memory / PREFILTER_RESULT_CACHE_SIZE_FACTOR,
@@ -568,8 +574,11 @@ mod tests {
         assert_eq!(ReadableSize::mb(128), config.sst_meta_cache_size);
         assert_eq!(ReadableSize::mb(32), config.prefilter_result_cache_size);
 
-        config.adjust_buffer_and_cache_size(ReadableSize::gb(64));
+        config.adjust_buffer_and_cache_size(ReadableSize::gb(32));
         assert_eq!(ReadableSize::mb(512), config.sst_meta_cache_size);
+
+        config.adjust_buffer_and_cache_size(ReadableSize::gb(256));
+        assert_eq!(ReadableSize::gb(4), config.sst_meta_cache_size);
         assert_eq!(ReadableSize::mb(128), config.prefilter_result_cache_size);
     }
 
