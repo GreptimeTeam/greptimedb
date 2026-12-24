@@ -20,7 +20,7 @@ use datatypes::arrow::datatypes::Schema as ArrowSchema;
 use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type};
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
-use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
+use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor, Type as SchemaType};
 
 use crate::error::Result as MitoResult;
 
@@ -407,6 +407,22 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
         .collect::<Vec<_>>()
 }
 
+/// Returns whether `field` is an ordinary struct whose explicit children can still be
+/// inspected on the way to a JSON2 remainder path.
+///
+/// JSON2 can materialize keys in plain object structs. A primitive, a list, a Variant leaf
+/// that holds further keys, or a repeated field can hold values of its descendants on its own.
+pub(crate) fn json2_struct_can_continue(field: &SchemaType) -> bool {
+    if !field.is_group() {
+        return false;
+    }
+    let info = field.get_basic_info();
+    !(info.logical_type_ref() == Some(&LogicalType::List)
+        || info.converted_type() == ConvertedType::LIST
+        || matches!(info.logical_type_ref(), Some(LogicalType::Variant(_)))
+        || (info.has_repetition() && info.repetition() == Repetition::REPEATED))
+}
+
 /// Returns whether a JSON2 remainder path only lives in the remainder of its column.
 ///
 /// The statistics of a file describe its remainder alone, so they can decide a path only when
@@ -432,15 +448,7 @@ pub(crate) fn json_path_in_remainder_only(
         return false;
     };
     for segment in path {
-        if !field.is_group() {
-            return false;
-        }
-        let info = field.get_basic_info();
-        if info.logical_type_ref() == Some(&LogicalType::List)
-            || info.converted_type() == ConvertedType::LIST
-            || matches!(info.logical_type_ref(), Some(LogicalType::Variant(_)))
-            || (info.has_repetition() && info.repetition() == Repetition::REPEATED)
-        {
+        if !json2_struct_can_continue(field) {
             return false;
         }
         let JsonPathSegment::Key(name) = segment else {

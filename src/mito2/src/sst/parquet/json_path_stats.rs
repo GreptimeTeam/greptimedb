@@ -42,7 +42,7 @@
 //! match, that cannot be decoded, or that does not describe the row groups of the file is ignored.
 //! A missing or rejected payload only costs pruning, never correctness.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 
 use common_query::json_get::JsonPathSegment;
@@ -58,6 +58,36 @@ use parquet::variant::{Variant, VariantArray};
 use serde::{Deserialize, Serialize};
 
 use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+
+/// One step of a remainder path relative to a JSON2 column root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum JsonPathStep {
+    /// An exact object key.
+    Key(String),
+    /// One array element layer selected by a fixed numeric index.
+    Array,
+}
+
+/// Steps of a remainder path relative to a JSON2 column root.
+pub(crate) type JsonPathKey = Vec<JsonPathStep>;
+
+/// Converts parsed `json_get` path steps to the key used by the file path directory.
+pub(crate) fn json_path_key(path: &[JsonPathSegment]) -> JsonPathKey {
+    path.iter()
+        .map(|segment| match segment {
+            JsonPathSegment::Key(key) => JsonPathStep::Key(key.clone()),
+            JsonPathSegment::Array => JsonPathStep::Array,
+        })
+        .collect()
+}
+
+/// Paths one row group collection actually records under a JSON2 column root.
+pub(crate) struct ColumnPathEntries {
+    /// Paths that are present in at least one row group of the file.
+    pub(crate) present: Vec<JsonPathKey>,
+    /// Paths whose descendants are opaque in at least one row group of the file.
+    pub(crate) opaque: Vec<JsonPathKey>,
+}
 
 /// Node id of the synthetic root that parents the node of every JSON2 column of a file.
 const ROOT: u32 = 0;
@@ -689,6 +719,71 @@ impl PathStats {
             }
         }
         group.contains(node)
+    }
+
+    /// Decodes a payload for module tests in sibling modules.
+    #[cfg(test)]
+    pub(crate) fn decode_for_test(payload: &str) -> Option<Self> {
+        Self::decode(payload)
+    }
+
+    /// Returns the paths recorded under `column` by any row group of the file.
+    ///
+    /// Returns `None` when the column is not described or when its root is missing or
+    /// opaque in any row group, which leaves every path below the column unknown.
+    pub(crate) fn column_path_entries(&self, column: &str) -> Option<ColumnPathEntries> {
+        let root = *self.roots.get(column)?;
+        if self.groups.is_empty()
+            || self
+                .groups
+                .iter()
+                .any(|group| !group.contains(root) || group.is_opaque(root))
+        {
+            return None;
+        }
+
+        let present_nodes = self
+            .groups
+            .iter()
+            .flat_map(|group| group.nodes.iter().copied())
+            .collect::<HashSet<_>>();
+        let opaque_nodes = self
+            .groups
+            .iter()
+            .flat_map(|group| group.opaque.iter().copied())
+            .collect::<HashSet<_>>();
+        let mut entries = ColumnPathEntries {
+            present: Vec::new(),
+            opaque: Vec::new(),
+        };
+        let mut stack = vec![(root, JsonPathKey::new())];
+        while let Some((node, path)) = stack.pop() {
+            if let Some(children) = self.children.get(&node) {
+                for (segment, child) in children {
+                    let mut child_path = path.clone();
+                    child_path.push(JsonPathStep::Key(segment.clone()));
+                    if present_nodes.contains(child) {
+                        entries.present.push(child_path.clone());
+                    }
+                    if opaque_nodes.contains(child) {
+                        entries.opaque.push(child_path.clone());
+                    }
+                    stack.push((*child, child_path));
+                }
+            }
+            if let Some(child) = self.array_children.get(&node) {
+                let mut child_path = path.clone();
+                child_path.push(JsonPathStep::Array);
+                if present_nodes.contains(child) {
+                    entries.present.push(child_path.clone());
+                }
+                if opaque_nodes.contains(child) {
+                    entries.opaque.push(child_path.clone());
+                }
+                stack.push((*child, child_path));
+            }
+        }
+        Some(entries)
     }
 
     /// Restores the statistics from the footer payload.
