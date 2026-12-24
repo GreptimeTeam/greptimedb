@@ -22,10 +22,15 @@ use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
+use datatypes::arrow::array::{AsArray, UInt64Array};
+use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
-use snafu::OptionExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::metadata::RegionMetadataRef;
+use store_api::storage::SequenceNumber;
 
 use crate::access_layer::AccessLayerRef;
 use crate::batch_size::{estimate_batch_size, row_group_statistics};
@@ -35,7 +40,9 @@ use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
     Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
 };
-use crate::error::{InvalidRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu};
+use crate::error::{
+    InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu,
+};
 use crate::read::FlatSource;
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::read_columns::ReadColumns;
@@ -43,7 +50,8 @@ use crate::read::scan_region::{PredicateGroup, ScanInput};
 use crate::read::seq_scan::SeqScan;
 use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, FileTimeRange};
+use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
@@ -275,6 +283,65 @@ pub(crate) fn spawn_merge(source: FlatSource) -> FlatSource {
     FlatSource::new_stream(schema, stream)
 }
 
+/// Sets the sequence of every row outside `ranges` to `sequence`. The ranges are sorted, disjoint
+/// and inclusive. `unit` is the unit of the time index column.
+pub(crate) fn replace_sequences_outside(
+    source: FlatSource,
+    unit: TimeUnit,
+    sequence: SequenceNumber,
+    ranges: &[FileTimeRange],
+) -> FlatSource {
+    let schema = source.schema().clone();
+    // Rounds outwards. A bound that does not fit the unit extends its range.
+    let ranges = ranges
+        .iter()
+        .map(|(start, end)| {
+            (
+                start.convert_to(unit).map_or(i64::MIN, |ts| ts.value()),
+                end.convert_to_ceil(unit).map_or(i64::MAX, |ts| ts.value()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let stream = source.into_stream().map(move |batch| {
+        let batch = batch?;
+        replace_batch_sequences_outside(&batch, sequence, &ranges)
+    });
+    FlatSource::new_stream(schema, stream.boxed())
+}
+
+/// `ranges` are in the unit of the time index column.
+fn replace_batch_sequences_outside(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+    ranges: &[(i64, i64)],
+) -> Result<RecordBatch> {
+    let (timestamps, _) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .context(InvalidRecordBatchSnafu {
+                reason: "invalid time index column",
+            })?;
+    let sequence_index = sequence_column_index(batch.num_columns());
+    let sequences = batch
+        .column(sequence_index)
+        .as_primitive_opt::<UInt64Type>()
+        .context(InvalidRecordBatchSnafu {
+            reason: "invalid sequence column",
+        })?;
+    let replaced =
+        UInt64Array::from_iter_values(timestamps.values().iter().zip(sequences.values()).map(
+            |(ts, original)| {
+                let next = ranges.partition_point(|(_, end)| end < ts);
+                match ranges.get(next) {
+                    Some((start, _)) if start <= ts => *original,
+                    _ => sequence,
+                }
+            },
+        ));
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_index] = Arc::new(replaced);
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
+}
+
 /// Converts time range to predicates so that rows outside the range will be filtered.
 fn time_range_to_predicate(
     range: TimestampRange,
@@ -344,7 +411,7 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 mod tests {
     use api::v1::Rows;
     use common_recordbatch::RecordBatches;
-    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::array::{ArrayRef, AsArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::TimestampMillisecondType;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
@@ -941,5 +1008,41 @@ mod tests {
             );
         }
         assert_eq!(vec![1_000], timestamps);
+    }
+
+    #[tokio::test]
+    async fn test_replace_sequences_outside_several_ranges() {
+        let times = [1999, 2000, 2500, 3000, 3001, 4000, 5500, 5501, 5502];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+            ("key", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+            (
+                "sequence",
+                Arc::new(UInt64Array::from_iter_values(1..=times.len() as u64)),
+            ),
+            ("op", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+        ])
+        .unwrap();
+        // The bounds have other units than the column; the last one rounds up to 5501 ms.
+        let ranges = [
+            (Timestamp::new_second(2), Timestamp::new_second(3)),
+            (
+                Timestamp::new_millisecond(5500),
+                Timestamp::new_microsecond(5_500_001),
+            ),
+        ];
+        let source = FlatSource::new_iter(batch.schema(), Box::new([Ok(batch)].into_iter()));
+        let replaced = replace_sequences_outside(source, TimeUnit::Millisecond, 100, &ranges)
+            .next_batch()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [100, 2, 3, 4, 100, 100, 7, 8, 100],
+            replaced.column(2).as_primitive::<UInt64Type>().values()[..]
+        );
     }
 }

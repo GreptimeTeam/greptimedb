@@ -26,7 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -93,8 +93,8 @@ use crate::promql::error::{
 };
 use crate::promql::native_compile::{
     CompiledInput, CompiledInputOrigin, CompiledTree, InfoInput, bind_evaluated_binary,
-    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid,
-    constant_value, info_input, statement_grid, subquery_child_grid,
+    bind_evaluated_broadcast, compile_selectors_with_grid, compile_statement_with_grid, info_input,
+    statement_grid, subquery_child_grid,
 };
 use crate::promql::planner::{
     DB_COLUMN_MATCHER, DEFAULT_FIELD_COLUMN, DEFAULT_TIME_INDEX_COLUMN, FIELD_COLUMN_MATCHER,
@@ -184,6 +184,8 @@ struct PreparedInput {
     partitioned: bool,
     /// A partition column is not a tag, so one series can span regions.
     split_series: bool,
+    /// A verified rewrite onto a physical Narthex metric table filtered by `__table_id`.
+    verified_narthex: bool,
 }
 
 /// The inputs a statement prepared, and what they agree on.
@@ -624,6 +626,9 @@ impl PromPlanner {
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
         let partitioned = table_meta.partition_column_names().next().is_some();
+        let verified_narthex_metric = has_verified_metric_rewrite
+            && table_meta.engine == METRIC_ENGINE_NAME
+            && table_meta.options.is_narthex_physical_table();
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a
         // metric-engine selector needs its verified logical rewrite or names the physical table.
@@ -698,6 +703,7 @@ impl PromPlanner {
                 tags,
                 partitioned: false,
                 split_series: false,
+                verified_narthex: false,
             }));
         }
         if reads_rows {
@@ -742,6 +748,7 @@ impl PromPlanner {
             tags,
             partitioned,
             split_series,
+            verified_narthex: verified_narthex_metric,
         }))
     }
 
@@ -1081,6 +1088,7 @@ impl PromPlanner {
                 tags: selector_tags,
                 partitioned: discovered_partitioned,
                 split_series: discovered_split_series,
+                verified_narthex: false,
             },
             regional,
         )))
@@ -1258,6 +1266,18 @@ impl PromPlanner {
         prom_expr: &PromExpr,
         query_engine_state: &QueryEngineState,
     ) -> Result<Option<LogicalPlan>> {
+        if self.table_provider.query_ctx().promql_series_frame() {
+            if !self.native_fused || prom_expr.value_type() != ValueType::Vector {
+                return Err(declined_statement("series_frame_requires_native_vector"));
+            }
+            return self
+                .plan_native_root(
+                    prom_expr,
+                    query_engine_state,
+                    FusedOutputFormat::SeriesFrame,
+                )
+                .await;
+        }
         let PromExpr::Extension(extension) = prom_expr else {
             return self
                 .try_plan_native_fused(prom_expr, query_engine_state)
@@ -1336,27 +1356,29 @@ impl PromPlanner {
         if !self.native_fused {
             return Ok(None);
         }
+        self.plan_native_root(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
+            .await
+    }
+
+    async fn plan_native_root(
+        &mut self,
+        prom_expr: &PromExpr,
+        query_engine_state: &QueryEngineState,
+        format: FusedOutputFormat,
+    ) -> Result<Option<LogicalPlan>> {
         // A cause recorded before this offer cannot describe it.
         let _ = take_native_decline();
         let planned = self
-            .try_plan_native(prom_expr, query_engine_state, FusedOutputFormat::PlainRows)
+            .try_plan_native(prom_expr, query_engine_state, format)
             .await?;
-        match planned {
-            // A statement root is planned as rows; frames are only composition operands.
-            Some(NativePlanned::Rows(plan)) => Ok(Some(plan)),
-            _ => {
-                let reason = take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED);
-                debug!("Native PromQL route declined this expression ({reason})");
-                crate::metrics::NATIVE_PROMQL_DECLINED_TOTAL
-                    .with_label_values(&[reason])
-                    .inc();
-                #[cfg(test)]
-                REPORTED_DECLINE.with(|reported| reported.set(Some(reason)));
-                Err(NativeDeclinedSnafu {
-                    reason: reason.to_string(),
-                }
-                .build())
+        match (format, planned) {
+            (FusedOutputFormat::PlainRows, Some(NativePlanned::Rows(plan))) => Ok(Some(plan)),
+            (FusedOutputFormat::SeriesFrame, Some(NativePlanned::Frame(frame))) => {
+                Ok(Some(frame.plan))
             }
+            _ => Err(declined_statement(
+                take_native_decline().unwrap_or(NATIVE_DECLINE_UNRECORDED),
+            )),
         }
     }
 
@@ -1537,12 +1559,6 @@ impl PromPlanner {
                 let Some(scalar) = self.native_scalar_operand(scalar_expr, &frame.grid)? else {
                     return Ok(None);
                 };
-                // Prometheus does define a per-point scale of a histogram (`h / time()`), but the
-                // dynamic-scalar kernel errors on a non-float sample instead of scaling it
-                // (`#10812`), so the pair is refused until that kernel answers histograms.
-                if frame.kind == FieldKind::Histogram && constant_value(scalar_expr).is_none() {
-                    return Ok(declined("histogram_over_a_dynamic_scalar"));
-                }
                 let NativeFramePlan {
                     plan,
                     output,
@@ -1889,6 +1905,7 @@ impl PromPlanner {
                         tags: tags.clone(),
                         partitioned: false,
                         split_series: false,
+                        verified_narthex: false,
                     });
                 }
             }
@@ -2131,6 +2148,14 @@ impl PromPlanner {
             } else {
                 None
             };
+        let narrow_partial_projection = partial_on_regions
+            && single_bare_scan
+            && statement_kind == Some(FieldKind::Float)
+            && inputs.len() == 1
+            && {
+                let input = &inputs[0];
+                input.verified_narthex && matches!(&input.scan, LogicalPlan::TableScan(_))
+            };
         // Only materialize member scans for an actual regional cut. Rebuild the matchers
         // against each member's projection so absent labels still compare as empty strings.
         for (index, input) in compiled.inputs.iter().enumerate() {
@@ -2260,6 +2285,11 @@ impl PromPlanner {
                 } else {
                     let Some(rawinput) = children.into_iter().next() else {
                         return Ok(declined("split_aggregate_has_no_input"));
+                    };
+                    let rawinput = if narrow_partial_projection {
+                        narrow_partial_scan(rawinput, &partial, &tags)?
+                    } else {
+                        rawinput
                     };
                     vec![segment::DiscoveredRawSource {
                         input: rawinput,
@@ -3309,6 +3339,7 @@ fn empty_discovered_input(time_index: String, schema: Arc<SeriesSchema>) -> Resu
         tags: Vec::new(),
         partitioned: false,
         split_series: false,
+        verified_narthex: false,
     })
 }
 
@@ -3799,6 +3830,41 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// Narrows a verified regional `Partial` producer's table scan to the columns its prefix reads.
+///
+/// The scan keeps its existing source indices, their field-first order, its non-tag columns and
+/// its filters; only bound tags the admitted prefix does not read leave the projection.
+fn narrow_partial_scan(
+    rawinput: LogicalPlan,
+    partial: &NativeTree,
+    tags: &[String],
+) -> Result<LogicalPlan> {
+    let LogicalPlan::TableScan(scan) = rawinput else {
+        return Ok(rawinput);
+    };
+    let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {
+        return Ok(LogicalPlan::TableScan(scan));
+    };
+    let bound_labels: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let source_schema = scan.source.schema();
+    let read_indices = scan
+        .projection
+        .clone()
+        .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
+    let projection = read_indices
+        .into_iter()
+        .filter(|&index| {
+            let name = source_schema.field(index).name();
+            !bound_labels.contains(name.as_str()) || needed.contains(name.as_str())
+        })
+        .collect::<Vec<_>>();
+    let scan = TableScanBuilder::from(scan)
+        .with_projection(Some(projection))
+        .build()
+        .context(DataFusionPlanningSnafu)?;
+    Ok(LogicalPlan::TableScan(scan))
 }
 
 /// `frame_tags` replaces the tags derived from the root when a frame already carries them. A
