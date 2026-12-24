@@ -39,14 +39,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Join error"))]
-    Join {
-        #[snafu(source)]
-        error: tokio::task::JoinError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Aborted creator"))]
     Aborted {
         #[snafu(implicit)]
@@ -139,7 +131,7 @@ impl ErrorExt for Error {
         match self {
             BiErrors { .. } => StatusCode::Internal,
 
-            Io { .. } | Join { .. } | Aborted { .. } => StatusCode::Unexpected,
+            Io { .. } | Aborted { .. } => StatusCode::Unexpected,
 
             BloomFilterFinish { source, .. } => source.status_code(),
             PuffinAddBlob { source, .. } => source.status_code(),
