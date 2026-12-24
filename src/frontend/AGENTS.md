@@ -13,6 +13,9 @@ Prometheus, OpenTSDB), checks permissions, parses/plans SQL, and dispatches:
 reads go to the query engine (`query` crate), writes go to the inserter/deleter
 (`operator` crate).
 
+The `frontend-server` crate builds listeners around `Instance`. Keep the
+frontend library independent of concrete listener builders.
+
 Boundary with `servers`: the `servers` crate implements the wire protocols and
 network I/O; `frontend` provides the business logic by implementing handler
 traits (`SqlQueryHandler`, `GrpcQueryHandler`, `InfluxdbLineProtocolHandler`,
@@ -32,7 +35,7 @@ remote datanodes via `operator`/`client`.
 | `instance/exemplar` | `src/frontend/src/instance/exemplar.rs` | Resolves and authorizes selector branches before bounded exemplar-table scans |
 | `instance/*` | `src/frontend/src/instance/` | Per-protocol handlers (`influxdb.rs`, `promql.rs`, `otlp/`, `jaeger.rs`, `logs.rs`, `prom_store.rs`, ...) |
 | `frontend` | `src/frontend/src/frontend.rs` | `Frontend` lifecycle wrapper (`FrontendOptions`, start/shutdown) |
-| `server` | `src/frontend/src/server.rs` | `Services`: builds and wires the protocol servers |
+| `frontend-server` | `src/frontend-server/src/lib.rs` | `FrontendServerBuilder`: builds and wires the protocol servers |
 | `heartbeat` | `src/frontend/src/heartbeat.rs` | Heartbeat to metasrv; handles suspend / cache invalidation |
 | `service_config` | `src/frontend/src/service_config/` | Per-protocol option structs |
 
@@ -41,9 +44,14 @@ including caches owned by pipeline and protocol handlers.
 
 ## Request lifecycles
 
+- Only gRPC PromRangeQuery opts into evaluated frames via `promql-series-frame=v1`.
+  This local selection bypasses the row rollup cache and requires a native vector plan.
+
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to
   `StatementExecutor`. Distributed scans enter through `region_query.rs`.
+  PostgreSQL queries and prepared statements resolve remaining bare catalog
+  reads against the current schema, then `pg_catalog`, before authorization and planning.
   MySQL, HTTP SQL, and gRPC SQL requests without a selected database validate
   explicit scopes before planning or executing SQL, including prepared
   statements; unqualified targets fail without falling back to `public`.
@@ -76,7 +84,7 @@ including caches owned by pipeline and protocol handlers.
   The returned context covers chunks and derived writes while preserving WCU
   accounting and the original protocol channel.
 - Internal gRPC listeners mark requests with `Channel::Internal` in middleware
-  (`server.rs`), including requests handled by Enterprise Flight wrappers.
+  (`frontend-server`), including requests handled by Enterprise Flight wrappers.
 
 - **Flight bulk insert** (`instance/grpc.rs`): initializes on the first batch after
   the lazy schema handshake; checks permissions and reconciles missing columns
@@ -107,7 +115,7 @@ including caches owned by pipeline and protocol handlers.
   Confirm source metric writes before inserting their exemplars; unrelated
   metric writes remain concurrent and their completions must still be observed.
 
-- **Logical-table batching** (`instance/logical_batcher.rs`): `Services` initializes
+- **Logical-table batching** (`instance/logical_batcher.rs`): `FrontendServerBuilder` initializes
   one shared batcher for opted-in Prom remote-write (HTTP and PostgreSQL COPY)
   and OTLP metric-engine writes. Downstream routers can initialize it when enabling replacement endpoints.
   `Instance::handle_otlp_metric_row_inserts` shares OTLP eligibility and dispatch
@@ -120,7 +128,7 @@ including caches owned by pipeline and protocol handlers.
   inserter, with no batcher attached, sends the prepared bulk writes to datanodes,
   avoiding recursive batching. The batcher handles successful-write Flow notifications.
   `FrontendBuilder` creates the write memory limiter shared by conversion admission
-  and the protocol servers wired by `Services`. Conversion admission includes the
+  and the protocol servers wired by `FrontendServerBuilder`. Conversion admission includes the
   request's live transport and retained decoder reservations in its fit check;
   previously queued Arrow batches remain transient contention.
 
@@ -143,7 +151,7 @@ including caches owned by pipeline and protocol handlers.
 ## Testing
 
 ```bash
-cargo nextest run -p frontend
+cargo nextest run -p frontend -p frontend-server
 ```
 
 ## Gotchas
@@ -153,6 +161,7 @@ cargo nextest run -p frontend
 - A statement whose tables are known only at execution time (`COPY DATABASE`)
   resolves them first, authorizes every resolved table, then executes exactly
   the authorized set. Do not authorize such a statement with empty targets.
+- For `UNDROP TABLE`, authorize the name and physical metric status from the tombstone and submit that same table ID. A live table may have reused the name.
 - Built-in permission action names are a contract with external
   `PermissionChecker` implementations. Define each as a constant in
   `src/auth/src/permission.rs` and list it in `ALL_ACTIONS`; do not build them

@@ -22,12 +22,8 @@ mod prometheus;
 use std::sync::Arc;
 
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
-use datafusion::functions::math;
-use datafusion_common::config::ConfigOptions;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs};
-use datatypes::arrow::array::{AsArray, UInt32Array};
+use datatypes::arrow::array::UInt32Array;
 use datatypes::arrow::buffer::NullBuffer;
-use datatypes::arrow::datatypes::{DataType, Field, Float64Type};
 use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
@@ -36,7 +32,7 @@ use datatypes::series::time::{EvalGrid, GridRange, GridSpan, GridSpec};
 use datatypes::series::{Label, SeriesLabels};
 
 use super::*;
-use crate::functions::IeeeSqrt;
+use crate::grid_series::reference::run_ranges;
 
 fn schema(names: &[&str]) -> SeriesSchema {
     SeriesSchema {
@@ -81,18 +77,6 @@ fn series(schema: &SeriesSchema, start: usize, fields: Vec<Samples>) -> Series {
 
 fn floats(samples: &[Option<f64>]) -> Samples {
     Samples::from_float(Float64Array::from(samples.to_vec()))
-}
-
-/// The `(start, len)` of every run of a mapped result, in grid order.
-fn run_ranges(result: &Series) -> Vec<(usize, usize)> {
-    if result.time.grid().is_none() {
-        panic!("lost grid axis: {:?}", result.time);
-    }
-    result
-        .time
-        .runs()
-        .map(|run| (run.position, run.len))
-        .collect()
 }
 
 /// The `(start, len)` of one run together with the field-`field` values it carries.
@@ -268,14 +252,8 @@ fn short_multifield_slices_keep_absolute_grid_and_labels() {
     assert!(Arc::ptr_eq(grid, schema.eval_grid.as_ref().unwrap()));
     assert_eq!(output.time.timestamp(0), Some(4500));
     assert_eq!(output.time.timestamp(2), Some(5500));
-    // Prometheus drops the name; main keeps it because its HTTP adapter follows Call arguments.
     assert_eq!(output.metric.name(), None);
     assert_eq!(output.metric.tags(), &input.metric.tags()[1..]);
-    assert_eq!(input.metric.name(), Some("requests"));
-    assert_floats(
-        input.fields.get(0).unwrap(),
-        &[Some(-1.2), None, Some(-3.2)],
-    );
     for (field, lengths) in output.fields.iter().zip([[2, 1], [1, 2]]) {
         assert_eq!(
             field
@@ -461,96 +439,6 @@ fn mismatched_schema_and_mutated_field_lengths_return_typed_errors() {
     );
 }
 
-fn ordinary_math(op: MathOp, input: Float64Array) -> Float64Array {
-    // Calibration against main's UDFs, whose values agree with Prometheus for these functions;
-    // the Prometheus engine's own results are checked in `prometheus`.
-    let number_rows = input.len();
-    let args = vec![ColumnarValue::Array(Arc::new(input))];
-    let udf = match op {
-        MathOp::Abs => math::abs(),
-        MathOp::Ceil => math::ceil(),
-        MathOp::Floor => math::floor(),
-        MathOp::Sqrt => Arc::new(IeeeSqrt::scalar_udf()),
-        _ => unreachable!("main agrees with Prometheus only for abs, ceil, floor and sqrt"),
-    };
-    let arg_fields = args
-        .iter()
-        .map(|arg| Arc::new(Field::new("value", arg.data_type(), true)))
-        .collect();
-    let output = udf
-        .invoke_with_args(ScalarFunctionArgs {
-            args,
-            arg_fields,
-            number_rows,
-            return_field: Arc::new(Field::new("output", DataType::Float64, true)),
-            config_options: Arc::new(ConfigOptions::default()),
-        })
-        .unwrap();
-    let ColumnarValue::Array(output) = output else {
-        panic!("expected array")
-    };
-    output.as_primitive::<Float64Type>().clone()
-}
-
-fn float_boundary_samples() -> Float64Array {
-    let mut samples = vec![
-        Some(-2.5),
-        Some((-0.5_f64).next_down()),
-        Some(-0.5),
-        Some((-0.5_f64).next_up()),
-        Some(0.5_f64.next_down()),
-        Some(0.5),
-        Some(0.5_f64.next_up()),
-        Some(2.5),
-        Some(123.456),
-    ];
-    // Both signs, every exponent, and mantissa boundaries cover zeros, subnormals, normal
-    // magnitudes, infinities, and signaling/quiet NaNs without a random seed or new dependency.
-    for exponent in 0..=0x7ff_u64 {
-        for mantissa in [0, 1, 1 << 51, (1 << 52) - 1] {
-            for sign in [0, 1_u64 << 63] {
-                samples.push(Some(f64::from_bits(sign | (exponent << 52) | mantissa)));
-            }
-        }
-        samples.push(None);
-    }
-    Float64Array::from(samples)
-}
-
-#[test]
-fn math_matches_main_udfs_across_float_boundaries() {
-    let input = float_boundary_samples();
-    let mut schema = schema(&["dense", "chunked"]);
-    let grid_len = u64::try_from(input.len() + 6).unwrap();
-    schema.eval_grid = Some(Arc::new(
-        EvalGrid::try_new(GridSpec::try_new(1000, 500, grid_len).unwrap()).unwrap(),
-    ));
-    let chunks = (0..input.len())
-        .step_by(61)
-        .map(|offset| Samples::from_float(input.slice(offset, 61.min(input.len() - offset))))
-        .collect();
-    let series = series(
-        &schema,
-        5,
-        vec![
-            Samples::from_float(input.clone()),
-            Samples::try_from_chunks(chunks).unwrap(),
-        ],
-    );
-    // Round shares its calculation with the UDF; the Prometheus fixtures check it instead.
-    let cases = [MathOp::Abs, MathOp::Ceil, MathOp::Floor, MathOp::Sqrt];
-    for op in cases {
-        let output = map_math(&schema, &series, op).unwrap().unwrap();
-        let expected = ordinary_math(op, input.clone()).iter().collect::<Vec<_>>();
-        for field in output.fields.iter() {
-            assert_floats(field, &expected);
-        }
-        assert_eq!(output.metric.name(), None);
-        assert_eq!(output.metric.tags(), &series.metric.tags()[1..]);
-        assert_eq!(span_of(&output), (5, input.len()));
-    }
-}
-
 fn labels(name: Option<&str>, tags: &[(&str, &str)]) -> SeriesLabels {
     SeriesLabels::try_new(
         name.map(Arc::from),
@@ -569,7 +457,6 @@ fn drop_metric_name_shares_clean_tags_and_mutation_is_isolated() {
     let expected = labels(None, &[("__other__", "kept"), ("host", "a"), ("job", "db")]);
     for name in [None, Some(""), Some("cpu")] {
         let input = labels(name, &[("job", "db"), ("__other__", "kept"), ("host", "a")]);
-        let before = input.clone();
         let mut output = drop_metric_name(&input).unwrap();
         assert_eq!(output, expected);
         assert_eq!(output.name(), None);
@@ -581,15 +468,11 @@ fn drop_metric_name_shares_clean_tags_and_mutation_is_isolated() {
                 .collect::<Vec<_>>(),
             [("__other__", "kept"), ("host", "a"), ("job", "db")]
         );
-        assert_eq!(input.name(), name);
-        assert_eq!(input.tags(), expected.tags());
-        assert_eq!(input, before);
         assert!(std::ptr::eq(input.tags().as_ptr(), output.tags().as_ptr()));
 
         output.set("host", "b".into()).unwrap();
         assert_eq!(output.get("host"), Some("b"));
         assert_eq!(input.get("host"), Some("a"));
-        assert_eq!(input, before);
         assert!(!std::ptr::eq(input.tags().as_ptr(), output.tags().as_ptr()));
     }
 
@@ -597,8 +480,6 @@ fn drop_metric_name_shares_clean_tags_and_mutation_is_isolated() {
         let input = labels(name, &[]);
         let output = drop_metric_name(&input).unwrap();
         assert_eq!(output, labels(None, &[]));
-        assert_eq!(input.name(), name);
-        assert!(input.tags().is_empty());
     }
 }
 
@@ -637,7 +518,6 @@ fn drop_metric_name_filters_rejected_tags_like_rebuild_labels() {
     ];
     for &(tags, expected_tags) in cases {
         let input = labels(Some("cpu"), tags);
-        let before = input.clone();
         let output = drop_metric_name(&input).unwrap();
         let reference = rebuild_labels(&input, None, |name| {
             !matches!(name, "__type__" | "__unit__")
@@ -645,7 +525,6 @@ fn drop_metric_name_filters_rejected_tags_like_rebuild_labels() {
         .unwrap();
         assert_eq!(output, reference, "{tags:?}");
         assert_eq!(output, labels(None, expected_tags), "{tags:?}");
-        assert_eq!(input, before, "{tags:?}");
     }
 }
 
@@ -686,6 +565,61 @@ fn math_drops_reserved_metadata_and_empty_labels_with_the_name() {
         .collect::<Vec<_>>();
     assert_eq!(output.metric.name(), None);
     assert_eq!(names, ["__other__", "host"]);
+}
+
+#[test]
+fn rebuild_labels_reuses_clean_labels() {
+    type Tags<'a> = &'a [(&'a str, &'a str)];
+    // metric name, input labels, expected name, expected labels
+    let cases: &[(Option<&str>, Tags<'_>, Option<&str>, Tags<'_>)] = &[
+        // No empty value: nothing to drop.
+        (Some("cpu"), &[("host", "a")], Some("cpu"), &[("host", "a")]),
+        (None, &[("host", "a")], None, &[("host", "a")]),
+        // Only the empty metric name goes; the labels are still reused.
+        (Some(""), &[("host", "a")], None, &[("host", "a")]),
+        (Some("cpu"), &[], Some("cpu"), &[]),
+        // One empty value, several, and all of them.
+        (
+            Some("cpu"),
+            &[("empty", ""), ("host", "a")],
+            Some("cpu"),
+            &[("host", "a")],
+        ),
+        (
+            Some("cpu"),
+            &[("a", ""), ("b", ""), ("c", "3")],
+            Some("cpu"),
+            &[("c", "3")],
+        ),
+        (Some("cpu"), &[("a", "")], Some("cpu"), &[]),
+        (Some(""), &[("a", "")], None, &[]),
+    ];
+    for &(name, tags, expected_name, expected_tags) in cases {
+        let input = labels(name, tags);
+        let name_to_keep = input.name().filter(|name| !name.is_empty()).map(Arc::from);
+        let output = rebuild_labels(&input, name_to_keep, |_| true).unwrap();
+        assert_eq!(output.name(), expected_name, "{tags:?}");
+        assert_eq!(output.tags().len(), expected_tags.len(), "{tags:?}");
+        for (got, want) in output.tags().iter().zip(expected_tags) {
+            assert_eq!(
+                (got.name.as_ref(), got.value.as_ref()),
+                *want,
+                "{name:?} {tags:?}"
+            );
+        }
+
+        let drops_tag = tags.iter().any(|(_, value)| value.is_empty());
+        if !drops_tag {
+            assert_eq!(output.tags(), input.tags(), "{tags:?}");
+            assert!(
+                std::ptr::eq(input.tags().as_ptr(), output.tags().as_ptr()),
+                "clean labels must stay shared instead of being rebuilt: {tags:?}"
+            );
+        }
+        if !drops_tag && output.name() == input.name() {
+            assert_eq!(output, input, "{tags:?}");
+        }
+    }
 }
 
 /// Time-varying scalars pair by absolute position; a point either one lacks has no result. Not

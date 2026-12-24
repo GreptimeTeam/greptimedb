@@ -64,7 +64,7 @@ use flow::{
 };
 use frontend::frontend::Frontend;
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_srv::metasrv::{FLOW_ID_SEQ, TABLE_ID_SEQ};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -85,6 +85,7 @@ use crate::error::{OtherSnafu, Result, StartFlownodeSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
 use crate::{
     BuiltinApp, create_resource_limit_metrics, error, log_versions, maybe_activate_heap_profile,
+    maybe_enable_jemalloc_background_threads,
 };
 
 pub const APP_NAME: &str = "greptime-standalone";
@@ -501,6 +502,7 @@ impl StartCommand {
 
         crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
+        maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
 
@@ -768,7 +770,7 @@ impl StartCommand {
             .set_handler(weak_grpc_handler)
             .await;
 
-        let servers = Services::new(opts, fe_instance.clone(), plugins.clone())
+        let servers = FrontendServerBuilder::new(opts, fe_instance.clone(), plugins.clone())
             .build()
             .context(error::StartFrontendSnafu)?;
 

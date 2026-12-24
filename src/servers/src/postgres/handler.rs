@@ -49,6 +49,7 @@ use query::sql::{
     SHOW_CREATE_FLOW_OUTPUT_SCHEMA, SHOW_CREATE_TABLE_OUTPUT_SCHEMA,
     SHOW_CREATE_VIEW_OUTPUT_SCHEMA, show_variable_column_name,
 };
+use servers_api::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use session::Session;
 use session::context::QueryContextRef;
 use snafu::ResultExt;
@@ -57,7 +58,6 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::SqlPlan;
-use crate::error::{DataFusionSnafu, InferParameterTypesSnafu, Result};
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
 use crate::postgres::{PostgresServerHandlerInner, copy_in, fixtures};
@@ -266,7 +266,6 @@ where
 
     let encoder = DataRowEncoder::new(pg_schema.clone());
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -371,7 +370,6 @@ where
     };
 
     let row_stream = RecordBatchRowStream::new(
-        query_ctx.clone(),
         pg_schema.clone(),
         schema.clone(),
         recordbatches_stream,
@@ -572,10 +570,6 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
         }
 
         let output = match sql_plan {
-            SqlPlan::Empty => {
-                // early return if query is empty
-                return Ok(Response::EmptyQuery);
-            }
             SqlPlan::Shortcut(query) => {
                 if let Some(mut resps) = fixtures::process(query, query_ctx.clone()) {
                     send_warning_opt(client, query_ctx).await?;

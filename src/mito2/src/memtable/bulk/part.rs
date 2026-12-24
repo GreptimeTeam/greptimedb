@@ -276,7 +276,7 @@ impl BulkPart {
         for column_meta in columns_to_fill {
             let default_vector = column_meta
                 .column_schema
-                .create_default_vector(num_rows)
+                .create_default_vector_for_write(num_rows)
                 .context(CreateDefaultSnafu {
                     region_id,
                     column: &column_meta.column_schema.name,
@@ -391,6 +391,12 @@ impl BulkPart {
 /// every this many keeps the count near `compact_threshold / 64 + 64` or below.
 const UNORDERED_COALESCE_PARTS: usize = 64;
 
+/// Default row count below which a memtable can buffer a part in an [UnorderedPart].
+pub(crate) const UNORDERED_PART_THRESHOLD: usize = 1024;
+
+/// Default row count from which an [UnorderedPart] is merged into a sorted part.
+pub(crate) const UNORDERED_COMPACT_THRESHOLD: usize = 4096;
+
 /// A collection of small unordered bulk parts.
 /// Used to batch small parts together before merging them into a sorted part.
 pub struct UnorderedPart {
@@ -434,8 +440,8 @@ impl UnorderedPart {
             max_timestamp: i64::MIN,
             max_sequence: 0,
             min_sequence: SequenceNumber::MAX,
-            threshold: 1024,
-            compact_threshold: 4096,
+            threshold: UNORDERED_PART_THRESHOLD,
+            compact_threshold: UNORDERED_COMPACT_THRESHOLD,
         }
     }
 
@@ -567,6 +573,11 @@ impl UnorderedPart {
             timestamp_index,
             raw_data: None,
         }))
+    }
+
+    /// Returns the buffered parts in push order.
+    pub(crate) fn parts(&self) -> &[BulkPart] {
+        &self.parts
     }
 
     /// Clears all parts from this collection.
@@ -1491,11 +1502,25 @@ impl EncodedBulkPart {
         })
     }
 
-    pub(crate) fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        match &self.payload {
-            EncodedBulkPayload::Narthex(part) => Some(part.primary_keys()),
-            EncodedBulkPayload::Parquet(_) => None,
-        }
+    pub(super) fn read_narthex(
+        &self,
+        context: BulkIterContextRef,
+        sequence: Option<SequenceRange>,
+        mem_scan_metrics: Option<MemScanMetrics>,
+        selection: crate::series_index::format::SampleSelection,
+    ) -> Option<BoxedRecordBatchIterator> {
+        let EncodedBulkPayload::Narthex(part) = &self.payload else {
+            return None;
+        };
+        let mut blocks = part.blocks(self.schema.clone());
+        blocks.selection = selection;
+        Some(Box::new(BulkPartBatchIter::with_source(
+            BatchSource::Narthex(blocks),
+            context,
+            sequence,
+            self.metadata.num_series as usize,
+            mem_scan_metrics,
+        )))
     }
 
     pub(crate) fn read(
@@ -1504,18 +1529,8 @@ impl EncodedBulkPart {
         sequence: Option<SequenceRange>,
         mem_scan_metrics: Option<MemScanMetrics>,
     ) -> Result<Option<BoxedRecordBatchIterator>> {
-        let parquet_part = match &self.payload {
-            EncodedBulkPayload::Parquet(part) => part,
-            EncodedBulkPayload::Narthex(part) => {
-                let iter = BulkPartBatchIter::with_source(
-                    BatchSource::Narthex(part.blocks(self.schema.clone())),
-                    context,
-                    sequence,
-                    self.metadata.num_series as usize,
-                    mem_scan_metrics,
-                );
-                return Ok(Some(Box::new(iter)));
-            }
+        let EncodedBulkPayload::Parquet(parquet_part) = &self.payload else {
+            return Ok(self.read_narthex(context, sequence, mem_scan_metrics, Default::default()));
         };
         let parquet_metadata = &parquet_part.metadata;
         // Compute skip_fields for row group pruning from the configured pre-filter mode.
@@ -1677,9 +1692,8 @@ impl BulkPartEncoder {
                 }
                 metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
-                total_rows += batch.num_rows();
                 let start = Instant::now();
-                part.push_memory(&batch)?;
+                total_rows += part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
             }
             if total_rows == 0 {
@@ -2066,7 +2080,7 @@ impl MultiBulkPart {
         let iterators = self
             .batches
             .iter()
-            .map(bulk_primary_keys)
+            .map(|batch| bulk_primary_keys(batch, None))
             .collect::<Option<Vec<_>>>()?;
         Some(Box::new(iterators.into_iter().flatten()))
     }
@@ -2295,9 +2309,21 @@ impl MultiBulkPart {
 /// Reads only the primary-key array of an already materialized bulk batch.
 pub(crate) fn bulk_primary_keys(
     batch: &RecordBatch,
+    sequence: Option<SequenceRange>,
 ) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-    use datatypes::arrow::array::BinaryArray;
-    let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
+    use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
+
+    let column = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME)?;
+    let filtered;
+    let column = if let Some(sequence) = sequence {
+        let mask = sequence
+            .filter(batch.column_by_name(SEQUENCE_COLUMN_NAME)?)
+            .ok()?;
+        filtered = datatypes::arrow::compute::filter(column.as_ref(), &mask).ok()?;
+        &filtered
+    } else {
+        column
+    };
     let (values, indices) =
         if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
             (
@@ -2311,25 +2337,39 @@ pub(crate) fn bulk_primary_keys(
         } else {
             (column.as_any().downcast_ref::<BinaryArray>()?.clone(), None)
         };
-    let rows = batch.num_rows();
+    // Narthex discovery can borrow the original buffers. Only read the fixed
+    // prefix to skip repetitions, even when the dictionary repeats a value.
+    let buffer = datatypes::arrow::buffer::ScalarBuffer::<u8>::from(values.values().clone());
+    let data = bytes::Bytes::from_owner(buffer);
+    let rows = column.len();
     let mut row = 0;
     Some(Box::new(std::iter::from_fn(move || {
         if row == rows {
             return None;
         }
-        let value = |row| {
-            values.value(
-                indices
-                    .as_ref()
-                    .map_or(row, |keys| keys.value(row) as usize),
-            )
+        let index = |row| {
+            indices
+                .as_ref()
+                .map_or(row, |keys| keys.value(row) as usize)
         };
-        let bytes = value(row);
+        let first = index(row);
+        let id =
+            mito_codec::row_converter::sparse::read_prevalidated_series_ids(values.value(first));
         row += 1;
-        while row < rows && value(row) == bytes {
+        while row < rows {
+            let next = index(row);
+            if next != first
+                && (id.is_none()
+                    || mito_codec::row_converter::sparse::read_prevalidated_series_ids(
+                        values.value(next),
+                    ) != id)
+            {
+                break;
+            }
             row += 1;
         }
-        Some(bytes::Bytes::copy_from_slice(bytes))
+        let offsets = values.value_offsets();
+        Some(data.slice(offsets[first] as usize..offsets[first + 1] as usize))
     })))
 }
 

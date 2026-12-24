@@ -30,16 +30,16 @@ use futures::TryStreamExt;
 use object_store::ObjectStore;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
 
-use crate::series_index::format::{SampleKeySelection, SamplesBatch, SamplesReadRequest};
+use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::metadata::{self, Group, KeyRef, Page, PayloadReference};
 use crate::series_index::{TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileHandle;
-use crate::test_util::sst_util::new_sparse_primary_key;
+use crate::test_util::sst_util::{new_sparse_primary_key, record_reads};
 
 use super::{
-    REGION_DIR, RecordingRead, build, exact, keyed_batch, request, rewrite_part, root_page,
+    REGION_DIR, build_legacy as build, exact, keyed_batch, request, rewrite_part, root_page,
     sample_batch, store,
 };
 
@@ -136,8 +136,7 @@ async fn key_longer_than_one_page_round_trips() {
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let selection = exact(&meta, &[label.as_str(), "z"], 1, 7);
     assert_eq!(selection.bytes(), key.as_slice());
-    let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
+    let query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
     let batches = reader
         .read(query)
         .unwrap()
@@ -146,10 +145,6 @@ async fn key_longer_than_one_page_round_trips() {
         .unwrap();
     // Both rows belong to one exact series, so they come back as one batch carrying that key.
     assert_eq!(vec![(1, 7, 100), (1, 7, 200)], collect_times(&batches));
-    assert_eq!(
-        selection.bytes().as_ptr(),
-        batches[0].key().bytes().as_ptr()
-    );
     assert_eq!(vec![selection], exact_keys(&batches));
     // The stored key is the writer's key byte for byte.
     let (_, trailer, page, bytes) = root_page(&store, &handle).await;
@@ -200,8 +195,7 @@ async fn many_fields_round_trip_a_key_past_the_old_ceiling() {
     .await;
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     let selection = exact(&meta, &[label.as_str(), "z"], 3, 11);
-    let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
+    let query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
     let batches = reader
         .read(query)
         .unwrap()
@@ -344,25 +338,20 @@ async fn colliding_series_keep_their_own_exact_keys() {
     let partner_key = exact(&meta, &[long_label.as_str(), "z"], 1, 7);
     assert_ne!(first_key, partner_key);
     assert_eq!(first_key.id(), partner_key.id());
-    for (selection, expected) in [
-        (first_key.clone(), vec![(1, 7, 100), (1, 7, 200)]),
-        (partner_key.clone(), vec![(1, 7, 100), (1, 7, 200)]),
-    ] {
-        let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-        query.keys = Some(Arc::new(SampleKeySelection::from_iter([selection.clone()])));
-        let batches = reader
-            .read(query)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        assert_eq!(expected, collect_times(&batches));
-        assert_eq!(
-            selection.bytes().as_ptr(),
-            batches[0].key().bytes().as_ptr()
-        );
-        assert_eq!(vec![selection], exact_keys(&batches));
-    }
+    let batches = reader
+        .read(request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        vec![first_key.clone(), partner_key.clone()],
+        exact_keys(&batches)
+    );
+    assert_eq!(
+        vec![(1, 7, 100), (1, 7, 200), (1, 7, 100), (1, 7, 200)],
+        collect_times(&batches)
+    );
     // One copy per series: two references, in block order, and the area holds both keys.
     let (_, trailer, page, bytes) = root_page(&store, &handle).await;
     let Page::Leaf(blocks) = page else {
@@ -396,26 +385,10 @@ async fn key_area_traffic(
     handle: &FileHandle,
     query: SamplesReadRequest,
 ) -> (usize, u64, usize) {
-    use object_store::layers::mock::{MockLayerBuilder, oio};
-
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner: oio::Reader| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = format
-        .reader(store.clone().layer(layer), handle.clone())
-        .await
-        .unwrap();
+    let (observed, reads) = record_reads(store.clone());
+    let reader = format.reader(observed, handle.clone()).await.unwrap();
     // The manifest was read above; only the query's own reads matter here.
-    reads.lock().unwrap().clear();
+    reads.clear();
     let batches = reader
         .read(query)
         .unwrap()
@@ -425,7 +398,7 @@ async fn key_area_traffic(
     let rows = batches.iter().map(|batch| batch.num_rows()).sum::<usize>();
     let (_, trailer, _, _) = root_page(store, handle).await;
     let area = trailer.keys();
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     let (mut count, mut bytes) = (0usize, 0u64);
     for (_, range) in reads.iter() {
         let start = range.offset();
@@ -465,16 +438,11 @@ async fn key_reads_are_merged_per_page() {
     assert_eq!(260, rows);
     assert!(bytes < 260 * key_len);
     assert_eq!(reads, 2, "one directory and one compressed frame");
-    let all_bytes = bytes;
     let mut query = request(&[TABLE_ID_COLUMN]);
-    query.keys = Some(Arc::new(SampleKeySelection::from_iter([
-        exact(&meta, &["a", "b"], 1, 0),
-        exact(&meta, &["a", "b"], 1, 259),
-    ])));
+    query.selection = super::select_ids(1, [0, 259]);
     let (reads, bytes, rows) = key_area_traffic(&store, &format, &handle, query).await;
     assert_eq!(2, rows);
-    assert_eq!(reads, 2);
-    assert_eq!(bytes, all_bytes, "both keys share the same frame");
+    assert_eq!((reads, bytes), (0, 0));
 }
 
 /// A key area whose bytes disagree with the descriptor that references them is a corrupt part.
@@ -590,25 +558,9 @@ async fn recorded_key_area_reads(
     handle: &FileHandle,
     query: SamplesReadRequest,
 ) -> (usize, u64, crate::error::Result<usize>) {
-    use object_store::layers::mock::{MockLayerBuilder, oio};
-
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner: oio::Reader| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = format
-        .reader(store.clone().layer(layer), handle.clone())
-        .await
-        .unwrap();
-    reads.lock().unwrap().clear();
+    let (observed, reads) = record_reads(store.clone());
+    let reader = format.reader(observed, handle.clone()).await.unwrap();
+    reads.clear();
     let result = reader
         .read(query)
         .unwrap()
@@ -617,7 +569,7 @@ async fn recorded_key_area_reads(
         .map(|batches| batches.iter().map(|batch| batch.num_rows()).sum::<usize>());
     let (_, trailer, _, _) = root_page(store, handle).await;
     let area = trailer.keys();
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     let (mut count, mut bytes) = (0usize, 0u64);
     for (_, range) in reads.iter() {
         let start = range.offset();
@@ -906,7 +858,7 @@ async fn cross_rollover_accounting(part_bytes: u64) -> ((u64, u64, u64, usize), 
     };
     let file_id = FileId::random();
     let prefix = format!("{}/samples/{file_id}/", meta.region_id.as_u64());
-    let mut writer = SamplesWriter::new(format, meta.clone(), store, &prefix, file_id).unwrap();
+    let mut writer = SamplesWriter::legacy(format, meta.clone(), store, &prefix, file_id).unwrap();
     // A row is buffered before the next one flushes its block, so three single-row batches flush
     // two blocks: the second one is the block that starts the new group.
     for (time, value) in [(10, None), (20, Some(0.0)), (30, Some(0.0))] {
@@ -1443,16 +1395,4 @@ async fn carried_key_with_a_different_final_frame_keeps_its_own_identity() {
     for (batch, key) in batches.iter().zip(keys) {
         assert_eq!(batch.key().bytes(), key);
     }
-
-    let selected = exact(&meta, &[&format!("{common}b"), "z"], 1, 7);
-    let mut query = request(&[TABLE_ID_COLUMN, TSID_COLUMN, "ts"]);
-    query.keys = Some(Arc::new(SampleKeySelection::from_iter([selected.clone()])));
-    let batches = reader
-        .read(query)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(vec![(1, 7, 10)], collect_times(&batches));
-    assert_eq!(selected.bytes().as_ptr(), batches[0].key().bytes().as_ptr());
 }

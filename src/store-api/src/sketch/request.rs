@@ -49,6 +49,16 @@ pub enum RankPopulation {
     AllRowsNullsFirst,
 }
 
+/// Maps non-null column values into the comparison domain of a rank query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankTransform {
+    /// Compares the original column values.
+    Identity,
+    /// Compares signed Iceberg hashes against an Int32 boundary. A KLL rank
+    /// error bound in column order does not carry over to hash order.
+    IcebergHash,
+}
+
 /// Statistic requested for one column.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SketchQuery {
@@ -66,6 +76,7 @@ pub enum SketchQuery {
     Rank {
         value: Value,
         population: RankPopulation,
+        transform: RankTransform,
     },
     /// Retained MG candidates in descending lower-count order, including a frequent NULL.
     FrequentValues { limit: u32 },
@@ -114,12 +125,17 @@ impl SketchRequest {
         {
             return Err(invalid("sketch sample file limit must be positive"));
         }
-        if self.items.is_empty() {
+        Self::validate_items(&self.items)
+    }
+
+    /// Checks column queries before an execution-relative time range is available.
+    pub fn validate_items(items: &[ColumnSketchQuery]) -> Result<(), BoxedError> {
+        if items.is_empty() {
             return Err(invalid(
                 "sketch request must contain at least one column query",
             ));
         }
-        for item in &self.items {
+        for item in items {
             if item.column_name.is_empty() {
                 return Err(invalid("missing sketch column name"));
             }
@@ -135,6 +151,13 @@ impl SketchQuery {
     fn invalid_reason(&self) -> Option<&'static str> {
         match self {
             Self::Rank { value, .. } if value.is_null() => Some("rank requires a non-null value"),
+            Self::Rank {
+                value,
+                transform: RankTransform::IcebergHash,
+                ..
+            } if !matches!(value, Value::Int32(_)) => {
+                Some("iceberg hash rank requires an Int32 value")
+            }
             Self::Rank { value, .. } | Self::Frequency { value }
                 if matches!(value, Value::List(_) | Value::Struct(_) | Value::Json(_)) =>
             {
@@ -215,6 +238,12 @@ impl TryFrom<pb::SketchQuery> for SketchQuery {
             },
             Query::Rank(q) => Self::Rank {
                 value: decode_value(q.value, q.typed_value)?,
+                transform: match pb::RankTransform::try_from(q.transform)
+                    .map_err(|_| invalid("unknown rank transform"))?
+                {
+                    pb::RankTransform::Identity => RankTransform::Identity,
+                    pb::RankTransform::IcebergHash => RankTransform::IcebergHash,
+                },
                 population: population(q.population)?,
             },
             Query::FrequentValues(q) => Self::FrequentValues { limit: q.limit },
@@ -264,9 +293,17 @@ impl TryFrom<SketchQuery> for pb::SketchQuery {
                 let (value, typed_value) = encode_value(value)?;
                 Query::Frequency(pb::SketchFrequencyQuery { value, typed_value })
             }
-            SketchQuery::Rank { value, population } => {
+            SketchQuery::Rank {
+                value,
+                population,
+                transform,
+            } => {
                 let (value, typed_value) = encode_value(value)?;
                 Query::Rank(pb::SketchRankQuery {
+                    transform: match transform {
+                        RankTransform::Identity => pb::RankTransform::Identity,
+                        RankTransform::IcebergHash => pb::RankTransform::IcebergHash,
+                    } as i32,
                     value,
                     typed_value,
                     population: pb::RankPopulation::from(population) as i32,
@@ -343,6 +380,42 @@ mod tests {
     use common_error::status_code::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn test_rank_transform_wire() {
+        use prost::Message;
+
+        let bytes =
+            include_bytes!("../../../../tests/compatibility/wire/sketch_rank/legacy_rank.pb");
+        let legacy = pb::SketchQuery::decode(bytes.as_slice()).unwrap();
+        let rank = |transform| SketchQuery::Rank {
+            value: Value::Int32(42),
+            population: RankPopulation::AllRowsNullsFirst,
+            transform,
+        };
+        let identity = rank(RankTransform::Identity);
+        assert_eq!(SketchQuery::try_from(legacy).unwrap(), identity);
+        assert_eq!(
+            pb::SketchQuery::try_from(identity).unwrap().encode_to_vec(),
+            bytes
+        );
+
+        let hash = rank(RankTransform::IcebergHash);
+        let mut wire = pb::SketchQuery::try_from(hash.clone()).unwrap();
+        assert_eq!(SketchQuery::try_from(wire.clone()).unwrap(), hash);
+        let Some(pb::sketch_query::Query::Rank(query)) = &mut wire.query else {
+            panic!("expected a rank operation");
+        };
+        query.transform = 99;
+        assert!(SketchQuery::try_from(wire).is_err());
+        let mut invalid = request();
+        invalid.items[0].op = SketchQuery::Rank {
+            value: Value::UInt32(42),
+            population: RankPopulation::NonNull,
+            transform: RankTransform::IcebergHash,
+        };
+        assert!(invalid.validate().is_err());
+    }
 
     fn request() -> SketchRequest {
         SketchRequest {
@@ -452,6 +525,7 @@ mod tests {
                 value: Value::UInt32(42),
             },
             SketchQuery::Rank {
+                transform: RankTransform::Identity,
                 value: Value::UInt32(42),
                 population: RankPopulation::AllRowsNullsFirst,
             },
@@ -477,6 +551,7 @@ mod tests {
         assert!(
             SketchQuery::try_from(
                 pb::SketchQuery::try_from(SketchQuery::Rank {
+                    transform: RankTransform::Identity,
                     value: Value::Null,
                     population: RankPopulation::NonNull
                 })
@@ -525,6 +600,7 @@ mod tests {
                 ColumnSketchQuery {
                     column_name: "host".to_string(),
                     op: SketchQuery::Rank {
+                        transform: RankTransform::Identity,
                         value: "m".into(),
                         population: RankPopulation::NonNull,
                     },
@@ -532,6 +608,7 @@ mod tests {
                 ColumnSketchQuery {
                     column_name: "cpu".to_string(),
                     op: SketchQuery::Rank {
+                        transform: RankTransform::Identity,
                         value: Value::UInt32(70),
                         population: RankPopulation::NonNull,
                     },
@@ -539,6 +616,7 @@ mod tests {
                 ColumnSketchQuery {
                     column_name: "host".to_string(),
                     op: SketchQuery::Rank {
+                        transform: RankTransform::Identity,
                         value: "z".into(),
                         population: RankPopulation::NonNull,
                     },
@@ -562,6 +640,7 @@ mod tests {
 
         let mut invalid = request;
         invalid.items[0].op = SketchQuery::Rank {
+            transform: RankTransform::Identity,
             value: Value::Null,
             population: RankPopulation::NonNull,
         };

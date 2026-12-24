@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 
 #[cfg(feature = "enterprise")]
 use common_meta::key::TableMetadataManagerRef;
-use common_query::logical_plan::is_lossless_substrait_type;
+use common_query::logical_plan::{is_lossless_substrait_type, is_substrait_encodable_expr};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::ExprSchemable;
@@ -33,6 +33,7 @@ use crate::error::{
 };
 use crate::information_schema::{
     DatanodeInspectKind, DatanodeInspectRequest, InformationExtensionRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::KvBackendCatalogManager;
 use crate::system_schema::semantic_graph::EntityGraphProviderRef;
@@ -86,7 +87,8 @@ pub(crate) fn inspect_plan(
 }
 
 /// System table predicates are inexact: the frontend keeps a residual filter. Dropping
-/// an unsafe remote filter preserves correctness only if no remote limit truncates it.
+/// a filter the remote side cannot evaluate or encode preserves correctness only if no
+/// remote limit truncates the residual result.
 pub(crate) fn inspect_request(
     kind: DatanodeInspectKind,
     schema: &SchemaRef,
@@ -98,9 +100,10 @@ pub(crate) fn inspect_request(
     scan.filters.retain(|filter| {
         let mut supported = true;
         let visited = filter.apply(|expr| {
-            if !expr
-                .get_type(&schema)
-                .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
+            if !is_substrait_encodable_expr(expr)
+                || !expr
+                    .get_type(&schema)
+                    .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
             {
                 supported = false;
                 return Ok(TreeNodeRecursion::Stop);
@@ -129,6 +132,18 @@ pub fn entity_graph_provider(
         .as_any()
         .downcast_ref::<KvBackendCatalogManager>()
         .and_then(|manager| manager.entity_graph_provider()))
+}
+
+/// Returns the `query.*` option resolver, or `None` before the frontend injects
+/// it; `information_schema.session_variables` then omits those options.
+pub fn query_option_value_provider(
+    catalog_manager: &Weak<dyn CatalogManager>,
+) -> Option<QueryOptionValueProviderRef> {
+    catalog_manager
+        .upgrade()?
+        .as_any()
+        .downcast_ref::<KvBackendCatalogManager>()?
+        .query_option_value_provider()
 }
 
 /// Try to get the `[InformationExtension]` from `[CatalogManager]` weak reference.

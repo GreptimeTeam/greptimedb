@@ -40,11 +40,12 @@ use datafusion::datasource::DefaultTableSource;
 use futures::Stream;
 use futures::stream::StreamExt;
 use query::parser::PromQuery;
-use servers::error as server_error;
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
-use servers::query_handler::grpc::GrpcQueryHandler;
+use servers_api::error as server_error;
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
+use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
+use session::hints::PROMQL_SERIES_FRAME;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
@@ -203,8 +204,12 @@ impl GrpcQueryHandler for Instance {
                                 lookback: promql.lookback,
                                 alias: None,
                             };
+                            let mut prom_ctx = ctx.clone();
+                            if ctx.extension(PROMQL_SERIES_FRAME) == Some("v1") {
+                                Arc::make_mut(&mut prom_ctx).request_promql_series_frame();
+                            }
                             let mut result =
-                                self.do_promql_query_inner(&prom_query, ctx.clone()).await;
+                                self.do_promql_query_inner(&prom_query, prom_ctx).await;
                             ensure!(
                                 result.len() == 1,
                                 NotSupportedSnafu {
@@ -353,7 +358,7 @@ impl GrpcQueryHandler for Instance {
 
     fn handle_put_record_batch_stream(
         &self,
-        stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = server_error::Result<DoPutResponse>> + Send>> {
         Box::pin(
@@ -455,7 +460,7 @@ impl Instance {
 
     fn handle_put_record_batch_stream_inner(
         &self,
-        mut stream: servers::grpc::flight::PutRecordBatchRequestStream,
+        mut stream: servers_api::grpc::flight::PutRecordBatchRequestStream,
         ctx: QueryContextRef,
     ) -> Pin<Box<dyn Stream<Item = Result<DoPutResponse>> + Send>> {
         // Clone all necessary data to make it 'static
@@ -548,17 +553,23 @@ impl Instance {
 
                 let request_id = request.request_id;
                 let start = Instant::now();
-                let rows = inserter
-                    .handle_bulk_insert(
-                        table_ref.clone().unwrap(),
-                        request.flight_data,
-                        request.record_batch,
-                        request.schema_bytes,
-                        ctx.skip_wal(),
-                        ctx.channel(),
-                    )
-                    .await
-                    .context(TableOperationSnafu)?;
+                let rows = {
+                    // Owning the request in this block releases its memory guard once the
+                    // insert finishes. Otherwise the guard lives across the `yield` until the
+                    // consumer polls again, which a client that reads responses late delays.
+                    let request = request;
+                    inserter
+                        .handle_bulk_insert(
+                            table_ref.clone().unwrap(),
+                            request.flight_data,
+                            request.record_batch,
+                            request.schema_bytes,
+                            ctx.skip_wal(),
+                            ctx.channel(),
+                        )
+                        .await
+                        .context(TableOperationSnafu)?
+                };
                 let elapsed_secs = start.elapsed().as_secs_f64();
                 yield DoPutResponse::new(request_id, rows, elapsed_secs);
             }

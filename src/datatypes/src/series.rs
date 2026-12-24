@@ -25,7 +25,8 @@ mod tests;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::{Array, StringArray};
+use arrow::array::{Array, DictionaryArray, StringArray};
+use arrow::datatypes::UInt32Type;
 use arrow::record_batch::RecordBatch;
 
 use crate::error::{InvalidSeriesSnafu, Result};
@@ -96,7 +97,7 @@ impl<'de> serde::Deserialize<'de> for SeriesLabels {
 }
 
 /// Shared, bounded series metadata and the owner of its memory reservation.
-/// Columns map logical label names to UTF-8 arrays; null labels are absent.
+/// Labels use plain or UInt32 dictionary-encoded UTF-8. Null keys and values are absent.
 pub struct SeriesLabelBatch {
     batch: RecordBatch,
     columns: Vec<(Arc<str>, usize)>,
@@ -122,10 +123,13 @@ impl SeriesLabelBatch {
         columns.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if columns.iter().any(|(name, index)| {
             name.as_ref() == "__name__"
-                || batch
-                    .columns()
-                    .get(*index)
-                    .is_none_or(|a| !a.as_any().is::<StringArray>())
+                || batch.columns().get(*index).is_none_or(|array| {
+                    let array = array.as_any();
+                    !array.is::<StringArray>()
+                        && array
+                            .downcast_ref::<DictionaryArray<UInt32Type>>()
+                            .is_none_or(|dict| !dict.values().as_any().is::<StringArray>())
+                })
         }) || columns.windows(2).any(|p| p[0].0 == p[1].0)
         {
             return invalid_series("invalid batch label mapping");
@@ -173,11 +177,14 @@ impl SeriesLabelBatch {
     }
 
     fn value(&self, column: usize, row: usize) -> Option<&str> {
-        let strings = self
-            .batch
-            .column(column)
-            .as_any()
-            .downcast_ref::<StringArray>()?;
+        let array = self.batch.column(column).as_any();
+        let (strings, row) = if let Some(strings) = array.downcast_ref::<StringArray>() {
+            (strings, row)
+        } else {
+            let dict = array.downcast_ref::<DictionaryArray<UInt32Type>>()?;
+            let key = dict.key(row)?;
+            (dict.values().as_any().downcast_ref::<StringArray>()?, key)
+        };
         (!strings.is_null(row)).then(|| strings.value(row))
     }
 }
@@ -194,6 +201,25 @@ struct BatchLabels {
     row: usize,
     // Existing consumers requesting owned labels share one lazy materialization.
     materialized: OnceLock<Arc<[Label]>>,
+}
+
+impl BatchLabels {
+    /// The label array this row materializes to, shared by every reader that needs owned labels.
+    fn materialized(&self) -> &Arc<[Label]> {
+        self.materialized.get_or_init(|| {
+            self.batch
+                .columns
+                .iter()
+                .filter_map(|(name, column)| {
+                    self.batch.value(*column, self.row).map(|value| Label {
+                        name: name.clone(),
+                        value: Arc::from(value),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into()
+        })
+    }
 }
 
 impl PartialEq for SeriesLabels {
@@ -269,20 +295,24 @@ impl SeriesLabels {
     pub fn tags(&self) -> &[Label] {
         match &self.tags {
             LabelStorage::Owned(tags) => tags,
-            LabelStorage::Batch(labels) => labels.materialized.get_or_init(|| {
-                labels
-                    .batch
-                    .columns
-                    .iter()
-                    .filter_map(|(name, column)| {
-                        labels.batch.value(*column, labels.row).map(|value| Label {
-                            name: name.clone(),
-                            value: Arc::from(value),
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into()
-            }),
+            LabelStorage::Batch(labels) => labels.materialized(),
+        }
+    }
+
+    /// Returns these labels with their label array shared rather than borrowed from a scan batch.
+    ///
+    /// A [`SeriesLabels::from_batch`] view keeps the whole [`SeriesLabelBatch`] alive for as long
+    /// as the view is. A value that outlives the scan that produced it - a group key, a series an
+    /// operator retains - should hold the materialized label array instead, so the batch can be
+    /// released while the value is still alive. Owned labels share their array either way.
+    pub fn detached(&self) -> Self {
+        let tags = match &self.tags {
+            LabelStorage::Owned(tags) => Arc::clone(tags),
+            LabelStorage::Batch(labels) => Arc::clone(labels.materialized()),
+        };
+        Self {
+            name: self.name.clone(),
+            tags: LabelStorage::Owned(tags),
         }
     }
 
@@ -373,15 +403,22 @@ impl SeriesLabels {
         if !labels.contains(&"__name__") {
             self.name = None;
         }
+        // Nothing to drop leaves the shared label array as the answer, so scan once and
+        // return instead of building a copy of it only to throw that copy away.
+        if !self
+            .tags()
+            .iter()
+            .any(|tag| !labels.contains(&tag.name.as_ref()))
+        {
+            return;
+        }
         let kept: Vec<_> = self
             .tags()
             .iter()
             .filter(|tag| labels.contains(&tag.name.as_ref()))
             .cloned()
             .collect();
-        if kept.len() != self.tags().len() {
-            self.tags = LabelStorage::Owned(kept.into());
-        }
+        self.tags = LabelStorage::Owned(kept.into());
     }
 
     /// Removes the selected labels and metric name.
@@ -389,15 +426,22 @@ impl SeriesLabels {
         if labels.contains(&"__name__") {
             self.name = None;
         }
+        // As in `keep_only`: with no selected label present the existing array is already
+        // the result, so keep sharing it rather than cloning it into a discarded vector.
+        if !self
+            .tags()
+            .iter()
+            .any(|tag| labels.contains(&tag.name.as_ref()))
+        {
+            return;
+        }
         let kept: Vec<_> = self
             .tags()
             .iter()
             .filter(|tag| !labels.contains(&tag.name.as_ref()))
             .cloned()
             .collect();
-        if kept.len() != self.tags().len() {
-            self.tags = LabelStorage::Owned(kept.into());
-        }
+        self.tags = LabelStorage::Owned(kept.into());
     }
 }
 

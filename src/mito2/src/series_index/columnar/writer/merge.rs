@@ -22,11 +22,11 @@ use mito_codec::row_converter::sparse::sparse_key_size;
 use smallvec::SmallVec;
 
 use crate::error::Result;
-use crate::series_index::MetricSeriesId;
 use crate::series_index::columnar::codec::{Dictionary, DictionaryBuilder};
 use crate::series_index::columnar::reader::{ColumnarReader, MergeBlock};
 use crate::series_index::columnar::writer::{ColumnarWriter, SeriesBlock, SeriesStats};
 use crate::series_index::columnar::{TimeBounds, invalid};
+use crate::series_index::{DEFAULT_MERGE_FAN_IN, MetricSeriesId};
 use crate::sst::file::FileTimeRange;
 
 /// A nonempty input. Both the head and its code translations belong to this block.
@@ -40,16 +40,20 @@ pub(crate) struct MergeCursor {
 }
 
 impl ColumnarWriter {
-    /// All inputs are series indexes. Only the first occurrence of each exact key
+    /// All inputs are series indexes. Only the first occurrence of each series ID
     /// writes labels; duplicates contribute their counts and time bounds only.
     pub(crate) async fn merge_series(&mut self, mut inputs: Vec<MergeCursor>) -> Result<()> {
+        // Reuse the buffer across rows when a wider merge exceeds its inline capacity.
+        let mut group = SmallVec::with_capacity(inputs.len());
         while !inputs.is_empty() {
-            let group = minimum_group(&inputs);
+            minimum_group(&inputs, &mut group);
             let first = group[0];
             let head = inputs[first].head;
+            // Only the input that writes the row needs its key size.
+            let (key_len, labels) = inputs[first].key_size();
             if let Some((block, chunks)) =
                 self.block
-                    .prepare_row(&self.tags, &self.options, head.id.table_id, head.key_len)?
+                    .prepare_row(&self.tags, &self.options, head.id.table_id, key_len)?
             {
                 // Every output dictionary restarted, even for inputs that have not advanced.
                 for input in &mut inputs {
@@ -58,12 +62,12 @@ impl ColumnarWriter {
                 self.write_block(block, chunks).await?;
             }
             let row = self.block.tsids.len();
-            inputs[first].append_labels(self)?;
+            inputs[first].append_labels(self, labels)?;
             self.block
                 .push(head.id.tsid, inputs[first].stats(self.time_bounds)?);
 
             // Removing exhausted inputs in reverse leaves the remaining indices valid.
-            for index in group.into_iter().rev() {
+            for &index in group.iter().rev() {
                 let input = &mut inputs[index];
                 if index != first {
                     self.block.aggregate(row, input.stats(self.time_bounds)?)?;
@@ -80,87 +84,34 @@ impl ColumnarWriter {
     }
 }
 
-/// Maintenance merges four files. A single pass finds all equal heads, without
-/// putting dictionary references into a heap or comparing equal keys twice.
-fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
-    let mut group = SmallVec::<[usize; 4]>::new();
+/// Finds all equal minimum heads in one pass without putting dictionary references in a heap.
+fn minimum_group(inputs: &[MergeCursor], group: &mut SmallVec<[usize; DEFAULT_MERGE_FAN_IN]>) {
+    group.clear();
     group.push(0);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         let best = &inputs[group[0]];
-        match input.head.compare(&input.block, best.head, &best.block) {
+        match input.head.id.cmp(&best.head.id) {
             Ordering::Less => group.clear(),
             Ordering::Equal => (),
             Ordering::Greater => continue,
         }
         group.push(index);
     }
-    group
 }
 
 #[derive(Clone, Copy)]
 struct Head {
     row: usize,
     id: MetricSeriesId,
-    key_len: usize,
-    labels: usize,
 }
 
 impl Head {
     fn new(block: &MergeBlock, row: usize) -> Self {
-        let (key_len, labels) = sparse_key_size(block.labels(row).map(|(_, label)| label));
         let id = MetricSeriesId {
             table_id: block.table_id,
             tsid: block.tsids[row],
         };
-        Self {
-            row,
-            id,
-            key_len,
-            labels,
-        }
-    }
-
-    /// The labels the exact key keeps, which `sparse_key_size` bounds.
-    fn labels<'a>(self, block: &'a MergeBlock) -> impl Iterator<Item = (u32, &'a str)> + 'a {
-        block.labels(self.row).take(self.labels)
-    }
-
-    fn compare(self, block: &MergeBlock, other: Self, right: &MergeBlock) -> Ordering {
-        // The prefix and column IDs are big-endian, so numeric order is byte order.
-        // Memcomparable strings have the same order as their UTF-8 bytes. Codes and
-        // ordinals are local to one file.
-        self.id
-            .cmp(&other.id)
-            .then_with(|| self.labels(block).cmp(other.labels(right)))
-    }
-}
-
-/// The last row of a block, copied out so the block can be released before its
-/// successor is decoded. It holds only the labels the exact key keeps.
-struct Tail {
-    id: MetricSeriesId,
-    labels: Vec<(u32, Box<str>)>,
-}
-
-impl Tail {
-    fn new(block: &MergeBlock, head: Head) -> Self {
-        Self {
-            id: head.id,
-            labels: head
-                .labels(block)
-                .map(|(id, label)| (id, Box::from(label)))
-                .collect(),
-        }
-    }
-
-    /// Orders the last row of one block against the first row of the next.
-    fn compare(&self, block: &MergeBlock, head: Head) -> Ordering {
-        self.id.cmp(&head.id).then_with(|| {
-            self.labels
-                .iter()
-                .map(|(id, label)| (*id, label.as_ref()))
-                .cmp(head.labels(block))
-        })
+        Self { row, id }
     }
 }
 
@@ -180,13 +131,16 @@ impl MergeCursor {
         }))
     }
 
+    fn key_size(&self) -> (usize, usize) {
+        sparse_key_size(self.block.label_lens(self.head.row))
+    }
+
     fn stats(&self, bounds: TimeBounds) -> Result<SeriesStats> {
         let row = self.head.row;
         SeriesStats::new(bounds, self.block.counts[row], self.block.time_range(row))
     }
 
-    /// Consumes a run even if it straddles blocks. Descriptors check coarse order
-    /// only, so a descending label suffix must still fail the merge.
+    /// Consumes an ID run even when it straddles blocks.
     async fn advance(
         &mut self,
         output: &mut SeriesBlock,
@@ -197,20 +151,19 @@ impl MergeCursor {
             let next_row = self.head.row + 1;
             let order = if next_row < self.block.tsids.len() {
                 let next = Head::new(&self.block, next_row);
-                let order = self.head.compare(&self.block, next, &self.block);
+                let order = self.head.id.cmp(&next.id);
                 self.head = next;
                 order
             } else {
-                // An input holds one decoded block at a time: copy out the row the next
-                // block is ordered against, then release this block before reading it.
-                let tail = Tail::new(&self.block, self.head);
+                // Keep the last ID for the ordering check and release the decoded block.
+                let tail = self.head.id;
                 self.block = MergeBlock::default();
                 self.columns.clear();
                 let Some(block) = self.blocks.try_next().await? else {
                     return Ok(false);
                 };
                 let next = Head::new(&block, 0);
-                let order = tail.compare(&block, next);
+                let order = tail.cmp(&next.id);
                 self.block = block;
                 self.head = next;
                 order
@@ -233,30 +186,29 @@ impl MergeCursor {
 
     fn map_columns(&mut self, writer: &ColumnarWriter) -> Result<()> {
         for (tag, dict) in &self.block.tags {
-            let ordinal = *writer
+            let ordinal = writer
                 .ordinals
-                .get(&tag.column_id)
+                .get(tag.column_id)
                 .ok_or_else(|| invalid("unknown series tag in merge"))?;
             self.columns.push(ColumnMap::new(ordinal, dict));
         }
         Ok(())
     }
 
-    fn append_labels(&mut self, writer: &mut ColumnarWriter) -> Result<()> {
+    fn append_labels(&mut self, writer: &mut ColumnarWriter, labels: usize) -> Result<()> {
         if self.columns.is_empty() {
             self.map_columns(writer)?;
         }
         let row = writer.block.tsids.len();
-        let mut remaining = self.head.labels;
+        let mut remaining = labels;
         for (column, (_, dict)) in self.columns.iter_mut().zip(&self.block.tags) {
             if remaining == 0 {
                 break;
             }
-            let code = dict.codes[self.head.row] as usize;
-            if let Some(label) = dict.values[code].as_deref() {
-                let builder =
-                    writer.block.columns[column.ordinal].get_or_insert_with(Default::default);
-                column.append(builder, row, code, label);
+            let code = dict.codes[self.head.row];
+            if let Some(label) = dict.value(code) {
+                let builder = writer.block.column(column.ordinal);
+                column.append(builder, row, code as usize, label);
                 remaining -= 1;
             }
         }
@@ -275,8 +227,8 @@ impl ColumnMap {
     fn new(ordinal: usize, dict: &Dictionary) -> Self {
         // A distinct value per row cannot reuse a translation. The dictionary
         // includes the null slot, so even a fully populated unique column skips it.
-        let codes = if dict.values.len() <= dict.codes.len() {
-            vec![0; dict.values.len()]
+        let codes = if dict.len() <= dict.codes.len() {
+            vec![0; dict.len()]
         } else {
             Vec::new()
         };

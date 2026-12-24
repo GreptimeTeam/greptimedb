@@ -289,6 +289,8 @@ pub struct RangesOptions {
     pub sequence: Option<SequenceRange>,
     /// Maximum number of rows readers should produce in one batch.
     pub batch_size: usize,
+    /// Whether callers only read primary keys and never sample columns.
+    pub keys_only: bool,
 }
 
 impl Default for RangesOptions {
@@ -299,6 +301,7 @@ impl Default for RangesOptions {
             predicate: PredicateGroup::default(),
             sequence: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            keys_only: false,
         }
     }
 }
@@ -312,6 +315,7 @@ impl RangesOptions {
             predicate: PredicateGroup::default(),
             sequence: None,
             batch_size: crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            keys_only: false,
         }
     }
 
@@ -340,6 +344,13 @@ impl RangesOptions {
     #[must_use]
     pub fn with_batch_size(mut self, batch_size: usize) -> Self {
         self.batch_size = batch_size.clamp(1, crate::sst::parquet::DEFAULT_READ_BATCH_SIZE);
+        self
+    }
+
+    /// Sets whether callers only read primary keys.
+    #[must_use]
+    pub fn with_keys_only(mut self, keys_only: bool) -> Self {
+        self.keys_only = keys_only;
         self
     }
 }
@@ -921,8 +932,25 @@ pub type BoxedPrimaryKeyIterator = Box<dyn Iterator<Item = Bytes> + Send>;
 /// Builder to build an iterator to read the range.
 /// The builder should know the projection and the predicate to build the iterator.
 pub trait IterBuilder: Send + Sync {
+    /// Whether this iterator enforces a sequence fence on all original row
+    /// versions. A compacted part may already have discarded older versions.
+    #[cfg(feature = "enterprise")]
+    fn filters_unmerged_versions(&self) -> bool {
+        false
+    }
+
     /// Returns the iterator to read the range.
     fn build(&self, metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator>;
+
+    /// Optionally prune encoded blocks before decoding. Callers still filter
+    /// the output because other ranges may not support this optimization.
+    #[cfg(feature = "enterprise")]
+    fn build_selected(
+        &self,
+        _ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Option<BoxedRecordBatchIterator> {
+        None
+    }
 
     /// Returns exact keys directly when the range has a separate key representation.
     /// Keys may repeat and may include rows excluded by query visibility.
@@ -1070,6 +1098,11 @@ pub struct MemtableRange {
 }
 
 impl MemtableRange {
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn filters_unmerged_versions(&self) -> bool {
+        self.context.builder.filters_unmerged_versions()
+    }
+
     /// Creates a new range from context and stats.
     pub fn new(context: MemtableRangeContextRef, stats: MemtableStats) -> Self {
         Self {
@@ -1184,6 +1217,18 @@ impl MemtableRange {
             err_msg: "Record batch iterator is not supported by this memtable",
         }
         .fail()
+    }
+
+    /// Reads a selected tail through the normal iterator when pushdown is unavailable.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn build_selected_iter(
+        &self,
+        ids: Arc<[crate::series_index::MetricSeriesId]>,
+    ) -> Result<BoxedRecordBatchIterator> {
+        match self.context.builder.build_selected(ids) {
+            Some(iter) => Ok(iter),
+            None => self.build_record_batch_iter(None, None),
+        }
     }
 
     /// Returns a cheap schema hint for record batches yielded by this range.

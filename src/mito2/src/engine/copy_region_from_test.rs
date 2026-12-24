@@ -181,7 +181,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![source_file.clone()],
+                files_to_add: vec![source_file.clone().into()],
                 ..Default::default()
             },
         )
@@ -215,7 +215,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![copy.clone()],
+                files_to_add: vec![copy.clone().into()],
                 ..Default::default()
             },
         )
@@ -847,9 +847,9 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .handle_request(peer, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        let partitions = [(target, "api"), (peer, "worker")].map(|(id, tag)| {
-            let expression = col("tag_0")
-                .eq(Value::String(tag.into()))
+        let partitions = [(target, 7), (peer, 8)].map(|(id, tsid)| {
+            let expression = col(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                .eq(Value::UInt64(tsid))
                 .as_json_str()
                 .unwrap();
             (id, expression)
@@ -857,6 +857,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         let result = engine
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
+                use_remap_staging_blob: false,
                 region_id: source,
                 input_regions: vec![source],
                 region_mapping: HashMap::from([(source, vec![target, peer])]),
@@ -906,7 +907,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
     let destination = engine.get_region(target).unwrap();
     let after = destination.manifest_ctx.manifest().await;
     assert_eq!(after.files.len(), 2);
-    assert_eq!(after.committed_sequence, if remap { Some(1) } else { None });
+    assert_eq!(after.committed_sequence, Some(if remap { 1 } else { 2 }));
     for file in after.files.values() {
         assert_eq!(
             file.sequence.map(|s| s.get()),
@@ -950,7 +951,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .edit_region(
                     target,
                     RegionEdit {
-                        series_indexes_to_add: vec![incoming.as_ref().clone()],
+                        series_indexes_to_add: vec![incoming.clone()],
                         series_indexes_to_remove: vec![previous.file_id()],
                         ..Default::default()
                     },
@@ -1112,7 +1113,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         }
     };
     assert_target_indexes();
+    reads.lock().unwrap().clear();
     crate::engine::compaction_test::compact(&engine, target).await;
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "sample compaction read a series file"
+    );
     assert_target_indexes();
     let compacted = engine.get_region(target).unwrap();
     assert!(
@@ -1185,7 +1191,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             &compacted.access_layer,
             None,
             version.metadata.clone(),
-            std::slice::from_ref(sample),
+            &version
+                .ssts
+                .series_indexes()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
         )
         .await
         .unwrap();
@@ -1194,7 +1205,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .edit_region(
                 target,
                 RegionEdit {
-                    series_indexes_to_add: vec![index],
+                    series_indexes_to_add: vec![index.into()],
                     ..Default::default()
                 },
             )
@@ -1408,11 +1419,14 @@ async fn test_region_storage_format_admission(
         .edit_region(
             target,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: foreign_format,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: foreign_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -1438,11 +1452,14 @@ async fn test_region_storage_format_admission(
         .edit_region(
             target,
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: invalid_index_format,
-                    ..Default::default()
-                }],
+                series_indexes_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: invalid_index_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -1460,4 +1477,70 @@ async fn test_region_storage_format_admission(
     assert!(after.files.is_empty());
     assert!(after.series_indexes.is_empty());
     assert_eq!(sequence, region.version_control.current().last_sequence);
+}
+
+/// The target numbers its writes from its own start, below the sequences stored in copied rows.
+#[tokio::test]
+async fn test_narthex_copy_keeps_later_writes_above_copied_rows() {
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{flush_region, sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let request = sparse_metric_create_request("narthex");
+    for region in [source, target] {
+        engine
+            .handle_request(region, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let metadata = engine.get_region(source).unwrap().metadata();
+    let put = async |region, ts, value| {
+        let key = new_sparse_primary_key(&["a"], &metadata, 42, 7);
+        engine
+            .handle_request(region, sparse_metric_put(key, ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for (ts, value) in [(1000, 1.0), (2000, 2.0)] {
+        put(source, ts, value).await;
+        flush_region(&engine, source, None).await;
+    }
+    engine
+        .copy_region_from(
+            target,
+            MitoCopyRegionFromRequest {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    put(target, 2000, 20.0).await;
+
+    let stream = engine
+        .scan_to_stream(target, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 20.0], values);
 }

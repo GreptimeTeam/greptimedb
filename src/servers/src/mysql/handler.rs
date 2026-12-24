@@ -16,11 +16,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use ::auth::{BEARER_TOKEN_USER, Identity, MysqlAuthMethod, Password, UserProviderRef};
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveDateTime};
 use common_catalog::parse_optional_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_frontend::metrics;
@@ -35,7 +33,7 @@ use itertools::Itertools;
 use mysql_common::Value as MysqlValue;
 use opensrv_mysql::{
     AsyncMysqlShim, Column, ErrorKind, InitWriter, ParamParser, ParamValue, QueryResultWriter,
-    StatementMetaWriter, ValueInner,
+    StatementMetaWriter, ValueInner, to_naive_datetime,
 };
 use parking_lot::RwLock;
 use query::planner::DfLogicalPlanner;
@@ -50,14 +48,14 @@ use sql::statements::statement::Statement;
 use tokio::io::AsyncWrite;
 
 use crate::SqlPlan;
-use crate::error::{
-    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
-};
 use crate::metrics::METRIC_AUTH_FAILURE;
 use crate::mysql::helper::{self, format_placeholder, transform_placeholders_with_count};
 use crate::mysql::writer;
 use crate::mysql::writer::{create_mysql_column, handle_err};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
+use servers_api::error::{
+    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
+};
 
 /// Parameters for the prepared statement
 enum Params<'a> {
@@ -444,9 +442,10 @@ impl MysqlInstanceShim {
             SqlPlan::Shortcut(query) => self.do_query(&query, query_ctx.clone()).await,
             SqlPlan::Statement(stmt, query) => {
                 let param_strs = match params {
-                    Params::ProtocolParams(params) => {
-                        params.iter().map(convert_param_value_to_string).collect()
-                    }
+                    Params::ProtocolParams(params) => params
+                        .iter()
+                        .map(convert_param_value_to_string)
+                        .collect::<Result<_>>()?,
                     Params::CliParams(params) => params.iter().map(|x| x.to_string()).collect(),
                 };
                 debug!(
@@ -456,9 +455,6 @@ impl MysqlInstanceShim {
                 let query = replace_params(param_strs, stmt, query)?;
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
-            }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
             }
         };
 
@@ -827,8 +823,8 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
     }
 }
 
-fn convert_param_value_to_string(param: &ParamValue) -> String {
-    match param.value.into_inner() {
+fn convert_param_value_to_string(param: &ParamValue) -> Result<String> {
+    Ok(match param.value.into_inner() {
         ValueInner::Int(u) => u.to_string(),
         ValueInner::UInt(u) => u.to_string(),
         ValueInner::Double(u) => u.to_string(),
@@ -838,10 +834,18 @@ fn convert_param_value_to_string(param: &ParamValue) -> String {
         // if NO_BACKSLASH_ESCAPES is supported in this path later, wire the
         // session SQL mode here.
         ValueInner::Bytes(b) => MysqlValue::Bytes(b.to_vec()).as_sql(false),
-        ValueInner::Date(_) => format!("'{}'", NaiveDate::from(param.value)),
-        ValueInner::Datetime(_) => format!("'{}'", NaiveDateTime::from(param.value)),
-        ValueInner::Time(_) => format_duration(Duration::from(param.value)),
-    }
+        ValueInner::Date(b) => format!("'{}'", helper::date_param(b)?),
+        ValueInner::Datetime(_) => {
+            let datetime = to_naive_datetime(param.value).map_err(|e| {
+                error::MysqlValueConversionSnafu {
+                    err_msg: e.to_string(),
+                }
+                .build()
+            })?;
+            format!("'{datetime}'")
+        }
+        ValueInner::Time(b) => format_time_param(b)?,
+    })
 }
 
 fn replace_params(params: Vec<String>, stmt: Statement, mut query: String) -> Result<String> {
@@ -962,11 +966,23 @@ fn location_to_byte_offset(query: &str, line: u64, column: u64) -> Option<usize>
     (current_line == line && current_column == column).then_some(query.len())
 }
 
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs() % 60;
-    let minutes = (duration.as_secs() / 60) % 60;
-    let hours = (duration.as_secs() / 60) / 60;
-    format!("'{}:{}:{}'", hours, minutes, seconds)
+/// Formats a TIME parameter as a `'[-]HH:MM:SS[.ffffff]'` literal, folding days into hours.
+fn format_time_param(bytes: &[u8]) -> Result<String> {
+    let micros = helper::time_param_micros(bytes)?;
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
+    let hms = format!(
+        "{sign}{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    Ok(if fraction == 0 {
+        format!("'{hms}'")
+    } else {
+        format!("'{hms}.{fraction:06}'")
+    })
 }
 
 fn replace_params_with_values(
@@ -1246,6 +1262,26 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[test]
+    fn test_format_time_param() {
+        let cases: [(&[u8], &str); 4] = [
+            (&[], "'00:00:00'"),
+            (&[0, 0, 0, 0, 0, 0, 0, 1], "'00:00:01'"),
+            (
+                &[0, 1, 0, 0, 0, 2, 3, 4, 0x20, 0xa1, 0x07, 0],
+                "'26:03:04.500000'",
+            ),
+            (
+                &[1, 1, 0, 0, 0, 2, 3, 4, 0x01, 0, 0, 0],
+                "'-26:03:04.000001'",
+            ),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(expected, format_time_param(bytes).unwrap(), "{bytes:?}");
+        }
+        assert!(format_time_param(&[0; 5]).is_err());
     }
 
     #[test]
