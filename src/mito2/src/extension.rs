@@ -38,7 +38,7 @@ use crate::sst::version::SstVersion;
 
 pub type InclusiveTimeRange = (Timestamp, Timestamp);
 
-/// Per-range read options passed to [`ExtensionRange::flat_reader`].
+/// Per-range read options passed to [`FlatExtensionRange::flat_reader`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExtensionRangeReadOptions {
     /// How aggressively to pre-filter columns before merging with other sources
@@ -46,11 +46,8 @@ pub struct ExtensionRangeReadOptions {
     pub pre_filter_mode: PreFilterMode,
 }
 
-/// [`ExtensionRange`] is used to represent a scannable "range" for mito engine, just like the
-/// memtable range and sst file range, but resides on the outside.
-/// It can be scanned side by side as other ranges to produce the final result, so it's very useful
-/// to extend the source of data in GreptimeDB.
-pub trait ExtensionRange: Debug + Send + Sync {
+/// Metadata used to plan an extension range without opening a reader.
+pub trait RangeInfo: Debug + Send + Sync {
     /// The number of rows in this range.
     fn num_rows(&self) -> u64;
 
@@ -59,13 +56,10 @@ pub trait ExtensionRange: Debug + Send + Sync {
 
     /// The row groups number in this range.
     fn num_row_groups(&self) -> u64;
+}
 
-    /// Returns the reader for a Narthex memtable range. The default `None`
-    /// identifies a flat range served by [Self::flat_reader].
-    fn narthex_reader(&self) -> Option<Arc<dyn NarthexReader>> {
-        None
-    }
-
+/// A flat range opens a reader with the partition's scan context.
+pub trait FlatExtensionRange: RangeInfo {
     /// Create the flat reader for reading this range in flat format.
     fn flat_reader(
         &self,
@@ -74,7 +68,23 @@ pub trait ExtensionRange: Debug + Send + Sync {
     ) -> BoxedExtensionFlatRangeReader;
 }
 
-pub type BoxedExtensionRange = Box<dyn ExtensionRange>;
+pub type BoxedFlatExtensionRange = Box<dyn FlatExtensionRange>;
+
+/// A planned range has exactly one read path.
+#[derive(Debug)]
+pub(crate) enum ExtensionRange {
+    Flat(BoxedFlatExtensionRange),
+    Narthex(Arc<dyn NarthexReader>),
+}
+
+impl ExtensionRange {
+    pub(crate) fn info(&self) -> &dyn RangeInfo {
+        match self {
+            Self::Flat(range) => range.as_ref(),
+            Self::Narthex(reader) => reader.as_ref(),
+        }
+    }
+}
 
 /// The reader to read an extension range in flat format (producing [`RecordBatch`]).
 #[async_trait]
@@ -103,7 +113,7 @@ pub enum NarthexReadRequest {
 /// A reader bound to the original [ScanRequest] and the discovery view.
 /// Each call has independent traversal state and shares the same predicates,
 /// time range and sequence boundary. Field filters run after the sample merge.
-pub trait NarthexReader: Send + Sync {
+pub trait NarthexReader: RangeInfo {
     /// Opens an independent stream at the sequence captured during discovery.
     fn read(self: Arc<Self>, request: NarthexReadRequest) -> BoxedRecordBatchStream;
 }
@@ -111,7 +121,7 @@ pub trait NarthexReader: Send + Sync {
 /// A provider chooses how its sources participate in a scan, once per request.
 pub enum ExtensionSources {
     /// Supplements the local view with independently readable ranges.
-    Ranges(Vec<BoxedExtensionRange>),
+    Ranges(Vec<BoxedFlatExtensionRange>),
     /// Replaces the entire view. Combining compacted files with stale local
     /// files could read the same rows twice.
     Narthex(Box<NarthexScan>),
@@ -146,7 +156,7 @@ pub struct NarthexSources {
 pub struct NarthexScan {
     sources: NarthexSources,
     purger: FilePurgerRef,
-    tail: Option<BoxedExtensionRange>,
+    tail: Option<Arc<dyn NarthexReader>>,
 }
 
 impl NarthexScan {
@@ -155,7 +165,7 @@ impl NarthexScan {
         self,
         version: &mut VersionRef,
         request: &ScanRequest,
-    ) -> Result<Vec<BoxedExtensionRange>> {
+    ) -> Result<Vec<ExtensionRange>> {
         let region_id = version.metadata.region_id;
         ensure!(
             self.sources.schema_version == version.metadata.schema_version,
@@ -177,7 +187,7 @@ impl NarthexScan {
         ssts.add_series_indexes(self.purger.clone(), self.sources.series_indexes.into_iter());
         ssts.add_files(self.purger, self.sources.files.into_iter());
         Arc::make_mut(version).ssts = Arc::new(ssts);
-        Ok(self.tail.into_iter().collect())
+        Ok(self.tail.into_iter().map(ExtensionRange::Narthex).collect())
     }
 }
 
@@ -186,9 +196,9 @@ impl MitoRegion {
     pub fn narthex_scan_sources(
         &self,
         mut sources: NarthexSources,
-        make_range: impl FnOnce(MemtableTail) -> BoxedExtensionRange,
+        make_reader: impl FnOnce(MemtableTail) -> Arc<dyn NarthexReader>,
     ) -> ExtensionSources {
-        let tail = sources.tail.take().map(make_range);
+        let tail = sources.tail.take().map(make_reader);
         ExtensionSources::Narthex(Box::new(NarthexScan {
             sources,
             tail,
@@ -319,7 +329,7 @@ pub trait ExtensionRangeProvider: Send + Sync {
         _flushed_sequence: SequenceNumber,
         _timestamp_range: TimestampRange,
         _request: &ScanRequest,
-    ) -> Result<Vec<BoxedExtensionRange>> {
+    ) -> Result<Vec<BoxedFlatExtensionRange>> {
         Ok(Vec::new())
     }
 }

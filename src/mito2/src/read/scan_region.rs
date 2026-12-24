@@ -80,7 +80,7 @@ use crate::error::{
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider, ExtensionSources};
+use crate::extension::{BoxedExtensionRangeProvider, ExtensionRange, ExtensionSources};
 use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
@@ -627,7 +627,10 @@ impl ScanRegion {
                 )
                 .await?;
             match sources {
-                ExtensionSources::Ranges(ranges) => (Some(ranges), false),
+                ExtensionSources::Ranges(ranges) => (
+                    Some(ranges.into_iter().map(ExtensionRange::Flat).collect()),
+                    false,
+                ),
                 ExtensionSources::Narthex(scan) => {
                     let ranges = scan.prepare(&mut self.version, &self.request)?;
                     // A denied exact read can still carry a preselected local file list.
@@ -1278,7 +1281,7 @@ pub struct ScanInput {
     #[cfg(feature = "enterprise")]
     pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
-    extension_ranges: Vec<BoxedExtensionRange>,
+    extension_ranges: Vec<ExtensionRange>,
 }
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
@@ -1799,10 +1802,7 @@ impl ScanInputBuilder {
 
     #[cfg(feature = "enterprise")]
     #[must_use]
-    pub(crate) fn with_extension_ranges(
-        mut self,
-        extension_ranges: Vec<BoxedExtensionRange>,
-    ) -> Self {
+    pub(crate) fn with_extension_ranges(mut self, extension_ranges: Vec<ExtensionRange>) -> Self {
         self.input.extension_ranges = extension_ranges;
         self
     }
@@ -1817,7 +1817,7 @@ impl ScanInput {
     pub(crate) fn has_flat_extension_ranges(&self) -> bool {
         self.extension_ranges
             .iter()
-            .any(|range| range.narthex_reader().is_none())
+            .any(|range| matches!(range, ExtensionRange::Flat(_)))
     }
 
     #[cfg(not(feature = "enterprise"))]
@@ -2268,7 +2268,7 @@ impl ScanInput {
             .extension_ranges
             .iter()
             .try_fold(rows, |total, range| {
-                total.checked_add(usize::try_from(range.num_rows()).ok()?)
+                total.checked_add(usize::try_from(range.info().num_rows()).ok()?)
             })?;
         Some(rows)
     }
@@ -2310,12 +2310,12 @@ impl ScanInput {
 
 #[cfg(feature = "enterprise")]
 impl ScanInput {
-    pub(crate) fn extension_ranges(&self) -> &[BoxedExtensionRange] {
+    pub(crate) fn extension_ranges(&self) -> &[ExtensionRange] {
         &self.extension_ranges
     }
 
     /// Looks up an extension range by its index across all sources.
-    pub(crate) fn extension_range(&self, index: usize) -> Option<&BoxedExtensionRange> {
+    pub(crate) fn extension_range(&self, index: usize) -> Option<&ExtensionRange> {
         let offset = index.checked_sub(self.num_memtables() + self.num_files())?;
         self.extension_ranges.get(offset)
     }

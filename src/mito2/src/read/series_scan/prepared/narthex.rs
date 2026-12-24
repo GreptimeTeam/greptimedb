@@ -40,7 +40,7 @@ use crate::error::{
     ScanMemoryExhaustedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::NarthexReadRequest;
+use crate::extension::{ExtensionRange, NarthexReadRequest, NarthexReader};
 use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
@@ -61,18 +61,13 @@ use store_api::metric_engine_consts::{
 
 fn is_memtable(context: &StreamContext, index: RowGroupIndex) -> bool {
     #[cfg(feature = "enterprise")]
-    if extension_reader(&context.input, index.index).is_some() {
+    if matches!(
+        context.input.extension_range(index.index),
+        Some(ExtensionRange::Narthex(_))
+    ) {
         return true;
     }
     context.is_mem_range_index(index)
-}
-
-#[cfg(feature = "enterprise")]
-fn extension_reader(
-    input: &ScanInput,
-    index: usize,
-) -> Option<Arc<dyn crate::extension::NarthexReader>> {
-    input.extension_range(index)?.narthex_reader()
 }
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
@@ -506,10 +501,10 @@ impl MetadataTagPlan {
 
         #[cfg(feature = "enterprise")]
         for index in source_slice(input.extension_ranges().len(), partition, num_partitions) {
-            let reader = input.extension_ranges()[index]
-                .narthex_reader()
-                .ok_or_else(|| invalid("Narthex metadata scan requires series keys"))?;
-            mem_ranges.push(MemtableSource::Remote(reader));
+            let ExtensionRange::Narthex(reader) = &input.extension_ranges()[index] else {
+                return Err(invalid("Narthex metadata scan requires series keys"));
+            };
+            mem_ranges.push(MemtableSource::Remote(reader.clone()));
         }
 
         Ok(Self {
@@ -761,8 +756,10 @@ pub(crate) async fn open_sources(
                 series.push_back((Box::new(discovery), None));
             };
             #[cfg(feature = "enterprise")]
-            if let Some(reader) = extension_reader(&context.input, index.index) {
-                add_source(MemtableSource::Remote(reader));
+            if let Some(ExtensionRange::Narthex(reader)) =
+                context.input.extension_range(index.index)
+            {
+                add_source(MemtableSource::Remote(reader.clone()));
                 continue;
             }
             for range in context.input.build_mem_ranges(*index) {
@@ -1245,7 +1242,7 @@ fn project_series(mut batch: RecordBatch, request: &SeriesReadRequest) -> Result
 enum MemtableSource {
     Local(crate::memtable::MemtableRange),
     #[cfg(feature = "enterprise")]
-    Remote(Arc<dyn crate::extension::NarthexReader>),
+    Remote(Arc<dyn NarthexReader>),
 }
 
 /// Reopens the pinned memtable range for independent selected-series reads. Discovery
@@ -1473,17 +1470,30 @@ mod tests {
     #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn remote_sample_requests_are_lazy_and_bounded() {
+        use common_time::Timestamp;
         use datatypes::arrow::array::BinaryArray;
         use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-        use crate::extension::NarthexReader;
+        use crate::extension::{InclusiveTimeRange, RangeInfo};
         use crate::series_index::MetricSeriesId;
         use crate::series_index::format::SampleSelection;
         use crate::series_index::samples::encode_metric_prefix;
         use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
 
-        #[derive(Default)]
+        #[derive(Debug, Default)]
         struct Reader(Mutex<Vec<Vec<MetricSeriesId>>>);
+
+        impl RangeInfo for Reader {
+            fn num_rows(&self) -> u64 {
+                0
+            }
+            fn time_range(&self) -> InclusiveTimeRange {
+                (Timestamp::new_millisecond(0), Timestamp::new_millisecond(1))
+            }
+            fn num_row_groups(&self) -> u64 {
+                1
+            }
+        }
 
         impl NarthexReader for Reader {
             fn read(
