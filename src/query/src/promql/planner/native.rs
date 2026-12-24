@@ -2665,13 +2665,6 @@ impl PromPlanner {
             }
         }
         metrics.sort_by_key(|table| table.table_info().name.clone());
-        if metrics.len() > MAX_DISCOVERED_METRICS {
-            return Err(DataFusionError::Plan(format!(
-                "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
-                metrics.len()
-            )))
-            .context(DataFusionPlanningSnafu);
-        }
         Ok(Some((matchers, metrics)))
     }
 
