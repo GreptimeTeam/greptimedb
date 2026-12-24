@@ -1276,9 +1276,8 @@ impl From<&RawSeriesSource> for DiscoveredRawSource {
 }
 
 /// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
-/// reading one physical table without merging label sets. Only direct [`RawSeriesSource`] nodes
-/// are accepted - a frame redeclaration is not accepted as one - and their layouts are not
-/// compared here.
+/// reading one physical table without merging label sets or restoring names. A frame
+/// redeclaration is not accepted as a raw source. Layouts are not compared here.
 pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
     let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
         LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
@@ -1291,7 +1290,7 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource
             return None;
         };
         let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
-        if source.merges_label_sets() {
+        if source.merges_label_sets() || source.restores_bound_names() {
             return None;
         }
         let LogicalPlan::TableScan(table_scan) = source.input() else {
@@ -1465,6 +1464,11 @@ impl RegionalPlacement {
     /// Whether the regional producer is a proven vector match rather than a per-series prefix.
     pub fn is_regional_pair(&self) -> bool {
         self.regional_pair
+    }
+
+    /// Whether the frontend consumes a regional producer for this source.
+    pub fn cuts_source(&self, index: usize) -> bool {
+        self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
     }
 
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
