@@ -58,6 +58,7 @@ use servers_api::query_handler::{
     PromStoreProtocolHandler, PromStoreProtocolHandlerRef, PromStoreResponse,
 };
 use session::context::QueryContextRef;
+use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
 use table::TableRef;
@@ -431,7 +432,22 @@ impl Instance {
         &self,
         request: RowInsertRequests,
         ctx: QueryContextRef,
+        with_metric_engine: bool,
     ) -> ServerResult<(RowInsertRequests, QueryContextRef)> {
+        let ctx =
+            if ctx
+                .protocol_ctx()
+                .get_prom_store_ctx()
+                .is_some_and(|prom_ctx: &PromStoreCtx| {
+                    prom_ctx.with_metric_engine == with_metric_engine
+                })
+            {
+                ctx
+            } else {
+                let mut ctx = Arc::unwrap_or_clone(ctx);
+                ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx { with_metric_engine }));
+                Arc::new(ctx)
+            };
         PromStoreProtocolHandler::pre_write(self, &request, ctx.clone()).await?;
         Ok((request, Arc::new(ctx.fork())))
     }
@@ -564,15 +580,21 @@ impl PromStoreProtocolHandler for Instance {
         interceptor_ref.pre_write(request, ctx.clone())?;
         self.check_row_insert_permission(request, &ctx, PermissionReq::Action(PROM_STORE_WRITE))
             .context(AuthSnafu)?;
-        // After the interceptor, which may redirect the context's schema.
-        let physical_table = ctx
-            .extension(PHYSICAL_TABLE_PARAM)
-            .unwrap_or(GREPTIME_PHYSICAL_TABLE);
-        self.inserter
-            .ensure_narthex_metric_targets(request, &ctx, physical_table)
-            .await
-            .map_err(BoxedError::new)
-            .context(error::ExecuteGrpcQuerySnafu)?;
+        if ctx
+            .protocol_ctx()
+            .get_prom_store_ctx()
+            .is_none_or(|prom_ctx| prom_ctx.with_metric_engine)
+        {
+            // After the interceptor, which may redirect the context's schema.
+            let physical_table = ctx
+                .extension(PHYSICAL_TABLE_PARAM)
+                .unwrap_or(GREPTIME_PHYSICAL_TABLE);
+            self.inserter
+                .ensure_narthex_metric_targets(request, &ctx, physical_table)
+                .await
+                .map_err(BoxedError::new)
+                .context(error::ExecuteGrpcQuerySnafu)?;
+        }
         Ok(())
     }
 
@@ -592,7 +614,9 @@ impl PromStoreProtocolHandler for Instance {
         ctx: QueryContextRef,
         with_metric_engine: bool,
     ) -> ServerResult<Output> {
-        let (request, ctx) = self.prepare_prom_store_write(request, ctx).await?;
+        let (request, ctx) = self
+            .prepare_prom_store_write(request, ctx, with_metric_engine)
+            .await?;
         self.write_prepared(request, ctx, with_metric_engine).await
     }
 
@@ -603,7 +627,9 @@ impl PromStoreProtocolHandler for Instance {
     ) -> ServerResult<Vec<ServerResult<Output>>> {
         let mut prepared = Vec::with_capacity(requests.len());
         for (ctx, request) in requests {
-            let (request, ctx) = self.prepare_prom_store_write(request, ctx).await?;
+            let (request, ctx) = self
+                .prepare_prom_store_write(request, ctx, with_metric_engine)
+                .await?;
             prepared.push((ctx, request));
         }
         operator::insert::admit_row_insert_batches(&mut prepared)
