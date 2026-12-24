@@ -21,7 +21,7 @@ use sql::statements::statement::Statement;
 use crate::data::export_v2::manifest::{ChunkStatus, Manifest};
 use crate::data::import_v2::error::{InvalidPackedSnapshotSnafu, Result, SnapshotStorageSnafu};
 use crate::data::import_v2::{command, executor};
-use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
+use crate::data::path::{data_dir_for_schema_chunk, ddl_path_in};
 use crate::data::snapshot_storage::SnapshotStorage;
 
 /// Matches every completed schema chunk to its source DDL before target writes.
@@ -33,6 +33,12 @@ pub(crate) async fn validate_snapshot(
     manifest
         .validate_layout()
         .map_err(|reason| InvalidPackedSnapshotSnafu { reason }.build())?;
+    let Some(schema_dir) = manifest.schema_dir() else {
+        return InvalidPackedSnapshotSnafu {
+            reason: "no run of the snapshot is published",
+        }
+        .fail();
+    };
     if manifest.schema_only
         && !storage
             .list_files_recursive("data/")
@@ -47,7 +53,7 @@ pub(crate) async fn validate_snapshot(
     }
     for schema in schemas {
         let ddl = storage
-            .read_text(&ddl_path_for_schema(schema))
+            .read_text(&ddl_path_in(&schema_dir, schema))
             .await
             .context(SnapshotStorageSnafu)?;
         let mut names = HashSet::new();
@@ -133,14 +139,19 @@ pub(crate) async fn validate_snapshot(
                 }
                 .fail();
             }
-            index
-                .validate_membership(names.iter().map(String::as_str))
-                .map_err(|e| {
-                    InvalidPackedSnapshotSnafu {
-                        reason: e.to_string(),
-                    }
-                    .build()
-                })?;
+            let names = names.iter().map(String::as_str);
+            // A chunk that later runs keep lacks the tables created after it.
+            let membership = if manifest.is_incremental() {
+                index.validate_subset(names)
+            } else {
+                index.validate_membership(names)
+            };
+            membership.map_err(|e| {
+                InvalidPackedSnapshotSnafu {
+                    reason: e.to_string(),
+                }
+                .build()
+            })?;
             for object in &index.objects {
                 let path = format!("{prefix}{}", object.path);
                 let length = storage
@@ -165,6 +176,7 @@ pub(crate) async fn validate_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::export_v2::incremental::tests::{decode, sample_manifest};
     use crate::data::export_v2::manifest::{ChunkMeta, TimeRange};
     use crate::data::snapshot_storage::OpenDalStorage;
 
@@ -204,6 +216,39 @@ mod tests {
             .unwrap();
         assert!(
             validate_snapshot(&storage, &manifest, &manifest.schemas)
+                .await
+                .is_err()
+        );
+        // An incremental snapshot allows a chunk without a table of the DDL.
+        let mut incremental = decode(&sample_manifest()).unwrap();
+        incremental.data_layout = manifest.data_layout.clone();
+        incremental.chunks = manifest.chunks.clone();
+        incremental.incremental.as_mut().unwrap().pending = None;
+        let ddl = storage.read_text("schema/ddl/public.sql").await.unwrap();
+        storage
+            .write_text("schema/41/ddl/public.sql", &ddl)
+            .await
+            .unwrap();
+        let mut subset = index.clone();
+        subset["objects"][0]["length"] = 12.into();
+        subset["tables"].as_array_mut().unwrap().pop();
+        storage.write_text(path, &subset.to_string()).await.unwrap();
+        storage
+            .write_text("data/public/1/pack-0.bin", "abcdefghijkl")
+            .await
+            .unwrap();
+        validate_snapshot(&storage, &incremental, &incremental.schemas)
+            .await
+            .unwrap();
+        assert!(
+            validate_snapshot(&storage, &manifest, &manifest.schemas)
+                .await
+                .is_err()
+        );
+        subset["tables"][0]["table_name"] = "unknown".into();
+        storage.write_text(path, &subset.to_string()).await.unwrap();
+        assert!(
+            validate_snapshot(&storage, &incremental, &incremental.schemas)
                 .await
                 .is_err()
         );

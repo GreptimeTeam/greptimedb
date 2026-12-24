@@ -55,6 +55,7 @@ mod coordinator;
 pub(crate) mod data;
 pub mod error;
 pub mod extractor;
+pub mod incremental;
 pub mod manifest;
 pub mod schema;
 pub use command::ExportV2Command;

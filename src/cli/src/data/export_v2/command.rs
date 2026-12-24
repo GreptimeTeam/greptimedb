@@ -20,6 +20,7 @@ use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::SecondsFormat;
 use clap::{Parser, Subcommand};
 use common_error::ext::BoxedError;
 use common_telemetry::{info, warn};
@@ -36,11 +37,14 @@ use crate::data::export_v2::error::{
     SnapshotVerifyFailedSnafu, UnexpectedValueTypeSnafu,
 };
 use crate::data::export_v2::extractor::SchemaExtractor;
+use crate::data::export_v2::incremental::PendingRun;
 use crate::data::export_v2::manifest::{
     ChunkMeta, ChunkStatus, DataFormat, MANIFEST_FILE, MANIFEST_VERSION, Manifest, TimeRange,
 };
-use crate::data::export_v2::schema::{DDL_DIR, SCHEMA_DIR, SCHEMAS_FILE, SchemaSnapshot};
-use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema, encode_path_segment};
+use crate::data::export_v2::schema::{DDL_DIR, SCHEMAS_FILE, SchemaSnapshot};
+use crate::data::path::{
+    data_dir_for_schema_chunk, ddl_path_for_schema, ddl_path_in, encode_path_segment,
+};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
 use crate::data::resolve_requested_schema;
 use crate::data::schema_export::append_schema_ddl;
@@ -530,7 +534,7 @@ impl ExportCreate {
             let mut manifest = self.storage.read_manifest().await?;
 
             // Check version compatibility
-            if manifest.validate_layout().is_err() {
+            if manifest.validate_layout().is_err() || manifest.is_incremental() {
                 return ManifestVersionMismatchSnafu {
                     expected: MANIFEST_VERSION,
                     found: manifest.version,
@@ -1108,10 +1112,18 @@ fn snapshot_status(manifest: &Manifest) -> &'static str {
     } else if manifest.schema_only {
         "schema-only"
     } else if manifest.is_complete() {
-        "complete"
+        if pending_run(manifest).is_some() {
+            "complete, run pending"
+        } else {
+            "complete"
+        }
     } else {
         "incomplete"
     }
+}
+
+fn pending_run(manifest: &Manifest) -> Option<&PendingRun> {
+    manifest.incremental.as_ref()?.pending.as_ref()
 }
 
 fn format_list_chunks(manifest: &Manifest) -> String {
@@ -1205,8 +1217,11 @@ impl VerifyReport {
 
 async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
     let manifest = storage.read_manifest().await?;
-    let schema_index_path = format!("{}/{}", SCHEMA_DIR, SCHEMAS_FILE);
-    let ddl_prefix = format!("{}/{}/", SCHEMA_DIR, DDL_DIR);
+    let Some(schema_dir) = manifest.schema_dir() else {
+        return Ok(verify_unpublished_snapshot(manifest));
+    };
+    let schema_index_path = format!("{}/{}", schema_dir, SCHEMAS_FILE);
+    let ddl_prefix = format!("{}/{}/", schema_dir, DDL_DIR);
     let schema_index_exists = storage.file_exists(&schema_index_path).await?;
     let ddl_files: HashSet<_> = storage
         .list_files_recursive(&ddl_prefix)
@@ -1246,7 +1261,7 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
     }
 
     for schema in &report.manifest.schemas {
-        let ddl_path = ddl_path_for_schema(schema);
+        let ddl_path = ddl_path_in(&schema_dir, schema);
         if !ddl_files.contains(ddl_path.as_str()) {
             report.problems.push(VerifyProblem {
                 severity: VerifySeverity::Error,
@@ -1292,6 +1307,26 @@ async fn verify_snapshot(storage: &OpenDalStorage) -> Result<VerifyReport> {
     Ok(report)
 }
 
+/// Reports an incremental snapshot whose first run is not published: there is no
+/// state to check against the storage yet.
+fn verify_unpublished_snapshot(manifest: Manifest) -> VerifyReport {
+    let layout = manifest.validate_layout();
+    let mut report = VerifyReport {
+        chunk_summary: summarize_chunks(&manifest),
+        manifest,
+        schema_index_exists: false,
+        ddl_file_count: 0,
+        data_files_total: 0,
+        data_files_verified: 0,
+        problems: Vec::new(),
+    };
+    if let Err(reason) = layout {
+        report.push_error(reason);
+    }
+    report.push_error("No run has been published; the snapshot cannot be imported");
+    report
+}
+
 fn summarize_chunks(manifest: &Manifest) -> VerifyChunkSummary {
     VerifyChunkSummary {
         total: manifest.chunks.len(),
@@ -1322,6 +1357,8 @@ struct VerifyPlan {
     /// status. Used as the orphan-detection baseline so a listed-but-invalid
     /// file is not also reported as unexpected.
     claimed_data_files: HashSet<String>,
+    /// Chunk directories of a pending run, whose files are not checked.
+    pending_dirs: HashSet<String>,
     /// Total data-file references in completed chunks (valid + invalid).
     data_files_total: usize,
     /// Problems detectable from the manifest alone.
@@ -1361,7 +1398,10 @@ async fn verify_chunks_and_data_files(
 
 /// Builds the expected-state plan from the manifest. Pure; performs no IO.
 fn build_verify_plan(manifest: &Manifest) -> VerifyPlan {
-    let mut plan = VerifyPlan::default();
+    let mut plan = VerifyPlan {
+        pending_dirs: pending_chunk_dirs(manifest),
+        ..Default::default()
+    };
     let mut seen_chunk_ids = HashSet::new();
 
     for chunk in &manifest.chunks {
@@ -1444,6 +1484,33 @@ fn build_verify_plan(manifest: &Manifest) -> VerifyPlan {
     plan
 }
 
+/// Returns the directories that only a pending run refers to.
+fn pending_chunk_dirs(manifest: &Manifest) -> HashSet<String> {
+    let Some(pending) = pending_run(manifest) else {
+        return HashSet::new();
+    };
+    let published: HashSet<_> = manifest.chunks.iter().map(|chunk| chunk.id).collect();
+    pending
+        .chunks
+        .iter()
+        .flat_map(|chunk| std::iter::once(chunk.id).chain(chunk.carry_over_from))
+        .filter(|id| !published.contains(id))
+        .flat_map(|id| {
+            manifest
+                .schemas
+                .iter()
+                .map(move |schema| data_dir_for_schema_chunk(schema, id))
+        })
+        .collect()
+}
+
+/// Returns the `data/<schema>/<chunk>/` prefix of a data file.
+fn chunk_dir_of(path: &str) -> Option<&str> {
+    path.match_indices('/')
+        .nth(2)
+        .map(|(index, _)| &path[..=index])
+}
+
 /// Streams data files under `data/` and classifies each path against the plan.
 async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<VerifyDataScan> {
     let mut scan = VerifyDataScan {
@@ -1455,7 +1522,7 @@ async fn scan_data_files(storage: &OpenDalStorage, plan: &VerifyPlan) -> Result<
         .for_each_file_recursive("data/", |path, _| {
             if plan.claimed_data_files.contains(&path) {
                 scan.existing_claimed_data_files.insert(path);
-            } else {
+            } else if !chunk_dir_of(&path).is_some_and(|dir| plan.pending_dirs.contains(dir)) {
                 scan.unexpected_data_files.push(path);
             }
             Ok(())
@@ -1539,22 +1606,24 @@ fn print_verify_report(snapshot: &str, report: &VerifyReport) {
         println!("  Manifest:     OK (version {})", report.manifest.version);
     } else {
         println!(
-            "  Manifest:     ERROR (version {}, expected {})",
-            report.manifest.version, MANIFEST_VERSION
+            "  Manifest:     ERROR (version {})",
+            report.manifest.version
         );
     }
-    println!(
-        "  Schema files: {}",
-        if report.schema_index_exists {
-            format!("OK ({})", SCHEMAS_FILE)
+    if report.manifest.schema_dir().is_some() {
+        println!(
+            "  Schema files: {}",
+            if report.schema_index_exists {
+                format!("OK ({})", SCHEMAS_FILE)
+            } else {
+                format!("WARN (missing {})", SCHEMAS_FILE)
+            }
+        );
+        if report.ddl_file_count > 0 {
+            println!("  DDL files:    {} file(s) found", report.ddl_file_count);
         } else {
-            format!("WARN (missing {})", SCHEMAS_FILE)
+            println!("  DDL files:    not present");
         }
-    );
-    if report.ddl_file_count > 0 {
-        println!("  DDL files:    {} file(s) found", report.ddl_file_count);
-    } else {
-        println!("  DDL files:    not present");
     }
 
     let chunks = &report.chunk_summary;
@@ -1574,6 +1643,17 @@ fn print_verify_report(snapshot: &str, report: &VerifyReport) {
         println!(
             "  Data files:   {}/{} files verified",
             report.data_files_verified, report.data_files_total
+        );
+    }
+
+    if let Some(pending) = pending_run(&report.manifest) {
+        println!(
+            "  Pending run:  {}/{} chunks exported, up to {} (not verified)",
+            pending.exported_count(),
+            pending.chunks.len(),
+            pending
+                .range_end
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true)
         );
     }
 
@@ -1677,6 +1757,9 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::data::export_v2::incremental::tests::{
+        decode, sample_manifest, unpublished_manifest,
+    };
     use crate::data::path::ddl_path_for_schema;
 
     #[test]
@@ -2724,6 +2807,124 @@ mod tests {
                 .iter()
                 .any(|problem| problem.message.contains("Manifest version mismatch"))
         );
+    }
+
+    fn write_incremental_snapshot(root: &std::path::Path) {
+        write_root_manifest(root, decode(&sample_manifest()).unwrap());
+        for file in [
+            "schema/41/schemas.json",
+            "schema/41/ddl/public.sql",
+            "schema/42/schemas.json",
+            "data/public/2/cpu.parquet",
+            "data/public/2/memory.parquet",
+            "data/public/3/cpu.parquet",
+            "data/public/4/cpu.parquet",
+            "data/public/4/memory.parquet",
+            "data/public/5/partial.parquet",
+        ] {
+            write_snapshot_file(root, file, b"data");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verify_incremental_snapshot_checks_the_published_state() {
+        let dir = tempdir().unwrap();
+        write_incremental_snapshot(dir.path());
+        let storage = file_storage_for_dir(dir.path());
+
+        let report = verify_snapshot(&storage).await.unwrap();
+        assert!(!report.has_problems(), "{:?}", report.problems);
+        assert_eq!(report.data_files_verified, 3);
+        assert_eq!(snapshot_status(&report.manifest), "complete, run pending");
+        assert_eq!(format_list_chunks(&report.manifest), "3/3");
+
+        std::fs::remove_file(dir.path().join("schema/41/ddl/public.sql")).unwrap();
+        std::fs::remove_file(dir.path().join("data/public/2/cpu.parquet")).unwrap();
+        write_snapshot_file(dir.path(), "data/public/9/cpu.parquet", b"data");
+        let messages = verify_snapshot(&storage)
+            .await
+            .unwrap()
+            .problems
+            .into_iter()
+            .map(|problem| problem.message)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "Schema 'public': missing DDL file 'schema/41/ddl/public.sql'",
+                "Chunk 2: missing file 'data/public/2/cpu.parquet'",
+                "Unexpected data file 'data/public/9/cpu.parquet' is not listed in manifest",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_verify_rejects_incremental_snapshot_without_a_published_run() {
+        let dir = tempdir().unwrap();
+        write_root_manifest(dir.path(), decode(&unpublished_manifest()).unwrap());
+        write_snapshot_file(dir.path(), "data/public/4/cpu.parquet", b"data");
+
+        let storage = file_storage_for_dir(dir.path());
+        let report = verify_snapshot(&storage).await.unwrap();
+
+        assert_eq!(report.error_count(), 1);
+        assert!(
+            report.problems[0]
+                .message
+                .contains("No run has been published")
+        );
+        assert_eq!(snapshot_status(&report.manifest), "incomplete");
+    }
+
+    #[tokio::test]
+    async fn test_create_rejects_incremental_snapshot() {
+        let dir = tempdir().unwrap();
+        write_incremental_snapshot(dir.path());
+        let manifest = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
+        let uri = Url::from_directory_path(dir.path()).unwrap().to_string();
+
+        let error = ExportCreateCommand::parse_from([
+            "export-v2-create",
+            "--addr",
+            "127.0.0.1:1",
+            "--to",
+            &uri,
+        ])
+        .build()
+        .await
+        .unwrap()
+        .do_work()
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("Manifest version mismatch"), "{error}");
+        assert_eq!(
+            std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap(),
+            manifest
+        );
+        assert!(dir.path().join("data/public/5/partial.parquet").exists());
+    }
+
+    #[tokio::test]
+    async fn test_delete_removes_incremental_snapshot() {
+        let dir = tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir(&snapshot).unwrap();
+        write_incremental_snapshot(&snapshot);
+        let delete = ExportDelete {
+            snapshot: Url::from_directory_path(&snapshot).unwrap().to_string(),
+            skip_confirmation: true,
+            storage: file_storage_for_dir(&snapshot),
+        };
+
+        delete
+            .run_with_confirmation(|_| unreachable!())
+            .await
+            .unwrap();
+
+        assert!(!snapshot.join(MANIFEST_FILE).exists());
+        assert!(!snapshot.join("data/public/4/cpu.parquet").exists());
     }
 
     #[tokio::test]
