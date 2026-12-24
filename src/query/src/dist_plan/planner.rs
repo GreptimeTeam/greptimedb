@@ -700,14 +700,12 @@ impl DistExtensionPlanner {
                 residual_partitions = Some(residual);
             }
 
-            // Repartition publishes new bounds before staging regions serve them. If any route is
-            // staging, skip hash inference for the whole table. MergeScanExec carries no partition
-            // version on the region request; it instead rechecks the route layout at execution.
+            // Non-writable and staging routes cannot prove hash-partition absence on reads.
             let scan_equalities = if partition_expressions.is_empty()
                 || physical_table_route
                     .region_routes
                     .iter()
-                    .any(|route| route.is_leader_staging())
+                    .any(|route| route.is_leader_staging() || route.is_ignore_all_writes())
             {
                 Vec::new()
             } else {
@@ -730,11 +728,17 @@ impl DistExtensionPlanner {
                     )
                     .await
             {
+                let physical_metric_table = physical_table_id == table_info.table_id()
+                    && table_info.meta.engine == METRIC_ENGINE_NAME
+                    && table_info.is_physical_table()
+                    && column_types.get(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                        == Some(&ConcreteDataType::uint32_datatype());
                 match ConstraintPruner::prune_regions_with_scan_equalities(
                     &partition_expressions,
                     partitions,
                     column_types,
                     &scan_equalities,
+                    physical_metric_table.then_some(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
                 ) {
                     Ok(pruned) => regions.extend(pruned),
                     Err(err) => {
@@ -1784,6 +1788,24 @@ mod tests {
         let (planner, plan, table_name) = planner_and_plan_for_routes(vec![0], routes).await;
         let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
         assert_all_logical_regions(regions);
+    }
+
+    #[tokio::test]
+    async fn hash_pruning_keeps_default_when_matching_route_ignores_writes() {
+        let mut routes = hash_partition_routes();
+        routes[2].region.id = RegionId::new(PHYSICAL_TABLE_ID, 0);
+        routes[1].set_ignore_all_writes();
+        let (planner, plan, table_name) = planner_and_plan_for_routes(vec![0], routes).await;
+        let (mut regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        regions.sort_unstable();
+        assert_eq!(
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 0),
+                RegionId::new(LOGICAL_TABLE_ID, 1),
+                RegionId::new(LOGICAL_TABLE_ID, 2),
+            ],
+            regions
+        );
     }
 
     #[tokio::test]
