@@ -24,11 +24,6 @@ use tokio::sync::Semaphore;
 
 use crate::metrics::{CacheMetrics, CacheSizeMetric, CacheSizeRegistration};
 
-tokio::task_local! {
-    /// Set while a [`LoadPool`] job runs on the current task.
-    static IN_LOAD_POOL: ();
-}
-
 type SpawnFn = dyn Fn(BoxFuture<'static, ()>) -> tokio::task::JoinHandle<()> + Send + Sync;
 
 /// Drives cache misses on their own tasks, independently of downstream readers,
@@ -54,18 +49,13 @@ impl LoadPool {
     /// Drives a load until it returns or its caller is dropped. Returns `None` if
     /// the job panics or its task is lost, so the caller can retry directly from storage.
     ///
-    /// A job that calls `run` on its own task runs the nested job inline under the
-    /// permit it already holds. Waiting for another permit could deadlock once outer
-    /// jobs hold all of them. Tasks spawned by a job do not inherit this and must not
-    /// call `run` while the job waits for them.
+    /// A job must not wait for another `run` on the same pool, directly or through a
+    /// task it spawns. Once such jobs hold every permit, none of them can finish.
     pub async fn run<T: Send + 'static>(
         &self,
         job: impl Future<Output = T> + Send + 'static,
     ) -> Option<T> {
         let job = std::panic::AssertUnwindSafe(job).catch_unwind();
-        if IN_LOAD_POOL.try_with(|_| ()).is_ok() {
-            return job.await.ok();
-        }
         let (mut reply, result) = tokio::sync::oneshot::channel();
         let permits = self.permits.clone();
         // The spawned task waits for the permit, not the caller. A fair semaphore
@@ -75,7 +65,7 @@ impl LoadPool {
             async move {
                 let load = async move {
                     let _permit = permits.acquire_owned().await.ok()?;
-                    IN_LOAD_POOL.scope((), job).await.ok()
+                    job.await.ok()
                 };
                 tokio::select! {
                     biased;
@@ -350,19 +340,6 @@ mod tests {
             .unwrap();
         assert_eq!(later, Some(4));
         assert_eq!(first.await, Some(()));
-    }
-
-    #[tokio::test]
-    async fn nested_run_completes_with_a_single_permit() {
-        let pool = Arc::new(LoadPool::new(NonZeroUsize::MIN, tokio::spawn));
-        let nested = pool.clone();
-        let value = tokio::time::timeout(
-            Duration::from_secs(5),
-            pool.run(async move { nested.run(async { 1 }).await }),
-        )
-        .await
-        .expect("a nested job must not wait for the permit its parent holds");
-        assert_eq!(value, Some(Some(1)));
     }
 
     #[tokio::test]
