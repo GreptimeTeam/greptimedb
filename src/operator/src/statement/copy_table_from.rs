@@ -31,6 +31,9 @@ use common_datasource::lister::{Lister, Source};
 use common_datasource::object_store::{
     LocalFileAccess, RemoteStorageAccess, build_backend_with_path,
 };
+use common_query::native_histogram::{
+    decode_native_histogram_columns, native_histogram_arrow_type,
+};
 use common_query::{OutputCost, OutputRows};
 use common_recordbatch::DfSendableRecordBatchStream;
 use common_recordbatch::adapter::RecordBatchStreamTypeAdapter;
@@ -290,6 +293,7 @@ impl StatementExecutor {
                     parse_number_columns(stream, numbers, true)
                 };
 
+                let stream = decode_native_histogram_columns(stream, &output_schema, true);
                 let stream = Box::pin(
                     // The projection is already applied in the CSV reader when we created the stream,
                     // so we pass None here to avoid double projection which would cause schema mismatch errors.
@@ -347,6 +351,7 @@ impl StatementExecutor {
                 };
                 // An empty json string is not a number, so it is an error like other text.
                 let stream = parse_number_columns(stream, numbers, false);
+                let stream = decode_native_histogram_columns(stream, &output_schema, false);
 
                 Ok(Box::pin(
                     // The projection is already applied in the JSON reader when we created the stream,
@@ -761,8 +766,11 @@ async fn batch_insert(
     Ok(result)
 }
 
-/// Custom type compatibility check for GreptimeDB that handles Map -> Binary (JSON) conversion
+/// Includes conversions handled by the text readers and JSON adapter.
 fn can_cast_types_for_greptime(from: &ArrowDataType, to: &ArrowDataType) -> bool {
+    if is_histogram(to) {
+        return from == to || is_histogram_text(from);
+    }
     // Handle Map -> Binary conversion for JSON types
     if let ArrowDataType::Map(_, _) = from
         && let ArrowDataType::Binary = to
@@ -774,7 +782,21 @@ fn can_cast_types_for_greptime(from: &ArrowDataType, to: &ArrowDataType) -> bool
     can_cast_types(from, to)
 }
 
-/// Returns the schema to read the file with.
+fn is_histogram(ty: &ArrowDataType) -> bool {
+    matches!(ty, ArrowDataType::Struct(_)) && ty == &native_histogram_arrow_type()
+}
+
+fn is_histogram_text(ty: &ArrowDataType) -> bool {
+    matches!(
+        ty,
+        ArrowDataType::Null
+            | ArrowDataType::Utf8
+            | ArrowDataType::LargeUtf8
+            | ArrowDataType::Utf8View
+    )
+}
+
+/// Reads native histogram JSON and exact numbers as text.
 ///
 /// Schema inference reads a number as `Int64` or `Float64`. Casting such a column to a wider
 /// table type afterwards rounds every value a `Float64` can't hold, and a value outside the
@@ -785,12 +807,16 @@ fn exact_numeric_reader_schema(file: &SchemaRef, compat: &SchemaRef, csv: bool) 
         .fields()
         .iter()
         .enumerate()
-        .map(
-            |(idx, file_field)| match text_number(file_field, compat.fields().get(idx), csv) {
-                Some(_) => text_field(file_field),
-                None => file_field.clone(),
-            },
-        )
+        .map(|(idx, file_field)| {
+            let target = compat.fields().get(idx);
+            let histogram = target.is_some_and(|f| is_histogram(f.data_type()))
+                && (csv || is_histogram_text(file_field.data_type()));
+            if histogram || text_number(file_field, target, csv).is_some() {
+                text_field(file_field)
+            } else {
+                file_field.clone()
+            }
+        })
         .collect::<Vec<_>>();
 
     Schema::new_with_metadata(fields, file.metadata().clone())
@@ -861,6 +887,7 @@ fn csv_reader_schema_for_skip_bad_records(file: &SchemaRef, compat: &SchemaRef) 
             // plain digits.
             // Whatever type the column was inferred as: this reader uses the table type for
             // every other column too.
+            Some(field) if is_histogram(field.data_type()) => text_field(file_field),
             compat_field if table_text_number(compat_field).is_some() => text_field(file_field),
             Some(compat_field) if can_csv_reader_parse_type(compat_field.data_type()) => {
                 compat_field.clone()
@@ -1070,6 +1097,23 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
+
+    #[test]
+    fn native_histogram_schema_compatibility() {
+        let histogram = native_histogram_arrow_type();
+        for ty in [
+            DataType::Null,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            histogram.clone(),
+        ] {
+            assert!(can_cast_types_for_greptime(&ty, &histogram));
+        }
+        for ty in [DataType::Int64, DataType::Float64, DataType::Boolean] {
+            assert!(!can_cast_types_for_greptime(&ty, &histogram));
+        }
+    }
 
     fn copy_from_request(location: &str, pattern: Option<&str>) -> CopyTableRequest {
         CopyTableRequest {

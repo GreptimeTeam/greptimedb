@@ -44,6 +44,8 @@ mod repartition_event;
 mod repartition_expr_version;
 mod export_logical_tables;
 mod mysql;
+#[path = "../src/tests/native_histogram_export_ddl.rs"]
+mod native_histogram_export_ddl;
 mod native_prefix;
 mod object_store_authority;
 mod object_store_wal;

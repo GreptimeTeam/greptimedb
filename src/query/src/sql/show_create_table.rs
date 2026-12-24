@@ -68,7 +68,10 @@ fn is_metric_physical_table(table_meta: &TableMeta) -> bool {
 }
 
 /// Generates CREATE TABLE options from given table metadata and schema-level options.
-fn create_sql_options(table_meta: &TableMeta, schema_options: Option<SchemaOptions>) -> OptionMap {
+pub fn create_sql_options(
+    table_meta: &TableMeta,
+    schema_options: Option<SchemaOptions>,
+) -> OptionMap {
     let table_opts = &table_meta.options;
     let logical_metric = is_metric_logical_table(table_meta);
     let mut options = OptionMap::default();
@@ -252,7 +255,7 @@ fn create_column(column_schema: &ColumnSchema, quote_style: char) -> Result<Colu
 /// Returns the primary key columns for `SHOW CREATE TABLE` statement.
 ///
 /// For metric engine, it will only return the primary key columns that are not internal columns.
-fn primary_key_columns_for_show_create<'a>(
+pub fn primary_key_columns_for_show_create<'a>(
     table_meta: &'a TableMeta,
     engine: &str,
 ) -> Vec<&'a String> {
