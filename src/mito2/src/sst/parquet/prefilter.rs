@@ -362,16 +362,15 @@ pub(crate) fn build_bulk_filter_plan(
 /// between row groups.
 ///
 /// When a file-local JSON2 leaf binding rewrote a predicate subtree to an internal column,
-/// `enable_json_leaf_prefilter` admits that filter so the pass reads only its leaf instead of
-/// the whole JSON2 root. A read that rewrites its JSON2 columns, or a compaction that must keep
-/// every row it reads, clears that flag and keeps its other prefilters.
+/// its filter is admitted so the pass reads only that leaf instead of the whole JSON2 root.
+/// A read that rewrites its JSON2 columns, or a compaction that must keep every row it reads,
+/// produces no bindings and keeps its other prefilters.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_reader_filter_plan(
     predicate: Option<&Predicate>,
     expected_metadata: Option<&RegionMetadata>,
     pre_filter_mode: PreFilterMode,
     enable_predicate_prefilter: bool,
-    enable_json_leaf_prefilter: bool,
     postpone_time_index_filter: bool,
     read_format: &FlatReadFormat,
     codec: &Arc<dyn PrimaryKeyCodec>,
@@ -444,21 +443,17 @@ pub(crate) fn build_reader_filter_plan(
             // we can evaluate the simple filter directly during prefilter.
             let direct_prefilter = can_direct_prefilter(filter_ctx.semantic_type());
             if direct_prefilter {
-                if is_bound {
-                    if enable_json_leaf_prefilter {
-                        prefilter_simple_filters.push(filter_ctx);
-                    }
-                    continue;
+                if !is_bound {
+                    assert!(
+                        read_format
+                            .arrow_schema()
+                            .column_with_name(filter.column_name())
+                            .is_some(),
+                        "Column '{}' is not present in the arrow schema {:?}",
+                        filter.column_name(),
+                        read_format.arrow_schema(),
+                    );
                 }
-                assert!(
-                    read_format
-                        .arrow_schema()
-                        .column_with_name(filter.column_name())
-                        .is_some(),
-                    "Column '{}' is not present in the arrow schema {:?}",
-                    filter.column_name(),
-                    read_format.arrow_schema(),
-                );
                 prefilter_simple_filters.push(filter_ctx);
                 continue;
             }
@@ -493,13 +488,7 @@ pub(crate) fn build_reader_filter_plan(
             bindings,
         ) && can_direct_prefilter(filter.semantic_type())
         {
-            if filter.leaf_binding().is_some() {
-                if enable_json_leaf_prefilter {
-                    prefilter_physical_filters.push(filter);
-                }
-            } else {
-                prefilter_physical_filters.push(filter);
-            }
+            prefilter_physical_filters.push(filter);
         }
     }
 
@@ -1440,14 +1429,13 @@ fn prefilter_cache_entries<'a>(
                 .unwrap_or(false)
         })
         .map(move |(idx, filter_ctx)| {
-            let expr_strs = smallvec![filter_ctx.expr_str().to_string()];
             let key = filter_ctx.leaf_binding().is_none().then(|| {
                 PrefilterKey::new(
                     file_id,
                     row_group_idx,
                     simple_row_selection.clone(),
                     schema_version,
-                    expr_strs,
+                    smallvec![filter_ctx.expr_str().to_string()],
                 )
             });
             PrefilterEntry {
@@ -1462,14 +1450,13 @@ fn prefilter_cache_entries<'a>(
         .enumerate()
         .filter(|(_, filter_ctx)| filter_ctx.is_immutable())
         .map(move |(idx, filter_ctx)| {
-            let expr_strs = smallvec![filter_ctx.expr_str().to_string()];
             let key = filter_ctx.leaf_binding().is_none().then(|| {
                 PrefilterKey::new(
                     file_id,
                     row_group_idx,
                     physical_row_selection.clone(),
                     schema_version,
-                    expr_strs,
+                    smallvec![filter_ctx.expr_str().to_string()],
                 )
             });
             PrefilterEntry {
@@ -2595,7 +2582,6 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
-            true,
             false,
             &read_format,
             &build_primary_key_codec(metadata.as_ref()),
@@ -2626,7 +2612,6 @@ mod tests {
             None,
             PreFilterMode::SkipFields,
             true,
-            true,
             false,
             &full_read_format,
             &codec,
@@ -2649,7 +2634,6 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             true,
-            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
@@ -2667,7 +2651,6 @@ mod tests {
             ))])),
             None,
             PreFilterMode::All,
-            true,
             true,
             true,
             &full_read_format,
@@ -2700,7 +2683,6 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
-            true,
             false,
             &projected_read_format,
             &metric_codec,
@@ -2727,7 +2709,6 @@ mod tests {
             None,
             PreFilterMode::All,
             false,
-            true,
             true,
             &projected_read_format,
             &metric_codec,
@@ -2795,7 +2776,6 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
-            true,
             false,
             &read_format,
             &codec,
@@ -2812,7 +2792,6 @@ mod tests {
             Some(&predicate()),
             None,
             PreFilterMode::SkipFields,
-            true,
             true,
             false,
             &read_format,
@@ -2831,7 +2810,6 @@ mod tests {
             None,
             PreFilterMode::SkipFields,
             true,
-            true,
             false,
             &read_format,
             &codec,
@@ -2849,7 +2827,6 @@ mod tests {
             None,
             PreFilterMode::All,
             false,
-            true,
             false,
             &read_format,
             &codec,
@@ -2881,7 +2858,6 @@ mod tests {
             None,
             PreFilterMode::All,
             true,
-            true,
             false,
             &read_format,
             &codec,
@@ -2892,7 +2868,6 @@ mod tests {
             Some(&Predicate::new(vec![expr_b, expr_a])),
             None,
             PreFilterMode::All,
-            true,
             true,
             false,
             &read_format,

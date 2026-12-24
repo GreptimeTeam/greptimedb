@@ -21,7 +21,7 @@
 //! internal column names once per file so row-group pruning and prefiltering can share the
 //! ordinary column machinery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use api::v1::SemanticType;
 use arrow_schema::extension::ExtensionType;
@@ -185,44 +185,21 @@ pub(crate) fn bind_json_leaf_predicate(
     if !read_format.batch_has_raw_pk_columns() {
         return None;
     }
+    if !predicate
+        .exprs()
+        .iter()
+        .any(|expr| expr.exists(predicate_has_json_get).unwrap_or(false))
+    {
+        return None;
+    }
 
     let arrow_schema = read_format.arrow_schema();
-    let mut used_names = HashSet::new();
-    used_names.extend(
-        arrow_schema
-            .fields()
-            .iter()
-            .map(|field| field.name().clone()),
-    );
-    used_names.extend(
-        sst_meta
-            .column_metadatas
-            .iter()
-            .map(|column| column.column_schema.name.clone()),
-    );
-    if let Some(expected_meta) = expected_meta {
-        used_names.extend(
-            expected_meta
-                .column_metadatas
-                .iter()
-                .map(|column| column.column_schema.name.clone()),
-        );
-    }
-    used_names.extend(
-        parquet_schema
-            .root_schema()
-            .get_fields()
-            .iter()
-            .map(|field| field.name().to_string()),
-    );
-
     let mut builder = BindingBuilder {
         sst_meta,
         expected_meta,
         read_format,
         arrow_schema,
         parquet_schema,
-        used_names,
         bindings: Vec::new(),
         by_key: HashMap::new(),
         by_name: HashMap::new(),
@@ -267,7 +244,6 @@ struct BindingBuilder<'a> {
     read_format: &'a FlatReadFormat,
     arrow_schema: &'a SchemaRef,
     parquet_schema: &'a SchemaDescriptor,
-    used_names: HashSet<String>,
     bindings: Vec<JsonLeafBinding>,
     by_key: HashMap<(ColumnId, Vec<String>, ArrowDataType), usize>,
     by_name: HashMap<String, usize>,
@@ -275,6 +251,21 @@ struct BindingBuilder<'a> {
 }
 
 impl BindingBuilder<'_> {
+    fn synthetic_name_in_use(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+            || self.arrow_schema.column_with_name(name).is_some()
+            || self.sst_meta.column_by_name(name).is_some()
+            || self
+                .expected_meta
+                .is_some_and(|meta| meta.column_by_name(name).is_some())
+            || self
+                .parquet_schema
+                .root_schema()
+                .get_fields()
+                .iter()
+                .any(|field| field.name() == name)
+    }
+
     fn bind_expr(&mut self, expr: &Expr) -> Option<Expr> {
         let Expr::ScalarFunction(function) = expr else {
             return None;
@@ -339,11 +330,10 @@ impl BindingBuilder<'_> {
             let synthetic_name = loop {
                 let candidate = format!("__json_leaf_{}", self.next_name);
                 self.next_name += 1;
-                if !self.used_names.contains(&candidate) {
+                if !self.synthetic_name_in_use(&candidate) {
                     break candidate;
                 }
             };
-            self.used_names.insert(synthetic_name.clone());
             let index = self.bindings.len();
             self.by_name.insert(synthetic_name.clone(), index);
             self.by_key.insert(key, index);
@@ -362,6 +352,13 @@ impl BindingBuilder<'_> {
             binding.synthetic_name.clone(),
         )))
     }
+}
+
+fn predicate_has_json_get(expr: &Expr) -> datafusion_common::Result<bool> {
+    Ok(matches!(
+        expr,
+        Expr::ScalarFunction(function) if function.func.name() == json_get::NAME
+    ))
 }
 
 fn parse_json_get_call(

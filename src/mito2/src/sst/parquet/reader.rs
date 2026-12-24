@@ -569,10 +569,12 @@ impl ParquetReaderBuilder {
         let projection_plan =
             build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
-        let enable_json_leaf_binding = !self.compaction
-            && self.json2_rewrite_targets.is_empty()
-            && !self.pre_filter_mode.skip_fields();
-        let bound_json_leaf_predicate = if enable_json_leaf_binding {
+        let bound_json_leaf_predicate = if self.compaction
+            || !self.json2_rewrite_targets.is_empty()
+            || self.pre_filter_mode.skip_fields()
+        {
+            None
+        } else {
             self.predicate.as_ref().and_then(|predicate| {
                 bind_json_leaf_predicate(
                     predicate,
@@ -582,8 +584,6 @@ impl ParquetReaderBuilder {
                     parquet_schema_desc,
                 )
             })
-        } else {
-            None
         };
         let json_leaf_bindings = bound_json_leaf_predicate
             .as_ref()
@@ -624,7 +624,6 @@ impl ParquetReaderBuilder {
             self.expected_metadata.as_deref(),
             self.pre_filter_mode,
             self.enable_predicate_prefilter,
-            enable_json_leaf_binding,
             self.postpone_time_index_filter,
             &read_format,
             &codec,
@@ -2174,9 +2173,6 @@ impl SimpleFilterContext {
         let expr_str = format!("{expr:?}");
         if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(filter.column_name()))
         {
-            if !binding.validate_root(sst_meta, expected_meta) {
-                return None;
-            }
             return Some(Self {
                 filter: MaybeFilter::Filter(filter),
                 expr_str,
@@ -2349,9 +2345,6 @@ impl PhysicalFilterContext {
         let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
         if let Some(binding) = bindings.and_then(|bindings| bindings.by_name(&column_name)) {
-            if !binding.validate_root(sst_meta, expected_meta) {
-                return None;
-            }
             let field = Arc::new(Field::new(&column_name, binding.leaf_type().clone(), true));
             let schema = Arc::new(ArrowSchema::new(vec![field]));
             let physical_expr = Predicate::to_physical_expr(expr, &schema)
@@ -3476,7 +3469,6 @@ mod tests {
             Some(&predicate),
             None,
             PreFilterMode::All,
-            true,
             true,
             false,
             &read_format,
