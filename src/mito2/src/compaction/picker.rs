@@ -65,6 +65,14 @@ pub struct SerializedPickerOutput {
     pub max_file_size: Option<usize>,
 }
 
+impl SerializedPickerOutput {
+    /// Iterates over merge inputs in output order, excluding expired SSTs.
+    /// A file shared by multiple windows appears once per window.
+    pub fn input_files(&self) -> impl Iterator<Item = &FileMeta> {
+        self.outputs.iter().flat_map(|output| &output.inputs)
+    }
+}
+
 impl From<&PickerOutput> for SerializedPickerOutput {
     fn from(input: &PickerOutput) -> Self {
         let outputs = input
@@ -256,6 +264,12 @@ mod tests {
             serde_json::to_string(&SerializedPickerOutput::from(&picker_output)).unwrap();
         let serialized_picker_output: SerializedPickerOutput =
             serde_json::from_str(&picker_output_str).unwrap();
+        assert!(
+            serialized_picker_output.input_files().eq(inputs_file_handle
+                .iter()
+                .chain(&inputs_file_handle)
+                .map(FileHandle::meta_ref))
+        );
         let picker_output_from_serialized =
             PickerOutput::from_serialized(serialized_picker_output, new_noop_file_purger());
 
