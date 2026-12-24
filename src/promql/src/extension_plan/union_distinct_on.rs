@@ -17,12 +17,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use ahash::RandomState;
-use datafusion::arrow::array::{Array, AsArray, BooleanArray, BooleanBufferBuilder};
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, Int64Array,
+};
+use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DFSchema, DFSchemaRef, HashSet};
+use datafusion::common::{DFSchema, DFSchemaRef, HashMap, HashSet};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -401,9 +403,12 @@ impl ExecutionPlan for UnionDistinctOnExec {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let left_stream = self.left.execute(partition, context.clone())?;
 
-        let mut key_indices = self.compare_key_indices.clone();
-        key_indices.push(self.ts_col_idx);
-        let keys = MatchKeys::try_new(key_indices, &self.output_schema, &context)?;
+        let keys = MatchKeys::try_new(
+            self.compare_key_indices.clone(),
+            self.ts_col_idx,
+            &self.output_schema,
+            &context,
+        )?;
 
         Ok(Box::pin(UnionDistinctOnStream {
             left: left_stream,
@@ -463,26 +468,55 @@ enum StreamPhase {
     Done,
 }
 
-/// PromQL `or` only suppresses rows that match a complete left key. A hash alone
-/// can conflate distinct label sets, including swapped source and destination labels.
+/// Intern complete label tuples once across evaluation steps. A hash alone can
+/// conflate distinct tuples, including swapped source and destination labels.
 struct MatchKeys {
     indices: Box<[usize]>,
+    ts_col_idx: Option<usize>,
     converter: RowConverter,
-    lhs: HashSet<Box<[u8]>, RandomState>,
+    labels: HashMap<Box<[u8]>, Series, RandomState>,
+    lhs: HashSet<(usize, i64), RandomState>,
     reservation: MemoryReservation,
 }
 
+struct Series {
+    id: usize,
+    // NULL is a separate timestamp, not a sentinel that could alias an i64.
+    has_null_time: bool,
+}
+
 struct KeyChunk {
-    rows: Rows,
+    rows: Option<Rows>,
+    count: usize,
     _scratch: MemoryReservation,
+}
+
+impl KeyChunk {
+    fn label(&self, index: usize) -> &[u8] {
+        // on() has a single empty tuple, including when the batch has no labels.
+        self.rows
+            .as_ref()
+            .map_or(&[], |rows| rows.row(index).data())
+    }
 }
 
 impl MatchKeys {
     fn try_new(
-        indices: Vec<usize>,
+        mut indices: Vec<usize>,
+        ts_col_idx: usize,
         schema: &SchemaRef,
         context: &TaskContext,
     ) -> DataFusionResult<Self> {
+        // PromQL timestamps and Int64 share the same physical representation.
+        // Preserve row equality for other Arrow types accepted by the logical node.
+        indices.retain(|&i| i != ts_col_idx);
+        let ts_col_idx = match schema.field(ts_col_idx).data_type() {
+            DataType::Int64 | DataType::Timestamp(_, _) => Some(ts_col_idx),
+            _ => {
+                indices.push(ts_col_idx);
+                None
+            }
+        };
         let fields = indices
             .iter()
             .map(|&i| SortField::new(schema.field(i).data_type().clone()))
@@ -491,10 +525,19 @@ impl MatchKeys {
         let reservation = MemoryConsumer::new("UnionDistinctOn").register(context.memory_pool());
         Ok(Self {
             indices: indices.into_boxed_slice(),
+            ts_col_idx,
             converter,
+            labels: HashMap::default(),
             lhs: HashSet::default(),
             reservation,
         })
+    }
+
+    fn times(&self, batch: &RecordBatch) -> DataFusionResult<Option<ArrayRef>> {
+        self.ts_col_idx
+            .map(|i| compute::cast(batch.column(i), &DataType::Int64))
+            .transpose()
+            .map_err(Into::into)
     }
 
     fn encode_chunk(&self, batch: &RecordBatch, start: usize) -> DataFusionResult<KeyChunk> {
@@ -503,6 +546,13 @@ impl MatchKeys {
         const TARGET_BYTES: usize = 32 * 1024;
         let mut count = (batch.num_rows() - start).min(256);
         let scratch = self.reservation.new_empty();
+        if self.indices.is_empty() {
+            return Ok(KeyChunk {
+                rows: None,
+                count,
+                _scratch: scratch,
+            });
+        }
         loop {
             // Arrow holds the row lengths and the output offsets during conversion.
             let bytes = size_of::<Rows>()
@@ -533,7 +583,8 @@ impl MatchKeys {
                 scratch.try_resize(rows.size())?;
             }
             return Ok(KeyChunk {
-                rows,
+                rows: Some(rows),
+                count,
                 _scratch: scratch,
             });
         }
@@ -544,56 +595,77 @@ impl MatchKeys {
             self.reservation
                 .try_grow(self.converter.size() + size_of_val(self.indices.as_ref()))?;
         }
+        let times = self.times(batch)?;
+        let times = times.as_ref().map(|a| a.as_primitive::<Int64Type>());
         let mut start = 0;
         while start < batch.num_rows() {
             let chunk = self.encode_chunk(batch, start)?;
-            self.insert_rows(&chunk.rows)?;
-            start += chunk.rows.num_rows();
+            for offset in 0..chunk.count {
+                self.insert(chunk.label(offset), timestamp(times, start + offset))?;
+            }
+            start += chunk.count;
         }
         Ok(())
     }
 
-    fn insert_rows(&mut self, rows: &Rows) -> DataFusionResult<()> {
-        // When no rehash is possible, reserve once per chunk and refund
-        // duplicates. A tight budget must still allow existing keys.
-        if rows.num_rows() <= self.lhs.capacity() - self.lhs.len() {
-            let mut unused = rows.lengths().sum();
-            if self.reservation.try_grow(unused).is_ok() {
-                for row in rows {
-                    self.lhs.get_or_insert_with(row.data(), |key| {
-                        unused -= key.len();
-                        key.into()
-                    });
-                }
-                self.reservation.shrink(unused);
+    fn insert(&mut self, label: &[u8], time: Option<i64>) -> DataFusionResult<()> {
+        let series = if let Some(series) = self.labels.get_mut(label) {
+            series
+        } else {
+            if self.labels.len() == self.labels.capacity() {
+                grow_table(&self.reservation, self.labels.allocation_size(), || {
+                    self.labels.reserve(1);
+                    self.labels.allocation_size()
+                })?;
+            }
+            self.reservation.try_grow(label.len())?;
+            let id = self.labels.len();
+            self.labels.entry(label.into()).or_insert(Series {
+                id,
+                has_null_time: false,
+            })
+        };
+        let Some(time) = time else {
+            series.has_null_time = true;
+            return Ok(());
+        };
+        let key = (series.id, time);
+        if self.lhs.len() == self.lhs.capacity() {
+            if self.lhs.contains(&key) {
                 return Ok(());
             }
-        }
-
-        for row in rows {
-            let key = row.data();
-            if self.lhs.contains(key) {
-                continue;
-            }
-            if self.lhs.len() == self.lhs.capacity() {
-                // hashbrown allocates the new table before freeing the old
-                // one. Charge both until the rehash finishes.
-                let old = self.lhs.allocation_size();
-                let retained = self.reservation.size() - old;
-                // Allow for the initial four buckets and control bytes,
-                // then for doubling the previous allocation.
-                const INITIAL_TABLE_BYTES: usize = 128;
-                self.reservation
-                    .try_grow((2 * old).max(INITIAL_TABLE_BYTES))?;
+            grow_table(&self.reservation, self.lhs.allocation_size(), || {
                 self.lhs.reserve(1);
-                self.reservation
-                    .try_resize(retained + self.lhs.allocation_size())?;
-            }
-            self.reservation.try_grow(key.len())?;
-            self.lhs.insert(key.into());
+                self.lhs.allocation_size()
+            })?;
         }
+        self.lhs.insert(key);
         Ok(())
     }
+
+    fn contains(&self, label: &[u8], time: Option<i64>) -> bool {
+        self.labels.get(label).is_some_and(|series| match time {
+            Some(time) => self.lhs.contains(&(series.id, time)),
+            None => series.has_null_time,
+        })
+    }
+}
+
+// hashbrown allocates the replacement table before freeing the old one. Both
+// allocations must be charged until the rehash completes.
+fn grow_table(
+    reservation: &MemoryReservation,
+    old: usize,
+    reserve: impl FnOnce() -> usize,
+) -> DataFusionResult<()> {
+    let retained = reservation.size() - old;
+    reservation.try_grow((2 * old).max(256))?;
+    reservation.try_resize(retained + reserve())
+}
+
+fn timestamp(times: Option<&Int64Array>, index: usize) -> Option<i64> {
+    // Without a native i64 time column the timestamp is already in the encoded key.
+    times.map_or(Some(0), |a| a.is_valid(index).then(|| a.value(index)))
 }
 
 // The planner normalizes labels to strings and adds a fixed-width timestamp.
@@ -627,20 +699,22 @@ fn column_bytes(array: &dyn Array, start: usize, count: usize) -> usize {
 impl UnionDistinctOnStream {
     fn filter_rhs_batch(&mut self, batch: RecordBatch) -> DataFusionResult<Option<RecordBatch>> {
         let keys = self.keys.as_mut().expect("active stream has match keys");
-        if keys.lhs.is_empty() || batch.num_rows() == 0 {
+        if keys.labels.is_empty() || batch.num_rows() == 0 {
             return Ok(Some(with_schema(batch, self.output_schema.clone())?));
         }
         // A bitmap keeps the input batch order without building two copies
         // of the survivor indices. Allocate it only for mixed batches.
         let mask_bytes = keys.reservation.new_empty();
+        let times = keys.times(&batch)?;
+        let times = times.as_ref().map(|a| a.as_primitive::<Int64Type>());
         let mut mask: Option<BooleanBufferBuilder> = None;
         let mut first = None;
         let mut start = 0;
         while start < batch.num_rows() {
             let chunk = keys.encode_chunk(&batch, start)?;
-            for (offset, row) in chunk.rows.iter().enumerate() {
-                let keep = !keys.lhs.contains(row.data());
+            for offset in 0..chunk.count {
                 let index = start + offset;
+                let keep = !keys.contains(chunk.label(offset), timestamp(times, index));
                 if mask.is_none() && keep != *first.get_or_insert(keep) {
                     mask_bytes.try_grow(batch.num_rows().div_ceil(8).next_multiple_of(64))?;
                     let mut bits = BooleanBufferBuilder::new(batch.num_rows());
@@ -651,7 +725,7 @@ impl UnionDistinctOnStream {
                     bits.append(keep);
                 }
             }
-            start += chunk.rows.num_rows();
+            start += chunk.count;
         }
         let batch = match mask {
             Some(bits) => {
@@ -750,7 +824,6 @@ fn with_schema(batch: RecordBatch, schema: SchemaRef) -> DataFusionResult<Record
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-/// Utility function to take ordered rows from a record batch.
 #[cfg(test)]
 mod test {
     use std::collections::VecDeque;
@@ -1077,7 +1150,7 @@ mod test {
     ) -> UnionDistinctOnStream {
         let metrics = ExecutionPlanMetricsSet::new();
         let context = SessionContext::default().task_ctx();
-        let keys = MatchKeys::try_new(vec![1, 0], &output_schema, &context).unwrap();
+        let keys = MatchKeys::try_new(vec![1], 0, &output_schema, &context).unwrap();
         UnionDistinctOnStream {
             left,
             right_plan: right,
@@ -1420,6 +1493,59 @@ mod test {
     }
 
     #[test]
+    fn range_steps_share_label_storage_across_batches() {
+        let schema = simple_schema("series", false);
+        let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .unwrap();
+        let context = TaskContext::default().with_runtime(runtime);
+        let mut keys = MatchKeys::try_new(vec![1], 0, &schema, &context).unwrap();
+        let labels = (0..64).map(|i| format!("{i:0256}")).collect::<Vec<_>>();
+        for ts in 0..240 {
+            let rows = labels
+                .iter()
+                .map(|label| (ts, label.as_str(), 1.0))
+                .collect::<Vec<_>>();
+            keys.insert_lhs(&simple_batch(schema.clone(), &rows))
+                .unwrap();
+        }
+        assert_eq!(keys.labels.len(), 64);
+        assert_eq!(keys.lhs.len(), 64 * 240);
+        drop(keys);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn on_empty_keeps_null_and_extreme_timestamps_distinct() {
+        use datafusion::arrow::array::TimestampNanosecondArray;
+        use datafusion::arrow::datatypes::TimeUnit;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(TimestampNanosecondArray::from(vec![
+                None,
+                Some(i64::MIN),
+                Some(i64::MAX),
+            ]))],
+        )
+        .unwrap();
+        let mut keys = MatchKeys::try_new(vec![], 0, &schema, &TaskContext::default()).unwrap();
+        keys.insert_lhs(&batch).unwrap();
+        assert_eq!(keys.labels.len(), 1);
+        assert!(keys.contains(&[], None));
+        assert!(keys.contains(&[], Some(i64::MIN)));
+        assert!(keys.contains(&[], Some(i64::MAX)));
+        assert!(!keys.contains(&[], Some(0)));
+    }
+
+    #[test]
     fn rejected_key_does_not_grow_the_set() {
         let schema = simple_schema("series", false);
         let oversized = simple_batch(schema.clone(), &[(1, &"x".repeat(32768), 1.0)]);
@@ -1429,7 +1555,7 @@ mod test {
             .build_arc()
             .unwrap();
         let context = TaskContext::default().with_runtime(runtime);
-        let mut keys = MatchKeys::try_new(vec![1, 0], &schema, &context).unwrap();
+        let mut keys = MatchKeys::try_new(vec![1], 0, &schema, &context).unwrap();
         keys.insert_lhs(&simple_batch(schema, &[(0, "tiny", 1.0)]))
             .unwrap();
         let initial = pool.reserved();
@@ -1450,7 +1576,7 @@ mod test {
             .build_arc()
             .unwrap();
         let context = TaskContext::default().with_runtime(runtime);
-        let mut keys = MatchKeys::try_new(vec![1, 0], &schema, &context).unwrap();
+        let mut keys = MatchKeys::try_new(vec![1], 0, &schema, &context).unwrap();
         let first = simple_batch(schema.clone(), &[(0, "api", 1.0)]);
         keys.insert_lhs(&first).unwrap();
         let capacity = keys.lhs.capacity();
@@ -1511,14 +1637,16 @@ mod test {
         let lhs = simple_batch(schema.clone(), &[(1, &tag, 1.0)]);
         // Reserve enough for one key. A second distinct key of equal length
         // needs additional retained bytes, but the encoding scratch fits.
-        let mut probe = MatchKeys::try_new(vec![1, 0], &schema, &TaskContext::default()).unwrap();
+        let mut probe = MatchKeys::try_new(vec![1], 0, &schema, &TaskContext::default()).unwrap();
         probe.insert_lhs(&lhs).unwrap();
         let retained = probe.reservation.size();
-        let limit = retained + probe.encode_chunk(&lhs, 0).unwrap()._scratch.size();
+        let scratch = probe.encode_chunk(&lhs, 0).unwrap()._scratch.size();
+        let limit = 64 * 1024;
         drop(probe);
 
-        for second_ts in [1, 2] {
-            let second = simple_batch(schema.clone(), &[(second_ts, &tag, 2.0)]);
+        let other_tag = "y".repeat(tag.len());
+        for second_tag in [&tag, &other_tag] {
+            let second = simple_batch(schema.clone(), &[(1, second_tag, 2.0)]);
             let exec = plan.to_execution_plan(
                 source_exec_batches(schema.clone(), vec![lhs.clone(), second.clone()]),
                 source_exec_batches(schema.clone(), vec![]),
@@ -1529,10 +1657,12 @@ mod test {
                 .build_arc()
                 .unwrap();
             let context = Arc::new(TaskContext::default().with_runtime(runtime));
+            let other = MemoryConsumer::new("other").register(context.memory_pool());
             let mut stream = exec.execute(0, context).unwrap();
             assert_eq!(stream.next().await.unwrap().unwrap(), lhs);
             assert_eq!(pool.reserved(), retained);
-            if second_ts == 1 {
+            other.try_grow(limit - retained - scratch).unwrap();
+            if second_tag == &tag {
                 assert_eq!(stream.next().await.unwrap().unwrap(), second);
                 assert!(stream.next().await.is_none());
             } else {
@@ -1541,6 +1671,7 @@ mod test {
                     Some(Err(DataFusionError::ResourcesExhausted(_)))
                 ));
             }
+            drop(other);
             assert_eq!(pool.reserved(), 0);
             assert!(stream.next().await.is_none());
         }
