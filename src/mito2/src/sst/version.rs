@@ -182,6 +182,10 @@ impl SstVersion {
         file_purger: FilePurgerRef,
         files_to_add: impl Iterator<Item = impl Into<FileMetaRef>>,
     ) {
+        let mut files_to_add = files_to_add.peekable();
+        if files_to_add.peek().is_none() {
+            return;
+        }
         self.json_path_directory = Arc::new(JsonPathDirectory::default());
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_add {
@@ -260,6 +264,10 @@ impl SstVersion {
     /// # Panics
     /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn remove_files(&mut self, files_to_remove: impl Iterator<Item = FileMeta>) {
+        let mut files_to_remove = files_to_remove.peekable();
+        if files_to_remove.peek().is_none() {
+            return;
+        }
         self.json_path_directory = Arc::new(JsonPathDirectory::default());
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
@@ -800,6 +808,9 @@ mod tests {
             &directory,
             &snapshot_before.json_path_directory()
         ));
+        version.add_files(purger.clone(), std::iter::empty::<FileMeta>());
+        version.remove_files(std::iter::empty::<FileMeta>());
+        assert!(Arc::ptr_eq(&directory, &version.json_path_directory()));
         assert_eq!(
             Some(file_a.level),
             directory.file_slot(0).map(|slot| slot.level)

@@ -116,36 +116,29 @@ impl ColumnPostings {
 #[derive(Default)]
 struct PostingNode {
     children: HashMap<JsonPathStep, PostingNode>,
-    present: RoaringBitmap,
-    opaque: RoaringBitmap,
-    exact_materialized: RoaringBitmap,
-    prefix_materialized: RoaringBitmap,
+    exact: RoaringBitmap,
+    prefix: RoaringBitmap,
 }
 
 impl PostingNode {
     fn collect_candidates(&self, path: &[JsonPathStep], output: &mut RoaringBitmap) {
         let mut node = self;
         for step in path {
-            *output |= &node.opaque;
-            *output |= &node.prefix_materialized;
+            *output |= &node.prefix;
             let Some(child) = node.children.get(step) else {
                 return;
             };
             node = child;
         }
-        *output |= &node.present;
-        *output |= &node.opaque;
-        *output |= &node.prefix_materialized;
-        *output |= &node.exact_materialized;
+        *output |= &node.exact;
+        *output |= &node.prefix;
     }
 }
 
 /// Learned paths of one file column.
 struct LearnedColumn {
-    present: Vec<JsonPathKey>,
-    opaque: Vec<JsonPathKey>,
-    exact_materialized: Vec<JsonPathKey>,
-    prefix_materialized: Vec<JsonPathKey>,
+    exact: Vec<JsonPathKey>,
+    prefix: Vec<JsonPathKey>,
 }
 
 /// File-level inverted directory of JSON2 remainder paths for one pinned SST version.
@@ -189,8 +182,8 @@ impl JsonPathDirectory {
     /// Returns the ordinals of files that may hold every query path.
     ///
     /// Returns `None` before the file ordinals were assigned or when there is no path to
-    /// decide. Every returned file must be read; files omitted from the result are proven to
-    /// hold none of the paths.
+    /// decide. Every returned file must be read; a file omitted from the result is proven to
+    /// miss at least one required path.
     pub(crate) fn candidate_ordinals(
         &self,
         metadata: &RegionMetadata,
@@ -201,7 +194,7 @@ impl JsonPathDirectory {
             return None;
         }
         let columns = self.column_postings();
-        let mut candidates = files.all.clone();
+        let mut candidates: Option<RoaringBitmap> = None;
         for (name, path) in targets {
             if path.is_empty() {
                 continue;
@@ -215,24 +208,34 @@ impl JsonPathDirectory {
             let Some(postings) = columns.get(&identity) else {
                 continue;
             };
-            let mut path_candidates = files.all.clone();
-            path_candidates -= &postings.covered;
+            let mut path_candidates = if postings.covered.len() == files.all.len() {
+                RoaringBitmap::new()
+            } else {
+                &files.all - &postings.covered
+            };
             postings
                 .root
                 .collect_candidates(&json_path_key(path), &mut path_candidates);
-            candidates &= &path_candidates;
-            if candidates.is_empty() {
+            candidates = Some(match candidates {
+                Some(mut current) => {
+                    current &= &path_candidates;
+                    current
+                }
+                None => path_candidates,
+            });
+            if candidates.as_ref().is_some_and(RoaringBitmap::is_empty) {
                 break;
             }
         }
-        Some(candidates)
+        Some(candidates.unwrap_or_else(|| files.all.clone()))
     }
 
     /// Learns the paths and materialized prefixes of one observed file column.
     ///
     /// The reader calls this after decoding the file footer it already loaded. A file that
     /// was never assigned an ordinal in this directory, including one from another version,
-    /// is ignored. All posting updates are built before publishing them under the short lock.
+    /// is ignored. Covered columns skip the footer expansion, and all posting updates are
+    /// built before publishing them under the short lock.
     pub(crate) fn learn(
         &self,
         file_id: RegionFileId,
@@ -248,12 +251,34 @@ impl JsonPathDirectory {
             return;
         };
 
+        let mut uncovered = Vec::new();
+        {
+            let columns = self.column_postings();
+            for column in &source_metadata.column_metadatas {
+                let Some(identity) = Json2ColumnIdentity::new(column) else {
+                    continue;
+                };
+                if columns
+                    .get(&identity)
+                    .is_some_and(|postings| postings.covered.contains(ordinal))
+                {
+                    continue;
+                }
+                uncovered.push((column, identity));
+            }
+        }
+        if uncovered.is_empty() {
+            return;
+        }
+
+        let names = uncovered
+            .iter()
+            .map(|(column, _)| column.column_schema.name.as_str())
+            .collect::<Vec<_>>();
+        let entries = stats.column_path_entries(&names);
         let mut learned = Vec::new();
-        for column in &source_metadata.column_metadatas {
-            let Some(identity) = Json2ColumnIdentity::new(column) else {
-                continue;
-            };
-            let Some(entries) = stats.column_path_entries(&column.column_schema.name) else {
+        for ((column, identity), entries) in uncovered.into_iter().zip(entries) {
+            let Some(entries) = entries else {
                 continue;
             };
             let Some((exact_materialized, prefix_materialized)) =
@@ -261,15 +286,11 @@ impl JsonPathDirectory {
             else {
                 continue;
             };
-            learned.push((
-                identity,
-                LearnedColumn {
-                    present: entries.present,
-                    opaque: entries.opaque,
-                    exact_materialized,
-                    prefix_materialized,
-                },
-            ));
+            let mut exact = entries.present;
+            exact.extend(exact_materialized);
+            let mut prefix = entries.opaque;
+            prefix.extend(prefix_materialized);
+            learned.push((identity, LearnedColumn { exact, prefix }));
         }
         if learned.is_empty() {
             return;
@@ -278,19 +299,17 @@ impl JsonPathDirectory {
         let mut columns = self.column_postings();
         for (identity, learned) in learned {
             let postings = columns.entry(identity).or_default();
+            // Another reader may have learned this column between the check and the lock.
+            if postings.covered.contains(ordinal) {
+                continue;
+            }
+            for path in learned.exact {
+                postings.node_mut(&path).exact.insert(ordinal);
+            }
+            for path in learned.prefix {
+                postings.node_mut(&path).prefix.insert(ordinal);
+            }
             postings.covered.insert(ordinal);
-            for path in learned.present {
-                postings.node_mut(&path).present.insert(ordinal);
-            }
-            for path in learned.opaque {
-                postings.node_mut(&path).opaque.insert(ordinal);
-            }
-            for path in learned.exact_materialized {
-                postings.node_mut(&path).exact_materialized.insert(ordinal);
-            }
-            for path in learned.prefix_materialized {
-                postings.node_mut(&path).prefix_materialized.insert(ordinal);
-            }
         }
     }
 }
@@ -413,7 +432,7 @@ impl JsonPathDirectory {
             .entry(identity)
             .or_default()
             .node_mut(&path)
-            .present
+            .exact
             .insert(ordinal);
     }
 }
@@ -478,17 +497,51 @@ mod tests {
         path_metadata(column, 0, ConcreteDataType::json2(JsonNativeType::object()))
     }
 
-    fn json2_batch(column: &str, values: &[Option<&str>]) -> RecordBatch {
-        let json: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
-        let remainder = json_to_variant(&json).unwrap();
-        let remainder_field = Arc::new(remainder.field(JSON2_REMAINDER_FIELD_NAME));
-        let remainder: ArrayRef = ArrayRef::from(remainder);
-        let children = Fields::from(vec![remainder_field]);
-        let data = StructArray::new(children.clone(), vec![remainder], None);
-        let field = Field::new(column, DataType::Struct(children), true).with_extension_type(
-            Json2ExtensionType::new(Arc::new(JsonMetadata::new(JsonSettings::default()))),
-        );
-        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(data)]).unwrap()
+    fn json2_pair_metadata() -> RegionMetadata {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        for (column, column_id) in [("j1", 0), ("j2", 1)] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    column.to_string(),
+                    ConcreteDataType::json2(JsonNativeType::object()),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id,
+            });
+        }
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts".to_string(),
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![]);
+        builder.build().unwrap()
+    }
+
+    fn json2_batch_columns(columns: &[(&str, &[Option<&str>])]) -> RecordBatch {
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut arrays = Vec::with_capacity(columns.len());
+        for (column, values) in columns {
+            let json: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+            let remainder = json_to_variant(&json).unwrap();
+            let remainder_field = Arc::new(remainder.field(JSON2_REMAINDER_FIELD_NAME));
+            let remainder: ArrayRef = ArrayRef::from(remainder);
+            let children = Fields::from(vec![remainder_field]);
+            let data = StructArray::new(children.clone(), vec![remainder], None);
+            let field = Field::new((*column).to_string(), DataType::Struct(children), true)
+                .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                    JsonSettings::default(),
+                ))));
+            fields.push(field);
+            arrays.push(Arc::new(data) as ArrayRef);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
     struct FileStats {
@@ -497,7 +550,11 @@ mod tests {
     }
 
     fn file_stats(values: &[Option<&str>], row_group_rows: usize) -> FileStats {
-        let batch = json2_batch("data", values);
+        file_stats_columns(&[("data", values)], row_group_rows)
+    }
+
+    fn file_stats_columns(columns: &[(&str, &[Option<&str>])], row_group_rows: usize) -> FileStats {
+        let batch = json2_batch_columns(columns);
         let mut builder = PathStatsBuilder::new(row_group_rows);
         builder.update(&batch);
         let key_value = builder.finish().unwrap();
@@ -546,6 +603,46 @@ mod tests {
         SchemaDescriptor::new(Arc::new(
             Type::group_type_builder("schema")
                 .with_fields(vec![root])
+                .build()
+                .unwrap(),
+        ))
+    }
+
+    fn two_column_schema() -> SchemaDescriptor {
+        let metadata = Arc::new(
+            Type::primitive_type_builder("metadata", parquet::basic::Type::BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let value = Arc::new(
+            Type::primitive_type_builder("value", parquet::basic::Type::BYTE_ARRAY)
+                .with_repetition(Repetition::REQUIRED)
+                .build()
+                .unwrap(),
+        );
+        let remainder = Arc::new(
+            Type::group_type_builder(JSON2_REMAINDER_FIELD_NAME)
+                .with_repetition(Repetition::OPTIONAL)
+                .with_logical_type(Some(LogicalType::Variant(VariantType {
+                    specification_version: None,
+                })))
+                .with_fields(vec![metadata, value])
+                .build()
+                .unwrap(),
+        );
+        let root = |name: &str| {
+            Arc::new(
+                Type::group_type_builder(name)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_fields(vec![remainder.clone()])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![root("j1"), root("j2")])
                 .build()
                 .unwrap(),
         ))
@@ -952,6 +1049,18 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(
+            RoaringBitmap::from_iter([0, 2]),
+            directory
+                .candidate_ordinals(
+                    &metadata,
+                    &[
+                        ("unknown".to_string(), key_path(&["p1"])),
+                        ("data".to_string(), key_path(&["p1"])),
+                    ]
+                )
+                .unwrap()
+        );
 
         // File 2 keeps both paths in different row groups; file-level selection over-retains it
         // and the existing row-group statistics still decide each group.
@@ -968,5 +1077,60 @@ mod tests {
             }
         }
         assert!(expected_groups.is_empty());
+    }
+
+    #[test]
+    fn test_json_path_directory_learn_skips_covered_columns() {
+        let schema = remainder_schema();
+        let metadata = json2_metadata("data");
+        let first = file_stats(&[Some(r#"{"a":1}"#)], 1);
+        let second = file_stats(&[Some(r#"{"b":1}"#)], 1);
+        let ids = file_ids(1);
+        let directory = JsonPathDirectory::for_test(ids.iter().map(|id| (*id, 0)));
+        let candidates = |path: Vec<JsonPathSegment>| {
+            directory
+                .candidate_ordinals(&metadata, &[("data".to_string(), path)])
+                .unwrap()
+        };
+
+        directory.learn(ids[0], 0, &metadata, &schema, &first.stats);
+        assert_eq!(RoaringBitmap::from_iter([0]), candidates(key_path(&["a"])));
+        assert!(candidates(key_path(&["b"])).is_empty());
+
+        // The second observation of the same file and column is ignored.
+        directory.learn(ids[0], 0, &metadata, &schema, &second.stats);
+        assert_eq!(RoaringBitmap::from_iter([0]), candidates(key_path(&["a"])));
+        assert!(candidates(key_path(&["b"])).is_empty());
+        let column = metadata.column_by_name("data").unwrap();
+        assert_eq!(1, directory.covered_count_for_test(column));
+    }
+
+    #[test]
+    fn test_json_path_directory_learns_each_json2_column() {
+        let schema = two_column_schema();
+        let metadata = json2_pair_metadata();
+        let file = file_stats_columns(
+            &[("j1", &[Some(r#"{"a":1}"#)]), ("j2", &[Some(r#"{"b":1}"#)])],
+            1,
+        );
+        let ids = file_ids(1);
+        let directory = JsonPathDirectory::for_test(ids.iter().map(|id| (*id, 0)));
+        directory.learn(ids[0], 0, &metadata, &schema, &file.stats);
+
+        for column in ["j1", "j2"] {
+            assert_eq!(
+                1,
+                directory.covered_count_for_test(metadata.column_by_name(column).unwrap())
+            );
+        }
+        let candidates = |column: &str, key: &str| {
+            directory
+                .candidate_ordinals(&metadata, &[(column.to_string(), key_path(&[key]))])
+                .unwrap()
+        };
+        assert_eq!(RoaringBitmap::from_iter([0]), candidates("j1", "a"));
+        assert!(candidates("j1", "b").is_empty());
+        assert_eq!(RoaringBitmap::from_iter([0]), candidates("j2", "b"));
+        assert!(candidates("j2", "a").is_empty());
     }
 }

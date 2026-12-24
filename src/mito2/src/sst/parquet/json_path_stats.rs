@@ -727,11 +727,36 @@ impl PathStats {
         Self::decode(payload)
     }
 
-    /// Returns the paths recorded under `column` by any row group of the file.
+    /// Returns the paths recorded under each of `columns` by any row group of the file.
     ///
-    /// Returns `None` when the column is not described or when its root is missing or
-    /// opaque in any row group, which leaves every path below the column unknown.
-    pub(crate) fn column_path_entries(&self, column: &str) -> Option<ColumnPathEntries> {
+    /// The row-group node sets are summarized once for all requested columns. An entry is
+    /// `None` when its column is not described or when its root is missing or opaque in any
+    /// row group, which leaves every path below the column unknown.
+    pub(crate) fn column_path_entries(&self, columns: &[&str]) -> Vec<Option<ColumnPathEntries>> {
+        let roots = columns
+            .iter()
+            .map(|column| self.described_root(column))
+            .collect::<Vec<_>>();
+        if roots.iter().all(Option::is_none) {
+            return roots.into_iter().map(|_| None).collect();
+        }
+
+        let mut present_nodes = HashSet::new();
+        let mut opaque_nodes = HashSet::new();
+        for group in &self.groups {
+            present_nodes.extend(group.nodes.iter().copied());
+            opaque_nodes.extend(group.opaque.iter().copied());
+        }
+        roots
+            .into_iter()
+            .map(|root| {
+                root.map(|root| self.column_path_entries_from(root, &present_nodes, &opaque_nodes))
+            })
+            .collect()
+    }
+
+    /// Returns the root of `column` when its paths are completely described in every row group.
+    fn described_root(&self, column: &str) -> Option<u32> {
         let root = *self.roots.get(column)?;
         if self.groups.is_empty()
             || self
@@ -741,17 +766,16 @@ impl PathStats {
         {
             return None;
         }
+        Some(root)
+    }
 
-        let present_nodes = self
-            .groups
-            .iter()
-            .flat_map(|group| group.nodes.iter().copied())
-            .collect::<HashSet<_>>();
-        let opaque_nodes = self
-            .groups
-            .iter()
-            .flat_map(|group| group.opaque.iter().copied())
-            .collect::<HashSet<_>>();
+    /// Collects the recorded paths below `root` from the summarized row-group node sets.
+    fn column_path_entries_from(
+        &self,
+        root: u32,
+        present_nodes: &HashSet<u32>,
+        opaque_nodes: &HashSet<u32>,
+    ) -> ColumnPathEntries {
         let mut entries = ColumnPathEntries {
             present: Vec::new(),
             opaque: Vec::new(),
@@ -783,7 +807,7 @@ impl PathStats {
                 stack.push((*child, child_path));
             }
         }
-        Some(entries)
+        entries
     }
 
     /// Restores the statistics from the footer payload.
