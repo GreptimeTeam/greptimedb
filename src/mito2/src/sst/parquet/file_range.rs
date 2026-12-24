@@ -523,8 +523,9 @@ impl RangeBase {
         // Keep it for merge/dedup and evaluate the field predicate on the merged row.
         // This also applies to added non-JSON2 fields, not only JSON2 columns.
         let filters = self.filters.iter().filter(|ctx| {
-            !(skip_fields && ctx.semantic_type() == SemanticType::Field
-                || skip_tags && ctx.semantic_type() == SemanticType::Tag)
+            ctx.json_binding().is_none()
+                && !(skip_fields && ctx.semantic_type() == SemanticType::Field
+                    || skip_tags && ctx.semantic_type() == SemanticType::Tag)
         });
         if filters
             .clone()
