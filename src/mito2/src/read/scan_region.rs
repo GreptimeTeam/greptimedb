@@ -405,11 +405,11 @@ impl ScanRegion {
     pub(crate) async fn leader_tail(
         self,
         upper: SequenceNumber,
-        read: crate::extension::NarthexRead,
+        read: crate::extension::NarthexReadRequest,
     ) -> Result<ScanBatchStream> {
         // Field predicates, deletes and the final limit belong after the merge
         // with persisted samples. The original limit remains a read hint.
-        let keys_only = matches!(read, crate::extension::NarthexRead::Series(_));
+        let keys_only = matches!(read, crate::extension::NarthexReadRequest::Series(_));
         let input = self.scan_input_with_keys_only(keys_only).await?;
         crate::read::series_scan::prepared::narthex::leader_tail(input, upper, read)
     }
@@ -628,7 +628,7 @@ impl ScanRegion {
                 .await?;
             match sources {
                 ExtensionSources::Ranges(ranges) => (Some(ranges), false),
-                ExtensionSources::Native(scan) => {
+                ExtensionSources::Narthex(scan) => {
                     let ranges = scan.prepare(&mut self.version, &self.request)?;
                     // A denied exact read can still carry a preselected local file list.
                     // Re-select from the leader's version without changing the denial.

@@ -40,7 +40,7 @@ use crate::error::{
     ScanMemoryExhaustedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::NarthexRead;
+use crate::extension::NarthexReadRequest;
 use crate::read::range::RowGroupIndex;
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
@@ -584,7 +584,7 @@ impl MetadataTagPlan {
                     MemtableSource::Remote(reader) => {
                         let mut stream = reader
                             .clone()
-                            .read(NarthexRead::Series(request.projection.clone()));
+                            .read(NarthexReadRequest::Series(request.projection.clone()));
                         while let Some(raw) = stream.try_next().await? {
                             if let Some((output, _charge)) = convert(&raw)? {
                                 yield output;
@@ -796,7 +796,7 @@ async fn open_series_index(
 pub(crate) fn leader_tail(
     input: ScanInput,
     upper: u64,
-    read: NarthexRead,
+    read: NarthexReadRequest,
 ) -> Result<crate::read::stream::ScanBatchStream> {
     use crate::read::stream::ScanBatch;
 
@@ -820,7 +820,7 @@ pub(crate) fn leader_tail(
     }
     Ok(Box::pin(async_stream::try_stream! {
         match read {
-            NarthexRead::Series(columns) => {
+            NarthexReadRequest::Series(columns) => {
                 let pool = store_api::region_engine::QueryScanContext::default().memory_pool;
                 let conjuncts = super::predicate_conjuncts(input.predicate_group().predicate());
                 for range in ranges {
@@ -836,7 +836,7 @@ pub(crate) fn leader_tail(
                     }
                 }
             }
-            NarthexRead::Samples(ids) => {
+            NarthexReadRequest::Samples(ids) => {
                 // A single remote merge input must stay ordered even when writes
                 // overlap. Keep all versions, sequence numbers and delete markers.
                 let batches = selected_ranges(&input, ranges, ids)?;
@@ -1087,7 +1087,9 @@ impl FormatReader for MemtableSeriesReader {
         let schema = self.schema.clone();
         #[cfg(feature = "enterprise")]
         if let MemtableSource::Remote(reader) = &self.samples.source {
-            return Ok(reader.clone().read(NarthexRead::Series(request.projection)));
+            return Ok(reader
+                .clone()
+                .read(NarthexReadRequest::Series(request.projection)));
         }
         if let Some(part) = &self.samples.encoded {
             let part = part.clone();
@@ -1380,7 +1382,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     let ids = selection.ids().ok_or_else(|| invalid("unselected remote samples"))?;
                     // Consecutive chunks preserve merge order and bound each request.
                     for chunk in ids.chunks(crate::sst::parquet::DEFAULT_READ_BATCH_SIZE) {
-                        let mut stream = reader.clone().read(NarthexRead::Samples(chunk.to_vec()));
+                        let mut stream = reader.clone().read(NarthexReadRequest::Samples(chunk.to_vec()));
                         while let Some(batch) = stream.try_next().await? {
                             yield batch;
                         }
@@ -1484,8 +1486,11 @@ mod tests {
         struct Reader(Mutex<Vec<Vec<MetricSeriesId>>>);
 
         impl NarthexReader for Reader {
-            fn read(self: Arc<Self>, request: NarthexRead) -> crate::read::BoxedRecordBatchStream {
-                let NarthexRead::Samples(ids) = request else {
+            fn read(
+                self: Arc<Self>,
+                request: NarthexReadRequest,
+            ) -> crate::read::BoxedRecordBatchStream {
+                let NarthexReadRequest::Samples(ids) = request else {
                     panic!("expected selected samples");
                 };
                 let key = encode_metric_prefix(ids[0]);
@@ -3037,7 +3042,7 @@ mod tests {
             engine.handle_request(region_id, sparse_metric_put(key, 1000, Some(value)))
         };
         put(id.tsid, "a", 1.0).await?;
-        let view = region.capture_native_sources(TimestampRange::min_to_max())?;
+        let view = region.capture_narthex_sources(TimestampRange::min_to_max())?;
         let scan = |upper| {
             region.scan_leader_tail(
                 ScanRequest {
@@ -3046,7 +3051,7 @@ mod tests {
                 },
                 view.flushed_sequence,
                 view.schema_version,
-                NarthexRead::Samples(vec![id]),
+                NarthexReadRequest::Samples(vec![id]),
             )
         };
         let check = async |mut stream: ScanBatchStream, value: f64| -> Result<()> {
@@ -3078,14 +3083,14 @@ mod tests {
             scan(view.committed_sequence).await,
             Err(crate::error::Error::StaleLeaderView { .. })
         ));
-        let fresh = region.capture_native_sources(TimestampRange::min_to_max())?;
+        let fresh = region.capture_narthex_sources(TimestampRange::min_to_max())?;
         check(scan(fresh.committed_sequence).await?, 2.0).await?;
         Ok(())
     }
 
     #[cfg(feature = "enterprise")]
     #[tokio::test]
-    async fn native_sources_keep_series_indexes_across_a_compacted_time_gap()
+    async fn narthex_sources_keep_series_indexes_across_a_compacted_time_gap()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         use common_time::Timestamp;
         use common_time::range::TimestampRange;
@@ -3108,7 +3113,7 @@ mod tests {
 
         let instant = Some(Timestamp::new_millisecond(3000));
         let gap = TimestampRange::new_inclusive(instant, instant);
-        let before = region.capture_native_sources(gap)?;
+        let before = region.capture_narthex_sources(gap)?;
         assert!(before.files.is_empty());
         assert!(before.series_indexes.is_empty());
 
@@ -3121,7 +3126,7 @@ mod tests {
         engine
             .handle_request(id, RegionRequest::Compact(compact))
             .await?;
-        let after = region.capture_native_sources(gap)?;
+        let after = region.capture_narthex_sources(gap)?;
         assert_eq!(1, after.files.len());
         // Neither index overlaps the query, but both cover the new sample file.
         assert_eq!(2, after.series_indexes.len());

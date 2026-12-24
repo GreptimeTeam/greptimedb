@@ -60,7 +60,8 @@ pub trait ExtensionRange: Debug + Send + Sync {
     /// The row groups number in this range.
     fn num_row_groups(&self) -> u64;
 
-    /// Native readers discover keys independently of the selected sample streams.
+    /// Returns the reader for a Narthex memtable range. The default `None`
+    /// identifies a flat range served by [Self::flat_reader].
     fn narthex_reader(&self) -> Option<Arc<dyn NarthexReader>> {
         None
     }
@@ -90,18 +91,21 @@ pub trait ExtensionFlatRangeReader: Send {
 pub type BoxedExtensionFlatRangeReader = Box<dyn ExtensionFlatRangeReader>;
 
 /// A read against the memtables from one discovery view.
-pub enum NarthexRead {
-    /// Projects the requested series columns without decoding samples.
+pub enum NarthexReadRequest {
+    /// Projects series columns after applying the bound scan's table, tag and
+    /// time predicates. Filter columns need not appear in the projection.
     Series(Vec<String>),
-    /// Reads samples by series ID, timestamp and descending sequence, retaining deletes.
+    /// Requests strictly increasing, unique series IDs. Return samples in ID,
+    /// timestamp and descending sequence order, retaining deletes.
     Samples(Vec<MetricSeriesId>),
 }
 
-/// Reopenable input to a prepared Narthex scan. Each call has independent
-/// traversal state and must use the same sequence boundary.
+/// A reader bound to the original [ScanRequest] and the discovery view.
+/// Each call has independent traversal state and shares the same predicates,
+/// time range and sequence boundary. Field filters run after the sample merge.
 pub trait NarthexReader: Send + Sync {
     /// Opens an independent stream at the sequence captured during discovery.
-    fn read(self: Arc<Self>, request: NarthexRead) -> BoxedRecordBatchStream;
+    fn read(self: Arc<Self>, request: NarthexReadRequest) -> BoxedRecordBatchStream;
 }
 
 /// A provider chooses how its sources participate in a scan, once per request.
@@ -110,11 +114,20 @@ pub enum ExtensionSources {
     Ranges(Vec<BoxedExtensionRange>),
     /// Replaces the entire view. Combining compacted files with stale local
     /// files could read the same rows twice.
-    Native(Box<NativeScan>),
+    Narthex(Box<NarthexScan>),
+}
+
+/// Unflushed memtables selected by a discovery request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemtableTail {
+    /// Inclusive bounds across the overlapping memtables.
+    pub time_range: InclusiveTimeRange,
+    /// Total row count before filtering and deduplication.
+    pub num_rows: u64,
 }
 
 /// A complete set of sources captured from a single leader version.
-pub struct NativeSources {
+pub struct NarthexSources {
     /// Schema used to interpret the unflushed batches.
     pub schema_version: u64,
     /// Samples overlapping the requested time range.
@@ -126,17 +139,17 @@ pub struct NativeSources {
     /// Inclusive upper bound shared by series discovery and sample reads.
     pub committed_sequence: SequenceNumber,
     /// Combined range of overlapping memtables, scanned together for series ordering.
-    pub tail: Option<(InclusiveTimeRange, u64)>,
+    pub tail: Option<MemtableTail>,
 }
 
-/// Native sources bound to the receiving region's file reference manager.
-pub struct NativeScan {
-    sources: NativeSources,
+/// Narthex sources bound to the receiving region's file reference manager.
+pub struct NarthexScan {
+    sources: NarthexSources,
     purger: FilePurgerRef,
     tail: Option<BoxedExtensionRange>,
 }
 
-impl NativeScan {
+impl NarthexScan {
     /// Replaces the SST view only for this scan, leaving the region version intact.
     pub(crate) fn prepare(
         self,
@@ -157,7 +170,7 @@ impl NativeScan {
                 && request.memtable_max_sequence.is_none(),
             InvalidRequestSnafu {
                 region_id,
-                reason: "native follower sources require an unfenced scan"
+                reason: "Narthex follower sources require an unfenced scan"
             }
         );
         let mut ssts = SstVersion::new(version.metadata.clone());
@@ -170,13 +183,13 @@ impl NativeScan {
 
 impl MitoRegion {
     /// Binds the leader's files and lazy memtable reader to this scan only.
-    pub fn native_scan_sources(
+    pub fn narthex_scan_sources(
         &self,
-        sources: NativeSources,
-        make_range: impl FnOnce(InclusiveTimeRange, u64) -> BoxedExtensionRange,
+        mut sources: NarthexSources,
+        make_range: impl FnOnce(MemtableTail) -> BoxedExtensionRange,
     ) -> ExtensionSources {
-        let tail = sources.tail.map(|(time, rows)| make_range(time, rows));
-        ExtensionSources::Native(Box::new(NativeScan {
+        let tail = sources.tail.take().map(make_range);
+        ExtensionSources::Narthex(Box::new(NarthexScan {
             sources,
             tail,
             purger: self.file_purger.clone(),
@@ -190,7 +203,7 @@ impl MitoRegion {
         mut request: ScanRequest,
         flushed_sequence: SequenceNumber,
         schema_version: u64,
-        read: NarthexRead,
+        read: NarthexReadRequest,
     ) -> Result<ScanBatchStream> {
         let region_id = self.region_id();
         let upper = request
@@ -219,7 +232,7 @@ impl MitoRegion {
     }
 
     /// Captures both file lists and the unflushed tail from one version.
-    pub fn capture_native_sources(&self, time: TimestampRange) -> Result<NativeSources> {
+    pub fn capture_narthex_sources(&self, time: TimestampRange) -> Result<NarthexSources> {
         let current = self.version_control.current();
         let version = current.version;
         version.ensure_no_pending_tails()?;
@@ -265,8 +278,12 @@ impl MitoRegion {
                     stats.num_rows() as u64,
                 ))
             })
-            .reduce(|((a, b), n), ((c, d), m)| ((a.min(c), b.max(d)), n + m));
-        Ok(NativeSources {
+            .reduce(|((a, b), n), ((c, d), m)| ((a.min(c), b.max(d)), n + m))
+            .map(|(time_range, num_rows)| MemtableTail {
+                time_range,
+                num_rows,
+            });
+        Ok(NarthexSources {
             schema_version: version.metadata.schema_version,
             files,
             series_indexes,
@@ -280,7 +297,9 @@ impl MitoRegion {
 /// The provider to feed the extension ranges into the mito scanner.
 #[async_trait]
 pub trait ExtensionRangeProvider: Send + Sync {
-    /// Selects the source representation once, before planning ranges.
+    /// Selects sources before planning ranges. Use [ExtensionSources::Narthex]
+    /// for a complete Narthex view and [ExtensionSources::Ranges] for additive
+    /// flat ranges. The default delegates to [Self::find_extension_ranges].
     async fn find_sources(
         &self,
         _format: FormatType,
@@ -293,7 +312,8 @@ pub trait ExtensionRangeProvider: Send + Sync {
             .map(ExtensionSources::Ranges)
     }
 
-    /// Range-only providers can continue to implement the original interface.
+    /// Supplies flat ranges for range-only providers. The default adds no
+    /// ranges and leaves the local scan unchanged.
     async fn find_extension_ranges(
         &self,
         _flushed_sequence: SequenceNumber,
