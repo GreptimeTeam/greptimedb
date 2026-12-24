@@ -72,6 +72,8 @@ use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -717,8 +719,26 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        // Queries share the version's storage alias and window width; each file
+        // adds its own path, size, owner and time bounds.
+        #[cfg(feature = "enterprise")]
+        let remote_read = self.cache_strategy.remote_cache().map(|_| {
+            Arc::new(RemoteReadContext {
+                storage_name: self.version.options.storage.clone(),
+                time_window_size: self
+                    .version
+                    .compaction_time_window
+                    .map(|window| window.as_secs() as i64),
+                logical_region_id: Some(self.version.metadata.region_id),
+            })
+        });
+        #[cfg(feature = "enterprise")]
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
+            .with_remote_read(remote_read);
+        #[cfg(not(feature = "enterprise"))]
+        let input = ScanInput::builder(self.access_layer, mapper).with_time_range(Some(time_range));
+        let input = input
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
@@ -1197,6 +1217,9 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Remote-cache settings of the region, absent when no shared cache exists.
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1273,6 +1296,8 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
+            remote_read: self.remote_read.clone(),
+            #[cfg(feature = "enterprise")]
             extension_ranges: Vec::new(),
         })
     }
@@ -1323,6 +1348,8 @@ impl ScanInput {
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
+                #[cfg(feature = "enterprise")]
+                remote_read: None,
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
@@ -1535,6 +1562,14 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheStrategy) -> Self {
         self.input.cache_strategy = cache;
+        self
+    }
+
+    /// Sets the shared cache a read may consult before the object store.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn with_remote_read(mut self, remote_read: Option<Arc<RemoteReadContext>>) -> Self {
+        self.input.remote_read = remote_read;
         self
     }
 
@@ -1913,7 +1948,10 @@ impl ScanInput {
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
-            .cache(self.cache_strategy.clone())
+            .cache(self.cache_strategy.clone());
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
@@ -2151,7 +2189,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone())
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2877,11 +2916,16 @@ impl StreamContext {
 
         impl fmt::Debug for InputWrapper<'_> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                if !self.input.files.is_empty() {
-                    write!(f, ", \"files\": ")?;
-                    f.debug_list()
-                        .entries(self.input.files.iter().map(|file| FileWrapper { file }))
-                        .finish()?;
+                for (name, files) in [
+                    ("files", &self.input.files),
+                    ("series_files", &self.input.narthex_series_indexes),
+                ] {
+                    if !files.is_empty() {
+                        write!(f, ", \"{name}\": ")?;
+                        f.debug_list()
+                            .entries(files.iter().map(|file| FileWrapper { file }))
+                            .finish()?;
+                    }
                 }
                 write!(f, ", \"flat_format\": {}", self.input.explain_flat_format)?;
                 #[cfg(feature = "enterprise")]

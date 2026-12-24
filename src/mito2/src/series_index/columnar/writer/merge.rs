@@ -22,11 +22,11 @@ use mito_codec::row_converter::sparse::sparse_key_size;
 use smallvec::SmallVec;
 
 use crate::error::Result;
-use crate::series_index::MetricSeriesId;
 use crate::series_index::columnar::codec::{Dictionary, DictionaryBuilder};
 use crate::series_index::columnar::reader::{ColumnarReader, MergeBlock};
 use crate::series_index::columnar::writer::{ColumnarWriter, SeriesBlock, SeriesStats};
 use crate::series_index::columnar::{TimeBounds, invalid};
+use crate::series_index::{DEFAULT_MERGE_FAN_IN, MetricSeriesId};
 use crate::sst::file::FileTimeRange;
 
 /// A nonempty input. Both the head and its code translations belong to this block.
@@ -43,13 +43,17 @@ impl ColumnarWriter {
     /// All inputs are series indexes. Only the first occurrence of each series ID
     /// writes labels; duplicates contribute their counts and time bounds only.
     pub(crate) async fn merge_series(&mut self, mut inputs: Vec<MergeCursor>) -> Result<()> {
+        // Reuse the buffer across rows when a wider merge exceeds its inline capacity.
+        let mut group = SmallVec::with_capacity(inputs.len());
         while !inputs.is_empty() {
-            let group = minimum_group(&inputs);
+            minimum_group(&inputs, &mut group);
             let first = group[0];
             let head = inputs[first].head;
+            // Only the input that writes the row needs its key size.
+            let (key_len, labels) = inputs[first].key_size();
             if let Some((block, chunks)) =
                 self.block
-                    .prepare_row(&self.tags, &self.options, head.id.table_id, head.key_len)?
+                    .prepare_row(&self.tags, &self.options, head.id.table_id, key_len)?
             {
                 // Every output dictionary restarted, even for inputs that have not advanced.
                 for input in &mut inputs {
@@ -58,12 +62,12 @@ impl ColumnarWriter {
                 self.write_block(block, chunks).await?;
             }
             let row = self.block.tsids.len();
-            inputs[first].append_labels(self)?;
+            inputs[first].append_labels(self, labels)?;
             self.block
                 .push(head.id.tsid, inputs[first].stats(self.time_bounds)?);
 
             // Removing exhausted inputs in reverse leaves the remaining indices valid.
-            for index in group.into_iter().rev() {
+            for &index in group.iter().rev() {
                 let input = &mut inputs[index];
                 if index != first {
                     self.block.aggregate(row, input.stats(self.time_bounds)?)?;
@@ -80,10 +84,9 @@ impl ColumnarWriter {
     }
 }
 
-/// Maintenance merges four files. A single pass finds all equal heads, without
-/// putting dictionary references into a heap or comparing equal keys twice.
-fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
-    let mut group = SmallVec::<[usize; 4]>::new();
+/// Finds all equal minimum heads in one pass without putting dictionary references in a heap.
+fn minimum_group(inputs: &[MergeCursor], group: &mut SmallVec<[usize; DEFAULT_MERGE_FAN_IN]>) {
+    group.clear();
     group.push(0);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         let best = &inputs[group[0]];
@@ -94,30 +97,21 @@ fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
         }
         group.push(index);
     }
-    group
 }
 
 #[derive(Clone, Copy)]
 struct Head {
     row: usize,
     id: MetricSeriesId,
-    key_len: usize,
-    labels: usize,
 }
 
 impl Head {
     fn new(block: &MergeBlock, row: usize) -> Self {
-        let (key_len, labels) = sparse_key_size(block.label_lens(row));
         let id = MetricSeriesId {
             table_id: block.table_id,
             tsid: block.tsids[row],
         };
-        Self {
-            row,
-            id,
-            key_len,
-            labels,
-        }
+        Self { row, id }
     }
 }
 
@@ -135,6 +129,10 @@ impl MergeCursor {
             head,
             columns: Vec::new(),
         }))
+    }
+
+    fn key_size(&self) -> (usize, usize) {
+        sparse_key_size(self.block.label_lens(self.head.row))
     }
 
     fn stats(&self, bounds: TimeBounds) -> Result<SeriesStats> {
@@ -197,12 +195,12 @@ impl MergeCursor {
         Ok(())
     }
 
-    fn append_labels(&mut self, writer: &mut ColumnarWriter) -> Result<()> {
+    fn append_labels(&mut self, writer: &mut ColumnarWriter, labels: usize) -> Result<()> {
         if self.columns.is_empty() {
             self.map_columns(writer)?;
         }
         let row = writer.block.tsids.len();
-        let mut remaining = self.head.labels;
+        let mut remaining = labels;
         for (column, (_, dict)) in self.columns.iter_mut().zip(&self.block.tags) {
             if remaining == 0 {
                 break;

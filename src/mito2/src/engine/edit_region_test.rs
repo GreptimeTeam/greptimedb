@@ -42,7 +42,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::EventListener;
 use crate::manifest::action::RegionEdit;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
@@ -118,9 +118,9 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
                         },
                         waiters: crate::request::Waiters::one(tx),
                         result: Ok(crate::request::RegionEditOutcome::Written),
-                        is_staging: false,
                         preload_sst_cache: false,
-                        update_region_state: false,
+                        published_at: None,
+                        editing: None,
                     },
                 ),
             },
@@ -1213,10 +1213,7 @@ async fn test_failed_region_edit_preserves_sequence() {
             .await
             .is_err()
     );
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Editing)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
     assert_eq!(region.version_control.current().last_sequence, 3);
     assert_eq!(region.version_control.committed_sequence(), 0);
     region.set_role(RegionRole::Follower);
@@ -1414,7 +1411,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
 
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
+        while region.state() != RegionState::Leader(LeaderState::EDITING) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2494,7 +2491,7 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change() {
                 .is_err()
         );
     }
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     engine.stop().await.unwrap();
 }
 
@@ -2651,9 +2648,23 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     assert!(tracker.cleanup_for_test().await.is_err());
     assert_eq!(0, tracker.num_tracked_files());
     let paths = std::mem::take(&mut *attempts.lock().unwrap());
-    assert_eq!(paths.len(), 3);
-    let puffin = paths.iter().find(|path| path.ends_with(".puffin")).unwrap();
-    assert!(puffin.contains(&series.file_id.to_string()));
+    // Each artifact may have created its initial Puffin before the metadata returned.
+    assert_eq!(paths.len(), 4);
+    let puffins = paths
+        .iter()
+        .filter(|path| path.ends_with(".puffin"))
+        .collect::<Vec<_>>();
+    assert_eq!(puffins.len(), 2);
+    assert!(
+        puffins
+            .iter()
+            .any(|path| path.contains(&series.file_id.to_string()))
+    );
+    assert!(
+        puffins
+            .iter()
+            .any(|path| path.contains(&sample.file_id.to_string()))
+    );
     assert_eq!(
         paths
             .iter()
@@ -2940,7 +2951,6 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
 
 #[tokio::test]
 async fn test_ingest_ssts_counts_narthex_sample_bytes() {
-    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
     use crate::test_util::sparse_metric_create_request;
 
     let mut env = TestEnv::new().await;
@@ -2958,31 +2968,122 @@ async fn test_ingest_ssts_counts_narthex_sample_bytes() {
         )
         .await
         .unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        file_size: 10,
-        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            parts: smallvec::smallvec![NarthexSamplePartMeta {
-                file_size: 10,
-                tail_size: 1,
-            }],
-        })),
-        ..Default::default()
-    };
+    // Samples enter only with the index that describes them.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut file: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    file.region_id = region_id;
+    index.region_id = region_id;
+    let sample_bytes = file.file_size;
     let file_id = file.file_id;
-    engine.ingest_ssts(region_id, vec![file], 0).await.unwrap();
+    engine
+        .ingest_samples_with_series_index(region_id, file, index, 0)
+        .await
+        .unwrap();
     assert_eq!(
         Some(1),
         region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
     );
     assert_eq!(
-        10,
+        sample_bytes,
         engine
             .get_region_statistic(region_id)
             .unwrap()
             .ingested_parquet_bytes
     );
+}
+
+/// Samples alone may only enter a region that already holds an index overlapping them.
+#[tokio::test]
+async fn test_ingest_narthex_samples_requires_a_covering_index() {
+    use crate::test_util::sparse_metric_create_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut samples: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    samples.region_id = region_id;
+    index.region_id = region_id;
+
+    let error = engine
+        .ingest_narthex_samples(region_id, samples.clone(), None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    engine
+        .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+
+    // A samples-only ingest is accepted while a published index overlaps the samples, and it
+    // publishes the samples without adding an index.
+    let mut next: FileMeta = samples.clone();
+    next.file_id = FileId::random();
+    engine
+        .ingest_narthex_samples(region_id, next.clone(), None, 0)
+        .await
+        .unwrap();
+    let version = engine.find_region(region_id).unwrap().version();
+    assert_eq!(1, version.ssts.series_indexes().len());
+    assert!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .any(|file| file.file_id().file_id() == next.file_id),
+        "the samples-only ingest publishes its file"
+    );
+
+    // A range no published index covers is still refused.
+    let mut uncovered: FileMeta = next.clone();
+    uncovered.file_id = FileId::random();
+    uncovered.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_000),
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_001),
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, uncovered, None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    // An index that does not contain its samples is rejected by the pairing rules.
+    let mut outside = index.clone();
+    outside.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.0.value() + 1),
+        index.time_range.1,
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, samples, Some(outside), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
 }
 
 #[tokio::test]
@@ -3029,4 +3130,107 @@ async fn test_ingest_ssts_records_region_scope() {
     );
     assert_eq!(region.region_statistic().ingested_parquet_bytes, 123);
     engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::stale_partition(false)]
+#[case::unsupported_sample_level(true)]
+#[tokio::test]
+async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid_level: bool) {
+    let mut env = TestEnv::new().await;
+    let (engine, mut rx) = create_engine_with_request_listener(&mut env).await;
+    let id = RegionId::new(1, 1);
+    let create = crate::test_util::sparse_metric_create_request("narthex");
+    let dir = create.table_dir.clone();
+    let options = create.options.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let file = |key: &str| {
+        let mut f: FileMeta = serde_json::from_value(edit[key][0].clone()).unwrap();
+        f.region_id = id;
+        f.sequence = None;
+        f.file_id = FileId::random();
+        f
+    };
+    let pair = || (file("files_to_add"), file("series_indexes_to_add"));
+    let (a, b, c, d) = (pair(), pair(), pair(), pair());
+    let region = engine.get_region(id).unwrap();
+    let before = region.manifest_ctx.manifest().await.manifest_version;
+    let guard = region.manifest_ctx.manifest_manager.write().await;
+    let submit = |(sample, index), version| {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            engine
+                .ingest_samples_with_series_index(id, sample, index, version)
+                .await
+        })
+    };
+    let first = submit(a.clone(), 0);
+    wait_until_region_is_in_editing(&region).await;
+    drain_worker_recv_events(&mut rx);
+    let mut queued = vec![];
+    // Retry a visible sample and a pending sample with different index IDs.
+    for item in [
+        (a.0.clone(), pair().1),
+        b.clone(),
+        (b.0.clone(), pair().1),
+        c.clone(),
+    ] {
+        queued.push(submit(item, 0));
+        wait_worker_recv_event(&mut rx).await;
+    }
+    // An invalid request must fail on its own, without poisoning either neighbor.
+    let rejected = if invalid_level {
+        let (mut sample, index) = pair();
+        sample.level = crate::sst::file::MAX_LEVEL;
+        assert!(sample.valid_inventory());
+        submit((sample, index), 0)
+    } else {
+        submit(pair(), 1)
+    };
+    wait_worker_recv_event(&mut rx).await;
+    let last = submit(d.clone(), 0);
+    wait_worker_recv_event(&mut rx).await;
+    assert!(queued.iter().all(|t| !t.is_finished()));
+    drop(guard);
+    first.await.unwrap().unwrap();
+    for task in queued {
+        task.await.unwrap().unwrap();
+    }
+    let error = rejected.await.unwrap().unwrap_err();
+    if invalid_level {
+        assert!(matches!(error, crate::error::Error::EditRegion {source, ..}
+            if matches!(source.as_ref(), crate::error::Error::InvalidRequest { .. })));
+    }
+    last.await.unwrap().unwrap();
+    let committed = region.manifest_ctx.manifest().await;
+    assert_eq!(committed.manifest_version, before + 3);
+    assert_eq!(committed.series_indexes.len(), 4);
+    assert_eq!(committed.files.len(), 4);
+    assert_eq!(
+        engine
+            .get_region_statistic(id)
+            .unwrap()
+            .ingested_parquet_bytes,
+        4 * a.0.file_size
+    );
+    crate::test_util::reopen_region(&engine, id, dir, false, options).await;
+    let reopened = engine.get_region(id).unwrap();
+    let replayed = reopened.manifest_ctx.manifest().await;
+    assert_eq!(replayed.series_indexes.len(), 4);
+    for (i, (sample, index)) in [a, b, c, d].iter().enumerate() {
+        assert!(replayed.series_indexes.contains_key(&index.file_id));
+        assert_eq!(
+            region_file_sequence(&reopened, sample.file_id),
+            Some(i as u64 + 1)
+        );
+    }
+    assert_eq!(reopened.version_control.current().last_sequence, 4);
 }
