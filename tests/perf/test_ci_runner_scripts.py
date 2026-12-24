@@ -657,8 +657,16 @@ class BenchmarkImagePullTest(unittest.TestCase):
 
     def test_agent_comparison_preserves_original_output(self):
         self.env.update(OWNER="test", ARTIFACT_ROOT=str(self.root), RESOLVED_RUNTIME_IMAGE="test-image")
-        for extra in ("", "elasticsearch", "loki", "elasticsearch,loki"):
-            with self.subTest(extra=extra):
+        for extra, missing in (("", ""), ("elasticsearch", ""), ("loki", ""), ("elasticsearch,loki", ""),
+                               ("elasticsearch,loki", "elasticsearch"), ("elasticsearch,loki", "loki")):
+            with self.subTest(extra=extra, missing=missing):
+                for name in ("elasticsearch", "loki"):
+                    summary = self.root / f"{name}-1/{name}-1/measured-summary.json"
+                    summary.parent.mkdir(parents=True, exist_ok=True)
+                    if name == missing:
+                        summary.unlink(missing_ok=True)
+                    else:
+                        summary.touch()
                 (self.root / "docker.log").unlink(missing_ok=True)
                 result = self.workflow_step("agent-observability", "Compare the original three targets and selected additional targets",
                                             TARGETS="greptimedb,clickhouse,victorialogs," + extra)
@@ -671,7 +679,7 @@ class BenchmarkImagePullTest(unittest.TestCase):
                 for target in ("elasticsearch", "loki"):
                     flag = f"--{target}-summary /results/{target}-1/{target}-1/measured-summary.json"
                     self.assertNotIn(flag, calls[0])
-                    self.assertEqual(flag in calls[-1], target in extra)
+                    self.assertEqual(flag in calls[-1], target in extra and target != missing)
 
     def test_tempo_t06_is_opt_in_and_requires_tempo(self):
         self.env.update(greptimedb="true", victoriatraces="false", GREPTIMEDB_TAG="latest",

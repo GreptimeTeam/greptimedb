@@ -16,9 +16,11 @@
 import importlib.util
 import copy
 import json
+import os
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('storage', ROOT / '.github/scripts/o11ybench-storage.py')
@@ -27,6 +29,12 @@ spec.loader.exec_module(storage)
 
 
 class StorageTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('GITHUB_STEP_SUMMARY', None)
+
     def test_trace_partial_query_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -157,6 +165,7 @@ class StorageTests(unittest.TestCase):
                 text = (ROOT / '.github/workflows' / (name + '.yml')).read_text()
                 step = text.split('- name: Report query failures', 1)[1].split('- name:', 1)[0]
                 self.assertIn('if: always()', step)
+                self.assertIn('shell: bash', step)
                 self.assertIn(f'query_failures.py "{root}" | tee -a "{root}/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"', step)
 
     def test_metrics_oracle_exclusions_require_evidence(self):

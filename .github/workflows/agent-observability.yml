@@ -510,7 +510,9 @@ jobs:
           extra=()
           for name in elasticsearch loki; do
             [[ ",$TARGETS," == *",$name,"* ]] || continue
-            extra+=("--$name-summary" "/results/$name-1/$name-1/measured-summary.json")
+            summary="$name-1/$name-1/measured-summary.json"
+            [[ -f "$ARTIFACT_ROOT/$summary" ]] || continue
+            extra+=("--$name-summary" "/results/$summary")
           done
           if ((${#extra[@]})); then
             compare "${extra[@]}" --output /results/comparison-extended.json
@@ -566,6 +568,7 @@ jobs:
             --report "$ARTIFACT_ROOT-query-report.json" --targets "$TARGETS"
       - name: Report query failures
         if: always()
+        shell: bash
         run: |
           if [[ -d "$ARTIFACT_ROOT" && -f o11ybench/scripts/query_failures.py ]]; then
             python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT" | tee -a "$ARTIFACT_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"

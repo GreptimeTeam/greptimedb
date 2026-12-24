@@ -245,6 +245,7 @@ jobs:
           --report "$ARTIFACT_ROOT/report.json" --targets "$(jq -r '.targets | keys | join(",")' "$ARTIFACT_ROOT/plan.json")"
     - name: Report query failures
       if: always()
+      shell: bash
       run: |
         if [[ -d "$ARTIFACT_ROOT" && -f o11ybench/scripts/query_failures.py ]]; then
           python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT" | tee -a "$ARTIFACT_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"

@@ -506,6 +506,7 @@ jobs:
           --report "$ARTIFACT_ROOT-warm-query-report.json" --targets "$(jq -r '[.targets[].kind] | unique | join(",")' "$METADATA_ROOT/warm.json")"
     - name: Report query failures
       if: always()
+      shell: bash
       run: |
         if [[ -d "$ARTIFACT_ROOT-warm" && -f o11ybench/scripts/query_failures.py ]]; then
           python3 o11ybench/scripts/query_failures.py "$ARTIFACT_ROOT-warm" | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
