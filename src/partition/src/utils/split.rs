@@ -131,16 +131,15 @@ fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
         has_conflict: _,
     } = collected;
 
-    if lowers
-        .iter()
-        .any(|(col, lower)| !uppers.contains_key(col) && is_strictly_greater_than_domain_max(lower))
-    {
+    if lowers.iter().any(|(dimension, lower)| {
+        !uppers.contains_key(dimension) && is_strictly_greater_than_domain_max(lower)
+    }) {
         return true;
     }
 
     // Check for contradictory lower and upper bounds on the same dimension.
-    lowers.into_iter().any(|(col, lower)| {
-        let Some(upper) = uppers.get(&col) else {
+    lowers.into_iter().any(|(dimension, lower)| {
+        let Some(upper) = uppers.get(&dimension) else {
             return false;
         };
 
@@ -151,7 +150,7 @@ fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
                     true
                 } else {
                     not_equals
-                        .get(&col)
+                        .get(&dimension)
                         .is_some_and(|excluded| excluded.contains(&lower.value))
                 }
             }
@@ -474,23 +473,23 @@ fn simplify_and_bounds(expr: PartitionExpr) -> PartitionExpr {
     } = collected;
 
     let mut out = passthrough;
-    out.extend(lowers.into_iter().map(|(col, lower)| {
+    out.extend(lowers.into_iter().map(|(dimension, lower)| {
         let op = if !lower.inclusive {
             RestrictedOp::Gt
         } else if uppers
-            .get(&col)
+            .get(&dimension)
             .is_some_and(|upper| upper.inclusive && upper.value == lower.value)
         {
-            uppers.remove(&col);
+            uppers.remove(&dimension);
             RestrictedOp::Eq
         } else {
             RestrictedOp::GtEq
         };
-        PartitionExpr::new(col.to_operand(), op, Operand::Value(lower.value))
+        PartitionExpr::new(dimension.to_operand(), op, Operand::Value(lower.value))
     }));
-    out.extend(uppers.into_iter().map(|(col, upper)| {
+    out.extend(uppers.into_iter().map(|(dimension, upper)| {
         PartitionExpr::new(
-            col.to_operand(),
+            dimension.to_operand(),
             if upper.inclusive {
                 RestrictedOp::LtEq
             } else {
@@ -572,7 +571,7 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
 
     for atom in atoms {
         let atom = atom.canonicalize();
-        let Some((col, op, val)) = atom_dim_op_val(&atom) else {
+        let Some((dimension, op, val)) = atom_dim_op_val(&atom) else {
             push_unique_expr(&mut passthrough, &mut seen, atom);
             continue;
         };
@@ -580,7 +579,7 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
         match op {
             RestrictedOp::Lt | RestrictedOp::LtEq => update_upper_bound(
                 &mut uppers,
-                col,
+                dimension,
                 UpperBound {
                     value: val,
                     inclusive: matches!(op, RestrictedOp::LtEq),
@@ -588,28 +587,28 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
             ),
             RestrictedOp::Gt | RestrictedOp::GtEq => update_lower_bound(
                 &mut lowers,
-                col,
+                dimension,
                 LowerBound {
                     value: val,
                     inclusive: matches!(op, RestrictedOp::GtEq),
                 },
             ),
             RestrictedOp::Eq => {
-                if let Some(existing) = equals.get(&col)
+                if let Some(existing) = equals.get(&dimension)
                     && existing != &val
                 {
                     has_conflict = true;
                 }
                 if not_equals
-                    .get(&col)
+                    .get(&dimension)
                     .is_some_and(|excluded| excluded.contains(&val))
                 {
                     has_conflict = true;
                 }
-                equals.insert(col.clone(), val.clone());
+                equals.insert(dimension.clone(), val.clone());
                 update_lower_bound(
                     &mut lowers,
-                    col.clone(),
+                    dimension.clone(),
                     LowerBound {
                         value: val.clone(),
                         inclusive: true,
@@ -617,7 +616,7 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
                 );
                 update_upper_bound(
                     &mut uppers,
-                    col,
+                    dimension,
                     UpperBound {
                         value: val,
                         inclusive: true,
@@ -625,10 +624,10 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
                 );
             }
             RestrictedOp::NotEq => {
-                if equals.get(&col).is_some_and(|eq| eq == &val) {
+                if equals.get(&dimension).is_some_and(|eq| eq == &val) {
                     has_conflict = true;
                 }
-                not_equals.entry(col).or_default().insert(val);
+                not_equals.entry(dimension).or_default().insert(val);
                 push_unique_expr(&mut passthrough, &mut seen, atom);
             }
             RestrictedOp::And | RestrictedOp::Or => {
@@ -655,34 +654,34 @@ fn push_unique_expr(out: &mut Vec<PartitionExpr>, seen: &mut HashSet<String>, ex
 
 fn update_upper_bound(
     uppers: &mut BTreeMap<PartitionDim, UpperBound>,
-    col: PartitionDim,
+    dimension: PartitionDim,
     candidate: UpperBound,
 ) {
-    match uppers.get_mut(&col) {
+    match uppers.get_mut(&dimension) {
         Some(current) => {
             if prefer_upper(&candidate, current) {
                 *current = candidate;
             }
         }
         None => {
-            uppers.insert(col, candidate);
+            uppers.insert(dimension, candidate);
         }
     }
 }
 
 fn update_lower_bound(
     lowers: &mut BTreeMap<PartitionDim, LowerBound>,
-    col: PartitionDim,
+    dimension: PartitionDim,
     candidate: LowerBound,
 ) {
-    match lowers.get_mut(&col) {
+    match lowers.get_mut(&dimension) {
         Some(current) => {
             if prefer_lower(&candidate, current) {
                 *current = candidate;
             }
         }
         None => {
-            lowers.insert(col, candidate);
+            lowers.insert(dimension, candidate);
         }
     }
 }

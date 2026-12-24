@@ -44,7 +44,7 @@ cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
 ```
 
 The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
-without a transform still ranks the original values and re-encodes to the same bytes.
+without a transform decodes as the identity transform and re-encodes to the same bytes.
 
 ```shell
 cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
