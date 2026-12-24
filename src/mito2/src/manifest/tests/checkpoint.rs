@@ -434,6 +434,7 @@ async fn manifest_install_manifest_to() {
 async fn manifest_install_manifest_to_with_checkpoint() {
     common_telemetry::init_default_ut_logging();
     let (env, mut manager) = build_manager(3, CompressionType::Uncompressed).await;
+    let mut lagging = reopen_manager(&env, 0, CompressionType::Uncompressed).await;
     let (files, actions) = generate_action_lists(10);
     for action in actions {
         manager.update(action, false).await.unwrap();
@@ -478,8 +479,15 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     let mut another_manager =
         build_manager_with_initial_metadata(&env, 0, CompressionType::Uncompressed).await;
 
-    // Install 9 manifests
+    // A lagging follower must install checkpoint 9 and replay delta 10 in one sync.
     let target_version = manager.manifest().manifest_version;
+    assert_eq!(
+        lagging.install_manifest_to(target_version).await.unwrap(),
+        target_version
+    );
+    assert_eq!(lagging.manifest().files, manager.manifest().files);
+
+    // Install 9 manifests
     let installed_version = another_manager
         .install_manifest_to(target_version - 1)
         .await
@@ -490,7 +498,6 @@ async fn manifest_install_manifest_to_with_checkpoint() {
     }
 
     // Install all manifests
-    let target_version = manager.manifest().manifest_version;
     let installed_version = another_manager
         .install_manifest_to(target_version)
         .await

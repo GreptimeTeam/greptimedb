@@ -709,7 +709,7 @@ impl RegionManifestManager {
             .with_label_values(&["install_manifest_to"])
             .start_timer();
 
-        let last_version = self.last_version();
+        let mut last_version = self.last_version();
         let mut loaded_checkpoint = false;
         // Case 1: If the target version is less than the current version, return the current version.
         if last_version >= target_version {
@@ -746,7 +746,7 @@ impl RegionManifestManager {
                 "Manifests are not strict from {}, region: {}, tries to install the last checkpoint",
                 last_version, self.manifest.metadata.region_id
             );
-            let last_version = self.install_last_checkpoint().await?;
+            last_version = self.install_last_checkpoint().await?;
             loaded_checkpoint = true;
             // Case 2.1: If the installed checkpoint version is greater than or equal to the target version, return the last version.
             if last_version >= target_version {
