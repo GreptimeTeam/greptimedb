@@ -1948,7 +1948,6 @@ impl PromPlanner {
         let placement =
             if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
                 self.resolve_regional_placement(
-                    &compiled.inputs,
                     &inputs,
                     &tree,
                     &runtime_source_tags,
@@ -3014,7 +3013,6 @@ impl PromPlanner {
     /// Proves each table's routing once and picks the regional placement for the tree.
     async fn resolve_regional_placement<'a>(
         &self,
-        compiled_inputs: &[CompiledInput],
         prepared: &[PreparedInput],
         tree: &NativeTree,
         runtime_source_tags: &[Vec<String>],
@@ -3026,7 +3024,7 @@ impl PromPlanner {
         // the routing fact once per table, before folding the tree from those occurrences.
         let mut routes = vec![SelectorRoute::default(); prepared.len()];
         let mut tables = HashMap::new();
-        for (input, prepared_input) in compiled_inputs.iter().zip(prepared.iter()) {
+        for (index, prepared_input) in prepared.iter().enumerate() {
             let PreparedInput {
                 scan,
                 metric,
@@ -3037,8 +3035,7 @@ impl PromPlanner {
             let (table_name, bare_scan) = match scan {
                 LogicalPlan::TableScan(table) if metric.is_some() => (&table.table_name, scan),
                 _ => {
-                    let Some(bare_scan @ LogicalPlan::TableScan(table)) =
-                        routing_scan(input.source_index)
+                    let Some(bare_scan @ LogicalPlan::TableScan(table)) = routing_scan(index)
                     else {
                         continue;
                     };
@@ -3055,7 +3052,7 @@ impl PromPlanner {
                 proved
             };
             if !*split_series || proved {
-                routes[input.source_index] = SelectorRoute {
+                routes[index] = SelectorRoute {
                     whole_series: proved,
                     keys_survive_metadata_drop: keys_survive_metadata_drop(
                         // A discovered source names its metric separately; that synthetic
