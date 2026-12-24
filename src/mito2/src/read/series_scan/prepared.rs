@@ -1147,6 +1147,10 @@ impl PreparedData {
 
     fn last_row_source_order(&self) -> Option<LastRowSources> {
         let input = &self.context.input;
+        #[cfg(feature = "enterprise")]
+        if !input.extension_ranges().is_empty() {
+            return None;
+        }
         if !matches!(
             input.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
@@ -1156,7 +1160,6 @@ impl PreparedData {
             || input.snapshot_sequence.is_some()
             || input.sequence_range.is_some()
             || input.compaction
-            || input.has_extension_ranges()
             || self.sample_partition.is_some()
             || !self.samples.iter().any(|source| source.file_id.is_some())
         {
