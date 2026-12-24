@@ -1753,19 +1753,6 @@ mod tests {
                 table: EmptyTable::from_table_info(&hist_info),
             })
             .unwrap();
-        let mut pair_info = split_info.clone();
-        pair_info.ident.table_id = 1031;
-        pair_info.name = "pair_metric".to_string();
-        pair_info.meta.partition_key_indices = vec![0];
-        catalog_manager
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: pair_info.name.clone(),
-                table_id: pair_info.ident.table_id,
-                table: EmptyTable::from_table_info(&pair_info),
-            })
-            .unwrap();
         let pair_table_schema = |tag_0_nullable: bool, tag_1_nullable: bool| {
             Arc::new(Schema::new(vec![
                 ColumnSchema::new(
@@ -1787,6 +1774,20 @@ mod tests {
                 ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
             ]))
         };
+        let mut pair_info = split_info.clone();
+        pair_info.ident.table_id = 1031;
+        pair_info.name = "pair_metric".to_string();
+        pair_info.meta.partition_key_indices = vec![0];
+        pair_info.meta.schema = pair_table_schema(false, false);
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: pair_info.name.clone(),
+                table_id: pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&pair_info),
+            })
+            .unwrap();
         let mut nullable_pair_info = split_info.clone();
         nullable_pair_info.ident.table_id = 1032;
         nullable_pair_info.name = "nullable_pair_metric".to_string();
