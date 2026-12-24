@@ -3163,8 +3163,8 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
             }),
             "{hint:?}"
         );
-        assert_eq!(observer.take_promql_executions(), 1, "{hint:?}");
         let plan = observer.take_plan();
+        assert_eq!(observer.take_promql_executions(), 1, "{hint:?}");
         assert_eq!(
             plan_nodes_named(&plan, "SeriesScanExec").len(),
             2,
