@@ -96,7 +96,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Sets the region as writable.
-        region.finish_operation(LeaderState::ALTERING);
+        region.leadership().finish_operation(LeaderState::ALTERING);
         // Sends the result.
         change_result.sender.send(change_result.result.map(|_| 0));
 
@@ -150,7 +150,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
         // A region that awaits its Leader lease keeps its memtable for that lease or for a
         // catchup again.
-        if region.manifest_ctx.awaits_leader_lease() || self.is_catching_up_or_reloading(&region) {
+        if region.leadership().awaits_leader_lease() || self.is_catching_up_or_reloading(&region) {
             warn!(
                 "Region {region_id} awaits its Leader lease or is in a catchup or reload, refusing to sync its manifest"
             );
@@ -289,7 +289,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
         if let Some(expected) = &request.staging_partition_expr
             && region
-                .manifest_ctx
+                .leadership()
                 .staging_partition_info()
                 .as_ref()
                 .and_then(|info| info.partition_expr())
@@ -352,7 +352,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        let editing = match region.begin_edit() {
+        let editing = match region.leadership().begin_edit() {
             Ok(editing) => editing,
             Err(e) => {
                 let e = Arc::new(e);
@@ -459,7 +459,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // stops the manager and sets the mark under the manifest lock, so read both under it.
         let requires_reopen = edit_result.result.is_err() && {
             let manager = region.manifest_ctx.manifest_manager.read().await;
-            manager.is_stopped() && !region.manifest_ctx.is_reload_pending()
+            manager.is_stopped() && !region.leadership().is_reload_pending()
         };
         if let Err(error) = &edit_result.result
             && requires_reopen
@@ -517,7 +517,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             need_compaction
         };
         if let Some(editing) = edit_result.editing {
-            region.finish_operation(editing);
+            region.leadership().finish_operation(editing);
         }
 
         drop(apply);
@@ -585,7 +585,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     return false;
                 }
                 // A different directive is not temporary contention with the active staging.
-                if let Some(info) = region.manifest_ctx.staging_partition_info()
+                if let Some(info) = region.leadership().staging_partition_info()
                     && info.partition_directive != request.partition_directive
                 {
                     return false;
@@ -642,7 +642,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Marks the region as truncating.
         // This prevents the region from being accessed by other write requests.
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.leadership().begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -711,7 +711,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         discarded_bytes: u64,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.begin_truncate() {
+        if let Err(e) = region.leadership().begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -773,7 +773,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         // Marks the region as altering.
-        if let Err(e) = region.begin_alter() {
+        if let Err(e) = region.leadership().begin_alter() {
             sender.send(Err(e));
             return;
         }
@@ -1184,7 +1184,7 @@ mod tests {
                 ..Default::default()
             }
         };
-        let editing = region.begin_edit().unwrap();
+        let editing = region.leadership().begin_edit().unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
         let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));

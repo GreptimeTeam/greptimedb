@@ -82,7 +82,7 @@ impl CandidateLease<'_> {
                 region_id,
                 self.prepared.candidate_lease_id,
                 self.prepared.read_at,
-                || region.manifest_ctx.is_stopped(),
+                || region.leadership().is_stopped(),
             )
             .await
             .map_err(|reason| error::CandidateLeaseNotReceivedSnafu { region_id, reason }.build())

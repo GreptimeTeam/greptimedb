@@ -667,7 +667,7 @@ fn visible_handle(
 }
 
 fn region_accepts_preload(region: &MitoRegion) -> bool {
-    !region.manifest_ctx.is_stopped()
+    !region.leadership().is_stopped()
         && region
             .state()
             .into_leader_state()

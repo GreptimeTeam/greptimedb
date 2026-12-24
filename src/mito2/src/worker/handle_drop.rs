@@ -83,7 +83,7 @@ where
 
         info!("Try to drop region: {}, worker: {}", region_id, self.id);
 
-        let dropping = region.begin_drop()?;
+        let dropping = region.leadership().begin_drop()?;
         // Writes dropping marker
         // We rarely drop a region so we still operate in the worker loop.
         let region_dir = region.access_layer.build_region_dir(region_id);
@@ -102,7 +102,7 @@ where
                 // Returns to the state the drop started from, so a retry can drop it again and a
                 // failed drop inside a staging session keeps the session. The marker file may
                 // have been written.
-                region.finish_operation(dropping);
+                region.leadership().finish_operation(dropping);
             })?;
 
         region.stop().await;

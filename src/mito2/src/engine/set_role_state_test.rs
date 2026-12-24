@@ -778,7 +778,7 @@ async fn test_direct_set_region_role_exits_staging_state_only() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .leadership()
             .staging_partition_info()
             .is_some()
     );
@@ -791,7 +791,7 @@ async fn test_direct_set_region_role_exits_staging_state_only() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .leadership()
             .staging_partition_info()
             .is_none()
     );
@@ -825,7 +825,7 @@ async fn test_set_region_role_can_exit_staging_to_leader() {
         engine
             .get_region(region_id)
             .unwrap()
-            .manifest_ctx
+            .leadership()
             .staging_partition_info()
             .is_none()
     );
@@ -855,7 +855,7 @@ async fn test_set_region_role_leader_clears_staging_partition_info() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.leadership().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::Leader)
@@ -863,7 +863,7 @@ async fn test_set_region_role_leader_clears_staging_partition_info() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::Leader));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.leadership().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -890,7 +890,7 @@ async fn test_set_region_role_follower_clears_staging_partition_info() {
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.leadership().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::Follower)
@@ -898,7 +898,7 @@ async fn test_set_region_role_follower_clears_staging_partition_info() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::Follower));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.leadership().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -925,7 +925,7 @@ async fn test_set_region_role_downgrading_leader_clears_staging_partition_info()
         .unwrap();
 
     let region = engine.get_region(region_id).unwrap();
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.leadership().staging_partition_info().is_some());
 
     engine
         .set_region_role(region_id, RegionRole::DowngradingLeader)
@@ -933,7 +933,7 @@ async fn test_set_region_role_downgrading_leader_clears_staging_partition_info()
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::DowngradingLeader));
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.leadership().staging_partition_info().is_none());
 }
 
 #[tokio::test]
@@ -977,7 +977,7 @@ async fn test_can_reenter_staging_after_direct_exit_cleanup() {
 
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(engine.role(region_id), Some(RegionRole::StagingLeader));
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.leadership().staging_partition_info().is_some());
 }
 
 async fn test_restricted_state_transitions_with_format(flat_format: bool) {
@@ -1680,7 +1680,7 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     // rollback, may arrive only after the change is dropped.
     let (region_id, before_pickup) = (region.region_id, Instant::now());
     tick_past(before_pickup);
-    region.manifest_ctx.begin_downgrade(region_id);
+    region.leadership().begin_downgrade();
     let after_pickup = Instant::now();
     tick_past(after_pickup);
     let mut under_lock = None;

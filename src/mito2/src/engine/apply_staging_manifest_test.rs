@@ -903,7 +903,7 @@ async fn test_apply_staging_manifest_success_with_format(flat_format: bool) {
     let staging_manifest = region.manifest_ctx.staging_manifest().await;
     assert!(staging_manifest.is_none());
     // The staging partition expr should be cleared.
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.leadership().staging_partition_info().is_none());
     // The staging manifest directory should be empty.
     let staging_files = fs::read_dir(&staging_manifest_dir)
         .map(|entries| {

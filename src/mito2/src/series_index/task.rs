@@ -1178,7 +1178,7 @@ impl SeriesIndexTask {
                 version.options.sst_format == Some(FormatType::Narthex)
                     && !version.has_pending_tails()
                     && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
+                    && !region.leadership().awaits_leader_lease()
             };
             if !eligible {
                 self.planned.remove(&region_id);
@@ -1843,7 +1843,7 @@ impl SeriesIndexTask {
                 version.options.sst_format == Some(FormatType::Narthex)
                     && !version.has_pending_tails()
                     && region.can_run_series_index_maintenance()
-                    && !region.manifest_ctx.awaits_leader_lease()
+                    && !region.leadership().awaits_leader_lease()
             };
             if !eligible {
                 continue;
@@ -2881,10 +2881,8 @@ mod tests {
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
 
-        region
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(region_id, None);
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        region.leadership().start_leader_lease_wait_for_test(None);
+        assert!(region.leadership().awaits_leader_lease());
         task.planned.entry(region_id).or_default();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
@@ -2893,9 +2891,9 @@ mod tests {
         assert!(task.drivers.is_empty());
 
         region
-            .manifest_ctx
+            .leadership()
             .record_leader_lease(std::time::Instant::now());
-        assert!(!region.manifest_ctx.awaits_leader_lease());
+        assert!(!region.leadership().awaits_leader_lease());
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         let completion = tokio::time::timeout(Duration::from_secs(10), task.drivers.next())

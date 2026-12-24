@@ -62,7 +62,7 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState, StagingCommitOutcome};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -573,7 +573,7 @@ async fn test_staging_manifest_directory_with_format(flat_format: bool) {
         .await
         .unwrap();
     let region = engine.get_region(region_id).unwrap();
-    let staging_partition_info = region.manifest_ctx.staging_partition_info();
+    let staging_partition_info = region.leadership().staging_partition_info();
     assert_eq!(
         staging_partition_info
             .unwrap()
@@ -1282,7 +1282,7 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     );
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(RegionState::Follower, region.state());
-    assert!(region.manifest_ctx.staging_partition_info().is_none());
+    assert!(region.leadership().staging_partition_info().is_none());
 }
 
 #[rstest::rstest]
@@ -1494,7 +1494,7 @@ async fn test_failed_drop_keeps_staging_session() {
     engine.handle_request(region_id, drop()).await.unwrap_err();
     let region = engine.get_region(region_id).unwrap();
     assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
-    assert!(region.manifest_ctx.staging_partition_info().is_some());
+    assert!(region.leadership().staging_partition_info().is_some());
 
     fail.store(false, Ordering::Relaxed);
     engine.handle_request(region_id, drop()).await.unwrap();
@@ -1720,7 +1720,7 @@ fn spawn_edit(
     let partition_expr = engine
         .get_region(region_id)
         .unwrap()
-        .manifest_ctx
+        .leadership()
         .staging_partition_info()
         .and_then(|info| info.partition_expr().map(ToOwned::to_owned));
     tokio::spawn(async move {
@@ -2607,7 +2607,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
 
     let put_engine = engine.clone();
     let put = tokio::spawn(async move {
@@ -2630,11 +2630,11 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     assert!(region.version().memtables.is_empty());
 
     if downgrade {
-        region.manifest_ctx.begin_downgrade(region_id);
+        region.leadership().begin_downgrade();
     }
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .leadership()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     send_staging_ended(&engine, region_id).await;
 
     // The drained write sees the state that the end of staging left: a downgrade refuses it.
@@ -2653,7 +2653,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     let put_engine = engine.clone();
     let rows = Rows {
         schema,
@@ -2665,8 +2665,8 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     // A delete of the same rows that arrives after staging ended, before the worker drains the
     // stalled put, waits behind it.
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .leadership()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let delete_engine = engine.clone();
     let rows = Rows {
         schema: delete_rows_schema(&CreateRequestBuilder::new().build()),
@@ -2691,7 +2691,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     let bulk_insert = |num_rows| {
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, num_rows));
@@ -2703,8 +2703,8 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     // A bulk write that arrives after staging ended, before the worker drains the stalled one,
     // waits behind it.
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .leadership()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let second = bulk_insert(5);
     wait_for_stalls(&listener, 2).await;
     assert!(region.version().memtables.is_empty());
@@ -2758,14 +2758,14 @@ async fn test_migration_flush_retries_while_staging_ends() {
         )
     };
 
-    let started = region.manifest_ctx.begin_ending_staging(region_id).unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     assert_eq!(Some(RegionRole::StagingLeader), engine.role(region_id));
     let error = migration_flush().await.unwrap_err();
     assert_eq!(RetryHint::Retryable, error.retry_hint());
 
     region
-        .manifest_ctx
-        .leave_ending_staging(region_id, started, &Ok::<(), Error>(()));
+        .leadership()
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     assert_eq!(0, migration_flush().await.unwrap().affected_rows);
 }
 
