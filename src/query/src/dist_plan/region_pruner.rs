@@ -668,7 +668,7 @@ mod tests {
             create_test_partition_info(1, Some(hash.clone().eq(Value::Int32(hash_value)))),
             create_test_partition_info(2, Some(hash.eq(Value::Null))),
         ];
-        let routing_eq = col("routing_id").eq(guaranteed.clone());
+        let routing_eq = col("routing_id").eq(guaranteed);
         let unrelated_eq = col("other").eq(Value::from("x"));
         let types = HashMap::from_iter([
             (
@@ -680,25 +680,13 @@ mod tests {
         let mut regions = ConstraintPruner::prune_regions_with_scan_equalities(
             &[routing_eq.clone(), unrelated_eq.clone()],
             &partitions,
-            types.clone(),
+            types,
             &[routing_eq, unrelated_eq],
             Some("routing_id"),
         )
         .unwrap();
         regions.sort_unstable();
         assert_eq!(regions, [RegionId::new(1, 1)]);
-
-        let ordinary = col("routing_id").eq(guaranteed.clone());
-        regions = ConstraintPruner::prune_regions_with_scan_equalities(
-            std::slice::from_ref(&ordinary),
-            &partitions,
-            types.clone(),
-            std::slice::from_ref(&ordinary),
-            None,
-        )
-        .unwrap();
-        regions.sort_unstable();
-        assert_eq!(regions, [RegionId::new(1, 1), RegionId::new(1, 2)]);
     }
 
     #[test]

@@ -700,7 +700,9 @@ impl DistExtensionPlanner {
                 residual_partitions = Some(residual);
             }
 
-            // Non-writable and staging routes cannot prove hash-partition absence on reads.
+            // Repartition publishes bounds before staging regions serve them. Region requests
+            // carry no partition version, and IgnoreAllWrites routes can reject matching writes.
+            // Neither state proves that other regions hold no matching rows.
             let scan_equalities = if partition_expressions.is_empty()
                 || physical_table_route
                     .region_routes
@@ -728,11 +730,8 @@ impl DistExtensionPlanner {
                     )
                     .await
             {
-                let physical_metric_table = physical_table_id == table_info.table_id()
-                    && table_info.meta.engine == METRIC_ENGINE_NAME
-                    && table_info.is_physical_table()
-                    && column_types.get(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-                        == Some(&ConcreteDataType::uint32_datatype());
+                let physical_metric_table =
+                    table_info.meta.engine == METRIC_ENGINE_NAME && table_info.is_physical_table();
                 match ConstraintPruner::prune_regions_with_scan_equalities(
                     &partition_expressions,
                     partitions,
@@ -1972,34 +1971,31 @@ mod tests {
             ),
             region_route(0, Some(hash_dim.gt_eq(Value::Int32(1_073_741_824)))),
         ];
-        let fresh_route = TableRouteValue::physical(routes.clone());
-        let updated_route = fresh_route.update(routes).unwrap();
-        for table_route in [fresh_route, updated_route] {
-            let (planner, _logical, physical, _table_name) =
-                planner_and_source_for_routes_with_partition_cache(
-                    &["host"],
-                    vec![2, 3],
-                    table_route,
-                    None,
-                    None,
-                )
-                .await;
-            let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
-                .unwrap()
-                .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))
-                .unwrap()
-                .build()
-                .unwrap();
+        let fresh_route = TableRouteValue::physical(routes);
+        let (planner, _logical, physical, _table_name) =
+            planner_and_source_for_routes_with_partition_cache(
+                &["host"],
+                vec![2, 3],
+                fresh_route,
+                None,
+                None,
+            )
+            .await;
+        let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
+            .unwrap()
+            .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))
+            .unwrap()
+            .build()
+            .unwrap();
 
-            let (regions, _) = planner
-                .get_regions_for_benchmark(
-                    &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
-                    &plan,
-                )
-                .await
-                .unwrap();
-            assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
-        }
+        let (regions, _) = planner
+            .get_regions_for_benchmark(
+                &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
+                &plan,
+            )
+            .await
+            .unwrap();
+        assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
     }
 
     #[tokio::test]

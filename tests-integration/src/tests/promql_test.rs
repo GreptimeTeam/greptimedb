@@ -22195,18 +22195,16 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
             .find_region(&[Value::UInt32(table_id), Value::UInt64(0)])
             .unwrap();
         if region == 0 && zero.is_none() {
-            zero = Some((name, table_id));
+            zero = Some(name);
         } else if region != 0 && hit.is_none() {
-            hit = Some((name, table_id, region));
+            hit = Some((name, region));
         }
         if hit.is_some() && zero.is_some() {
             break;
         }
     }
-    let (hit_name, _, hit_region) =
-        hit.expect("a logical metric id that hashes to a non-zero region");
-    let (zero_name, _) = zero.expect("a logical metric id that hashes to region 0");
-    assert_ne!(hit_region, 0);
+    let (hit_name, hit_region) = hit.expect("a logical metric id that hashes to a non-zero region");
+    let zero_name = zero.expect("a logical metric id that hashes to region 0");
 
     // Both metrics hold a sample at the same label set and timestamp with different values, so a
     // read that crossed into the other metric's region would answer the wrong series or fail.
