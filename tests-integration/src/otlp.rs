@@ -1485,6 +1485,8 @@ WITH(
             let ctx = Arc::new(ctx);
             let submissions = servers::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
                 .with_label_values(&["submit_wait_flush_result"]);
+            let all_submissions = servers::metrics::PENDING_ROWS_BATCH_INGEST_STAGE_ELAPSED
+                .with_label_values(&["submit_build_and_align"]);
             let before = submissions.get_sample_count();
             for (ts, value) in [(60, 10), (120, 20)] {
                 let mut request = build_sum_request(
@@ -1542,10 +1544,13 @@ WITH(
             );
             results.push(batches.pretty_print().unwrap());
 
-            let before_histograms = submissions.get_sample_count();
             // First create a histogram table, then reuse it in a mixed export.
-            // Neither request may enter the scalar-only logical batcher.
+            // Histogram-only exports bypass the logical batcher, while mixed
+            // exports partition scalar metrics onto the batcher and keep
+            // histogram rows on the direct path.
             for mixed in [false, true] {
+                let before_wait = submissions.get_sample_count();
+                let before_all = all_submissions.get_sample_count();
                 let mut request = build_sum_request(
                     "batch.mixed",
                     AggregationTemporality::Cumulative,
@@ -1584,23 +1589,54 @@ WITH(
                     200,
                     "enabled={enabled}, mixed={mixed}"
                 );
+                let expected_submissions = u64::from(enabled && mixed);
+                assert_eq!(
+                    all_submissions.get_sample_count() - before_all,
+                    expected_submissions,
+                    "enabled={enabled}, mixed={mixed}"
+                );
+                assert_eq!(
+                    submissions.get_sample_count() - before_wait,
+                    if pending_rows_batch_sync_enabled() {
+                        expected_submissions
+                    } else {
+                        0
+                    },
+                    "enabled={enabled}, mixed={mixed}"
+                );
             }
-            assert_eq!(submissions.get_sample_count(), before_histograms);
-            for (sql, expected_rows) in [
+            for (sql, expected_rows, may_batch) in [
                 (
                     "SELECT greptime_timestamp, greptime_native_histogram FROM batch_histogram ORDER BY greptime_timestamp",
                     2,
+                    false,
                 ),
                 (
                     "SELECT greptime_timestamp, greptime_value FROM batch_mixed_total ORDER BY greptime_timestamp",
                     1,
+                    true,
                 ),
             ] {
-                let output = instance.do_query(sql, ctx.clone()).await.remove(0).unwrap();
-                let OutputData::Stream(stream) = output.data else {
-                    panic!("expected stream")
-                };
-                let batches = RecordBatches::try_collect(stream).await.unwrap();
+                let batches = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let output = instance.do_query(sql, ctx.clone()).await.remove(0).unwrap();
+                        let OutputData::Stream(stream) = output.data else {
+                            panic!("expected stream")
+                        };
+                        let batches = RecordBatches::try_collect(stream).await.unwrap();
+                        if !enabled
+                            || !may_batch
+                            || pending_rows_batch_sync_enabled()
+                            || batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+                                == expected_rows
+                        {
+                            break batches;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
                 assert_eq!(
                     batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
                     expected_rows
