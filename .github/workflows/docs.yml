@@ -74,14 +74,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
-      # Diff the merge commit of this event. The file list from the API is the
-      # current one, which may differ from the revision under test.
+          # The merge base can be far back; file names do not need blobs.
+          fetch-depth: 0
+          filter: blob:none
+      # Diff from the merge base, as `paths` filters do. HEAD is the merge commit
+      # of this event; the API would list the files of the latest push instead.
       - id: detect
         # Keep the pattern in sync with `paths` above and `paths-ignore` in
         # rust.yml and integration.yml.
         run: |
-          files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"
+          files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1...HEAD^2)"
           if grep -qvE '^(docs|config|docker|grafana)/|\.md$|^(\.dockerignore|\.gitignore|Makefile)$' <<<"${files}"; then
             echo "result=false" >>"${GITHUB_OUTPUT}"
           else
