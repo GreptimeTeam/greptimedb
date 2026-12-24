@@ -127,6 +127,31 @@ pub enum ExtensionSources {
     Narthex(Box<NarthexScan>),
 }
 
+pub(crate) struct PreparedExtensionSources {
+    pub(crate) ranges: Vec<ExtensionRange>,
+    /// The scan must discard local file selections and skip local memtables.
+    pub(crate) replaces_local_view: bool,
+}
+
+impl ExtensionSources {
+    pub(crate) fn prepare(
+        self,
+        version: &mut VersionRef,
+        request: &ScanRequest,
+    ) -> Result<PreparedExtensionSources> {
+        match self {
+            Self::Ranges(ranges) => Ok(PreparedExtensionSources {
+                ranges: ranges.into_iter().map(ExtensionRange::Flat).collect(),
+                replaces_local_view: false,
+            }),
+            Self::Narthex(scan) => Ok(PreparedExtensionSources {
+                ranges: scan.prepare(version, request)?,
+                replaces_local_view: true,
+            }),
+        }
+    }
+}
+
 /// Unflushed memtables selected by a discovery request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemtableTail {

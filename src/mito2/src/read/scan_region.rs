@@ -80,7 +80,7 @@ use crate::error::{
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::{BoxedExtensionRangeProvider, ExtensionRange, ExtensionSources};
+use crate::extension::{BoxedExtensionRangeProvider, ExtensionRange};
 use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
@@ -626,19 +626,13 @@ impl ScanRegion {
                     &self.request,
                 )
                 .await?;
-            match sources {
-                ExtensionSources::Ranges(ranges) => (
-                    Some(ranges.into_iter().map(ExtensionRange::Flat).collect()),
-                    false,
-                ),
-                ExtensionSources::Narthex(scan) => {
-                    let ranges = scan.prepare(&mut self.version, &self.request)?;
-                    // A denied exact read can still carry a preselected local file list.
-                    // Re-select from the leader's version without changing the denial.
-                    self.exact_selection = None;
-                    (Some(ranges), true)
-                }
+            let prepared = sources.prepare(&mut self.version, &self.request)?;
+            if prepared.replaces_local_view {
+                // A denied exact read can still carry a preselected local file list.
+                // Re-select from the new version without changing the denial.
+                self.exact_selection = None;
             }
+            (Some(prepared.ranges), prepared.replaces_local_view)
         } else {
             (None, false)
         };
