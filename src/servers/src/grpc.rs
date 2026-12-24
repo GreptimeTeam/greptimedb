@@ -399,6 +399,8 @@ mod flight_tests {
     use session::context::QueryContextRef;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     struct MismatchedBatchQueryHandler;
 
     #[async_trait]
@@ -468,5 +470,77 @@ mod flight_tests {
         );
         assert!(batches.next().await.is_none());
         server.shutdown().await.unwrap();
+    }
+
+    struct HoldingQueryHandler {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for HoldingQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Output::new_with_affected_rows(1))
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_shutdown_waits_for_in_flight_requests() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(HoldingQueryHandler {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let mut server =
+            GrpcServerBuilder::new(GrpcServerConfig::default(), common_runtime::query_runtime())
+                .flight_handler(Arc::new(handler))
+                .build();
+        server
+            .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let client = Client::with_query_and_control_managers(
+            Default::default(),
+            Default::default(),
+            vec![server.bind_addr().unwrap().to_string()],
+        );
+        let server = Arc::new(server);
+
+        let request = tokio::spawn(async move {
+            let database = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+            database.sql("INSERT INTO t VALUES (1)").await
+        });
+        entered.notified().await;
+
+        let shutdown = tokio::spawn({
+            let server = server.clone();
+            async move { server.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned while a request was in flight"
+        );
+
+        release.notify_one();
+        shutdown.await.unwrap().unwrap();
+        let output = request.await.unwrap().unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
     }
 }

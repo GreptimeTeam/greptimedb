@@ -2144,6 +2144,16 @@ mod tests {
                 StatusCode::Cancelled,
                 RetryHint::NonRetryable,
             ),
+            (
+                WorkerStoppedSnafu { id: 0u32 }.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
+            ),
+            (
+                EngineStoppedSnafu.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
+            ),
         ] {
             assert_eq!(error.status_code(), status);
             assert_eq!(error.retry_hint(), hint);
