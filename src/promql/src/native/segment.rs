@@ -38,7 +38,7 @@ use datatypes::series::time::EvalGrid;
 
 use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
-    RowSeriesSource, input_locality, tree_source_fields,
+    RowSeriesSource, input_locality, matching_operands_drop_key, tree_source_fields,
 };
 use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
@@ -244,7 +244,9 @@ fn regional_binary_pair_placement(
     else {
         return None;
     };
-    if left_colocation != right_colocation {
+    // A match on labels dropped by either operand must route the evaluated frames, not the
+    // raw scans. Fusing that pair would gather both scans into one partition.
+    if left_colocation != right_colocation || matching_operands_drop_key(node) {
         return None;
     }
     let pair = build_regional_binary_pair(node, source_tags)?;
@@ -2283,6 +2285,62 @@ mod tests {
             }),
             output: raw,
         }
+    }
+
+    #[test]
+    fn regional_placement_cuts_both_operands_when_the_match_key_is_computed() {
+        let grid = grid();
+        let binary = |left, op, labels, right| NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(left),
+                right: Box::new(right),
+                matching: BinaryMatching {
+                    op,
+                    return_bool: false,
+                    labels,
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&grid),
+        };
+        let product = |source| {
+            binary(
+                selection(raw_input_node(source), evaluated(&grid)),
+                BinaryOp::Mul,
+                MatchingLabels::Ignoring(vec![]),
+                NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                },
+            )
+        };
+        let route = SelectorRoute {
+            colocation: Some(ColocationRoute {
+                table_id: 1,
+                partition_keys: vec!["host".to_string()].into(),
+            }),
+            ..proven_route()
+        };
+        let routes = [route.clone(), route];
+        let tags = vec![vec![METRIC_NAME.to_string(), "host".to_string()]; 2];
+        let place = |labels| {
+            let root = binary(
+                product(0),
+                BinaryOp::Add,
+                MatchingLabels::On(labels),
+                product(1),
+            );
+            regional_placement(&NativeTree::try_new(root).unwrap(), &routes, &tags, false)
+                .unwrap()
+                .unwrap()
+        };
+        let cut = place(vec![Arc::from(METRIC_NAME), Arc::from("host")]);
+        assert!(!cut.is_regional_pair());
+        assert!(
+            matches!(cut.cuts.as_slice(), [(0, left), (1, right)] if exportable(left) && exportable(right))
+        );
+        assert!(place(vec![Arc::from("host")]).is_regional_pair());
     }
 
     #[test]
