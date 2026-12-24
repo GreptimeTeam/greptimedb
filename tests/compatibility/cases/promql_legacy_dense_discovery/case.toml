@@ -1,0 +1,8 @@
+name = "promql_legacy_dense_discovery"
+reason = "Native PromQL metric discovery must read both logical metrics from a default physical metric table created by v0.17.2 before #7195, whose data region uses dense primary keys."
+introduced_by = "native PromQL dense metric discovery"
+topologies = ["standalone"]
+from_range = ["=v0.17.2"]
+to_range = [">=v1.4.0-alpha.0"]
+features = ["metric", "promql", "native_promql", "primary_key_encoding", "dense", "table", "read"]
+owner = "query"

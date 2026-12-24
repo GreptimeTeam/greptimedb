@@ -293,13 +293,15 @@ pub(crate) struct SamplesReader {
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
-            file.sequence.map(|seq| seq.get())
-        } else {
-            None
-        }
+        let admitted =
+            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        file.sequence
+            .filter(|_| admitted)
+            .or(file.copied_row_sequence)
+            .map(|seq| seq.get())
     }
 
     pub(crate) async fn open_cached(
@@ -1532,19 +1534,21 @@ async fn read_block(
     }
     metrics.columnar_decode += decode_started.elapsed();
     if boundary {
-        decoder.release();
         let remaining = columns
             .into_iter()
             .filter(|column| column.role != 1)
             .collect::<Vec<_>>();
-        fetch_columns(
-            reader,
-            &remaining,
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
+        if !remaining.is_empty() {
+            decoder.release();
+            fetch_columns(
+                reader,
+                &remaining,
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        }
     }
     let decode_started = Instant::now();
     if allow_float_put
@@ -2051,6 +2055,22 @@ impl PrefetchedBlocks {
     }
 }
 
+/// Whether the window is expected to hold samples of a block it cuts. A window that reaches
+/// either end of the block holds the sample there. Inside the block, one average sampling
+/// interval is enough to hold a regular sample.
+fn window_expects_samples(block: &Block, request: &SamplesReadRequest) -> bool {
+    let start = request.start.map_or(block.min, |t| t.max(block.min));
+    let end = request
+        .end
+        .map_or(block.max, |t| t.saturating_sub(1).min(block.max));
+    if start == block.min || end == block.max {
+        return true;
+    }
+    let covered = i128::from(end) - i128::from(start) + 1;
+    let span = i128::from(block.max) - i128::from(block.min);
+    covered * (i128::from(block.rows) - 1) >= span
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
@@ -2076,10 +2096,12 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
-        // A boundary block keeps the per-block plan for timestamp pruning.
+        // A block the window may well miss reads its timestamps first, so its other columns
+        // are fetched only if some rows are selected.
+        let timestamps_only = boundary && !window_expects_samples(block, request);
         let selected = payload_projection
             .columns(block, boundary || payload_projection.time)
-            .filter(|column| !boundary || column.role == 1);
+            .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
@@ -2101,7 +2123,7 @@ async fn prefetch_blocks(
             break;
         }
         size = next_size;
-        if !boundary {
+        if !timestamps_only {
             plans.push(PrefetchedBlock {
                 index: end,
                 ranges: first..ranges.len(),

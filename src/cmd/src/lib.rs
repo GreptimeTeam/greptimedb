@@ -17,7 +17,7 @@
 use async_trait::async_trait;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
-use common_mem_prof::activate_heap_profile;
+use common_mem_prof::{activate_heap_profile, enable_background_threads};
 use common_stat::{get_total_cpu_millicores, get_total_memory_bytes};
 use common_telemetry::{error, info, warn};
 
@@ -199,6 +199,14 @@ pub fn create_resource_limit_metrics(app: &str) {
             memory_limit
         );
         MEMORY_LIMIT.with_label_values(&[app]).set(memory_limit);
+    }
+}
+
+pub fn maybe_enable_jemalloc_background_threads() {
+    match enable_background_threads() {
+        Ok(true) => info!("Jemalloc background threads are enabled"),
+        Ok(false) => info!("Jemalloc background threads are disabled or not supported"),
+        Err(err) => warn!(err; "Failed to enable jemalloc background threads"),
     }
 }
 

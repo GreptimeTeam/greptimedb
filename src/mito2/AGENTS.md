@@ -116,6 +116,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   remains as inert plan metadata.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
+- **Local file cache** (`cache/local.rs`, `cache/file_cache.rs`): the directory lock must
+  cover every live reader and the initialization cleanup. A `Lease` must cover the open
+  descriptor and each blocking read that still uses it. An invalidation holds the name
+  reservation until its file and index entry are gone, so no replacement is published in
+  between.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
@@ -202,11 +207,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   so cleanup for a rejected upload must finish before the retry.
 - Narthex producers choose `use_file_sequence` once per file, not from row values.
   Local reads use the admission sequence only if every part opts in and row
-  sequences aren't preserved.
+  sequences aren't preserved. A copied file is read at `copied_row_sequence` when it is set.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
-  semantics. Physical COPY follows Parquet's
-  untrusted source-sequence semantics; repartition still assigns admission sequences.
+  semantics. Physical COPY clears the untrusted source `sequence` like Parquet, but keeps the
+  source's row order in `copied_row_sequence` and raises the target's committed sequence.
+  Repartition still assigns admission sequences.
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
@@ -303,6 +309,24 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
+- Compaction progress (`compaction/progress.rs`, `region.rs`) measures the
+  visible sample SST bytes: the reported share is
+  `l1_bytes / (l0_bytes + l1_bytes)`, and 1 for a region without a visible
+  sample byte. `LevelMeta` keeps its byte total in step with its file map, so the
+  heartbeat path and the gauges read two counters and never scan or sum files;
+  file counts are published beside the bytes because a merge reshards the same
+  data into a different number of files. Per-window detail exists only for the
+  inspection table; it groups files by their maximum timestamp, sums both levels'
+  bytes and counts, and resolves the window width from the installed width, then
+  the effective options, then the inferred level-0 span. Metadata regions
+  (`PathType::Metadata`) stay out of the statistic, the gauges and the inspection
+  scan. The progress gauge and the per-level file/byte gauges are written when
+  the region enters the live map and after an install that changes sample files,
+  a truncate, or a follower overwrite; close, drop and stop remove them.
+  Publication state lives on the region instance, so a replaced instance can
+  neither publish a stale value nor remove its successor's series. Any new path
+  that mutates `LevelMeta.files` must keep its byte total correct. Do not add
+  periodic sweeps or background recomputation for these metrics.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.

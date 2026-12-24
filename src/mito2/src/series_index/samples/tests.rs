@@ -409,7 +409,11 @@ fn memory_block_keeps_one_large_label_and_materializes_a_raw_dictionary_on_deman
     let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
     let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
     let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
-    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
+    let mut writer = writer::SamplesWriter::memory(metadata, format).unwrap();
     writer.push_memory(&half).unwrap();
     writer.push_memory(&half).unwrap();
     let part = writer.finish_memory().unwrap();
@@ -1439,6 +1443,45 @@ async fn equal_timestamps_cross_leaves_and_parts() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].column(0).null_count(), 1);
 }
+
+/// A long series spans several blocks, so a short range reads only the blocks it overlaps.
+#[tokio::test]
+async fn short_range_reads_part_of_a_long_series() {
+    let m = metadata();
+    let rows: Vec<_> = (0..2 * WRITE_BLOCK_ROWS as i64 + 1)
+        .map(|i| {
+            let value = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (7, 42, i, 1, 0, Some(value))
+        })
+        .collect();
+    let format = ColumnarSamplesFormat::default();
+    let (store, reads) = record_reads(store());
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+
+    let mut read_bytes = Vec::new();
+    for (range, blocks) in [
+        (0..rows.len(), 3),
+        (WRITE_BLOCK_ROWS..2 * WRITE_BLOCK_ROWS, 1),
+        (WRITE_BLOCK_ROWS - 1..WRITE_BLOCK_ROWS + 1, 2),
+    ] {
+        let mut req = full_request();
+        req.start = Some(range.start as i64);
+        req.end = Some(range.end as i64);
+        reads.take();
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(blocks, batches.len());
+        assert_eq!(rows[range], collect_rows(&batches));
+        let bytes: u64 = reads.take().iter().filter_map(|(_, r)| r.size()).sum();
+        read_bytes.push(bytes);
+    }
+    assert!(read_bytes[1] < read_bytes[0] * 2 / 3, "{read_bytes:?}");
+}
 /// Wraps one encoded primary key in the canonical exact identity.
 fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -> ExactSeriesKey {
     let mut offsets = mito_codec::row_converter::SparseOffsetsCache::new();
@@ -2403,10 +2446,11 @@ impl mock::Write for FaultyWriter {
 
 /// The samples have already finished when the series writer closes.
 #[rstest::rstest]
-#[case::success(false)]
-#[case::series_close_error(true)]
+#[case::success(false, true)]
+#[case::series_close_error(true, true)]
+#[case::row_sequences(false, false)]
 #[tokio::test]
-async fn external_narthex_pair(#[case] fail_series: bool) {
+async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_sequence: bool) {
     use crate::access_layer;
     use crate::test_util::sst_util::new_flat_source_from_record_batches;
 
@@ -2433,7 +2477,8 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         false,
     )]);
     let result =
-        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, false).await;
+        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, use_file_sequence)
+            .await;
     let objects: Vec<_> = store
         .list_with(REGION_DIR)
         .recursive(true)
@@ -2442,11 +2487,8 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         .into_iter()
         .filter(|e| e.metadata().is_file())
         .collect();
-    if fail_series {
-        assert!(
-            result.is_err(),
-            "a failed series close must reject the whole pair"
-        );
+    if fail_series || !use_file_sequence {
+        assert!(result.is_err());
         assert!(
             objects.is_empty(),
             "unpublished parts left behind: {objects:?}"
@@ -2593,6 +2635,162 @@ async fn local_narthex_pair_uses_admission_sequence_for_reads_and_compaction(#[c
     crate::engine::compaction_test::compact(&engine, id).await;
     assert_eq!(region.version().ssts.levels()[1].files.len(), 1);
     assert_eq!(values(ScanRequest::default()).await, [22.0, 33.0]);
+    engine.stop().await.unwrap();
+}
+
+/// Compaction gives the old row the file's largest sequence, above the one stored in the
+/// imported update. Only the import's admission sequence orders the two.
+#[rstest::rstest]
+#[case::local_import(false)]
+#[case::foreign_file(true)]
+#[tokio::test]
+async fn narthex_copy_keeps_imported_rows_above_compacted_ones(#[case] foreign: bool) {
+    use common_recordbatch::RecordBatches;
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::Float64Type;
+    use store_api::region_engine::{MitoCopyRegionFromRequest, RegionEngine};
+    use store_api::region_request::RegionRequest;
+    use store_api::storage::ScanRequest;
+
+    use crate::access_layer;
+    use crate::config::MitoConfig;
+    use crate::engine::compaction_test::compact;
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::sst_util::new_flat_source_from_record_batches;
+    use crate::test_util::{
+        TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+    };
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: std::time::Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let [source, copy, second_copy, other] = [0, 1, 2, 3].map(|n| RegionId::new(1024, n));
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    for id in [source, copy, second_copy, other] {
+        engine
+            .handle_request(id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.find_region(source).unwrap();
+    let metadata = region.metadata();
+    let key = new_sparse_primary_key(&["api"], &metadata, 42, 7);
+    let put = async |id, ts, value| {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for ts in [1000, 2000, 3000, 4000] {
+        put(source, ts, 1.0).await;
+        flush_region(&engine, source, None).await;
+    }
+    compact(&engine, source).await;
+
+    // The update of ts 2000 is stored with sequence 3.
+    if foreign {
+        for (ts, value) in [(1000, 1.0), (3000, 1.0), (2000, 20.0)] {
+            put(other, ts, value).await;
+        }
+        flush_region(&engine, other, None).await;
+        let manifest = engine
+            .find_region(other)
+            .unwrap()
+            .manifest_ctx
+            .manifest()
+            .await;
+        let edit = RegionEdit {
+            files_to_add: manifest.files.values().cloned().collect(),
+            series_indexes_to_add: manifest.series_indexes.values().cloned().collect(),
+            ..Default::default()
+        };
+        engine.edit_region(source, edit).await.unwrap();
+    } else {
+        let batch = sample_batch(
+            &metadata,
+            std::slice::from_ref(&key),
+            vec![2000],
+            vec![3],
+            vec![api::v1::OpType::Put as u8],
+            vec![Some(20.0)],
+            false,
+        );
+        let version = metadata.partition_expr_version;
+        let layer = &region.access_layer;
+        let (samples, index) = access_layer::write_narthex_pair(
+            layer.object_store(),
+            &layer.build_region_dir(source),
+            metadata.clone(),
+            new_flat_source_from_record_batches(vec![batch]),
+            true,
+        )
+        .await
+        .unwrap();
+        let samples = FileMeta {
+            region_id: source,
+            file_id: samples.file_id,
+            file_size: samples.file_size,
+            num_rows: samples.num_rows as u64,
+            num_series: samples.num_series,
+            format: samples.format,
+            time_range: samples.time_range,
+            ..Default::default()
+        };
+        engine
+            .ingest_samples_with_series_index(source, samples, index, version)
+            .await
+            .unwrap();
+    }
+
+    let values = async |id| {
+        let stream = engine
+            .scan_to_stream(id, ScanRequest::default())
+            .await
+            .unwrap();
+        let mut values = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .df_record_batch()
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    let expected = vec![1.0, 1.0, 1.0, 20.0];
+    assert_eq!(expected, values(source).await);
+    for (from, to) in [(source, copy), (copy, second_copy)] {
+        engine
+            .copy_region_from(
+                to,
+                MitoCopyRegionFromRequest {
+                    source_region_id: from,
+                    parallelism: 2,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(expected, values(to).await, "copy of {from}");
+    }
+    compact(&engine, second_copy).await;
+    assert_eq!(expected, values(second_copy).await);
     engine.stop().await.unwrap();
 }
 
@@ -2937,15 +3135,38 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .unwrap();
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
-    let reads = reads.take();
-    // Both boundary blocks read timestamps before fetching remaining columns.
-    assert_eq!(10, reads.len());
-    assert_eq!(
-        Some(&timestamp_read),
-        reads
-            .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
-    );
+    let partial_reads = reads.take();
+    // Both blocks are fetched whole.
+    assert_eq!(8, partial_reads.len());
+    let payload = partial_reads
+        .iter()
+        .find(|(_, range)| range.offset() == HEADER_SIZE)
+        .unwrap();
+    assert!(payload.1.size() > timestamp_read.1.size());
+
+    // Pools that admit the prefetch but not the decoded block fall back to reading it again.
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let mut refetched = false;
+    for capacity in (256..16 * 1024).step_by(64) {
+        reads.clear();
+        let pool = Arc::new(GreedyMemoryPool::new(capacity));
+        let mut request = full_request();
+        request.start = Some(5);
+        request.end = Some(45);
+        request.memory_pool = Some(pool.clone());
+        let result = reader.read(request).unwrap().try_collect::<Vec<_>>().await;
+        assert_eq!(0, pool.reserved());
+        if let Ok(batches) = result {
+            assert_eq!(input[1..5], collect_rows(&batches));
+            let mut payloads = HashSet::new();
+            refetched |= reads
+                .take()
+                .iter()
+                .filter(|(_, range)| range.offset() == HEADER_SIZE)
+                .any(|(path, _)| !payloads.insert(path.clone()));
+        }
+    }
+    assert!(refetched);
 }
 
 #[tokio::test]
@@ -3012,6 +3233,68 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     ] {
         let size = first_read_size(req, series, points).await;
         assert_eq!(size > selective_size, coalesced);
+    }
+}
+
+#[tokio::test]
+async fn blocks_cut_by_the_window_share_reads_unless_it_may_miss_their_samples() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let regular = (0..100)
+        .flat_map(|id| (0..20).map(move |i| (1, id, i * 10, 1, 1, Some(id))))
+        .collect::<Vec<_>>();
+    // Each series has dense samples, a long gap and a last sample. The values compress poorly,
+    // so they keep the timestamps of adjacent blocks too far apart to share a read.
+    let gapped = |in_gap: Option<i64>| {
+        (0..20)
+            .flat_map(|id| {
+                (0..1000).chain(in_gap).chain([1_000_000]).map(move |ts| {
+                    let noise =
+                        (id * 1_000_003 + ts as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    (1, id, ts, 1, 1, Some(1.0f64.to_bits() | noise >> 12))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let value_bytes = 20 * 1000 * 8;
+    for (input, start, end, max_reads, max_bytes) in [
+        (regular, 50, 100, 4, u64::MAX),
+        (gapped(None), 500_000, 500_100, usize::MAX, value_bytes / 4),
+        (
+            gapped(Some(500_050)),
+            500_000,
+            500_100,
+            usize::MAX,
+            u64::MAX,
+        ),
+        // Reaches the first or the last sample, so no block needs a second read.
+        (gapped(None), -10, 1, 24, u64::MAX),
+        (gapped(None), 999_999, 1_000_100, 24, u64::MAX),
+    ] {
+        let handle = build(&format, &store, m.clone(), &[batch(&m, &input, true)]).await;
+        let (recorded, reads, _) = record_sample_io(store.clone());
+        let reader = format.reader(recorded, handle).await.unwrap();
+        reads.clear();
+        let mut window = full_request();
+        window.start = Some(start);
+        window.end = Some(end);
+        let output = reader
+            .read(window)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let expected = input
+            .iter()
+            .filter(|row| (start..end).contains(&row.2))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(expected, collect_rows(&output));
+        let reads = reads.take();
+        let bytes = reads.iter().map(|(_, r)| r.size().unwrap()).sum::<u64>();
+        assert!(reads.len() <= max_reads, "{} reads", reads.len());
+        assert!(bytes <= max_bytes, "{bytes} bytes");
     }
 }
 
@@ -3270,7 +3553,10 @@ async fn exact_key_is_emitted_once_per_batch() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); 8192];
     let times = (0..8192_i64).collect::<Vec<_>>();
@@ -3313,7 +3599,10 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let rows = 2135;
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); rows];
@@ -3765,7 +4054,9 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
             })
             .collect::<Vec<_>>(),
     );
-    assert!(histogram::encode(&large).unwrap().len() > metadata::CHUNK_LIMIT);
+    let mut large_bytes = Vec::new();
+    histogram::encode(&large, &mut large_bytes).unwrap();
+    assert!(large_bytes.len() > metadata::CHUNK_LIMIT);
     let values = concat(&[&small as &dyn Array, &large]).unwrap();
     let keys = (0..values.len())
         .map(|i| new_sparse_primary_key(&["a", "b"], &m, 1, if i < small.len() { 1 } else { 2 }))
@@ -4538,7 +4829,7 @@ async fn collision_filter_applies_before_pair_statistics() {
         keyed_batch(&meta, &[other.clone(), other], &[10, 200], true),
     ]);
     let (samples, index) =
-        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, false)
+        access_layer::write_narthex_pair(&store(), REGION_DIR, meta, source, true)
             .await
             .unwrap();
     assert_eq!((samples.num_rows, samples.num_series), (2, 1));

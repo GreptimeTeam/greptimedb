@@ -141,6 +141,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -1225,6 +1226,80 @@ impl MitoEngine {
             }
         }
         Ok(entries)
+    }
+
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield Ok(batch);
+            }
+        })
     }
 
     /// Lists region info entries of all regions in the engine.
