@@ -48,23 +48,63 @@ const SCHEMA_MATCHER: &str = "__schema__";
 const DATABASE_MATCHER: &str = "__database__";
 const FIELD_MATCHER: &str = "__field__";
 /// The table PromQL `info` reads when its label selector names no info metric.
-const DEFAULT_INFO_METRIC: &str = "target_info";
+pub const DEFAULT_INFO_METRIC: &str = "target_info";
 
-/// Whether `labels`, the second argument of PromQL `info`, selects the default info metric in the
-/// current schema: data label matchers only, with no name, modifier or `or`.
+/// Whether the arguments of PromQL `info` select [`DEFAULT_INFO_METRIC`]: no second argument, or
+/// a label selector naming data labels only, with no name, modifier or `or`.
 ///
-/// The planner accepts exactly this shape for the default metric in `query`'s `info_input`, and
-/// the two have to agree: a shape claimed here that the planner later reads differently would be
-/// authorized as the wrong table.
-pub fn reads_default_info_metric(labels: &PromVectorSelector) -> bool {
-    labels.name.is_none()
-        && labels.offset.is_none()
-        && labels.at.is_none()
-        && labels.matchers.or_matchers.is_empty()
-        && labels.matchers.matchers.iter().all(|matcher| {
-            ![METRIC_NAME, FIELD_MATCHER, SCHEMA_MATCHER, DATABASE_MATCHER]
-                .contains(&matcher.name.as_str())
-        })
+/// The planner accepts exactly this shape for the default metric, and authorization must agree:
+/// a shape claimed here that the planner reads differently would resolve the wrong table.
+pub fn reads_default_info_metric(args: &[Box<PromExpr>]) -> bool {
+    match args.get(1).map(|expr| expr.as_ref()) {
+        None => true,
+        Some(PromExpr::VectorSelector(labels)) => {
+            labels.name.is_none()
+                && labels.offset.is_none()
+                && labels.at.is_none()
+                && labels.matchers.or_matchers.is_empty()
+                && labels.matchers.matchers.iter().all(|matcher| {
+                    ![METRIC_NAME, FIELD_MATCHER, SCHEMA_MATCHER, DATABASE_MATCHER]
+                        .contains(&matcher.name.as_str())
+                })
+        }
+        Some(_) => false,
+    }
+}
+
+/// Walks `expr` depth-first like `promql_parser::util::walk_expr`, also visiting every
+/// aggregate's `param`.
+///
+/// `promql_parser::util::walk_expr` omits `AggregateExpr::param`, so a visitor cannot see a
+/// selector a parameter contains. The parameter is visited after the aggregate's input
+/// expression, and nested aggregates are handled the same way.
+pub fn walk_prom_expr<V: ExprVisitor>(
+    visitor: &mut V,
+    expr: &PromExpr,
+) -> std::result::Result<bool, V::Error> {
+    struct AggregateParams<'a, V> {
+        visitor: &'a mut V,
+    }
+
+    impl<V: ExprVisitor> ExprVisitor for AggregateParams<'_, V> {
+        type Error = V::Error;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            self.visitor.pre_visit(expr)
+        }
+
+        fn post_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Aggregate(aggregate) = expr
+                && let Some(param) = &aggregate.param
+                && !walk_expr(self, param)?
+            {
+                return Ok(false);
+            }
+            self.visitor.post_visit(expr)
+        }
+    }
+
+    walk_expr(&mut AggregateParams { visitor }, expr)
 }
 
 /// Format an [ObjectName] without any quote of its idents.
@@ -535,16 +575,15 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
 
     impl TableCollector<'_> {
         /// `info` reads [`DEFAULT_INFO_METRIC`], a table that appears nowhere in the expression,
-        /// when its label selector is absent or [`reads_default_info_metric`].
+        /// when [`reads_default_info_metric`] holds for its arguments.
         fn visit_info(&mut self, args: &[Box<PromExpr>]) -> bool {
-            match args.get(1).map(|labels| labels.as_ref()) {
-                None => {}
-                Some(PromExpr::VectorSelector(labels)) if reads_default_info_metric(labels) => {
-                    self.default_info_selectors.push(labels);
-                }
+            if !reads_default_info_metric(args) {
                 // Anything else is left to the walk: it records a metric the selector names and
                 // reports every other shape as unresolved.
-                Some(_) => return true,
+                return true;
+            }
+            if let Some(PromExpr::VectorSelector(labels)) = args.get(1).map(|expr| expr.as_ref()) {
+                self.default_info_selectors.push(labels);
             }
             self.names
                 .insert(ObjectName(vec![ObjectNamePart::Identifier(
@@ -558,7 +597,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         type Error = ();
 
         fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
-            self.complete &= match expr {
+            let complete = match expr {
                 PromExpr::VectorSelector(selector)
                     if self
                         .default_info_selectors
@@ -579,6 +618,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
                 PromExpr::Extension(_) => false,
                 _ => true,
             };
+            self.complete &= complete;
             Ok(true)
         }
     }
@@ -588,7 +628,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         complete: true,
         default_info_selectors: Vec::new(),
     };
-    let _ = walk_expr(&mut collector, expr);
+    let _ = walk_prom_expr(&mut collector, expr);
     collector.complete
 }
 
@@ -1178,6 +1218,36 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 false,
                 vec!["cpu"],
             ),
+            (
+                "topk(scalar(limit_metric), requests)",
+                true,
+                vec!["limit_metric", "requests"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)"#,
+                true,
+                vec!["inner_limit", "limit_metric", "requests"],
+            ),
+            (
+                r#"topk(scalar(limit_metric{__schema__="private"}), requests)"#,
+                true,
+                vec!["private.limit_metric", "requests"],
+            ),
+            (
+                r#"quantile(scalar(info(cpu)), requests)"#,
+                true,
+                vec!["cpu", "requests", "target_info"],
+            ),
+            (
+                r#"topk(scalar({__name__=~"limit.*"}), requests)"#,
+                false,
+                vec!["requests"],
+            ),
+            (
+                r#"quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#,
+                false,
+                vec!["limit_metric", "requests"],
+            ),
         ];
 
         for (promql, expected_complete, expected_tables) in testcases {
@@ -1333,6 +1403,10 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             (
                 "TQL EVAL (0, 10, '5s') physical_metric",
                 vec!["physical_metric"],
+            ),
+            (
+                "TQL EVAL (0, 10, '5s') quantile(scalar(limit_metric), requests)",
+                vec!["limit_metric", "requests"],
             ),
             (
                 "CREATE VIEW target AS SELECT * FROM physical_metric",

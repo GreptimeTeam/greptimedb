@@ -14,7 +14,6 @@
 
 use ahash::{HashMap, HashSet};
 use api::v1::RowInsertRequests;
-use api::v1::region::InsertRequests as RegionInsertRequests;
 use partition::manager::PartitionRuleManager;
 use snafu::OptionExt;
 use table::metadata::{TableId, TableInfoRef};
@@ -47,33 +46,28 @@ impl<'a> RowToRegion<'a> {
         requests: RowInsertRequests,
         skip_wal: bool,
     ) -> Result<InstantAndNormalInsertRequests> {
-        let mut region_request = Vec::with_capacity(requests.inserts.len());
-        let mut instant_request = Vec::with_capacity(requests.inserts.len());
+        let mut output = InstantAndNormalInsertRequests::default();
+        output
+            .normal_requests
+            .requests
+            .reserve(requests.inserts.len());
         for request in requests.inserts {
             let Some(rows) = request.rows else { continue };
 
             let table_info = self.get_table_info(&request.table_name)?;
             let table_id = table_info.table_id();
 
-            let requests = Partitioner::new(self.partition_manager)
-                .partition_insert_requests(table_info, rows, skip_wal)
+            Partitioner::new(self.partition_manager)
+                .append_inserts(
+                    table_info,
+                    rows,
+                    skip_wal,
+                    &mut output,
+                    self.instant_table_ids.contains(&table_id),
+                )
                 .await?;
-
-            if self.instant_table_ids.contains(&table_id) {
-                instant_request.extend(requests);
-            } else {
-                region_request.extend(requests);
-            }
         }
-
-        Ok(InstantAndNormalInsertRequests {
-            normal_requests: RegionInsertRequests {
-                requests: region_request,
-            },
-            instant_requests: RegionInsertRequests {
-                requests: instant_request,
-            },
-        })
+        Ok(output)
     }
 
     fn get_table_info(&self, table_name: &str) -> Result<&TableInfoRef> {
