@@ -72,8 +72,7 @@ fn extension_reader(
     input: &ScanInput,
     index: usize,
 ) -> Option<Arc<dyn crate::extension::NarthexReader>> {
-    let offset = index.checked_sub(input.num_memtables() + input.num_files())?;
-    input.extension_ranges().get(offset)?.narthex_reader()
+    input.extension_range(index)?.narthex_reader()
 }
 
 /// Validates every assignment before opening authoritative objects. Missing support is an
@@ -547,27 +546,22 @@ impl MetadataTagPlan {
         Box::pin(async_stream::try_stream! {
             metrics.on_first_poll();
             let reservation = MemoryConsumer::new("NarthexMetadataTags").register(&memory_pool);
-            for index_file in index_files {
-                let input = &context.input;
-                let file = &input.narthex_series_indexes[index_file];
-                let mut reader = ColumnarReader::open_cached(
-                    input.access_layer.object_store().clone(),
-                    file.clone(),
-                    &input.access_layer.build_region_dir(file.region_id()),
-                    input.cache_strategy.narthex_cache(),
+            // Keep the output charged across yield, including when the stream is cancelled.
+            let convert = |raw: &RecordBatch| {
+                convert_metadata_batch(
+                    &output_schema,
+                    &output_columns,
+                    raw,
+                    partition_filter.as_ref(),
+                    reservation.new_empty(),
                 )
-                .await?;
-                reader.adapt_tags(input.region_metadata())?;
+            };
+            for index_file in index_files {
+                let (reader, _) = open_series_index(&context, index_file).await?;
                 let reader_schema = reader.schema();
-                let mut projection_indices = Vec::with_capacity(request.projection.len());
-                for name in &request.projection {
-                    let index = reader_schema
-                        .index_of(name)
-                        .map_err(|error| invalid(error.to_string()))?;
-                    projection_indices.push(index);
-                }
+                let indices = projection_indices(&reader_schema, &request.projection)?;
                 let projected = reader_schema
-                    .project(&projection_indices)
+                    .project(&indices)
                     .map_err(|error| invalid(error.to_string()))?;
                 if &projected != raw_schema.as_ref() {
                     Err(invalid(
@@ -576,19 +570,9 @@ impl MetadataTagPlan {
                 }
                 let mut stream = reader.read(request.clone())?;
                 while let Some(raw) = stream.try_next().await? {
-                    let (output, bytes) = convert_metadata_batch(
-                        &output_schema,
-                        &output_columns,
-                        &raw,
-                        partition_filter.as_ref(),
-                        &reservation,
-                    )?;
-                    if output.num_rows() == 0 {
-                        reservation.shrink(bytes);
-                        continue;
+                    if let Some((output, _charge)) = convert(&raw)? {
+                        yield output;
                     }
-                    yield output;
-                    reservation.shrink(bytes);
                 }
             }
             for source in &mem_ranges {
@@ -602,17 +586,9 @@ impl MetadataTagPlan {
                             .clone()
                             .read(NarthexRead::Series(request.projection.clone()));
                         while let Some(raw) = stream.try_next().await? {
-                            let (output, bytes) = convert_metadata_batch(
-                                &output_schema,
-                                &output_columns,
-                                &raw,
-                                partition_filter.as_ref(),
-                                &reservation,
-                            )?;
-                            if output.num_rows() > 0 {
+                            if let Some((output, _charge)) = convert(&raw)? {
                                 yield output;
                             }
-                            reservation.shrink(bytes);
                         }
                         continue;
                     }
@@ -622,19 +598,9 @@ impl MetadataTagPlan {
                 {
                     for raw in part.series().read_memory(&raw_schema, &request) {
                         let raw = raw?;
-                        let (output, bytes) = convert_metadata_batch(
-                            &output_schema,
-                            &output_columns,
-                            &raw,
-                            partition_filter.as_ref(),
-                            &reservation,
-                        )?;
-                        if output.num_rows() == 0 {
-                            reservation.shrink(bytes);
-                            continue;
+                        if let Some((output, _charge)) = convert(&raw)? {
+                            yield output;
                         }
-                        yield output;
-                        reservation.shrink(bytes);
                     }
                     continue;
                 }
@@ -662,19 +628,9 @@ impl MetadataTagPlan {
                     if raw.num_rows() == 0 {
                         continue;
                     }
-                    let (output, bytes) = convert_metadata_batch(
-                        &output_schema,
-                        &output_columns,
-                        &raw,
-                        partition_filter.as_ref(),
-                        &reservation,
-                    )?;
-                    if output.num_rows() == 0 {
-                        reservation.shrink(bytes);
-                        continue;
+                    if let Some((output, _charge)) = convert(&raw)? {
+                        yield output;
                     }
-                    yield output;
-                    reservation.shrink(bytes);
                 }
             }
             metrics.on_finish();
@@ -687,8 +643,8 @@ fn convert_metadata_batch(
     output_columns: &[usize],
     raw: &RecordBatch,
     partition_filter: Option<&Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
-    reservation: &MemoryReservation,
-) -> Result<(common_recordbatch::RecordBatch, usize)> {
+    reservation: MemoryReservation,
+) -> Result<Option<(common_recordbatch::RecordBatch, MemoryReservation)>> {
     let raw_bytes = raw.get_array_memory_size();
     reservation
         .try_grow(raw_bytes)
@@ -706,7 +662,7 @@ fn convert_metadata_batch(
         .try_grow(output_bytes)
         .context(ScanMemoryExhaustedSnafu)?;
     reservation.shrink(raw_bytes);
-    Ok((output, output_bytes))
+    Ok((output.num_rows() > 0).then_some((output, reservation)))
 }
 
 fn convert_batch(
@@ -923,17 +879,17 @@ fn selected_ranges(
             .map(|(index, _)| index)
             .collect(),
     );
-    let ids = Arc::new(ids);
+    let selection = crate::series_index::format::SampleSelection::SelectedIds(ids.into());
     let mut iters = Vec::<BoxedRecordBatchIterator>::with_capacity(ranges.len());
     for range in ranges {
         let iter = range.build_record_batch_iter(None, None)?;
         let columns = projection.clone();
-        let ids = ids.clone();
+        let selection = selection.clone();
         iters.push(Box::new(iter.filter_map(move |batch| {
             batch
                 .and_then(|batch| {
                     let batch = batch.project(&columns).context(ComputeArrowSnafu)?;
-                    select_samples(batch, &ids)
+                    select_samples(batch, &selection)
                 })
                 .transpose()
         })));
@@ -952,7 +908,7 @@ fn selected_ranges(
 #[cfg(feature = "enterprise")]
 fn select_samples(
     batch: RecordBatch,
-    selection: &[crate::series_index::MetricSeriesId],
+    selection: &crate::series_index::format::SampleSelection,
 ) -> Result<Option<RecordBatch>> {
     use crate::series_index::samples::{SampleIds, encode_metric_prefix};
     use crate::sst::parquet::flat_format::primary_key_column_index;
@@ -971,7 +927,7 @@ fn select_samples(
     let mut start = 0;
     while start < batch.num_rows() {
         let (id, end) = ids.run(start, batch.num_rows())?;
-        let selected = selection.binary_search(&id).is_ok();
+        let selected = selection.includes(id);
         mask.append_n(end - start, selected);
         if selected {
             indices.extend(std::iter::repeat_n(keys.len() as u32, end - start));

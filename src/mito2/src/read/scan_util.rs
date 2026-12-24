@@ -2040,7 +2040,10 @@ pub(crate) async fn scan_flat_extension_range(
 ) -> Result<BoxedRecordBatchStream> {
     use snafu::ResultExt;
 
-    let range = context.input.extension_range(index.index);
+    let range = context
+        .input
+        .extension_range(index.index)
+        .expect("flat extension range index");
     let reader = range.flat_reader(context.as_ref(), options);
     let stream = reader
         .read(context.clone(), partition_metrics, index)

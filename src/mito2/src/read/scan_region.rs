@@ -2310,15 +2310,14 @@ impl ScanInput {
 
 #[cfg(feature = "enterprise")]
 impl ScanInput {
-    #[cfg(feature = "enterprise")]
     pub(crate) fn extension_ranges(&self) -> &[BoxedExtensionRange] {
         &self.extension_ranges
     }
 
-    /// Get a boxed [ExtensionRange] by the index in all ranges.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn extension_range(&self, i: usize) -> &BoxedExtensionRange {
-        &self.extension_ranges[i - self.num_memtables() - self.num_files()]
+    /// Looks up an extension range by its index across all sources.
+    pub(crate) fn extension_range(&self, index: usize) -> Option<&BoxedExtensionRange> {
+        let offset = index.checked_sub(self.num_memtables() + self.num_files())?;
+        self.extension_ranges.get(offset)
     }
 }
 
