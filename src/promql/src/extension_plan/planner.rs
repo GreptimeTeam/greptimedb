@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -173,13 +174,29 @@ fn plan_fused_series(
         let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
             return Ok(None);
         };
-        let series_scan = series_scan(
-            scan,
-            metric_name,
-            &binding.tags,
-            &field_names,
-            target_partitions,
-        )?;
+        let projected;
+        let tags: &[String] =
+            if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
+                let schema = scan.schema();
+                let scan_names = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<HashSet<_>>();
+                projected = binding
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
+                    return Err(DataFusionError::Plan("required labels missing".into()));
+                }
+                &projected
+            } else {
+                &binding.tags
+            };
+        let series_scan = series_scan(scan, metric_name, tags, &field_names, target_partitions)?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
             series_scan.label_source().clone(),
