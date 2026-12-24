@@ -3135,15 +3135,33 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .unwrap();
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
-    let reads = reads.take();
-    // The window surely holds samples of both boundary blocks, so each payload is fetched whole
-    // instead of probing its timestamps first.
-    assert_eq!(8, reads.len());
-    let payload = reads
+    let partial_reads = reads.take();
+    // Both blocks are fetched whole.
+    assert_eq!(8, partial_reads.len());
+    let payload = partial_reads
         .iter()
         .find(|(_, range)| range.offset() == HEADER_SIZE)
         .unwrap();
     assert!(payload.1.size() > timestamp_read.1.size());
+
+    // Pools that admit the prefetch but not the decoded block fall back to reading it again.
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let mut read_counts = std::collections::BTreeSet::new();
+    for capacity in (256..16 * 1024).step_by(64) {
+        reads.clear();
+        let pool = Arc::new(GreedyMemoryPool::new(capacity));
+        let mut request = full_request();
+        request.start = Some(5);
+        request.end = Some(45);
+        request.memory_pool = Some(pool.clone());
+        let result = reader.read(request).unwrap().try_collect::<Vec<_>>().await;
+        assert_eq!(0, pool.reserved());
+        if let Ok(batches) = result {
+            assert_eq!(input[1..5], collect_rows(&batches));
+            read_counts.insert(reads.take().len());
+        }
+    }
+    assert!(read_counts.len() > 1, "{read_counts:?}");
 }
 
 #[tokio::test]
