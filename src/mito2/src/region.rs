@@ -3902,7 +3902,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::edit(MitoRegion::begin_edit, RegionOperation::Edit)]
+    #[case::edit(|region: &MitoRegion| region.begin_edit(false), RegionOperation::Edit)]
     #[case::drop(MitoRegion::begin_drop, RegionOperation::Drop)]
     #[tokio::test]
     async fn test_operation_completion_preserves_mode_and_demotion(

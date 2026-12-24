@@ -76,7 +76,7 @@ fn import_file(region_id: RegionId) -> FileMeta {
 
 fn edit_adding(file: FileMeta) -> RegionEdit {
     RegionEdit {
-        files_to_add: vec![file],
+        files_to_add: vec![file.into()],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,
