@@ -21,7 +21,7 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_procedure::{Context as ProcedureContext, ProcedureId, watcher};
 use common_telemetry::{error, warn};
-use datatypes::schema::{ColumnSchema, Schema};
+use datatypes::schema::{COMMENT_KEY, ColumnSchema, Schema};
 use futures::future::{join_all, try_join_all};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
@@ -443,6 +443,19 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         );
     }
 
+    // `COMMENT ON COLUMN` updates only the table info, so a region may still carry an
+    // older comment of the same column.
+    let stored_comments = column_schemas
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            (
+                c.name.as_str(),
+                (table_meta.column_ids.get(idx).copied(), c.column_comment()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+
     let mut ordered_column_metadatas = Vec::with_capacity(column_metadata.len());
     let mut existing_names = HashSet::with_capacity(column_schemas.len());
 
@@ -480,7 +493,22 @@ pub(crate) fn build_table_meta_from_column_metadatas(
             value_indices.push(idx);
         }
 
-        columns.push(col.column_schema.clone());
+        let mut column_schema = col.column_schema.clone();
+        if let Some((stored_id, stored_comment)) = stored_comments.get(column_schema.name.as_str())
+            && stored_id.is_none_or(|id| id == col.column_id)
+        {
+            match stored_comment {
+                Some(comment) => {
+                    column_schema
+                        .mut_metadata()
+                        .insert(COMMENT_KEY.to_string(), (*comment).clone());
+                }
+                None => {
+                    column_schema.mut_metadata().remove(COMMENT_KEY);
+                }
+            }
+        }
+        columns.push(column_schema);
         column_ids.push(col.column_id);
         column_name_to_index.insert(col.column_schema.name.as_str(), idx);
     }
@@ -1445,6 +1473,80 @@ mod tests {
         assert_eq!(new_table_meta.primary_key_indices, vec![1, 2]);
         assert_eq!(new_table_meta.value_indices, vec![0, 3]);
         assert_eq!(new_table_meta.column_ids, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_build_table_meta_keeps_stored_column_comments() {
+        let (mut table_meta, name_to_ids) = new_test_q8_raw_table_info();
+        let mut stored_columns = table_meta.schema.column_schemas().to_vec();
+        assert_eq!(stored_columns[1].name, "a");
+        stored_columns[1]
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "set by COMMENT ON".to_string());
+        table_meta.schema = Arc::new(Schema::new(stored_columns));
+        let table_ref = TableReference::full("test_catalog", "test_schema", "test_table");
+
+        let with_comment = |name: &str, data_type, comment: &str| {
+            let mut column_schema = ColumnSchema::new(name, data_type, true);
+            column_schema
+                .mut_metadata()
+                .insert(COMMENT_KEY.to_string(), comment.to_string());
+            column_schema
+        };
+        let region_column_metadatas = vec![
+            ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("a", ConcreteDataType::string_datatype(), "old"),
+                semantic_type: SemanticType::Tag,
+                column_id: 2,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("b", ConcreteDataType::string_datatype(), "removed"),
+                semantic_type: SemanticType::Tag,
+                column_id: 3,
+            },
+            ColumnMetadata {
+                column_schema: with_comment("c", ConcreteDataType::int32_datatype(), "new"),
+                semantic_type: SemanticType::Field,
+                column_id: 4,
+            },
+        ];
+        let mut name_to_ids = name_to_ids;
+        name_to_ids.insert("c".to_string(), 4);
+
+        let new_table_meta = build_table_meta_from_column_metadatas(
+            100,
+            table_ref,
+            &table_meta,
+            Some(name_to_ids),
+            &region_column_metadatas,
+        )
+        .unwrap();
+
+        let comments = new_table_meta
+            .schema
+            .column_schemas()
+            .iter()
+            .map(|c| (c.name.as_str(), c.column_comment().map(String::as_str)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            comments,
+            vec![
+                ("ts", None),
+                ("a", Some("set by COMMENT ON")),
+                ("b", None),
+                ("c", Some("new")),
+            ]
+        );
     }
 
     #[test]
