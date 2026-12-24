@@ -6174,9 +6174,8 @@ async fn native_promql_kind_rules_match_legacy() {
 ///
 /// `(scalar_hist * on(job) scalar_float) * 2` composes because its selectors carry different field
 /// kinds, and its scalar right side broadcasts over the vector it meets: a histogram times a float
-/// stays a histogram, and the existing plan's rows say so. Prometheus also defines a per-point scale
-/// of a histogram, but the dynamic-scalar kernel errors on a non-float sample instead of scaling it
-/// (`#10812`), so the same pair under `time()` is refused and only the existing plan answers it.
+/// stays a histogram, and the existing plan's rows say so. The same pair under `time()` scales each
+/// histogram sample per point on the native route as well.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_composed_scalar_operand_matches_legacy() {
     use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
@@ -6279,10 +6278,8 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
     );
 
     // `time()` is the step in seconds - `600` and `1200` here - so the divisor meets the histogram's
-    // samples one point at a time. That per-point scale is what Prometheus defines, but the
-    // dynamic-scalar kernel errors on a non-float sample instead of scaling it (`#10812`), so the
-    // native route refuses the pair and the rows read through `native = false` are the expectations
-    // below.
+    // samples one point at a time. That per-point scale runs natively as a broadcast over the
+    // histogram, and the existing plan answers the same rows.
     let expression = "(scalar_hist * on(job) scalar_float) / time()";
     let expected = vec![
         (
@@ -6299,19 +6296,25 @@ async fn native_promql_composed_scalar_operand_matches_legacy() {
         ),
     ];
     let sql = format!("TQL EVAL (600, 1200, '600s') {expression}");
-    assert_native_decline(
-        &instance,
-        &sql,
-        "histogram_over_a_dynamic_scalar",
-        expression,
-    )
-    .await;
     observer.clear();
-    let rows = histogram_label_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(expected, rows, "{expression}");
+    let native = native_tql_output(&instance, &sql, true).await;
+    assert!(
+        observer.fused().is_some(),
+        "{expression} did not run natively: {:#?}",
+        observer.root_plan()
+    );
+    let native_rows = histogram_label_rows(native).await;
+    assert_eq!(expected, native_rows, "{expression}");
+    observer.clear();
+    let legacy = native_tql_output(&instance, &sql, false).await;
     assert!(
         observer.fused().is_none(),
         "{expression} must keep the existing plan when the native route is off"
+    );
+    assert_eq!(
+        histogram_label_rows(legacy).await,
+        native_rows,
+        "{expression} must answer the existing plan's rows row for row"
     );
 
     // A scalar over a float metric still runs natively, and a composed operand of one keeps its node.
