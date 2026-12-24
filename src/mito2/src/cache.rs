@@ -20,11 +20,17 @@ pub(crate) mod columnar;
 pub(crate) mod file_cache;
 pub(crate) mod index;
 pub(crate) mod manifest_cache;
-pub(crate) mod parquet_page;
 pub(crate) mod preload;
 pub(crate) mod range_cache;
+/// Optional shared cache for immutable physical objects.
+#[cfg(feature = "enterprise")]
+pub mod remote_cache;
+#[cfg(feature = "enterprise")]
+pub(crate) mod remote_write;
+pub(crate) mod sst_page;
 #[cfg(test)]
 pub(crate) mod test_util;
+pub(crate) mod window;
 pub(crate) mod write_cache;
 
 use std::num::NonZeroUsize;
@@ -65,8 +71,10 @@ use crate::cache::cache_size::parquet_meta_size;
 use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
-use crate::cache::parquet_page::ParquetPageCache;
 use crate::cache::range_cache::RangeScanCacheValue;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteCacheRef;
+use crate::cache::sst_page::SstPageCache;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::error::{
     CompressObjectSnafu, DecompressObjectSnafu, InvalidMetadataSnafu, InvalidParquetSnafu,
@@ -763,6 +771,21 @@ impl CacheStrategy {
         matches!(self, Self::EnableAll(_))
     }
 
+    /// Returns the shared cache of immutable objects, if reads may use it.
+    ///
+    /// Every enabled strategy keeps it: queries and compaction read the same
+    /// physical bytes, and a bypass write is authorized per output, not per
+    /// strategy.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn remote_cache(&self) -> Option<&RemoteCacheRef> {
+        match self {
+            CacheStrategy::EnableAll(cache_manager)
+            | CacheStrategy::Compaction(cache_manager)
+            | CacheStrategy::BulkOnce(cache_manager) => cache_manager.remote_cache(),
+            CacheStrategy::Disabled => None,
+        }
+    }
+
     /// Returns the runtime for CPU-bound SST metadata work for this request.
     pub(crate) fn sst_meta_runtime(&self) -> Runtime {
         match self {
@@ -1062,8 +1085,8 @@ impl CacheStrategy {
         }
     }
 
-    /// Returns the Parquet byte cache for normal query reads.
-    pub(crate) fn parquet_page_cache(&self) -> Option<&Arc<ParquetPageCache>> {
+    /// Returns the shared SST byte cache for normal query reads.
+    pub(crate) fn sst_page_cache(&self) -> Option<&SstPageCache> {
         match self {
             Self::EnableAll(manager) => manager.page_cache.as_ref(),
             Self::Compaction(_) | Self::BulkOnce(_) | Self::Disabled => None,
@@ -1264,7 +1287,7 @@ pub struct CacheManager {
     /// Cache for vectors.
     vector_cache: Option<VectorCache>,
     /// Cache for SST byte ranges.
-    page_cache: Option<Arc<ParquetPageCache>>,
+    page_cache: Option<SstPageCache>,
     /// A Cache for writing files to object stores.
     write_cache: Option<WriteCacheRef>,
     /// Cache for inverted index.
@@ -1284,6 +1307,9 @@ pub struct CacheManager {
     index_result_cache: Option<IndexResultCache>,
     /// Cache for prefilter result.
     prefilter_result_cache: Option<PrefilterResultCache>,
+    /// Optional shared cache of immutable physical objects.
+    #[cfg(feature = "enterprise")]
+    remote_cache: Option<RemoteCacheRef>,
 }
 
 pub type CacheManagerRef = Arc<CacheManager>;
@@ -1742,6 +1768,13 @@ impl CacheManager {
         self.write_cache.as_ref()
     }
 
+    /// Gets the optional shared cache. `None` keeps every read and write on the
+    /// object store.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn remote_cache(&self) -> Option<&RemoteCacheRef> {
+        self.remote_cache.as_ref()
+    }
+
     pub(crate) fn inverted_index_cache(&self) -> Option<&InvertedIndexCacheRef> {
         self.inverted_index_cache.as_ref()
     }
@@ -1805,6 +1838,8 @@ pub struct CacheManagerBuilder {
     prefilter_result_cache_size: u64,
     puffin_metadata_size: u64,
     write_cache: Option<WriteCacheRef>,
+    #[cfg(feature = "enterprise")]
+    remote_cache: Option<RemoteCacheRef>,
     selector_result_cache_size: u64,
     range_result_cache_size: u64,
 }
@@ -1837,6 +1872,13 @@ impl CacheManagerBuilder {
     /// Sets write cache.
     pub fn write_cache(mut self, cache: Option<WriteCacheRef>) -> Self {
         self.write_cache = cache;
+        self
+    }
+
+    /// Sets the optional shared cache of immutable physical objects.
+    #[cfg(feature = "enterprise")]
+    pub fn remote_cache(mut self, cache: Option<RemoteCacheRef>) -> Self {
+        self.remote_cache = cache;
         self
     }
 
@@ -1891,6 +1933,15 @@ impl CacheManagerBuilder {
     /// Builds the [CacheManager].
     pub fn build(self) -> CacheManager {
         self.build_with_sst_meta_size_metric(CACHE_BYTES.bind(&[SST_META_TYPE]))
+    }
+
+    /// Builds a manager with a fixed SST page size independent of the environment.
+    #[cfg(test)]
+    pub(crate) fn build_with_page_cache(self, capacity: u64, page_size: u64) -> CacheManager {
+        CacheManager {
+            page_cache: Some(SstPageCache::new(capacity, page_size)),
+            ..self.build()
+        }
     }
 
     fn build_with_sst_meta_size_metric(
@@ -1951,7 +2002,7 @@ impl CacheManagerBuilder {
                 .build()
         });
         let page_cache =
-            (self.page_cache_size != 0).then(|| ParquetPageCache::from_env(self.page_cache_size));
+            (self.page_cache_size != 0).then(|| SstPageCache::from_env(self.page_cache_size));
         let inverted_index_cache = InvertedIndexCache::new(
             self.index_metadata_size,
             self.index_content_size,
@@ -1997,6 +2048,8 @@ impl CacheManagerBuilder {
             vector_cache,
             page_cache,
             write_cache: self.write_cache,
+            #[cfg(feature = "enterprise")]
+            remote_cache: self.remote_cache,
             inverted_index_cache: Some(Arc::new(inverted_index_cache)),
             bloom_filter_index_cache: Some(Arc::new(bloom_filter_index_cache)),
             puffin_metadata_cache: Some(Arc::new(puffin_metadata_cache)),
@@ -3366,7 +3419,7 @@ mod tests {
             .unwrap();
         assert_eq!(region_metadata, cached.region_metadata());
 
-        assert!(bulk.parquet_page_cache().is_none());
+        assert!(bulk.sst_page_cache().is_none());
         assert!(bulk.range_result_cache().is_none());
         assert!(!bulk.has_range_result_cache());
         assert!(!bulk.has_prefilter_result_cache());

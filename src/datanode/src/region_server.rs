@@ -15,6 +15,7 @@
 mod catalog;
 mod registrations;
 mod remote_dyn_filter;
+mod scan_bounds;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -33,7 +34,7 @@ use api::v1::region::{
     RegionResponse as RegionResponseV1, SyncRequest, region_request,
 };
 use api::v1::{ResponseHeader, Status};
-use arrow_flight::{FlightData, Ticket};
+use arrow_flight::{FlightData, FlightDescriptor, FlightInfo, Ticket};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common_error::ext::{BoxedError, ErrorExt};
@@ -1340,6 +1341,13 @@ impl RegionServer {
 
 #[async_trait]
 impl FlightCraft for RegionServer {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        self.handle_flight_scan_bounds(request.into_inner()).await
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,

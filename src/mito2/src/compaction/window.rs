@@ -160,6 +160,7 @@ impl Picker for WindowedCompactionPicker {
             .context(JoinSnafu)?;
 
         Ok(Some(PickerOutput {
+            cache_window_start: None,
             outputs,
             expired_ssts,
             time_window_size: time_window,
@@ -244,6 +245,7 @@ fn build_output(windows: BTreeMap<i64, (i64, Vec<FileHandle>)>) -> Vec<Compactio
             output_level: 1,
             inputs: files,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range,
         };
         outputs.push(output);
@@ -351,6 +353,7 @@ mod tests {
             metadata,
             ssts: Arc::new(ssts),
             memtable_min_sequence: None,
+            flushed_sequence: 0,
             options: RegionOptions {
                 ttl: ttl.map(|t| t.into()),
                 auto_flush_interval: None,

@@ -1502,10 +1502,11 @@ mod tests {
                 table: EmptyTable::from_table_info(&split_info),
             })
             .unwrap();
-        // The same split table, with its time index renamed.
+        // The same split table, with its time index renamed and partitioned by it.
         let mut split_ts_info = split_info.clone();
         split_ts_info.ident.table_id = 1030;
         split_ts_info.name = "split_ts_metric".to_string();
+        split_ts_info.meta.partition_key_indices = vec![2];
         let mut split_ts_columns = split_info.meta.schema.column_schemas().to_vec();
         split_ts_columns
             .iter_mut()
@@ -1520,6 +1521,20 @@ mod tests {
                 table_name: split_ts_info.name.clone(),
                 table_id: split_ts_info.ident.table_id,
                 table: EmptyTable::from_table_info(&split_ts_info),
+            })
+            .unwrap();
+        // A plain table whose metadata partitions on a field, but whose single-region route keeps
+        // every series together.
+        let mut single_region_info = split_info.clone();
+        single_region_info.ident.table_id = 1031;
+        single_region_info.name = "single_region_metric".to_string();
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: single_region_info.name.clone(),
+                table_id: single_region_info.ident.table_id,
+                table: EmptyTable::from_table_info(&single_region_info),
             })
             .unwrap();
         // Unpartitioned; a test changes its routes between logical and physical planning.
@@ -1667,11 +1682,25 @@ mod tests {
             ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
             (
                 "split_metric",
-                TableRouteValue::physical(vec![route(1026, 1, None)]),
+                TableRouteValue::physical(vec![
+                    route(1026, 1, Some(col("field_0").lt(Value::Float64(0.0.into())))),
+                    route(
+                        1026,
+                        2,
+                        Some(col("field_0").gt_eq(Value::Float64(0.0.into()))),
+                    ),
+                ]),
             ),
             (
                 "split_ts_metric",
-                TableRouteValue::physical(vec![route(1030, 1, None)]),
+                TableRouteValue::physical(vec![
+                    route(1030, 1, Some(col("ts").lt(Value::Int64(0)))),
+                    route(1030, 2, Some(col("ts").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+            (
+                "single_region_metric",
+                TableRouteValue::physical(vec![route(1031, 1, None)]),
             ),
             (
                 "hist_metric",
@@ -2012,9 +2041,13 @@ mod tests {
                 (true, "split_metric", false, true),
                 // The metadata partitions by a tag, but the routes split each series by time.
                 (true, "ts_routed_metric", false, true),
+                // A plain MITO table whose metadata splits on a field, but whose single-region
+                // route proves every series stays together, keeps the bare scan.
+                (true, "single_region_metric", false, false),
                 // A splittable aggregate keeps the bare scan on whole-series routes and keeps the
                 // raw source where a series can span regions.
                 (true, "some_metric", true, false),
+                (true, "single_region_metric", true, false),
                 (true, "split_metric", true, true),
                 (true, "ts_routed_metric", true, true),
             ] {
@@ -2105,6 +2138,8 @@ mod tests {
     /// evaluated frame as its one input.
     #[tokio::test]
     async fn test_direct_float_window_on_whole_series_routes_pushes_the_evaluated_frame() {
+        use datatypes::series::time::GridSpec;
+
         let options = crate::options::QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
@@ -2190,14 +2225,10 @@ mod tests {
                 "{query}: the frontend consumer preserves the statement's rows layout"
             );
         }
-        // A root instant subquery compiles its inner window on the subquery's grid, and a window
-        // over a subquery reads an evaluated child grid. Both keep the inner per-series prefix as
-        // the region's evaluated producer, while the window over the subquery's own grid stays
-        // above the regions on that frame: neither is a direct window over raw samples.
-        for (query, folds_input_grid) in [
-            ("rate(some_metric[5m])[10m:1m]", false),
-            ("rate(some_metric[5m:1m])", true),
-        ] {
+        // A root subquery keeps its inner window over raw samples as the region's producer. A
+        // window over a subquery reads an instant selection on the child grid, but its own output
+        // grid has one point against five, so the cheapest legal cut runs it on the region too.
+        for query in ["rate(some_metric[5m])[10m:1m]", "rate(some_metric[5m:1m])"] {
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
                     query: query.to_string(),
@@ -2241,47 +2272,66 @@ mod tests {
                 matches!(producer.children(), [LogicalPlan::TableScan(_)]),
                 "{query}: the producer reads the bare scan: {display}"
             );
-            let inner_evaluated = if folds_input_grid {
-                matches!(
-                    &producer.tree().root().expr,
-                    promql::native::plan::NativeExpr::Instant { input, .. }
-                        if matches!(&input.expr, promql::native::plan::NativeExpr::Input(_))
-                )
-            } else {
-                matches!(
-                    &producer.tree().root().expr,
-                    promql::native::plan::NativeExpr::Window { input, op }
-                        if op.input_grid.is_none()
-                            && matches!(
-                                &input.expr,
-                                promql::native::plan::NativeExpr::Input(_)
-                            )
-                )
-            };
             assert!(
-                inner_evaluated,
-                "{query}: the inner per-series prefix is the regional producer: {display}"
-            );
-            let outer = if folds_input_grid {
-                matches!(
-                    &rows.tree().root().expr,
-                    promql::native::plan::NativeExpr::Window { input, op }
-                        if op.input_grid.is_some()
-                            && matches!(
-                                &input.expr,
-                                promql::native::plan::NativeExpr::Input(_)
-                            )
-                )
-            } else {
                 matches!(
                     rows.tree().root().expr,
                     promql::native::plan::NativeExpr::Input(_)
-                )
-            };
-            assert!(
-                outer,
-                "{query}: the outer window reads the evaluated grid: {display}"
+                ),
+                "{query}: the frontend consumer reads the evaluated frame: {display}"
             );
+            match query {
+                "rate(some_metric[5m])[10m:1m]" => assert!(
+                    matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Window { input, op }
+                            if op.input_grid.is_none()
+                                && matches!(
+                                    &input.expr,
+                                    promql::native::plan::NativeExpr::Input(_)
+                                )
+                    ),
+                    "{query}: the inner window reads raw samples in the region: {display}"
+                ),
+                "rate(some_metric[5m:1m])" => {
+                    let promql::native::plan::NativeExpr::Window { input, op } =
+                        &producer.tree().root().expr
+                    else {
+                        panic!("{query}: the regional producer runs the window: {display}");
+                    };
+                    assert_eq!(
+                        promql::range_eval::RangeFunction::Rate,
+                        op.function,
+                        "{query}: the regional producer runs `rate`: {display}"
+                    );
+                    assert_eq!(
+                        GridSpec::try_new(300_000, 5_000, 1).unwrap(),
+                        op.output_grid.spec(),
+                        "{query}: the region publishes the statement grid: {display}"
+                    );
+                    assert_eq!(
+                        Some(GridSpec::try_new(60_000, 60_000, 5).unwrap()),
+                        op.input_grid.as_ref().map(|grid| grid.spec()),
+                        "{query}: the window declares its child grid: {display}"
+                    );
+                    let promql::native::plan::NativeExpr::Instant {
+                        input: raw_input,
+                        op: instant,
+                    } = &input.expr
+                    else {
+                        panic!("{query}: the window reads the child instant selection: {display}");
+                    };
+                    assert_eq!(
+                        GridSpec::try_new(60_000, 60_000, 5).unwrap(),
+                        instant.output_grid.spec(),
+                        "{query}: the instant selection runs on the child grid: {display}"
+                    );
+                    assert!(
+                        matches!(&raw_input.expr, promql::native::plan::NativeExpr::Input(_)),
+                        "{query}: the instant selection reads raw samples: {display}"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -2460,6 +2510,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A plain MITO table whose metadata splits on a field but whose single-region route proves
+    /// every series stays together folds its splittable aggregate as a `Partial` over the bare
+    /// scan on the region.
+    #[tokio::test]
+    async fn test_native_plain_mito_single_region_route_folds_partial_on_bare_scan() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        let query = "sum by (tag_0) (rate(single_region_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+        let partial = fused_series_nodes(&plan)
+            .into_iter()
+            .find(|node| fused_stage(node, AggregateStage::Partial))
+            .unwrap_or_else(|| panic!("{query}: the region folds a `Partial`: {display}"));
+        assert!(
+            matches!(partial.children(), [LogicalPlan::TableScan(_)]),
+            "{query}: the `Partial` reads the bare scan: {display}"
+        );
+        let physical = engine
+            .engine_state()
+            .session_state()
+            .create_physical_plan(&plan)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+        let mut wires = Vec::new();
+        physical
+            .apply(|node| {
+                if node
+                    .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                    .is_some()
+                {
+                    wires.push(frame_content(node, query));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(wires, [FrameContent::AggregateState], "{query}");
     }
 
     /// Plans `query` on `engine` over `[0, 10]` at a 5 s step with a 300 s lookback,
@@ -3042,8 +3138,14 @@ mod tests {
                         );
                     }
                     if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
-                        assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
-                        wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
+                        let regions = merge.regions();
+                        assert!(!regions.is_empty(), "{query}: a merge scan reads regions");
+                        let table = regions[0].table_id();
+                        assert!(
+                            regions.iter().all(|region| region.table_id() == table),
+                            "{query}: one merge scan reads one table"
+                        );
+                        wires.push((table, frame_content(node, query)));
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
@@ -3514,7 +3616,7 @@ mod tests {
         assert!(!empty.is_empty(), "{query} has no empty input");
         for node in empty {
             assert!(
-                crate::promql::planner::native::is_empty_discovered_input(node),
+                crate::promql::planner::native::is_typed_empty_input(node),
                 "{query}: {node:?}"
             );
             let LogicalPlan::EmptyRelation(relation) = node else {
