@@ -1621,6 +1621,8 @@ mod tests {
                 &read_format,
                 None,
                 false,
+                None,
+                0,
             );
             for (start, end, keep) in [
                 (1_788_998_400_000_000_000, 1_789_084_800_000_000_000, true),

@@ -86,6 +86,7 @@ use crate::sst::parquet::file_range::{
     FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
+use crate::sst::parquet::float_nan::FloatNans;
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
@@ -1392,11 +1393,14 @@ impl ParquetReaderBuilder {
 
         let region_meta = read_format.metadata();
         let row_groups = parquet_meta.row_groups();
+        let float_nans = FloatNans::from_metadata(parquet_meta);
         let stats = RowGroupPruningStats::new(
             row_groups,
             read_format,
             self.expected_metadata.clone(),
             skip_fields,
+            float_nans.as_ref(),
+            0,
         );
         let prune_schema = self
             .expected_metadata

@@ -48,6 +48,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
+use crate::sst::parquet::float_nan::FloatNans;
 use crate::sst::parquet::push_decoder::PrefetchedRanges;
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
@@ -155,6 +156,8 @@ impl FileRange {
             read_format,
             self.context.base.expected_metadata.clone(),
             self.context.base.pre_filter_mode.skip_fields(),
+            self.context.float_nans.as_ref(),
+            self.row_group_idx,
         );
 
         // not costly to create a predicate here since dynamic filters are wrapped in Arc
@@ -284,6 +287,9 @@ pub struct FileRangeContext {
     reader_builder: RowGroupReaderBuilder,
     /// Base of the context.
     base: RangeBase,
+    /// Row groups with NaN values, for pruning with dynamic filters. `None` if there are no
+    /// dynamic filters or the footer lists no such row groups.
+    float_nans: Option<FloatNans>,
 }
 
 pub type FileRangeContextRef = Arc<FileRangeContext>;
@@ -291,9 +297,15 @@ pub type FileRangeContextRef = Arc<FileRangeContext>;
 impl FileRangeContext {
     /// Creates a new [FileRangeContext].
     pub(crate) fn new(reader_builder: RowGroupReaderBuilder, base: RangeBase) -> Self {
+        let float_nans = if base.dyn_filters.is_empty() {
+            None
+        } else {
+            FloatNans::from_metadata(reader_builder.parquet_metadata())
+        };
         Self {
             reader_builder,
             base,
+            float_nans,
         }
     }
 

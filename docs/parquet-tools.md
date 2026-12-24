@@ -115,8 +115,8 @@ spellings of the same path.
 
 The rewrite decodes and writes the Arrow record batches into a new physical
 layout. It copies region metadata, recomputes decoded value sizes when present,
-and drops the `greptimedb.deduped` marker. Inspect the result before using it
-as an SST:
+lists the row groups with NaN values again, and drops the `greptimedb.deduped`
+marker. Inspect the result before using it as an SST:
 
 ```bash
 $GREPTIME datanode parquet-meta \

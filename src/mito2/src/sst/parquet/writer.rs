@@ -65,6 +65,7 @@ use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
+use crate::sst::parquet::float_nan::FloatNanTracker;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
@@ -245,6 +246,8 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     large_value_columns: Vec<String>,
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
+    /// Row groups of the current file with NaN values in float columns.
+    float_nan_tracker: Option<FloatNanTracker>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -460,6 +463,7 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            float_nan_tracker: None,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -547,6 +551,12 @@ where
                 .unwrap_or_default()
             {
                 writer.append_key_value_metadata(kv);
+            }
+            if let Some(tracker) = self.float_nan_tracker.take() {
+                debug_assert_eq!(writer.flushed_row_groups().len(), tracker.row_group_count());
+                if let Some(kv) = tracker.into_key_value() {
+                    writer.append_key_value_metadata(kv);
+                }
             }
             if let Some(marker) = deduped_sst_marker(dedup_mode, writer.flushed_row_groups()) {
                 writer.append_key_value_metadata(marker);
@@ -777,6 +787,9 @@ where
             if let Some(value_bytes) = &mut self.row_group_value_bytes {
                 value_bytes.update(&arrow_batch);
             }
+            if let Some(tracker) = &mut self.float_nan_tracker {
+                tracker.update(&arrow_batch);
+            }
             self.metrics.write_batch += start.elapsed();
 
             self.check_cancelled()?;
@@ -856,6 +869,11 @@ where
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
             self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
+            self.float_nan_tracker = Some(FloatNanTracker::new(
+                &self.metadata,
+                schema,
+                opts.row_group_size,
+            ));
             let props_builder = apply_float_field_encoding(
                 props_builder,
                 &self.metadata,

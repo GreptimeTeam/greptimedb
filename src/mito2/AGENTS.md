@@ -133,6 +133,10 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/region_edit/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
+- **SST float stats** (`sst/parquet/float_nan.rs`): Parquet min/max leave out NaN, so the
+  footer key `greptime:float_nan_row_groups` lists the row groups with NaN. Every writer
+  of Parquet SSTs, including encoded bulk parts and `parquet_rewrite.rs` in `cmd`, must
+  record it with the same row group size it writes.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
   The region manifest owns the file inventory and time bounds. Verify
