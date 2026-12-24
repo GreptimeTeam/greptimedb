@@ -19,6 +19,7 @@ use common_telemetry::info;
 use common_wal::TopicSelectorType;
 use common_wal::config::kafka::MetasrvKafkaConfig;
 use snafu::ensure;
+use tokio::sync::OnceCell;
 
 use crate::error::{InvalidNumTopicsSnafu, Result};
 use crate::kv_backend::KvBackendRef;
@@ -39,6 +40,8 @@ pub struct KafkaTopicPool {
     topic_creator: KafkaTopicCreator,
     pub(crate) selector: TopicSelectorRef,
     auto_create_topics: bool,
+    // Set once all topics are prepared and persisted.
+    activated: OnceCell<()>,
 }
 
 impl fmt::Debug for KafkaTopicPool {
@@ -74,18 +77,30 @@ impl KafkaTopicPool {
             topic_creator,
             selector: Arc::new(selector),
             auto_create_topics: config.auto_create_topics,
+            activated: OnceCell::new(),
         }
     }
 
-    /// Tries to activate the topic manager when metasrv becomes the leader.
+    /// Activates the topic pool. It is a no-op once an activation has succeeded.
     ///
+    /// The activation that runs when metasrv becomes the leader can fail, for example when
+    /// newly created topics have no leader yet. Callers must activate the pool before they
+    /// hand a selected topic to a region: a region on an unprepared topic writes its first
+    /// entry at offset 0, which replay skips, and WAL pruning ignores the topic.
+    pub async fn activate(&self) -> Result<()> {
+        self.activated
+            .get_or_try_init(|| self.prepare_topics())
+            .await?;
+        Ok(())
+    }
+
     /// First tries to restore persisted topics from the kv backend.
     /// If there are unprepared topics (topics that exist in the configuration but not in the kv backend),
     /// it will create these topics in Kafka if `auto_create_topics` is enabled.
     ///
     /// Then it prepares all unprepared topics by appending a noop record if the topic is empty,
     /// and persists them in the kv backend for future use.
-    pub async fn activate(&self) -> Result<()> {
+    async fn prepare_topics(&self) -> Result<()> {
         let num_topics = self.topics.len();
         ensure!(num_topics > 0, InvalidNumTopicsSnafu { num_topics });
 
