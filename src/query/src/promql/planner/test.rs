@@ -5826,6 +5826,7 @@ async fn native_frame_request_plans_an_evaluated_vector()
         &["timestamp".into()],
         vec![],
         ctx,
+        false,
     )
     .await;
     let plan = build_native_fused_plan_with_provider(
