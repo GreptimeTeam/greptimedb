@@ -1127,7 +1127,12 @@ impl DefaultSstMerger {
             && let Some(ranges) = &output.unselected_ranges
             && let Some(sequence) = uniform_sequence.take()
         {
-            replace_sequences_outside(source, sequence, ranges)
+            replace_sequences_outside(
+                source,
+                context.region_metadata.time_index_type().unit(),
+                sequence,
+                ranges,
+            )
         } else {
             source
         };

@@ -286,16 +286,22 @@ mod tests {
                 assert_eq!(expected.unselected_ranges, actual.unselected_ranges);
             });
 
-        // A job from an older datanode has no flushed sequence and must still decode.
-        let old_job = picker_output_str.replace("\"flushed_sequence\":7,", "");
-        assert_ne!(picker_output_str, old_job);
-        let old_job: SerializedPickerOutput = serde_json::from_str(&old_job).unwrap();
+        // A job from an older datanode lacks these fields and must still decode.
+        let mut old_job: serde_json::Value = serde_json::from_str(&picker_output_str).unwrap();
+        for output in old_job["outputs"].as_array_mut().unwrap() {
+            let output = output.as_object_mut().unwrap();
+            for field in ["flushed_sequence", "unselected_ranges"] {
+                assert!(output.remove(field).is_some());
+            }
+        }
+        let old_job: SerializedPickerOutput = serde_json::from_value(old_job).unwrap();
         let old_job = PickerOutput::from_serialized(old_job, new_noop_file_purger());
+        assert_eq!(2, old_job.outputs.len());
         assert!(
             old_job
                 .outputs
                 .iter()
-                .all(|output| output.flushed_sequence == 0)
+                .all(|output| output.flushed_sequence == 0 && output.unselected_ranges.is_none())
         );
     }
 }

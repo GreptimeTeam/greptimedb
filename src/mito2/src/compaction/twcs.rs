@@ -44,6 +44,7 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::{CompactionOptions, MergeMode};
+use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileTimeRange, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
@@ -106,6 +107,8 @@ pub(crate) struct TwcsCandidates {
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
     region_id: RegionId,
     append_mode: bool,
+    /// Whether outputs use the unselected ranges: only Narthex merges with LastRow do.
+    narthex_last_row: bool,
     max_output_file_size: Option<u64>,
     /// Flushed sequence of the same Version as `windows`.
     flushed_sequence: SequenceNumber,
@@ -146,7 +149,7 @@ impl TwcsCandidates {
                             files,
                             &self.primary_key_mapper,
                         );
-                    let unselected_ranges = (!self.append_mode && !filter_deleted).then(|| {
+                    let unselected_ranges = (self.narthex_last_row && !filter_deleted).then(|| {
                         overlapping_unselected_ranges(
                             &pick.inputs,
                             &self.windows,
@@ -210,6 +213,7 @@ struct WindowOutputContext {
     max_outputs: Option<usize>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
     flushed_sequence: SequenceNumber,
+    narthex_last_row: bool,
 }
 
 /// A mixed L0/L1 compaction may rewrite at most this many L1 rows per L0 row.
@@ -316,6 +320,7 @@ impl TwcsPicker {
             max_outputs,
             primary_key_mapper,
             flushed_sequence,
+            narthex_last_row,
         } = context;
         let region_sequence = time_windows
             .values()
@@ -434,6 +439,7 @@ impl TwcsPicker {
             primary_key_mapper,
             region_id,
             append_mode: self.append_mode,
+            narthex_last_row,
             max_output_file_size: self.max_output_file_size,
             flushed_sequence,
             all_windows_inactive: self.all_windows_inactive,
@@ -1112,13 +1118,7 @@ fn selected_overlaps_unselected(
     window: &Window,
     mapper: &PrimaryKeyRangeMapper,
 ) -> bool {
-    // The overall time span of the selection: a file outside it cannot overlap any
-    // selected file (ranges are inclusive), so it needs no precise overlap check.
-    let Some((span_start, span_end)) = selected
-        .iter()
-        .map(Ranged::range)
-        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)))
-    else {
+    let Some(span) = time_span(selected) else {
         return false;
     };
     let selected_file_ids = selected
@@ -1128,16 +1128,22 @@ fn selected_overlaps_unselected(
     window
         .files()
         .chain(&window.unavailable_files)
-        .filter(|file| {
-            let (start, end) = file.range();
-            start <= span_end && span_start <= end
-        })
+        .filter(|file| overlaps(&file.range(), &span))
         .filter(|file| !selected_file_ids.contains(&file.file_id()))
         .any(|unselected| {
             selected
                 .iter()
                 .any(|selected| files_overlap_inclusive(selected, unselected, mapper))
         })
+}
+
+/// The overall time span of the selection: a file outside it cannot overlap any
+/// selected file (ranges are inclusive), so it needs no precise overlap check.
+fn time_span(selected: &[FileHandle]) -> Option<FileTimeRange> {
+    selected
+        .iter()
+        .map(Ranged::range)
+        .reduce(|(start_a, end_a), (start_b, end_b)| (start_a.min(start_b), end_a.max(end_b)))
 }
 
 /// Returns the coalesced time ranges of the SSTs outside `selected`, in any window, that overlap
@@ -1147,13 +1153,18 @@ fn overlapping_unselected_ranges(
     windows: &BTreeMap<i64, Window>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<FileTimeRange> {
+    let Some(span) = time_span(selected) else {
+        return Vec::new();
+    };
     let selected_file_ids = selected
         .iter()
         .map(FileHandle::file_id)
         .collect::<HashSet<_>>();
     let mut ranges = windows
         .values()
+        .filter(|window| overlaps(&window.range(), &span))
         .flat_map(|window| window.files().chain(&window.unavailable_files))
+        .filter(|file| overlaps(&file.range(), &span))
         .filter(|file| !selected_file_ids.contains(&file.file_id()))
         .filter(|file| {
             selected
@@ -1392,7 +1403,8 @@ impl TwcsPicker {
         all_candidates: bool,
     ) -> Result<TwcsCandidates> {
         let region_id = compaction_region.region_id;
-        let CompactionOptions::Twcs(options) = &compaction_region.region_options.compaction;
+        let region_options = &compaction_region.region_options;
+        let CompactionOptions::Twcs(options) = &region_options.compaction;
         let max_groups_per_window = options.experimental_max_groups_per_window;
         let primary_key_mapper = compaction_region.current_version.ssts.primary_key_mapper();
         let (expired_ssts, time_window_size, active_window, windows) =
@@ -1410,6 +1422,9 @@ impl TwcsPicker {
                 max_outputs,
                 primary_key_mapper,
                 flushed_sequence: compaction_region.current_version.flushed_sequence,
+                narthex_last_row: region_options.sst_format == Some(FormatType::Narthex)
+                    && !region_options.append_mode
+                    && region_options.merge_mode() == MergeMode::LastRow,
             },
         )
         .await
@@ -1733,7 +1748,7 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
     use crate::compaction::compactor::CompactionVersion;
-    use crate::compaction::picker::new_picker;
+    use crate::compaction::picker::{new_picker, new_twcs_picker};
     use crate::compaction::scheduler::history::{PickHistory, PickKey};
     use crate::compaction::scheduler::pick_automatic_for_test;
     use crate::compaction::test_util::{
@@ -1743,7 +1758,7 @@ mod tests {
         primary_key_mapper_for_test,
     };
     use crate::config::MitoConfig;
-    use crate::region::options::RegionOptions;
+    use crate::region::options::{RegionOptions, TwcsOptions};
     use crate::sst::file::{FileMeta, Level};
     use crate::sst::version::SstVersion;
     use crate::test_util::memtable_util::metadata_for_test;
@@ -1803,6 +1818,7 @@ mod tests {
                     max_outputs: self.max_background_tasks,
                     primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                     flushed_sequence: 0,
+                    narthex_last_row: false,
                 },
             )
             .await?
@@ -1830,6 +1846,7 @@ mod tests {
                         max_outputs: None,
                         primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                         flushed_sequence: 0,
+                        narthex_last_row: false,
                     },
                 )
                 .await?;
@@ -2080,36 +2097,40 @@ mod tests {
         let files = [
             new_file_handle_with_size_and_sequence(FileId::random(), 0, 9, 0, 1, 10),
             new_file_handle_with_size_and_sequence(FileId::random(), 10, 20, 0, 2, 10),
-            new_file_handle_with_size_and_sequence(FileId::random(), 20, 150_000, 0, 3, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 20, 250_000, 0, 3, 10),
         ];
-        for append_mode in [false, true] {
-            let picker = TwcsPicker {
-                trigger_file_num: 2,
-                active_window_l1_merge_trigger: 8,
-                inactive_window_trigger_file_num: 2,
-                inactive_window_l1_merge_trigger: 8,
-                time_window_seconds: Some(100),
-                max_output_file_size: None,
+        let mut region = compaction_region_with_ssts(
+            files.iter().map(|file| file.meta_ref().clone()),
+            Duration::from_secs(3600),
+        )
+        .await;
+        region.ttl = None;
+        for (sst_format, append_mode, merge_mode, has_ranges) in [
+            (FormatType::Narthex, false, MergeMode::LastRow, true),
+            (FormatType::Narthex, true, MergeMode::LastRow, false),
+            (FormatType::Narthex, false, MergeMode::LastNonNull, false),
+            (FormatType::Flat, false, MergeMode::LastRow, false),
+        ] {
+            region.region_options = RegionOptions {
+                compaction: CompactionOptions::Twcs(TwcsOptions {
+                    time_window: Some(Duration::from_secs(100)),
+                    inactive_window_trigger_file_num: 2,
+                    ..Default::default()
+                }),
+                sst_format: Some(sst_format),
                 append_mode,
-                merge_mode: MergeMode::LastRow,
-                max_background_tasks: None,
-                time_range: None,
-                all_windows_inactive: false,
-                metrics: Default::default(),
+                merge_mode: Some(merge_mode),
+                ..Default::default()
             };
-            let output = picker
-                .build_output_with_time_range(
-                    RegionId::from_u64(1),
-                    assign_to_windows(files.iter(), 100),
-                    Some(100),
-                    None,
-                )
-                .await
-                .unwrap();
-            assert_eq!(1, output.len());
-            assert_eq!(2, output[0].inputs.len());
-            let expected = (!append_mode).then(|| vec![files[2].time_range()]);
-            assert_eq!(expected, output[0].unselected_ranges);
+            let picker = new_twcs_picker(&region.region_options, None, None, false);
+            let outputs = picker.pick(&region).await.unwrap().unwrap().outputs;
+            assert_eq!(1, outputs.len());
+            assert_eq!(2, outputs[0].inputs.len());
+            assert_eq!(
+                has_ranges.then(|| vec![files[2].time_range()]),
+                outputs[0].unselected_ranges,
+                "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
+            );
         }
     }
 
@@ -2162,6 +2183,7 @@ mod tests {
             primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
             region_id: RegionId::from_u64(1),
             append_mode: true,
+            narthex_last_row: false,
             max_output_file_size: None,
             flushed_sequence: 0,
             all_windows_inactive,

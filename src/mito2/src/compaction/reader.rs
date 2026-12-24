@@ -284,32 +284,14 @@ pub(crate) fn spawn_merge(source: FlatSource) -> FlatSource {
 }
 
 /// Sets the sequence of every row outside `ranges` to `sequence`. The ranges are sorted, disjoint
-/// and inclusive.
+/// and inclusive. `unit` is the unit of the time index column.
 pub(crate) fn replace_sequences_outside(
     source: FlatSource,
+    unit: TimeUnit,
     sequence: SequenceNumber,
     ranges: &[FileTimeRange],
 ) -> FlatSource {
     let schema = source.schema().clone();
-    let ranges = ranges.to_vec();
-    let stream = source.into_stream().map(move |batch| {
-        let batch = batch?;
-        replace_batch_sequences_outside(&batch, sequence, &ranges)
-    });
-    FlatSource::new_stream(schema, stream.boxed())
-}
-
-fn replace_batch_sequences_outside(
-    batch: &RecordBatch,
-    sequence: SequenceNumber,
-    ranges: &[FileTimeRange],
-) -> Result<RecordBatch> {
-    let (timestamps, unit) =
-        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
-            .context(InvalidRecordBatchSnafu {
-                reason: "invalid time index column",
-            })?;
-    let unit = TimeUnit::from(&unit);
     // Rounds outwards. A bound that does not fit the unit extends its range.
     let ranges = ranges
         .iter()
@@ -320,6 +302,24 @@ fn replace_batch_sequences_outside(
             )
         })
         .collect::<Vec<_>>();
+    let stream = source.into_stream().map(move |batch| {
+        let batch = batch?;
+        replace_batch_sequences_outside(&batch, sequence, &ranges)
+    });
+    FlatSource::new_stream(schema, stream.boxed())
+}
+
+/// `ranges` are in the unit of the time index column.
+fn replace_batch_sequences_outside(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+    ranges: &[(i64, i64)],
+) -> Result<RecordBatch> {
+    let (timestamps, _) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .context(InvalidRecordBatchSnafu {
+                reason: "invalid time index column",
+            })?;
     let sequence_index = sequence_column_index(batch.num_columns());
     let sequences = batch
         .column(sequence_index)
