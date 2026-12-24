@@ -21,8 +21,10 @@ use common_query::OutputData;
 use common_query::native_histogram::{
     encode_native_histogram_array_to_json, native_histogram_value_type,
 };
+use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use datatypes::arrow::array::AsArray;
+use datatypes::arrow::array::{ArrayRef, AsArray, StringArray, TimestampMillisecondArray};
+use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
 use frontend::instance::Instance;
@@ -283,6 +285,61 @@ async fn logical_like_and_copy_round_trip() {
             .await;
             assert!(matches!(output.data, OutputData::AffectedRows(2)));
             assert_eq!(histograms(instance, "tolerant").await, expected);
+
+            let placeholder = if header.starts_with("greptime_timestamp") {
+                "1970-01-01T00:00:01,0"
+            } else {
+                "0,1970-01-01T00:00:01"
+            };
+            std::fs::write(&path, format!("{header}\n{placeholder}\n{second}\n")).unwrap();
+            sql(instance, "CREATE TABLE sampled LIKE samples_hist").await;
+            let copy = |skip| {
+                format!(
+                    "COPY sampled FROM '{uri}' WITH (FORMAT='csv', schema_infer_max_record='1', skip_bad_records='{skip}')"
+                )
+            };
+            let err = try_execute_sql(instance, &copy(false)).await.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("Schema datatypes not match"),
+                "{err:?}"
+            );
+            assert!(histograms(instance, "sampled").await.is_empty());
+
+            let output = sql(instance, &copy(true)).await;
+            assert!(matches!(output.data, OutputData::AffectedRows(1)));
+            assert_eq!(histograms(instance, "sampled").await, expected[1..]);
+        } else if format == "parquet" {
+            let mixed = tempfile::tempdir_in(dir.path()).unwrap();
+            std::fs::copy(&path, mixed.path().join("01.parquet")).unwrap();
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "greptime_timestamp",
+                    Arc::new(TimestampMillisecondArray::from(vec![3000])) as ArrayRef,
+                ),
+                (
+                    "greptime_native_histogram",
+                    Arc::new(StringArray::from(vec![expected[0].as_deref()])) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            let file = std::fs::File::create(mixed.path().join("02.parquet")).unwrap();
+            let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let uri = Url::from_directory_path(mixed.path()).unwrap();
+            sql(instance, "CREATE TABLE mixed_hist LIKE samples_hist").await;
+            let err = try_execute_sql(
+                instance,
+                &format!("COPY mixed_hist FROM '{uri}' WITH (FORMAT='parquet')"),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("Schema datatypes not match"),
+                "{err:?}"
+            );
+            assert!(histograms(instance, "mixed_hist").await.is_empty());
         }
     }
 }

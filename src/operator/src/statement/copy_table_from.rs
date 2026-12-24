@@ -86,7 +86,28 @@ enum FileMetadata {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistogramInputMode {
+    /// Columnar readers rely on Arrow casts.
+    NativeStruct,
+    /// JSON and strict CSV decode histogram text.
+    Text,
+    /// The CSV reader forces histogram columns to Utf8 regardless of inference
+    /// and skips malformed records during decoding.
+    TolerantCsvText,
+}
+
 impl FileMetadata {
+    fn histogram_input_mode(&self) -> HistogramInputMode {
+        match self {
+            Self::Parquet { .. } | Self::Orc { .. } => HistogramInputMode::NativeStruct,
+            Self::Csv { format, .. } if format.skip_bad_records => {
+                HistogramInputMode::TolerantCsvText
+            }
+            Self::Csv { .. } | Self::Json { .. } => HistogramInputMode::Text,
+        }
+    }
+
     /// Returns the [SchemaRef]
     pub fn schema(&self) -> &SchemaRef {
         match self {
@@ -453,7 +474,11 @@ impl StatementExecutor {
                 .project(&table_projection)
                 .context(error::ProjectSchemaSnafu)?,
         );
-        ensure_schema_compatible(&file_schema, &target_schema)?;
+        ensure_schema_compatible(
+            &file_schema,
+            &target_schema,
+            HistogramInputMode::NativeStruct,
+        )?;
         let stream = builder
             .with_batch_size(DEFAULT_BATCH_SIZE)
             .build()
@@ -567,7 +592,11 @@ impl StatementExecutor {
                     .project(&schema_mapping.table_projection)
                     .context(error::ProjectSchemaSnafu)?,
             );
-            ensure_schema_compatible(&projected_file_schema, &projected_table_schema)?;
+            ensure_schema_compatible(
+                &projected_file_schema,
+                &projected_table_schema,
+                file_metadata.histogram_input_mode(),
+            )?;
 
             files.push((
                 Arc::new(schema_mapping.compat_file_schema),
@@ -767,9 +796,17 @@ async fn batch_insert(
 }
 
 /// Includes conversions handled by the text readers and JSON adapter.
-fn can_cast_types_for_greptime(from: &ArrowDataType, to: &ArrowDataType) -> bool {
+fn can_cast_types_for_greptime(
+    from: &ArrowDataType,
+    to: &ArrowDataType,
+    histogram_mode: HistogramInputMode,
+) -> bool {
     if is_histogram(to) {
-        return from == to || is_histogram_text(from);
+        match histogram_mode {
+            HistogramInputMode::NativeStruct => {}
+            HistogramInputMode::Text => return is_histogram_text(from),
+            HistogramInputMode::TolerantCsvText => return true,
+        }
     }
     // Handle Map -> Binary conversion for JSON types
     if let ArrowDataType::Map(_, _) = from
@@ -929,14 +966,18 @@ fn can_csv_reader_parse_type(data_type: &ArrowDataType) -> bool {
     }
 }
 
-fn ensure_schema_compatible(from: &SchemaRef, to: &SchemaRef) -> Result<()> {
+fn ensure_schema_compatible(
+    from: &SchemaRef,
+    to: &SchemaRef,
+    histogram_mode: HistogramInputMode,
+) -> Result<()> {
     let not_match = from
         .fields
         .iter()
         .zip(to.fields.iter())
         .map(|(l, r)| (l.data_type(), r.data_type()))
         .enumerate()
-        .find(|(_, (l, r))| !can_cast_types_for_greptime(l, r));
+        .find(|(_, (l, r))| !can_cast_types_for_greptime(l, r, histogram_mode));
 
     if let Some((index, _)) = not_match {
         error::InvalidSchemaSnafu {
@@ -1100,18 +1141,38 @@ mod tests {
 
     #[test]
     fn native_histogram_schema_compatibility() {
+        use common_query::native_histogram::START_TIMESTAMP_FIELD;
+        use datatypes::arrow::datatypes::TimeUnit;
+
+        use HistogramInputMode::{NativeStruct, Text, TolerantCsvText};
+
         let histogram = native_histogram_arrow_type();
-        for ty in [
-            DataType::Null,
-            DataType::Utf8,
-            DataType::LargeUtf8,
-            DataType::Utf8View,
-            histogram.clone(),
-        ] {
-            assert!(can_cast_types_for_greptime(&ty, &histogram));
+        let accepts = |ty: &DataType, mode| can_cast_types_for_greptime(ty, &histogram, mode);
+        assert!(accepts(&histogram, NativeStruct));
+        assert!(!accepts(&histogram, Text));
+
+        let DataType::Struct(fields) = &histogram else {
+            panic!("expected histogram struct");
+        };
+        let mut fields = fields.to_vec();
+        let start = fields
+            .iter_mut()
+            .find(|f| f.name() == START_TIMESTAMP_FIELD)
+            .unwrap();
+        Arc::make_mut(start).set_data_type(DataType::Timestamp(TimeUnit::Nanosecond, None));
+        assert!(accepts(&DataType::Struct(fields.into()), NativeStruct));
+
+        for ty in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            assert!(!accepts(&ty, NativeStruct));
+            assert!(accepts(&ty, Text));
+            assert!(accepts(&ty, TolerantCsvText));
         }
+        assert!(accepts(&DataType::Null, Text));
+        assert!(accepts(&DataType::Null, TolerantCsvText));
         for ty in [DataType::Int64, DataType::Float64, DataType::Boolean] {
-            assert!(!can_cast_types_for_greptime(&ty, &histogram));
+            assert!(!accepts(&ty, NativeStruct));
+            assert!(!accepts(&ty, Text));
+            assert!(accepts(&ty, TolerantCsvText));
         }
     }
 
@@ -1371,7 +1432,7 @@ mod tests {
     fn test_schema_matches(from: (DataType, bool), to: (DataType, bool), matches: bool) {
         let s1 = Arc::new(Schema::new(vec![Field::new("col", from.0.clone(), from.1)]));
         let s2 = Arc::new(Schema::new(vec![Field::new("col", to.0.clone(), to.1)]));
-        let res = ensure_schema_compatible(&s1, &s2);
+        let res = ensure_schema_compatible(&s1, &s2, HistogramInputMode::NativeStruct);
         assert_eq!(
             matches,
             res.is_ok(),
