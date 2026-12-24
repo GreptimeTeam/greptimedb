@@ -13,7 +13,16 @@ supports manual dispatch. Its existing schedule is Tuesday through Friday at
 Integration CI admits fuzz when a non-draft PR is opened or marked ready for
 review, selecting suites with the existing diff-scope classifier. Its weekday
 schedule (23:00 Asia/Shanghai, Monday through Friday) runs all fuzz suites. Ordinary pushes and reopening do not run fuzz; core
-integration checks still run. Merge groups continue to skip fuzz.
+integration checks, including the compatibility test, still run.
+
+Merge groups run Rust CI without unit tests: Clippy, formatting, unused
+dependencies, and conflict markers. Clippy catches compile errors caused by
+changes that landed on main after the PR's own CI. Integration CI and Checks do
+not run in the queue, and coverage runs on the weekday schedule. A conflict that
+only a test can detect is not caught before merge.
+
+Docs CI reports the required Integration CI checks for merge groups. Keep that
+list in sync when a required check is added to or removed from Integration CI.
 
 Re-running an ordinary push-triggered Integration CI run does not enable fuzz.
 A new push can cancel an earlier ready-for-review run. Use an explicit fuzz

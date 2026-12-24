@@ -62,7 +62,7 @@ jobs:
       - uses: korandoru/hawkeye@v5
 
   required-checks:
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1 }}
+    if: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
     name: ${{ matrix.check }}
     runs-on: ubuntu-slim
     strategy:
@@ -86,3 +86,22 @@ jobs:
           - Build GreptimeDB binaries (ubuntu-latest)
     steps:
       - run: 'echo "No action required"'
+
+  # Integration CI does not run in the merge queue, so report its required
+  # checks here; otherwise the queue waits for them until it times out. Do not
+  # list checks from Rust CI: a placeholder could pass before the real job does.
+  merge-queue-placeholders:
+    if: ${{ github.event_name == 'merge_group' }}
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-slim
+    strategy:
+      matrix:
+        check:
+          - Sqlness Test (Basic)
+          - Sqlness Test (Remote WAL)
+          - Sqlness Test (Flat format)
+          - Compatibility Test (recent releases)
+          - GitHub Script Tests (Integration CI)
+          - Build GreptimeDB binaries (ubuntu-latest)
+    steps:
+      - run: 'echo "Ran on the pull request"'

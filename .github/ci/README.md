@@ -38,10 +38,11 @@ Only `integration.yml`, and only these jobs:
 The legs themselves are the `matrix` entries in `integration.yml`; the rules
 file repeats their ids so a verdict can name them.
 
-Everything else always runs: `rust.yml`, `checks.yml`, `docs.yml`, the debug
-`build`, the required `sqlness` job (Basic, Remote WAL, Flat format), `compat`
-and `compat-updater-check`. None of the gated jobs is in the required-check
-matrix in `docs.yml`, so a skipped job can never block a merge.
+Everything else ignores the diff: `rust.yml`, `checks.yml`, `docs.yml`, the
+debug `build`, the required `sqlness` job (Basic, Remote WAL, Flat format),
+`compat` and `compat-updater-check`. Their event conditions are in
+[Heavy CI scheduling](../heavy-ci.md). None of the gated jobs is in the
+required-check matrix in `docs.yml`, so a skipped job can never block a merge.
 
 Two choices follow from that rule. The two KvBackend legs sit in their own
 `sqlness-kvbackend` job because a job-level `if:` cannot read `matrix`, so
@@ -89,10 +90,10 @@ Add the `ci:full` label to the pull request and click "Re-run all jobs". The
 label is read through the API at run time, not from the event payload, so one
 added after the first run still counts. `/ci` dispatch
 (`.github/scripts/ci-slash.py`), the `CI_SCOPE_FORCE_ALL` repository variable
-and every merge-queue run also run everything: the classifier returns a forced
-plan there, so a wrong skip is still exercised before the change lands. None of
-the gated jobs is a required check, so a failure in the queue does not block the
-merge by itself.
+and the weekday schedule also run everything: the classifier returns a forced
+plan there. The merge queue does not run Integration CI, so a wrong skip is
+exercised only after the change lands. None of the gated jobs is a required
+check.
 
 `CI_SCOPE_FORCE_ALL` is the switch to flip while debugging the rules themselves.
 

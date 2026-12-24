@@ -1,7 +1,6 @@
 on:
   schedule:
     - cron: "0 15 * * 1-5"
-  merge_group:
   pull_request:
     types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
@@ -240,7 +239,7 @@ jobs:
     # The two foreign KV backends are the only sqlness legs that are not
     # required checks, so they are the only ones this gate may skip. They run
     # the same cases as the `Basic` leg, so the diff only matters when it can
-    # reach the backend itself; the merge queue runs them regardless.
+    # reach the backend itself; the weekday schedule runs them regardless.
     if: ${{ !cancelled() && needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) && needs.build.result == 'success' && needs.scope.outputs.sqlness_kvbackend != 'false' }}
     name: Sqlness Test (${{ matrix.mode.name }})
     needs: [github-script-tests, scope, build]
@@ -375,7 +374,7 @@ jobs:
       artifact-name: bins
 
   compat-updater-check:
-    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) && (github.event_name == 'merge_group' || github.event_name == 'pull_request') }}
+    if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) && github.event_name == 'pull_request' }}
     name: Check compat version updater
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -392,7 +391,7 @@ jobs:
         run: python3 .github/scripts/update-compat-versions.py --check --published-only --check-anchors
 
   compat:
-    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && (github.event.action == 'ready_for_review' || (github.event.action == 'opened' && github.event.pull_request.draft == false)))) }}
+    if: ${{ needs['github-script-tests'].result == 'success' && github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
     name: Compatibility Test (recent releases)
     needs: [github-script-tests, build]
     runs-on: ubuntu-latest

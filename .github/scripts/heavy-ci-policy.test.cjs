@@ -39,11 +39,30 @@ test('manual profiles select only their suite and all required build jobs', () =
     for (const job of prerequisites) assert.equal(enabled(job, { event: 'workflow_dispatch', profile }), profile !== 'none');
   }
 });
-test('core integration tests still run on PR updates and merge groups', () => {
-  for (const job of ['build', 'sqlness', 'export-import-v2-e2e', 'run-multi-lang-tests']) {
+test('core integration tests run on every ready PR update and on schedule', () => {
+  for (const job of ['build', 'sqlness', 'compat', 'export-import-v2-e2e', 'run-multi-lang-tests']) {
     assert.equal(enabled(job), true, job);
-    assert.equal(enabled(job, { event: 'merge_group' }), true, job);
+    assert.equal(enabled(job, { draft: true }), false, job);
+    assert.equal(enabled(job, { event: 'schedule' }), true, job);
   }
+});
+test('merge groups run Clippy, and placeholders report only Integration CI checks', () => {
+  const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
+  const docs = readFileSync(resolve(workflows, 'docs.yml'), 'utf8');
+  const event = 'merge_group';
+  assert.equal(enabled('clippy', { workflow: rust, event }), true);
+  for (const job of ['test', 'coverage']) assert.equal(enabled(job, { workflow: rust, event }), false, job);
+  assert.doesNotMatch(integration, /^  merge_group:/m);
+  assert.equal(enabled('merge-queue-placeholders', { workflow: docs, event }), true);
+  assert.equal(enabled('merge-queue-placeholders', { workflow: docs }), false);
+  assert.equal(enabled('required-checks', { workflow: docs, event }), false);
+  assert.equal(enabled('required-checks', { workflow: docs }), true);
+  const listed = docs.split('  merge-queue-placeholders:\n')[1].matchAll(/^          - (.+)$/gm);
+  assert.deepEqual([...listed].map(match => match[1]), [
+    'Sqlness Test (Basic)', 'Sqlness Test (Remote WAL)', 'Sqlness Test (Flat format)',
+    'Compatibility Test (recent releases)', 'GitHub Script Tests (Integration CI)',
+    'Build GreptimeDB binaries (ubuntu-latest)'
+  ]);
 });
 test('Windows compilation stays in Rust CI; test coverage remains in Nightly CI', () => {
   const rust = readFileSync(resolve(workflows, 'rust.yml'), 'utf8');
@@ -95,7 +114,7 @@ test('script tests gate expensive Rust and Checks jobs', () => {
   ]) {
     const workflow = readFileSync(resolve(workflows, file), 'utf8');
     for (const job of jobs) {
-      const event = job === 'coverage' ? 'merge_group' : 'workflow_dispatch';
+      const event = job === 'coverage' ? 'schedule' : 'workflow_dispatch';
       assert.equal(enabled(job, { workflow, event }), true, job);
       for (const result of ['failure', 'skipped', 'cancelled']) {
         assert.equal(enabled(job, { workflow, event, results: { 'github-script-tests': result } }), false, job);
