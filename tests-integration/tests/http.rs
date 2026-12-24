@@ -5554,7 +5554,6 @@ experimental_memory_pool_policy = "greedy"
 experimental_native_promql = false
 experimental_slice_agg_cache = false
 experimental_slice_agg_cache_idle_timeout = "1h"
-experimental_time_range_join_chunk = false
 experimental_time_range_aggregate_chunk = false
 remote_allowed_hosts = []
 allow_server_credentials = true

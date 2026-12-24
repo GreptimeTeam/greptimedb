@@ -190,9 +190,6 @@ pub struct QueryOptions {
     /// Default: `1h`.
     #[serde(with = "humantime_serde")]
     pub experimental_slice_agg_cache_idle_timeout: Duration,
-    /// Experimental: enables time-range chunking for joins locally on this node. A per-request
-    /// `query.experimental_time_range_join_chunk` option overrides it. Default: `false`.
-    pub experimental_time_range_join_chunk: bool,
     /// Experimental: enables time-range chunking for aggregates locally on this node. A per-request
     /// `query.experimental_time_range_aggregate_chunk` option overrides it. Default: `false`.
     pub experimental_time_range_aggregate_chunk: bool,
@@ -226,7 +223,6 @@ impl Default for QueryOptions {
                 }),
             experimental_slice_agg_cache_slice_width: None,
             experimental_slice_agg_cache_idle_timeout: Duration::from_secs(3600),
-            experimental_time_range_join_chunk: false,
             experimental_time_range_aggregate_chunk: false,
             remote_allowed_hosts: Vec::new(),
             allow_server_credentials: true,
@@ -674,13 +670,11 @@ impl ExtensionOptions for SliceAggCacheExtension {
     }
 }
 
-/// Whether the query chunks time-range joins and aggregates locally: the
-/// per-request `query.experimental_time_range_join_chunk` and
-/// `query.experimental_time_range_aggregate_chunk` options resolved over their
-/// [`QueryOptions`] defaults.
+/// Whether the query chunks time-range aggregates locally: the per-request
+/// `query.experimental_time_range_aggregate_chunk` option resolved over its
+/// [`QueryOptions`] default.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TimeRangeChunkOptions {
-    pub(crate) join: bool,
     pub(crate) aggregate: bool,
 }
 
@@ -708,18 +702,11 @@ impl ExtensionOptions for TimeRangeChunkOptions {
     }
 
     fn entries(&self) -> Vec<ConfigEntry> {
-        vec![
-            ConfigEntry {
-                key: "join".to_string(),
-                value: Some(self.join.to_string()),
-                description: "Whether time-range joins are chunked",
-            },
-            ConfigEntry {
-                key: "aggregate".to_string(),
-                value: Some(self.aggregate.to_string()),
-                description: "Whether time-range aggregates are chunked",
-            },
-        ]
+        vec![ConfigEntry {
+            key: "aggregate".to_string(),
+            value: Some(self.aggregate.to_string()),
+            description: "Whether time-range aggregates are chunked",
+        }]
     }
 }
 

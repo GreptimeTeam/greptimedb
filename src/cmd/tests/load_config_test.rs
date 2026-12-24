@@ -1201,8 +1201,7 @@ fn test_load_time_range_chunk_options() {
     let config = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(
         config.path(),
-        "[query]\nexperimental_time_range_join_chunk = true\n\
-         experimental_time_range_aggregate_chunk = true\n",
+        "[query]\nexperimental_time_range_aggregate_chunk = true\n",
     )
     .unwrap();
 
@@ -1221,7 +1220,6 @@ fn test_load_time_range_chunk_options() {
         standalone.component.datanode_options().query,
         standalone.component.frontend_options().query,
     ] {
-        assert!(options.experimental_time_range_join_chunk);
         assert!(options.experimental_time_range_aggregate_chunk);
     }
 }

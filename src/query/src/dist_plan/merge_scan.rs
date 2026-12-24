@@ -630,44 +630,6 @@ impl std::fmt::Debug for MergeScanBroadcast {
     }
 }
 
-/// Per-region metrics of the sub stages a [`MergeScanExec`] runs.
-///
-/// A stage that scans one region over several time segments keeps each
-/// segment as its own entry under the real region id, so segments neither
-/// overwrite one another nor need a synthetic region id.
-#[derive(Default)]
-struct SubStageMetrics {
-    /// Latest snapshot per region this stage scanned itself.
-    own: HashMap<RegionId, RecordBatchMetrics>,
-    /// One entry per region of every segment stage absorbed into this stage.
-    segments: Vec<(RegionId, RecordBatchMetrics)>,
-    /// Whether every absorbed segment finished and proved all its regions.
-    segments_complete: bool,
-}
-
-impl SubStageMetrics {
-    fn insert(&mut self, region_id: RegionId, metrics: RecordBatchMetrics) {
-        self.own.insert(region_id, metrics);
-    }
-
-    fn entries(&self) -> Vec<(RegionId, RecordBatchMetrics)> {
-        let mut entries: Vec<_> = self
-            .own
-            .iter()
-            .map(|(region_id, metrics)| (*region_id, metrics.clone()))
-            .collect();
-        entries.extend(self.segments.iter().map(|(region_id, metrics)| {
-            let mut metrics = metrics.clone();
-            if !self.segments_complete {
-                metrics.region_watermarks.clear();
-            }
-            (*region_id, metrics)
-        }));
-        entries.sort_by_key(|(region_id, _)| *region_id);
-        entries
-    }
-}
-
 #[derive(Clone)]
 pub struct MergeScanExec {
     table: TableName,
@@ -680,7 +642,7 @@ pub struct MergeScanExec {
     scan_metric: MergeScanMetric,
     properties: Arc<PlanProperties>,
     /// Metrics from sub stages
-    sub_stage_metrics: Arc<Mutex<SubStageMetrics>>,
+    sub_stage_metrics: Arc<Mutex<HashMap<RegionId, RecordBatchMetrics>>>,
     /// Metrics for each partition
     partition_metrics: Arc<Mutex<HashMap<usize, PartitionMetrics>>>,
     query_ctx: QueryContextRef,
@@ -886,93 +848,6 @@ impl MergeScanExec {
     /// Returns which tables each region has passed, if the stage reads in table order.
     pub(crate) fn table_progress(&self) -> Option<Arc<RegionTableProgress>> {
         self.table_progress.clone()
-    }
-
-    /// Returns the logical plan each region runs for this stage.
-    pub(crate) fn remote_input(&self) -> &LogicalPlan {
-        &self.plan
-    }
-
-    /// Returns the query context shared by every region request of this stage.
-    pub(crate) fn query_context(&self) -> &QueryContextRef {
-        &self.query_ctx
-    }
-
-    /// Returns a fresh stage for one time segment: the new plan replaces the
-    /// remote input, mutable execution state is reset, and the optional remote
-    /// dynamic filter producer is not inherited from the template.
-    pub(crate) fn with_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
-        self.rebuild_with_remote_input(plan, false)
-    }
-
-    /// Returns a segment stage that reports its local operator metrics into
-    /// this template while keeping remote sub-stage metrics and watermark
-    /// proof segment-local.
-    pub(crate) fn with_segment_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
-        self.rebuild_with_remote_input(plan, true)
-    }
-
-    fn rebuild_with_remote_input(&self, plan: LogicalPlan, share_metrics: bool) -> Result<Self> {
-        if self.broadcast.is_some() {
-            return Err(DataFusionError::Internal(
-                "MergeScanExec with a materialized build side cannot replace its remote input"
-                    .to_string(),
-            ));
-        }
-        if plan.schema().as_arrow() != self.remote_schema.as_ref() {
-            return Err(DataFusionError::Internal(
-                "MergeScanExec remote input schema changed".to_string(),
-            ));
-        }
-        let (metric, scan_metric) = if share_metrics {
-            // Cloning `MergeScanMetric` keeps the shared max lock, so ready and
-            // finish times stay a maximum across concurrent segment partitions.
-            (self.metric.clone(), self.scan_metric.clone())
-        } else {
-            let metric = ExecutionPlanMetricsSet::new();
-            let scan_metric = MergeScanMetric::new(&metric);
-            (metric, scan_metric)
-        };
-        let mut rebuilt = self.clone();
-        rebuilt.plan = plan;
-        rebuilt.metric = metric;
-        rebuilt.scan_metric = scan_metric;
-        rebuilt.sub_stage_metrics = Arc::default();
-        rebuilt.partition_metrics = Arc::default();
-        rebuilt.captured_remote_dyn_filters = Arc::default();
-        rebuilt.remote_dyn_filter_producer_id = None;
-        Ok(rebuilt)
-    }
-
-    /// Folds one executed segment's per-region sub-stage metrics into this template stage.
-    ///
-    /// The entries are moved out of the segment, so the segment's drop reports nothing and
-    /// every segment entry is reported once, by the template. Returns whether every region
-    /// of `segment` reports a proved watermark.
-    pub(crate) fn absorb_sub_stage_metrics(&self, segment: &Self) -> bool {
-        let drained = {
-            let mut segment_metrics = segment.sub_stage_metrics.lock().unwrap();
-            std::mem::take(&mut *segment_metrics)
-        };
-        let proved = !segment.regions.is_empty()
-            && segment.regions.iter().all(|region_id| {
-                drained.own.get(region_id).is_some_and(|metrics| {
-                    metrics.region_watermarks.iter().any(|entry| {
-                        entry.region_id == region_id.as_u64() && entry.watermark.is_some()
-                    })
-                })
-            });
-        let mut template_metrics = self.sub_stage_metrics.lock().unwrap();
-        template_metrics.segments_complete = false;
-        template_metrics.segments.extend(drained.own);
-        template_metrics.segments.extend(drained.segments);
-        proved
-    }
-
-    /// Allows the absorbed segment watermarks to be reported once every segment
-    /// finished and proved all its regions.
-    pub(crate) fn mark_segments_complete(&self) {
-        self.sub_stage_metrics.lock().unwrap().segments_complete = true;
     }
 
     /// Conservative row-count upper bound for all selected regions.
@@ -1381,12 +1256,12 @@ impl MergeScanExec {
     }
 
     pub fn sub_stage_metrics(&self) -> Vec<RecordBatchMetrics> {
-        self.sub_stage_metrics
-            .lock()
-            .unwrap()
-            .entries()
+        let sub_stage_metrics = self.sub_stage_metrics.lock().unwrap();
+        let mut metrics: Vec<_> = sub_stage_metrics.iter().collect();
+        metrics.sort_unstable_by_key(|(region_id, _)| **region_id);
+        metrics
             .into_iter()
-            .map(|(_, metrics)| metrics)
+            .map(|(_, metrics)| metrics.clone())
             .collect()
     }
 
@@ -1802,9 +1677,9 @@ impl Drop for MergeScanExec {
         }
 
         let metrics = self.sub_stage_metrics.lock().unwrap();
-        for (region_id, region_metrics) in metrics.entries() {
-            let load = region_scan_load(&region_metrics);
-            report_region_query_load(query_load_region_id(region_id, &region_metrics), &load);
+        for (region_id, metrics) in metrics.iter() {
+            let load = region_scan_load(metrics);
+            report_region_query_load(query_load_region_id(*region_id, metrics), &load);
         }
     }
 }
@@ -1961,7 +1836,7 @@ mod tests {
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
-    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics, RegionWatermarkEntry};
+    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics};
     use common_recordbatch::{
         DfRecordBatch, EmptyRecordBatchStream, RecordBatch, RecordBatchStream,
     };
@@ -3139,306 +3014,6 @@ mod tests {
             .collect();
 
         assert_eq!(plans, ["lower region", "higher region"]);
-    }
-
-    fn region_scan_metrics(
-        plan: &str,
-        elapsed_compute: usize,
-        output_bytes: usize,
-    ) -> RecordBatchMetrics {
-        RecordBatchMetrics {
-            elapsed_compute,
-            plan_metrics: vec![PlanMetrics {
-                plan: plan.to_string(),
-                plan_name: REGION_SCAN_EXEC_NAME.to_string(),
-                level: 0,
-                metrics: vec![("output_bytes".to_string(), output_bytes)],
-                native: None,
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn absorb_sub_stage_metrics_keeps_every_segment_of_the_same_region() {
-        let region_id = RegionId::new(1024, 0);
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let first_segment = template
-            .with_segment_remote_input(template.remote_input().clone())
-            .unwrap();
-        let second_segment = template
-            .with_segment_remote_input(template.remote_input().clone())
-            .unwrap();
-
-        first_segment
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(region_id, region_scan_metrics("first segment", 0, 0));
-        second_segment
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(region_id, region_scan_metrics("second segment", 0, 0));
-
-        template.absorb_sub_stage_metrics(&first_segment);
-        template.absorb_sub_stage_metrics(&second_segment);
-
-        let plans = template
-            .sub_stage_metrics()
-            .into_iter()
-            .map(|metrics| metrics.plan_metrics[0].plan.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(plans, ["first segment", "second segment"]);
-        assert!(first_segment.sub_stage_metrics().is_empty());
-        assert!(second_segment.sub_stage_metrics().is_empty());
-
-        first_segment.scan_metric.record_output_batch_rows(4);
-        assert_eq!(first_segment.metrics().unwrap().output_rows(), Some(4));
-        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
-        first_segment
-            .scan_metric
-            .record_ready(Duration::from_nanos(10));
-        second_segment
-            .scan_metric
-            .record_ready(Duration::from_nanos(4));
-        assert_eq!(template.scan_metric.ready_time.value(), 10);
-        second_segment
-            .scan_metric
-            .record_ready(Duration::from_nanos(20));
-        assert_eq!(template.scan_metric.ready_time.value(), 20);
-
-        let fresh = template
-            .with_remote_input(template.remote_input().clone())
-            .unwrap();
-        assert_eq!(fresh.metrics().unwrap().output_rows(), Some(0));
-        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
-    }
-
-    fn segment_metrics_with_watermark(
-        plan: &str,
-        region_id: RegionId,
-        watermark: Option<u64>,
-    ) -> RecordBatchMetrics {
-        let mut metrics = region_scan_metrics(plan, 7, 11);
-        metrics.region_watermarks = vec![RegionWatermarkEntry {
-            region_id: region_id.as_u64(),
-            watermark,
-        }];
-        metrics
-    }
-
-    fn terminal_region_watermarks(exec: MergeScanExec) -> Vec<RegionWatermarkEntry> {
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
-        crate::metrics::terminal_recordbatch_metrics_from_plan(plan)
-            .unwrap()
-            .region_watermarks
-    }
-
-    #[test]
-    fn segment_watermarks_require_all_segments_to_be_complete() {
-        let region_id = RegionId::new(1024, 0);
-        for complete in [false, true] {
-            let template = merge_scan_exec_with_sorted_input(1, 1);
-            let segment = template
-                .with_segment_remote_input(template.remote_input().clone())
-                .unwrap();
-            segment.sub_stage_metrics.lock().unwrap().insert(
-                region_id,
-                segment_metrics_with_watermark("segment", region_id, Some(42)),
-            );
-
-            assert!(template.absorb_sub_stage_metrics(&segment));
-            if complete {
-                template.mark_segments_complete();
-            }
-
-            let expected_watermark = complete.then_some(42);
-            let metrics = template.sub_stage_metrics();
-            assert_eq!(metrics.len(), 1);
-            assert_eq!(metrics[0].elapsed_compute, 7);
-            assert_eq!(metrics[0].plan_metrics[0].plan, "segment");
-            assert_eq!(
-                metrics[0].region_watermarks,
-                expected_watermark.map_or_else(Vec::new, |watermark| vec![RegionWatermarkEntry {
-                    region_id: region_id.as_u64(),
-                    watermark: Some(watermark),
-                }])
-            );
-            assert_eq!(
-                terminal_region_watermarks(template),
-                vec![RegionWatermarkEntry {
-                    region_id: region_id.as_u64(),
-                    watermark: expected_watermark,
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn missing_segment_or_region_keeps_watermarks_unproved() {
-        let first_region = RegionId::new(1024, 0);
-
-        let template = merge_scan_exec_with_sorted_input(2, 1);
-        let segment = merge_scan_exec_with_sorted_input(2, 1);
-        segment.sub_stage_metrics.lock().unwrap().insert(
-            first_region,
-            segment_metrics_with_watermark("first region only", first_region, Some(42)),
-        );
-        assert!(!template.absorb_sub_stage_metrics(&segment));
-        assert!(
-            template
-                .sub_stage_metrics()
-                .iter()
-                .all(|metrics| metrics.region_watermarks.is_empty())
-        );
-
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let proved = merge_scan_exec_with_sorted_input(1, 1);
-        proved.sub_stage_metrics.lock().unwrap().insert(
-            first_region,
-            segment_metrics_with_watermark("proved", first_region, Some(42)),
-        );
-        assert!(template.absorb_sub_stage_metrics(&proved));
-        let unproved = merge_scan_exec_with_sorted_input(1, 1);
-        unproved
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(first_region, region_scan_metrics("unproved", 1, 1));
-        assert!(!template.absorb_sub_stage_metrics(&unproved));
-
-        let metrics = template.sub_stage_metrics();
-        assert_eq!(metrics.len(), 2);
-        assert!(
-            metrics
-                .iter()
-                .all(|metrics| metrics.region_watermarks.is_empty())
-        );
-        assert_eq!(
-            terminal_region_watermarks(template),
-            vec![RegionWatermarkEntry {
-                region_id: first_region.as_u64(),
-                watermark: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn fresh_segment_stage_does_not_share_previous_watermark_proof() {
-        let region_id = RegionId::new(1024, 0);
-        let template = merge_scan_exec_with_sorted_input(1, 1);
-        let segment = merge_scan_exec_with_sorted_input(1, 1);
-        segment.sub_stage_metrics.lock().unwrap().insert(
-            region_id,
-            segment_metrics_with_watermark("segment", region_id, Some(42)),
-        );
-        assert!(template.absorb_sub_stage_metrics(&segment));
-        template.mark_segments_complete();
-        assert_eq!(
-            terminal_region_watermarks(template.clone()),
-            vec![RegionWatermarkEntry {
-                region_id: region_id.as_u64(),
-                watermark: Some(42),
-            }]
-        );
-
-        let fresh = template
-            .with_remote_input(template.remote_input().clone())
-            .unwrap();
-        assert!(fresh.sub_stage_metrics().is_empty());
-        assert_eq!(
-            terminal_region_watermarks(fresh),
-            vec![RegionWatermarkEntry {
-                region_id: region_id.as_u64(),
-                watermark: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn absorbed_segments_report_region_load_once_and_early_stop_does_not_duplicate() {
-        use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
-
-        // Each query-load test uses a distinct table ID because the region
-        // counters are process-global and tests can run concurrently.
-        let region_id = RegionId::new(7003, 10002);
-        let region_label = region_id.to_string();
-        let labels = [&region_label];
-        let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
-        let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&labels);
-
-        let exec = || {
-            let plan = LogicalPlanBuilder::empty(true)
-                .project(vec![lit(1i32).alias("col1")])
-                .unwrap()
-                .build()
-                .unwrap();
-            let schema = plan.schema().as_arrow().clone();
-            MergeScanExec::new(
-                &SessionStateBuilder::new().build(),
-                TableName::new("catalog", "schema", "table"),
-                vec![region_id],
-                plan,
-                &schema,
-                Arc::new(TestRegionQueryHandler::default()),
-                QueryContext::arc(),
-                1,
-                None,
-                true,
-            )
-            .unwrap()
-        };
-        let template = exec();
-        let first_segment = exec();
-        let second_segment = exec();
-        let early_stopped_segment = exec();
-
-        first_segment
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(region_id, region_scan_metrics("first segment", 42, 24));
-        second_segment
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(region_id, region_scan_metrics("second segment", 8, 6));
-        early_stopped_segment
-            .sub_stage_metrics
-            .lock()
-            .unwrap()
-            .insert(region_id, region_scan_metrics("early stop", 5, 4));
-
-        template.absorb_sub_stage_metrics(&first_segment);
-        template.absorb_sub_stage_metrics(&second_segment);
-        drop(first_segment);
-        drop(second_segment);
-        assert_eq!(REGION_QUERY_CPU_TIME.with_label_values(&labels).get(), 0);
-        assert_eq!(
-            REGION_QUERY_SCANNED_BYTES.with_label_values(&labels).get(),
-            0
-        );
-
-        drop(early_stopped_segment);
-        assert_eq!(REGION_QUERY_CPU_TIME.with_label_values(&labels).get(), 5);
-        assert_eq!(
-            REGION_QUERY_SCANNED_BYTES.with_label_values(&labels).get(),
-            4
-        );
-
-        drop(template);
-        assert_eq!(
-            REGION_QUERY_CPU_TIME.with_label_values(&labels).get(),
-            5 + 42 + 8
-        );
-        assert_eq!(
-            REGION_QUERY_SCANNED_BYTES.with_label_values(&labels).get(),
-            4 + 24 + 6
-        );
-
-        let _ = REGION_QUERY_CPU_TIME.remove_label_values(&labels);
-        let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(&labels);
     }
 
     #[test]

@@ -36,7 +36,6 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
-    ("query.experimental_time_range_join_chunk", &[]),
     ("query.experimental_time_range_aggregate_chunk", &[]),
 ];
 
@@ -159,20 +158,16 @@ mod tests {
 
     #[test]
     fn time_range_chunk_options_are_reported_and_parse_booleans() {
-        for option in [
-            "query.experimental_time_range_join_chunk",
-            "query.experimental_time_range_aggregate_chunk",
-        ] {
-            assert!(reported_query_options().any(|reported| reported == option));
-            assert_eq!(
-                Some((option.to_string(), "true".to_string())),
-                parse_query_option(option, "TRUE", MAX_PUBLIC_PARALLELISM).unwrap()
-            );
-            assert_eq!(
-                Some((option.to_string(), "false".to_string())),
-                parse_query_option(option, "false", MAX_PUBLIC_PARALLELISM).unwrap()
-            );
-        }
+        let option = "query.experimental_time_range_aggregate_chunk";
+        assert!(reported_query_options().any(|reported| reported == option));
+        assert_eq!(
+            Some((option.to_string(), "true".to_string())),
+            parse_query_option(option, "TRUE", MAX_PUBLIC_PARALLELISM).unwrap()
+        );
+        assert_eq!(
+            Some((option.to_string(), "false".to_string())),
+            parse_query_option(option, "false", MAX_PUBLIC_PARALLELISM).unwrap()
+        );
     }
 
     #[test]

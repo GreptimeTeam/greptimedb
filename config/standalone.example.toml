@@ -653,12 +653,6 @@ memory_pool_size = "50%"
 #+ experimental_slice_agg_cache_slice_width = "15m"
 # --- End slice aggregate cache ---
 
-# --- Experimental: time-range join chunk ---
-## Enable experimental time-range chunking for joins locally on this node.
-## A per-request query.experimental_time_range_join_chunk option overrides it.
-#+ experimental_time_range_join_chunk = false
-# --- End time-range join chunk ---
-
 # --- Experimental: time-range aggregate chunk ---
 ## Enable experimental time-range chunking for aggregates locally on this node.
 ## A per-request query.experimental_time_range_aggregate_chunk option overrides it.

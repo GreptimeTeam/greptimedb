@@ -449,12 +449,6 @@ memory_pool_size = "50%"
 #+ experimental_spill_compression = "uncompressed"
 # --- End spill-to-disk ---
 
-# --- Experimental: time-range join chunk ---
-## Enable experimental time-range chunking for joins locally on this node.
-## A per-request query.experimental_time_range_join_chunk option overrides it.
-#+ experimental_time_range_join_chunk = false
-# --- End time-range join chunk ---
-
 ## Hosts that object storage in SQL statements may connect to: `COPY`, `COPY DATABASE`,
 ## `EXPORT/IMPORT DATABASE`, and external tables. Frontends check statements; datanodes check
 ## external table scans. Unset or empty means no restriction.

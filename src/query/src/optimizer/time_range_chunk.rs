@@ -34,11 +34,9 @@
 //! a shared throttle drains those partitions sequentially while each segment
 //! rebuilds and drains the aggregate template.
 //!
-//! The DN rule is enabled by the `query.experimental_time_range_aggregate_chunk`
-//! session option and the FE join rule in [`join`] by
-//! `query.experimental_time_range_join_chunk`. Both default off.
+//! The rule is enabled by the `query.experimental_time_range_aggregate_chunk`
+//! session option; it defaults off.
 
-mod join;
 mod throttle;
 
 use std::fmt;
@@ -47,7 +45,7 @@ use std::time::Duration;
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_function::function::FunctionContext;
-use common_telemetry::{debug, info};
+use common_telemetry::info;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use datafusion::catalog::Session;
@@ -85,31 +83,25 @@ use crate::options::{FlowQueryExtensions, TimeRangeChunkOptions};
 /// Upper bound on pre-planned segment leaves to keep huge ranges from exhausting memory.
 const MAX_SEGMENTS: usize = 256;
 const AGGREGATE_EXEC_NAME: &str = "TimeRangeChunkSourceExec";
-const JOIN_EXEC_NAME: &str = "TimeRangeJoinChunkExec";
 
-fn log_reject(site: &str, step: &str, line: u32) {
-    let name = if site == "fe" {
-        JOIN_EXEC_NAME
-    } else {
-        AGGREGATE_EXEC_NAME
-    };
-    info!("{name} reject site={} step={} line={}", site, step, line);
+fn log_reject(step: &str, line: u32) {
+    info!("{AGGREGATE_EXEC_NAME} reject step={} line={}", step, line);
 }
 
-fn reject_none<T>(site: &str, step: &str, line: u32) -> DfResult<Option<T>> {
-    log_reject(site, step, line);
+fn reject_none<T>(step: &str, line: u32) -> DfResult<Option<T>> {
+    log_reject(step, line);
     Ok(None)
 }
 
 macro_rules! reject {
     ($step:expr) => {
-        return reject_none("dn", $step, line!())
+        return reject_none($step, line!())
     };
 }
 
 macro_rules! reject_false {
     ($step:expr) => {{
-        log_reject("dn", $step, line!());
+        log_reject($step, line!());
         return false;
     }};
 }
@@ -130,17 +122,7 @@ pub(crate) async fn maybe_wrap_physical_plan(
         match try_wrap(logical_plan, &physical_plan, session, planner).await {
             Ok(Some(wrapped)) => return Ok(wrapped),
             Ok(None) => {}
-            Err(_) => log_reject("dn", "try_wrap_error", line!()),
-        }
-    }
-    if options.is_some_and(|options| options.join) {
-        match join::try_wrap_join(&physical_plan, session).await {
-            Ok(Some(wrapped)) => return Ok(wrapped),
-            Ok(None) => {}
-            Err(err) => {
-                debug!("{JOIN_EXEC_NAME} FE join wrap failed: {err}");
-                log_reject("fe", "try_wrap_join_error", line!());
-            }
+            Err(_) => log_reject("try_wrap_error", line!()),
         }
     }
     Ok(physical_plan)
@@ -818,13 +800,8 @@ struct AggregateChunks {
     segments: Vec<AggregateSegment>,
 }
 
-enum ChunkSourceKind {
-    Aggregate(AggregateChunks),
-    Join(join::JoinChunks),
-}
-
 struct TimeRangeChunkSourceExec {
-    kind: ChunkSourceKind,
+    chunks: AggregateChunks,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -856,18 +833,7 @@ impl TimeRangeChunkSourceExec {
     ) -> Self {
         let properties = chunk_source_properties(&template, schema.clone(), segments.len());
         Self {
-            kind: ChunkSourceKind::Aggregate(AggregateChunks { template, segments }),
-            schema,
-            properties,
-            metrics: ExecutionPlanMetricsSet::new(),
-        }
-    }
-
-    fn join(chunks: join::JoinChunks, schema: SchemaRef) -> Self {
-        let properties =
-            chunk_source_properties(chunks.template(), schema.clone(), chunks.bucket_count());
-        Self {
-            kind: ChunkSourceKind::Join(chunks),
+            chunks: AggregateChunks { template, segments },
             schema,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -875,18 +841,7 @@ impl TimeRangeChunkSourceExec {
     }
 
     fn segment_count(&self) -> usize {
-        match &self.kind {
-            ChunkSourceKind::Aggregate(chunks) => chunks.segments.len(),
-            ChunkSourceKind::Join(chunks) => chunks.bucket_count(),
-        }
-    }
-
-    #[cfg(test)]
-    fn join_chunks(&self) -> Option<&join::JoinChunks> {
-        match &self.kind {
-            ChunkSourceKind::Join(chunks) => Some(chunks),
-            ChunkSourceKind::Aggregate(_) => None,
-        }
+        self.chunks.segments.len()
     }
 }
 
@@ -900,41 +855,24 @@ impl fmt::Debug for TimeRangeChunkSourceExec {
 
 impl DisplayAs for TimeRangeChunkSourceExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        match &self.kind {
-            ChunkSourceKind::Aggregate(chunks) => write!(
-                f,
-                "{}: segments={}, spans=[{}]",
-                self.name(),
-                chunks.segments.len(),
-                chunks
-                    .segments
-                    .iter()
-                    .map(|segment| format!("[{}, {})", segment.lo, segment.hi))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            ChunkSourceKind::Join(chunks) => write!(
-                f,
-                "{}: join_segments={}, spans=[{}]",
-                self.name(),
-                chunks.bucket_count(),
-                chunks
-                    .spans()
-                    .into_iter()
-                    .map(|(lo, hi)| format!("[{lo}, {hi})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
+        write!(
+            f,
+            "{}: segments={}, spans=[{}]",
+            self.name(),
+            self.chunks.segments.len(),
+            self.chunks
+                .segments
+                .iter()
+                .map(|segment| format!("[{}, {})", segment.lo, segment.hi))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     }
 }
 
 impl ExecutionPlan for TimeRangeChunkSourceExec {
     fn name(&self) -> &str {
-        match &self.kind {
-            ChunkSourceKind::Aggregate(_) => AGGREGATE_EXEC_NAME,
-            ChunkSourceKind::Join(_) => JOIN_EXEC_NAME,
-        }
+        AGGREGATE_EXEC_NAME
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -946,14 +884,11 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        match &self.kind {
-            ChunkSourceKind::Aggregate(chunks) => chunks
-                .segments
-                .iter()
-                .map(|segment| &segment.leaf)
-                .collect(),
-            ChunkSourceKind::Join(chunks) => chunks.children(),
-        }
+        self.chunks
+            .segments
+            .iter()
+            .map(|segment| &segment.leaf)
+            .collect()
     }
 
     fn apply_expressions(
@@ -967,90 +902,49 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        match &self.kind {
-            ChunkSourceKind::Aggregate(chunks) => {
-                if children.len() != chunks.segments.len() {
-                    return internal_err!("TimeRangeChunkSourceExec expects one child per segment");
-                }
-                for (segment, new_leaf) in chunks.segments.iter().zip(&children) {
-                    let Some(old_scan) = leaf_scan(&segment.leaf) else {
-                        return internal_err!("TimeRangeChunkSourceExec lost its segment scan");
-                    };
-                    let Some(new_scan) = leaf_scan(new_leaf) else {
-                        return internal_err!(
-                            "TimeRangeChunkSourceExec child is not a segment scan"
-                        );
-                    };
-                    if !std::ptr::eq(old_scan, new_scan) {
-                        return internal_err!(
-                            "TimeRangeChunkSourceExec cannot replace its segment scan"
-                        );
-                    }
-                }
-                let segments = chunks
-                    .segments
-                    .iter()
-                    .zip(children)
-                    .map(|(segment, leaf)| AggregateSegment {
-                        lo: segment.lo,
-                        hi: segment.hi,
-                        leaf,
-                    })
-                    .collect();
-                Ok(Arc::new(TimeRangeChunkSourceExec {
-                    kind: ChunkSourceKind::Aggregate(AggregateChunks {
-                        template: Arc::clone(&chunks.template),
-                        segments,
-                    }),
-                    schema: self.schema.clone(),
-                    properties: Arc::clone(&self.properties),
-                    metrics: ExecutionPlanMetricsSet::new(),
-                }))
-            }
-            ChunkSourceKind::Join(chunks) => {
-                if children.len() != 1 {
-                    return internal_err!(
-                        "{} expects one join template child, got {}",
-                        self.name(),
-                        children.len()
-                    );
-                }
-                let template = Arc::clone(&children[0]);
-                let chunks = chunks.with_template(template, &self.schema)?;
-                let properties = chunk_source_properties(
-                    chunks.template(),
-                    self.schema.clone(),
-                    chunks.bucket_count(),
-                );
-                Ok(Arc::new(TimeRangeChunkSourceExec {
-                    kind: ChunkSourceKind::Join(chunks),
-                    schema: self.schema.clone(),
-                    properties,
-                    metrics: ExecutionPlanMetricsSet::new(),
-                }))
+        let chunks = &self.chunks;
+        if children.len() != chunks.segments.len() {
+            return internal_err!("TimeRangeChunkSourceExec expects one child per segment");
+        }
+        for (segment, new_leaf) in chunks.segments.iter().zip(&children) {
+            let Some(old_scan) = leaf_scan(&segment.leaf) else {
+                return internal_err!("TimeRangeChunkSourceExec lost its segment scan");
+            };
+            let Some(new_scan) = leaf_scan(new_leaf) else {
+                return internal_err!("TimeRangeChunkSourceExec child is not a segment scan");
+            };
+            if !std::ptr::eq(old_scan, new_scan) {
+                return internal_err!("TimeRangeChunkSourceExec cannot replace its segment scan");
             }
         }
+        let segments = chunks
+            .segments
+            .iter()
+            .zip(children)
+            .map(|(segment, leaf)| AggregateSegment {
+                lo: segment.lo,
+                hi: segment.hi,
+                leaf,
+            })
+            .collect();
+        Ok(Arc::new(TimeRangeChunkSourceExec {
+            chunks: AggregateChunks {
+                template: Arc::clone(&chunks.template),
+                segments,
+            },
+            schema: self.schema.clone(),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }))
     }
 
     fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let template = match &self.kind {
-            ChunkSourceKind::Join(chunks) => Some(Arc::clone(chunks.template())),
-            ChunkSourceKind::Aggregate(_) => None,
-        };
-        if let Some(template) = template {
-            return self.replace_children(
-                vec![template],
-                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-            );
-        }
-        let ChunkSourceKind::Aggregate(chunks) = &self.kind else {
-            return internal_err!("{} lost its join source", self.name());
-        };
+        let chunks = &self.chunks;
         Ok(Arc::new(TimeRangeChunkSourceExec {
-            kind: ChunkSourceKind::Aggregate(AggregateChunks {
+            chunks: AggregateChunks {
                 template: Arc::clone(&chunks.template),
                 segments: chunks.segments.clone(),
-            }),
+            },
             schema: self.schema.clone(),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -1065,14 +959,8 @@ impl ExecutionPlan for TimeRangeChunkSourceExec {
         if partition >= self.segment_count() {
             return internal_err!("{} invalid partition {partition}", self.name());
         }
-        match &self.kind {
-            ChunkSourceKind::Aggregate(chunks) => {
-                chunks.execute_bucket(partition, context, &self.metrics, &self.schema)
-            }
-            ChunkSourceKind::Join(chunks) => {
-                chunks.execute_bucket(partition, context, &self.metrics, &self.schema)
-            }
-        }
+        self.chunks
+            .execute_bucket(partition, context, &self.metrics, &self.schema)
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1525,10 +1413,7 @@ mod tests {
         request_template: ScanRequest,
         range: (i64, i64),
     ) -> TestFixture {
-        let mut session = test_session(Some(TimeRangeChunkOptions {
-            join: false,
-            aggregate: true,
-        }));
+        let mut session = test_session(Some(TimeRangeChunkOptions { aggregate: true }));
         if flow_snapshot {
             session
                 .config_mut()
@@ -1818,13 +1703,7 @@ mod tests {
         let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
         let planner = DefaultPhysicalPlanner::default();
 
-        for options in [
-            None,
-            Some(TimeRangeChunkOptions {
-                join: true,
-                aggregate: false,
-            }),
-        ] {
+        for options in [None, Some(TimeRangeChunkOptions { aggregate: false })] {
             let disabled = test_session(options);
             let wrapped = fixture.wrapped(&disabled, &planner).await;
             assert!(Arc::ptr_eq(&wrapped, &fixture.physical));
@@ -1847,10 +1726,7 @@ mod tests {
         let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         assert!(Arc::ptr_eq(&wrapped, &fixture.physical));
 
-        let session = test_session(Some(TimeRangeChunkOptions {
-            join: false,
-            aggregate: true,
-        }));
+        let session = test_session(Some(TimeRangeChunkOptions { aggregate: true }));
         let provider = Arc::new(TestTableProvider::new(
             TEST_ROWS.to_vec(),
             true,
