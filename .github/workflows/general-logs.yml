@@ -8,10 +8,10 @@ on:
         options: [all, logbench-lite, searchbench, logbench-hdfs]
         default: all
       scale:
-        description: Quick uses 100k / 100k / 500k rows. Large uses 10M / 10M / full HDFS.
+        description: 'Log Bench / SearchBench rows. Quick 100k / 100k, smoke 10M / 10M, standard 50M / 1B, large 100M / 10B. HDFS uses 500k on quick and full otherwise. Size disk and runner for full parts.'
         type: choice
-        options: [quick, large]
-        default: quick
+        options: [quick, smoke, standard, large]
+        default: smoke
       o11ybench_ref:
         description: O11yBench main or full commit SHA with general logs and Explorer export
         type: string
