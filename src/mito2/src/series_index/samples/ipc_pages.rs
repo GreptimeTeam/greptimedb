@@ -46,7 +46,7 @@ use crate::series_index::samples::{
     Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
 };
 
-pub(super) const PAGE_ROWS: usize = 1024;
+pub(crate) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
 const KEY_COUNT: usize = 128;
 pub(super) const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;

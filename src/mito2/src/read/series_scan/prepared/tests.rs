@@ -2103,20 +2103,27 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::ordinary(1, true)]
+#[case::large(2 * 1024 * 1024, false)]
+#[case::large_minus_one(2 * 1024 * 1024 - 1, true)]
 #[tokio::test]
-async fn explicit_ipc_pages_keep_label_rows() {
+async fn explicit_ipc_pages_keep_label_rows(#[case] tag_length: usize, #[case] expect_pages: bool) {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     let (_env, engine, region) = authoritative_fixture("last_row").await;
-    write_with_tags(&engine, &region, 1, 1000, Some(1.0), &["a", ""]).await;
-    write_with_tags(&engine, &region, 1, 2000, Some(2.0), &["a", ""]).await;
-    write_with_tags(&engine, &region, 2, 1000, Some(3.0), &["a"]).await;
-    write_with_tags(&engine, &region, 2, 2000, Some(4.0), &["a"]).await;
+    let tag_1 = "a".repeat(tag_length);
+    write_with_tags(&engine, &region, 1, 1000, Some(1.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 1, 2000, Some(2.0), &["a", &tag_1]).await;
+    write_with_tags(&engine, &region, 2, 1000, Some(3.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 2, 2000, Some(4.0), &["a", ""]).await;
+    write_with_tags(&engine, &region, 3, 1000, Some(5.0), &["a"]).await;
+    write_with_tags(&engine, &region, 3, 2000, Some(6.0), &["a"]).await;
     flush_region(&engine, region.region_id, None).await;
     build(&engine, &region).await;
 
     for (dictionary, pool, expect_pages) in [
-        (true, QueryScanContext::default().memory_pool, true),
+        (true, QueryScanContext::default().memory_pool, expect_pages),
         (
             true,
             Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024)),
@@ -2209,29 +2216,43 @@ async fn explicit_ipc_pages_keep_label_rows() {
                 ));
             }
         }
-        assert_eq!(
-            vec![
-                (
-                    1,
-                    1000,
-                    1.0,
-                    Some("a".to_string()),
-                    false,
-                    Some("".to_string())
-                ),
-                (
-                    1,
-                    2000,
-                    2.0,
-                    Some("a".to_string()),
-                    false,
-                    Some("".to_string())
-                ),
-                (2, 1000, 3.0, Some("a".to_string()), true, None),
-                (2, 2000, 4.0, Some("a".to_string()), true, None),
-            ],
-            rows
-        );
+        let expected = vec![
+            (
+                1,
+                1000,
+                1.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                1,
+                2000,
+                2.0,
+                Some("a".to_string()),
+                false,
+                Some(tag_1.clone()),
+            ),
+            (
+                2,
+                1000,
+                3.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (
+                2,
+                2000,
+                4.0,
+                Some("a".to_string()),
+                false,
+                Some(String::new()),
+            ),
+            (3, 1000, 5.0, Some("a".to_string()), true, None),
+            (3, 2000, 6.0, Some("a".to_string()), true, None),
+        ];
+        assert!(rows == expected);
         drop(scan);
         assert_eq!(0, pool.reserved());
     }

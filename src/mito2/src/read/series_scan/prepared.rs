@@ -324,6 +324,7 @@ struct PreparedData {
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
+    has_large_tag: bool,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
@@ -424,6 +425,7 @@ impl PreparedData {
             }
         }
         let mut retained_rows = 0_usize;
+        let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
@@ -679,10 +681,15 @@ impl PreparedData {
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
-                            values.insert(
-                                *column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
+                            let value = (!strings.is_null(row)).then(|| strings.value(row));
+                            // Arrow Binary page offsets cover up to PAGE_ROWS keys.
+                            if value.is_some_and(|s| {
+                                s.len()
+                                    > i32::MAX as usize / crate::series_index::samples::PAGE_ROWS
+                            }) {
+                                has_large_tag = true;
+                            }
+                            values.insert(*column_id, value.map(str::to_owned));
                         }
                     } else if let Some(filter) = &sample_partition {
                         for column_id in filter.tag_ids() {
@@ -746,6 +753,7 @@ impl PreparedData {
             merge_field_start,
             dedup_append_raw,
             sample_partition: sample_partition.map(Arc::new),
+            has_large_tag,
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
             scan_pool,
@@ -885,6 +893,7 @@ impl PreparedData {
             .clone()
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
         let explicit_labels = matches!(self.labels, RawLabelSource::Explicit);
+        let has_large_tag = self.has_large_tag;
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -918,7 +927,8 @@ impl PreparedData {
                     // Tagged pages can reserve more memory than the per-series path.
                     // A wrapper may report an infinite limit but enforce a parent budget.
                     && scan_pool.is::<UnboundedMemoryPool>()
-                    && output_keeps_tag_dictionary(&context)));
+                    && output_keeps_tag_dictionary(&context)
+                    && !has_large_tag));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
