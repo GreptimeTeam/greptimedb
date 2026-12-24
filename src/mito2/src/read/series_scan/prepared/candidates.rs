@@ -115,7 +115,14 @@ impl CandidateRuns {
         self.last_input = None;
         let mut run = std::mem::take(&mut self.run);
         if std::mem::take(&mut self.run_unsorted) {
-            run.sort_unstable_by_key(|candidate| candidate.key);
+            let scratch = run.len() * size_of::<(MetricSeriesId, usize)>();
+            if reservation.try_grow(scratch).is_ok() {
+                run.sort_by_cached_key(|candidate| candidate.key);
+                reservation.shrink(scratch);
+            } else {
+                // A tight pool must not fail a read that only needs a stable order.
+                stable_sort_by_key_in_place(&mut run);
+            }
             let mut released = 0;
             run.dedup_by(|dropped, kept| {
                 let duplicate = dropped.key == kept.key;
@@ -247,4 +254,32 @@ fn gallop(run: &[Candidate], from: usize, key: MetricSeriesId) -> usize {
         step *= 2;
     }
     low
+}
+
+/// Stable in-place merge sort; halving each recursive range bounds sort depth logarithmically.
+fn stable_sort_by_key_in_place(slice: &mut [Candidate]) {
+    if slice.len() < 2 {
+        return;
+    }
+    let mid = slice.len() / 2;
+    let (left, right) = slice.split_at_mut(mid);
+    stable_sort_by_key_in_place(left);
+    stable_sort_by_key_in_place(right);
+    merge_in_place(slice, mid);
+}
+
+fn merge_in_place(slice: &mut [Candidate], mid: usize) {
+    if mid == 0 || mid == slice.len() || slice[mid - 1].key <= slice[mid].key {
+        return;
+    }
+
+    let p = mid / 2;
+    // Strict comparison leaves equal keys from the left half before the right half.
+    let q = slice[mid..].partition_point(|candidate| candidate.key < slice[p].key);
+    slice[p..mid + q].rotate_left(mid - p);
+    if mid == 1 {
+        return;
+    }
+    merge_in_place(&mut slice[..p + q], p);
+    merge_in_place(&mut slice[p + q..], mid - p);
 }

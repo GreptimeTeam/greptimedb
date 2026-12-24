@@ -3076,6 +3076,91 @@ fn tsid_candidate(tsid: u64) -> Candidate {
 }
 
 #[test]
+fn candidate_runs_preserve_first_labels_with_and_without_sort_scratch() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    fn check(keys: &[u64], limit_scratch: bool) {
+        const SLOT: usize = size_of::<Candidate>();
+        let mut sample = tsid_candidate(0);
+        sample.tags = HashMap::from([(0, Some("row-000".to_string()))]);
+        let heap = sample.heap_bytes();
+        let before_slots = keys.len().next_power_of_two().max(16);
+        let before = keys.len() * heap + before_slots * SLOT;
+        let scratch = keys.len() * size_of::<(MetricSeriesId, usize)>();
+        let limit = before + if limit_scratch { 0 } else { scratch };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let reservation = MemoryConsumer::new("test").register(&pool);
+        let mut runs = candidates::CandidateRuns::default();
+        let mut first_labels = BTreeMap::new();
+        let mut adjacent_duplicates = 0;
+        for (row, &tsid) in keys.iter().enumerate() {
+            adjacent_duplicates += usize::from(row > 0 && keys[row - 1] == tsid);
+            let label = format!("row-{row:03}");
+            first_labels.entry(tsid).or_insert_with(|| label.clone());
+            let key = candidate_key(tsid);
+            assert!(!runs.contains(key));
+            let mut candidate = tsid_candidate(tsid);
+            candidate.tags = HashMap::from([(0, Some(label.clone()))]);
+            candidate.metric = Some(
+                datatypes::series::SeriesLabels::try_new(
+                    None,
+                    vec![datatypes::series::Label {
+                        name: Arc::from("seen"),
+                        value: Arc::from(label),
+                    }],
+                )
+                .unwrap(),
+            );
+            runs.push(candidate, &reservation).unwrap();
+        }
+        assert_eq!(adjacent_duplicates, 0);
+        assert_eq!(reservation.size(), before);
+        runs.finish_run(&reservation).unwrap();
+        assert_eq!(runs.unsorted_runs(), 1);
+        let final_size = first_labels.len() * (heap + SLOT);
+        let candidates = runs.into_sorted(&reservation).unwrap();
+        assert_eq!(candidates.len(), first_labels.len());
+        assert_eq!(candidates.capacity(), candidates.len());
+        assert!(candidates.windows(2).all(|pair| pair[0].key < pair[1].key));
+        for candidate in &candidates {
+            let expected = first_labels[&candidate.key.tsid].as_str();
+            assert_eq!(
+                candidate.tags.get(&0).and_then(|value| value.as_deref()),
+                Some(expected)
+            );
+            assert_eq!(
+                candidate
+                    .metric
+                    .as_ref()
+                    .and_then(|metric| metric.get("seen")),
+                Some(expected)
+            );
+        }
+        assert_eq!(reservation.size(), final_size);
+        assert_eq!(pool.reserved(), final_size);
+    }
+
+    const COUNT: u64 = 257;
+    let first: Vec<_> = (0..COUNT).map(|i| 1 + (i * 97) % COUNT).collect();
+    let second: Vec<_> = (0..COUNT).map(|i| 1 + (i * 2 + 1) % COUNT).collect();
+    let keys: Vec<_> = first.iter().chain(&second).copied().collect();
+    assert_eq!(keys.len(), 514);
+    for limit_scratch in [false, true] {
+        check(&keys, limit_scratch);
+        check(&[2, 1, 2, 1, 2], limit_scratch);
+        check(
+            &(0..21)
+                .flat_map(|i| [i + 1, (i + 10) % 21 + 1])
+                .collect::<Vec<_>>(),
+            limit_scratch,
+        );
+        let permuted: Vec<_> = (0..32).map(|i| 1 + (i * 17) % 32).collect();
+        let repeated: Vec<_> = permuted.iter().chain(&permuted).copied().collect();
+        check(&repeated, limit_scratch);
+    }
+}
+
+#[test]
 fn candidate_runs_charge_growth_before_allocating() {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
