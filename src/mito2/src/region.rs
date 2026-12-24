@@ -305,9 +305,9 @@ impl StagingCommitOutcome {
         match result {
             Ok(_) => Self::Committed,
             Err(Error::ManifestVersionConflict { .. } | Error::RegionLeaseExpired { .. }) => {
-                Self::Fenced
+                Self::MustBecomeFollower
             }
-            Err(_) => Self::Retryable,
+            Err(_) => Self::MayResumeStaging,
         }
     }
 }
@@ -731,7 +731,7 @@ impl MitoRegion {
     ) -> Result<()> {
         manager.clear_staging_manifest_and_dir().await?;
 
-        self.leadership().enter_staging()
+        self.leadership().enter_staging_directly()
     }
 
     /// Exits the staging state back to writable.
@@ -1398,7 +1398,7 @@ impl MitoRegion {
     ///
     /// The caller must hold the manifest write lock and pass it via `manager`. The commit runs in
     /// [LeaderState::ENDING_STAGING], which stalls writes and holds role changes back (see
-    /// [RegionLeadership::leave_ending_staging] for the state it leaves for). If the region stays
+    /// [RegionLeadership::finish_staging_commit] for the next state). If the region stays
     /// staging, its staged edits are kept for a retry and the error is retryable; otherwise they
     /// are dropped.
     ///
@@ -1469,7 +1469,7 @@ impl MitoRegion {
         }
 
         self.leadership().ensure_leader_lease_or_downgrading()?;
-        let ending_started_at = self.leadership().begin_ending_staging()?;
+        let commit_started_at = self.leadership().begin_staging_commit()?;
         let mut result = self.manifest_ctx.commit_staged_locked(manager).await;
         if let Ok((pending, committed)) = &mut result {
             info!(
@@ -1492,8 +1492,8 @@ impl MitoRegion {
                 .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
         }
         let result = result.map(|(pending, _)| pending);
-        let next_state = self.leadership().leave_ending_staging(
-            ending_started_at,
+        let next_state = self.leadership().finish_staging_commit(
+            commit_started_at,
             StagingCommitOutcome::from_result(&result),
         );
         if next_state != RegionState::Leader(LeaderState::STAGING) {
@@ -4407,14 +4407,16 @@ mod tests {
                     ),
                 );
             }
-            let started = leadership.begin_ending_staging().unwrap();
+            let commit_started_at = leadership.begin_staging_commit().unwrap();
             during();
             assert_eq!(
                 leadership.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state =
-                leadership.leave_ending_staging(started, StagingCommitOutcome::from_result(result));
+            let state = leadership.finish_staging_commit(
+                commit_started_at,
+                StagingCommitOutcome::from_result(result),
+            );
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 leadership.staging_partition_info().is_some(),

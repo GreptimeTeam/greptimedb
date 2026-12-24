@@ -444,7 +444,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     grant(&engine, RegionRole::Leader, deadline);
     enter_staging(&engine, REGION_ID).await;
     let region = engine.get_region(REGION_ID).unwrap();
-    let session = region.leadership().staging_session().unwrap();
+    let session_id = region.leadership().idle_staging_session_id().unwrap();
     let expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
     let request = RemapManifestsRequest {
         validate_only: false,
@@ -469,7 +469,10 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     drop(guard);
 
     let result = remap.await.unwrap();
-    assert_eq!(Some(session), region.leadership().staging_session());
+    assert_eq!(
+        Some(session_id),
+        region.leadership().idle_staging_session_id()
+    );
     if expire {
         let err = result.unwrap_err();
         assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");

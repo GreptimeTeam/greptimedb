@@ -2607,7 +2607,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.leadership().begin_ending_staging().unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
 
     let put_engine = engine.clone();
     let put = tokio::spawn(async move {
@@ -2634,7 +2634,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     }
     region
         .leadership()
-        .leave_ending_staging(started, StagingCommitOutcome::Committed);
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     send_staging_ended(&engine, region_id).await;
 
     // The drained write sees the state that the end of staging left: a downgrade refuses it.
@@ -2653,7 +2653,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     let (schema, _) = create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.leadership().begin_ending_staging().unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     let put_engine = engine.clone();
     let rows = Rows {
         schema,
@@ -2666,7 +2666,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     // stalled put, waits behind it.
     region
         .leadership()
-        .leave_ending_staging(started, StagingCommitOutcome::Committed);
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let delete_engine = engine.clone();
     let rows = Rows {
         schema: delete_rows_schema(&CreateRequestBuilder::new().build()),
@@ -2691,7 +2691,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     let region_id = RegionId::new(1024, 0);
     create_staging_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
-    let started = region.leadership().begin_ending_staging().unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     let bulk_insert = |num_rows| {
         let engine = engine.clone();
         let request = RegionRequest::BulkInserts(build_bulk_insert_request(region_id, num_rows));
@@ -2704,7 +2704,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     // waits behind it.
     region
         .leadership()
-        .leave_ending_staging(started, StagingCommitOutcome::Committed);
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     let second = bulk_insert(5);
     wait_for_stalls(&listener, 2).await;
     assert!(region.version().memtables.is_empty());
@@ -2758,14 +2758,14 @@ async fn test_migration_flush_retries_while_staging_ends() {
         )
     };
 
-    let started = region.leadership().begin_ending_staging().unwrap();
+    let commit_started_at = region.leadership().begin_staging_commit().unwrap();
     assert_eq!(Some(RegionRole::StagingLeader), engine.role(region_id));
     let error = migration_flush().await.unwrap_err();
     assert_eq!(RetryHint::Retryable, error.retry_hint());
 
     region
         .leadership()
-        .leave_ending_staging(started, StagingCommitOutcome::Committed);
+        .finish_staging_commit(commit_started_at, StagingCommitOutcome::Committed);
     assert_eq!(0, migration_flush().await.unwrap().affected_rows);
 }
 

@@ -84,7 +84,7 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let Some(staging_session) = region.leadership().staging_session() else {
+        let Some(staging_session_id) = region.leadership().idle_staging_session_id() else {
             let _ = sender.send(error::RegionBusySnafu { region_id }.fail());
             return;
         };
@@ -98,7 +98,7 @@ impl<S> RegionWorkerLoop<S> {
             let result = Self::fetch_and_remap_manifests(
                 region,
                 region_metadata_loader,
-                staging_session,
+                staging_session_id,
                 request.input_regions,
                 request.new_partition_exprs,
                 request.region_mapping,
@@ -117,7 +117,7 @@ impl<S> RegionWorkerLoop<S> {
     async fn fetch_and_remap_manifests(
         region: MitoRegionRef,
         region_metadata_loader: RegionMetadataLoader,
-        staging_session: u64,
+        staging_session_id: u64,
         input_regions: Vec<RegionId>,
         new_partition_exprs: HashMap<RegionId, PartitionExpr>,
         region_mapping: HashMap<RegionId, Vec<RegionId>>,
@@ -127,7 +127,7 @@ impl<S> RegionWorkerLoop<S> {
         let local = if input_regions == [region.region_id]
             && region.leadership().has_valid_leader_lease()
         {
-            local_remap_manifest(&region, staging_session, &new_partition_exprs).await
+            local_remap_manifest(&region, staging_session_id, &new_partition_exprs).await
         } else {
             None
         };
@@ -167,7 +167,7 @@ impl<S> RegionWorkerLoop<S> {
         let lock_wait = waiting.elapsed();
         // Staging may have ended while the mapper was building the targets.
         ensure!(
-            region.leadership().staging_session() == Some(staging_session),
+            region.leadership().idle_staging_session_id() == Some(staging_session_id),
             error::RegionBusySnafu {
                 region_id: region.region_id
             }
@@ -204,7 +204,7 @@ impl<S> RegionWorkerLoop<S> {
 /// ahead of the installed manifest even though the region is now staging.
 async fn local_remap_manifest(
     region: &MitoRegionRef,
-    session: u64,
+    staging_session_id: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
     let info = region.leadership().staging_partition_info()?;
@@ -229,7 +229,7 @@ async fn local_remap_manifest(
     {
         return None;
     }
-    (region.leadership().staging_session() == Some(session)).then_some(snapshot)
+    (region.leadership().idle_staging_session_id() == Some(staging_session_id)).then_some(snapshot)
 }
 
 /// Wait for every upload even on error so a retry cannot overlap an unfinished write.

@@ -188,7 +188,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         partition_directive: StagingPartitionDirective,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.leadership().set_entering_staging() {
+        if let Err(e) = region.leadership().begin_staging_entry() {
             sender.send(Err(e));
             return;
         }
@@ -272,7 +272,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 let directive = enter_staging_result.partition_directive;
                 region
                     .leadership()
-                    .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
+                    .finish_staging_entry(StagingPartitionInfo::from_partition_directive(
                         directive.clone(),
                     ))
                     .inspect(|_| {
@@ -283,7 +283,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.leadership().cancel_entering_staging();
+                region.leadership().cancel_staging_entry();
                 Err(e)
             }
         };
