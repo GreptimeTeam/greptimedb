@@ -375,22 +375,28 @@ mod tests {
         }));
         assert!(futures::poll!(&mut active).is_pending());
         running.await.unwrap();
-        let ran = Arc::new(AtomicUsize::new(0));
-        let mut queued = Box::pin(pool.run({
-            let ran = ran.clone();
-            async move { ran.fetch_add(1, Ordering::Relaxed) }
+        // Dropped together with whatever the queued job captured.
+        let (captured, released) = tokio::sync::oneshot::channel::<()>();
+        let mut queued = Box::pin(pool.run(async move {
+            let _captured = captured;
+            std::future::pending::<()>().await;
         }));
         assert!(futures::poll!(&mut queued).is_pending());
         // Let the queued job reach the semaphore before its caller goes away.
         tokio::task::yield_now().await;
 
         drop(queued);
+        // The active job still holds the only slot.
+        let released = tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("a cancelled job must not wait for a slot to release its captures");
+        assert!(released.is_err());
+
         drop(active);
         let next = tokio::time::timeout(Duration::from_secs(5), pool.run(async { 1 }))
             .await
             .unwrap();
         assert_eq!(next, Some(1));
-        assert_eq!(ran.load(Ordering::Relaxed), 0);
     }
 
     /// Runs a fixed number of short jobs from `callers` closed-loop tasks.
