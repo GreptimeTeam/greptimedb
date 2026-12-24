@@ -2110,18 +2110,7 @@ mod tests {
     ) -> (Arc<QueryEngineState>, TableRouteCacheRef, KvBackendRef) {
         let backend: KvBackendRef =
             Arc::new(MemoryKvBackend::<common_meta::error::Error>::default());
-        backend
-            .put(
-                PutRequest::new()
-                    .with_key(TableRouteKey::new(table_id).to_bytes())
-                    .with_value(
-                        TableRouteValue::physical(routes)
-                            .try_as_raw_value()
-                            .unwrap(),
-                    ),
-            )
-            .await
-            .unwrap();
+        put_route(&backend, table_id, routes).await;
         let table_route_cache: TableRouteCacheRef = Arc::new(new_table_route_cache(
             "merge-scan-route-test-routes".to_string(),
             CacheBuilder::new(16).build(),
@@ -2166,12 +2155,7 @@ mod tests {
         }
     }
 
-    async fn replace_route(
-        backend: &KvBackendRef,
-        route_cache: &TableRouteCacheRef,
-        table_id: u32,
-        routes: Vec<RegionRoute>,
-    ) {
+    async fn put_route(backend: &KvBackendRef, table_id: u32, routes: Vec<RegionRoute>) {
         backend
             .put(
                 PutRequest::new()
@@ -2184,6 +2168,15 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    async fn replace_route(
+        backend: &KvBackendRef,
+        route_cache: &TableRouteCacheRef,
+        table_id: u32,
+        routes: Vec<RegionRoute>,
+    ) {
+        put_route(backend, table_id, routes).await;
         route_cache
             .invalidate(&[CacheIdent::TableId(table_id)])
             .await
@@ -3288,6 +3281,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_do_get_refreshes_cached_leader() {
+        let table_id = 1024;
+        let region_id = RegionId::new(table_id, 1);
+        let mut routes = vec![route_partition(table_id, 1, None)];
+        let layout = RouteLayout::new(table_id, table_id, &routes);
+        let (state, _, backend) = route_query_engine_state(table_id, routes.clone()).await;
+        let manager = state.partition_rule_manager().unwrap().clone();
+
+        // Prime the cache, then move the leader without notifying the frontend.
+        let old_peer = manager.find_region_leader(region_id).await.unwrap();
+        assert_eq!(old_peer.id, 1);
+        routes[0].leader_peer = Some(test_target(2).peer().clone());
+        put_route(&backend, table_id, routes).await;
+
+        let batch = record_batch(
+            int64_schema(&["a", "b"]),
+            vec![
+                Arc::new(Int64Vector::from_slice([11])) as _,
+                Arc::new(Int64Vector::from_slice([12])) as _,
+            ],
+        );
+        let handler = Arc::new(TestRegionQueryHandler {
+            routing: Some(TestRouting {
+                manager,
+                missing_peer: old_peer.id,
+                targets: Mutex::default(),
+            }),
+            ..TestRegionQueryHandler::new([(region_id, batch)])
+        });
+        let exec = merge_scan_exec_with_handler(
+            vec![region_id],
+            expected_int64_schema(),
+            handler.clone(),
+            1,
+        )
+        .with_route_layout(layout);
+        let ctx = task_context_with_engine_state(state, QueryContext::arc());
+        let batches = exec
+            .execute(0, ctx)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let routing = handler.routing.as_ref().unwrap();
+        assert_eq!(*routing.targets.lock().unwrap(), [1, 2]);
+        assert_eq!(batches.len(), 1);
+        assert_int64_batch(&batches[0], (11, 12));
+    }
+
+    #[tokio::test]
     async fn stale_target_retries_once_only_before_the_first_batch() {
         let region_id = RegionId::new(1024, 1);
         let routes = vec![route_partition(1024, 1, None)];
@@ -3593,8 +3636,15 @@ mod tests {
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
     }
 
+    struct TestRouting {
+        manager: PartitionRuleManagerRef,
+        missing_peer: u64,
+        targets: Mutex<Vec<u64>>,
+    }
+
     #[derive(Default)]
     struct TestRegionQueryHandler {
+        routing: Option<TestRouting>,
         responses: HashMap<RegionId, TestRegionResponse>,
         do_get_delay: Duration,
         requests: Mutex<Vec<common_query::request::QueryRequest>>,
@@ -4058,16 +4108,28 @@ mod tests {
         async fn select_target(
             &self,
             _read_preference: ReadPreference,
-            _region_id: RegionId,
+            region_id: RegionId,
         ) -> crate::error::Result<crate::region_query::RegionQueryTarget> {
+            if let Some(routing) = &self.routing {
+                let peer = routing.manager.find_region_leader(region_id).await.unwrap();
+                return Ok(crate::region_query::RegionQueryTarget::new(peer));
+            }
             Ok(test_target(1))
         }
 
         async fn do_get(
             &self,
-            _target: &crate::region_query::RegionQueryTarget,
+            target: &crate::region_query::RegionQueryTarget,
             request: common_query::request::QueryRequest,
         ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+            if let Some(routing) = &self.routing {
+                routing.targets.lock().unwrap().push(target.peer().id);
+                if target.peer().id == routing.missing_peer {
+                    let cause = MockError::new(StatusCode::RegionNotFound)
+                        .with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+                    return Err(crate::error::RegionQuerySnafu.into_error(BoxedError::new(cause)));
+                }
+            }
             if !self.do_get_delay.is_zero() {
                 tokio::time::sleep(self.do_get_delay).await;
             }
