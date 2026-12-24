@@ -5452,6 +5452,131 @@ mod tests {
         assert_eq!(1, rewrite_metrics.filter_metrics.minmax_cache_miss);
     }
 
+    async fn json_leaf_cache_swap_sst() -> WrittenJsonSst {
+        let rows = 2;
+        let settings = JsonSettings::try_new(
+            vec![
+                json_type_hint(&["a"], ConcreteDataType::int64_datatype()),
+                json_type_hint(&["b"], ConcreteDataType::int64_datatype()),
+            ],
+            Some(0),
+        )
+        .unwrap();
+        let legacy: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Arc::new(Field::new("a", DataType::Int64, true)),
+                Arc::new(Field::new("b", DataType::Int64, true)),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(2)])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(2), Some(1)])) as ArrayRef,
+            ],
+            None,
+        ));
+        let extension = Field::new("j", legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2_with_type_hint_mismatch_policy(
+                &extension,
+                &settings,
+                &settings,
+                TypeHintMismatchPolicy::CoerceOrNull,
+            )
+            .unwrap();
+        let mut json_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        json_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        let mut metadata = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        metadata
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json_schema,
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        let metadata = Arc::new(metadata.build().unwrap());
+        let mut options = crate::sst::FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "j" => physical.clone(),
+                "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                    as ArrayRef,
+                "__primary_key" => dictionary_pk(rows),
+                "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                "__op_type" => {
+                    Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                }
+                other => panic!("unexpected column {other}"),
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        write_json_sst(metadata, batch, 1, "json2_leaf_cache_swap").await
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_minmax_cache_keeps_synthetic_leaf_mapping() {
+        let sst = json_leaf_cache_swap_sst().await;
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(4096)
+                .build(),
+        ));
+        let target = JsonNativeType::Object(JsonObjectType::from([
+            ("a".to_string(), JsonNativeType::i64()),
+            ("b".to_string(), JsonNativeType::i64()),
+        ]));
+        let cols =
+            ReadColumns::new(vec![0, 1]).with_json_target_types(BTreeMap::from([(0, target)]));
+        let first = Predicate::new(vec![json_i64_eq("j", "a", 1), json_i64_eq("j", "b", 2)]);
+        let second = Predicate::new(vec![json_i64_eq("j", "b", 1), json_i64_eq("j", "a", 2)]);
+
+        let mut selections = Vec::new();
+        let mut filter_metrics = Vec::new();
+        for predicate in [first, second.clone(), second] {
+            let (_, selection, reader_metrics) = build_reader_input_for(behavior_builder(
+                &sst,
+                Some(predicate),
+                Some(cols.clone()),
+                PreFilterMode::All,
+                false,
+                Arc::default(),
+                cache.clone(),
+            ))
+            .await
+            .unwrap();
+            selections.push(
+                selection
+                    .iter()
+                    .map(|(group, _)| *group)
+                    .collect::<Vec<_>>(),
+            );
+            filter_metrics.push(reader_metrics.filter_metrics);
+        }
+
+        assert_eq!(vec![vec![0], vec![1], vec![1]], selections);
+        assert_eq!(1, filter_metrics[0].minmax_cache_miss);
+        assert_eq!(1, filter_metrics[1].minmax_cache_miss);
+        assert_eq!(0, filter_metrics[1].minmax_cache_hit);
+        assert_eq!(1, filter_metrics[2].minmax_cache_hit);
+        assert_eq!(0, filter_metrics[2].minmax_cache_miss);
+    }
+
     #[tokio::test]
     async fn test_json_leaf_prefilter_budget_drops_leaf_first() {
         let sst = behavior_json_sst().await;

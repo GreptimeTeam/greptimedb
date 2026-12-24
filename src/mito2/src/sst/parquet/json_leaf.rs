@@ -117,8 +117,13 @@ impl JsonLeafBinding {
 
     fn cache_key(&self) -> String {
         format!(
-            "json-leaf-binding:{}:{}:{:?}:{}:{:?}",
-            self.root_column_id, self.root_column_name, self.path, self.leaf_index, self.leaf_type
+            "json-leaf-binding:{}:{}:{:?}:{}:{:?}:{}",
+            self.root_column_id,
+            self.root_column_name,
+            self.path,
+            self.leaf_index,
+            self.leaf_type,
+            self.synthetic_name
         )
     }
 }
