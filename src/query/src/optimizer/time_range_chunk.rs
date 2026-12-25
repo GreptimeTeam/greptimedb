@@ -406,11 +406,18 @@ fn is_candidate_shape(node: &Arc<dyn ExecutionPlan>) -> bool {
         && chunk_scan_leaf(partial_agg.input()).is_some()
 }
 
-/// Returns the region scan below a chain of residual filters that can be kept
-/// unchanged while the scan is replaced by one segment leaf.
+/// Returns the region scan below a chain of residual filters and plain
+/// non-order-preserving round-robin repartitions that can be kept unchanged
+/// while the scan is replaced by one segment leaf.
 fn chunk_scan_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     if plan.is::<RegionScanExec>() {
         return Some(Arc::clone(plan));
+    }
+    if let Some(repartition) = plan.downcast_ref::<RepartitionExec>()
+        && matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+        && !repartition.preserve_order()
+    {
+        return chunk_scan_leaf(repartition.input());
     }
     let filter = plan.downcast_ref::<FilterExec>()?;
     if filter.fetch().is_some() || filter.projection().is_some() {
@@ -1237,6 +1244,7 @@ mod tests {
         scans: Arc<Mutex<ScanCounters>>,
         flow_snapshot: Option<Arc<Mutex<Option<u64>>>>,
         request_template: ScanRequest,
+        scan_partitions: usize,
     }
 
     impl TestTableProvider {
@@ -1258,7 +1266,13 @@ mod tests {
                 scans: Arc::new(Mutex::new(HashMap::new())),
                 flow_snapshot: flow_snapshot.then(|| Arc::new(Mutex::new(None))),
                 request_template,
+                scan_partitions: 2,
             }
+        }
+
+        fn with_scan_partitions(mut self, scan_partitions: usize) -> Self {
+            self.scan_partitions = scan_partitions;
+            self
         }
     }
 
@@ -1319,7 +1333,11 @@ mod tests {
                 metadata: Arc::clone(&self.metadata),
                 source_rows: Arc::clone(&self.rows),
                 rows,
-                properties: ScannerProperties::new(vec![vec![], vec![]], false, 0),
+                properties: ScannerProperties::new(
+                    vec![Vec::new(); self.scan_partitions],
+                    false,
+                    0,
+                ),
                 calls,
                 snapshot_unknown: request.snapshot_on_scan,
             };
@@ -1412,6 +1430,7 @@ mod tests {
         flow_snapshot: bool,
         request_template: ScanRequest,
         range: (i64, i64),
+        scan_partitions: usize,
     ) -> TestFixture {
         let mut session = test_session(Some(TimeRangeChunkOptions { aggregate: true }));
         if flow_snapshot {
@@ -1421,11 +1440,10 @@ mod tests {
                 .extensions
                 .insert(flow_function_context(&[(FLOW_RETURN_REGION_SEQ, "true")]));
         }
-        let provider = Arc::new(TestTableProvider::new(
-            TEST_ROWS.to_vec(),
-            flow_snapshot,
-            request_template,
-        ));
+        let provider = Arc::new(
+            TestTableProvider::new(TEST_ROWS.to_vec(), flow_snapshot, request_template)
+                .with_scan_partitions(scan_partitions),
+        );
         let (logical, physical) = build_plan(&session, Arc::clone(&provider), range).await;
         TestFixture {
             logical,
@@ -1700,7 +1718,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_maybe_wrap_requires_aggregate_option_and_honors_flow_binding() {
-        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000), 2).await;
         let planner = DefaultPhysicalPlanner::default();
 
         for options in [None, Some(TimeRangeChunkOptions { aggregate: false })] {
@@ -1713,7 +1731,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&wrapped, &fixture.physical));
         chunk_source(&wrapped);
 
-        let flow_fixture = wrap_fixture(true, ScanRequest::default(), (0, 7_200_000)).await;
+        let flow_fixture = wrap_fixture(true, ScanRequest::default(), (0, 7_200_000), 2).await;
         let flow_wrapped = flow_fixture.wrapped(&flow_fixture.session, &planner).await;
         assert!(!Arc::ptr_eq(&flow_wrapped, &flow_fixture.physical));
         chunk_source(&flow_wrapped);
@@ -1722,7 +1740,7 @@ mod tests {
     #[tokio::test]
     async fn test_maybe_wrap_rejects_ineligible_plans() {
         let planner = DefaultPhysicalPlanner::default();
-        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 3_600_000)).await;
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 3_600_000), 2).await;
         let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         assert!(Arc::ptr_eq(&wrapped, &fixture.physical));
 
@@ -1745,7 +1763,7 @@ mod tests {
     #[tokio::test]
     async fn test_wrapped_plan_executes_segments_and_stops_early() {
         let planner = DefaultPhysicalPlanner::default();
-        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000), 1).await;
         let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         let source = chunk_source(&wrapped);
         assert!(matches!(
@@ -1784,7 +1802,7 @@ mod tests {
             );
         }
 
-        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000)).await;
+        let fixture = wrap_fixture(false, ScanRequest::default(), (0, 7_200_000), 2).await;
         let wrapped = fixture.wrapped(&fixture.session, &planner).await;
         let source = chunk_source(&wrapped);
         let context = fixture.session.task_ctx();
