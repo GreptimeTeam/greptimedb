@@ -154,9 +154,9 @@ pub struct CompactionOutput {
     pub flushed_sequence: SequenceNumber,
     /// Compaction output time range. Only windowed compaction specifies output time range.
     pub output_time_range: Option<TimestampRange>,
-    /// Sorted, disjoint and inclusive time ranges of the other SSTs that overlap the inputs. Only
-    /// output rows inside them can have another version in an SST. `None` if not computed, as when
-    /// `filter_deleted` is set.
+    /// Sorted, disjoint and inclusive time ranges of the other SSTs. SSTs that do not overlap the
+    /// inputs may be left out. Only output rows inside the ranges can have another version in an
+    /// SST. `None` if not computed, as when `filter_deleted` is set.
     pub unselected_ranges: Option<Vec<FileTimeRange>>,
 }
 

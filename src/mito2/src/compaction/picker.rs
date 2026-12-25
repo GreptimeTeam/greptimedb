@@ -28,7 +28,7 @@ use crate::compaction::{CompactionOutput, SerializedCompactionOutput};
 use crate::error::Result;
 use crate::region::options::{CompactionOptions, MergeMode, RegionOptions};
 use crate::sst::FormatType;
-use crate::sst::file::{FileHandle, FileMeta};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange};
 use crate::sst::file_purger::FilePurger;
 use crate::sst::version::LevelMeta;
 
@@ -196,6 +196,26 @@ pub(crate) fn new_twcs_picker(
             metrics: Default::default(),
         },
     }
+}
+
+/// Whether merges use [`CompactionOutput::unselected_ranges`]: only Narthex with LastRow does.
+pub(super) fn uses_unselected_ranges(options: &RegionOptions) -> bool {
+    options.sst_format == Some(FormatType::Narthex)
+        && !options.append_mode
+        && options.merge_mode() == MergeMode::LastRow
+}
+
+/// Sorts inclusive time ranges and joins the ones that share a timestamp.
+pub(super) fn coalesce_time_ranges(mut ranges: Vec<FileTimeRange>) -> Vec<FileTimeRange> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let overlaps = next.0 <= last.1;
+        if overlaps {
+            last.1 = last.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges
 }
 
 /// Finds all expired SSTs across levels.
