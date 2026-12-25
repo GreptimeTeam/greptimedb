@@ -1695,6 +1695,17 @@ fn series_pushdown_preserves_predicate_semantics() {
             .clone()
             .eq(lit(10u32))
             .and(table.clone().eq(lit(20u32))),
+        // A literal list past the mask-cache limit still selects its rows exactly.
+        col("tag").in_list(
+            ["alpha", "beta"]
+                .into_iter()
+                .map(lit)
+                .chain(
+                    (0..PREFILTER_CACHE_MAX_LIST_LITERALS - 1).map(|i| lit(format!("filler-{i}"))),
+                )
+                .collect::<Vec<_>>(),
+            false,
+        ),
     ];
     for expr in cases {
         let expected = common_recordbatch::filter::batch_filter(
@@ -1869,6 +1880,88 @@ fn table_id_in_list_does_not_widen_equality_in_either_order() {
         assert!(request.filter_exprs.contains(&equality));
         assert!(request.filter_exprs.contains(&in_list));
     }
+}
+
+#[test]
+fn long_in_list_drops_only_the_mask_cache_identity() {
+    let schema = series_schema();
+    let list = |count: usize| {
+        col("tag").in_list(
+            (0..count).map(|i| lit(format!("v{i}"))).collect::<Vec<_>>(),
+            false,
+        )
+    };
+
+    // A list of exactly the limit still has an identity; one more literal has none.
+    let at_limit = list(PREFILTER_CACHE_MAX_LIST_LITERALS);
+    let (request, accepted) = series_read_request(&schema, &[&at_limit]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(vec![at_limit], request.filter_exprs.to_vec());
+
+    let over = list(PREFILTER_CACHE_MAX_LIST_LITERALS + 1);
+    let (request, accepted) = series_read_request(&schema, &[&over]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(1, request.filters.len());
+    assert!(request.filter_exprs.is_empty());
+
+    // One long list drops the identity of the whole request, and no filter is lost.
+    let table = col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
+    let table_ids = table.in_list(vec![lit(7u32), lit(9u32)], false);
+    let (request, accepted) = series_read_request(&schema, &[&table_ids, &over]);
+    assert_eq!(vec![true, true], accepted);
+    assert_eq!(
+        vec![
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_owned(),
+            "tag".to_owned()
+        ],
+        request
+            .filters
+            .iter()
+            .map(|filter| filter.column_name().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert!(request.filter_exprs.is_empty());
+    assert!(request.table_ids.contains(9));
+    assert!(!request.table_ids.contains(8));
+}
+
+#[test]
+fn nested_long_in_list_drops_only_the_mask_cache_identity() {
+    let schema = series_schema();
+    let nullable = |count: usize| {
+        col("tag")
+            .in_list(
+                (0..count).map(|i| lit(format!("v{i}"))).collect::<Vec<_>>(),
+                false,
+            )
+            .or(col("tag").is_null())
+    };
+
+    // A list at the limit keeps the identity even below the filter's top level.
+    let at_limit = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS);
+    let (request, accepted) = series_read_request(&schema, &[&at_limit]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(vec![at_limit], request.filter_exprs.to_vec());
+
+    // One more literal drops it: the mask-cache key and weight walk the whole tree, so a nested
+    // list is hashed and weighed again for every stored block. The filter itself stays accepted.
+    let over = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS + 1);
+    let (request, accepted) = series_read_request(&schema, &[&over]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(1, request.filters.len());
+    assert_eq!("tag", request.filters[0].column_name());
+    assert!(request.filter_exprs.is_empty());
+
+    // Any depth counts, and a dropped identity keeps every filter and the table restriction.
+    let deeper = over.and(col("tag").not_eq(lit("v0")));
+    let table_ids =
+        col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(7u32), lit(9u32)], false);
+    let (request, accepted) = series_read_request(&schema, &[&table_ids, &deeper]);
+    assert_eq!(vec![true, true], accepted);
+    assert_eq!(2, request.filters.len());
+    assert!(request.filter_exprs.is_empty());
+    assert!(request.table_ids.contains(9));
+    assert!(!request.table_ids.contains(8));
 }
 
 #[tokio::test]
