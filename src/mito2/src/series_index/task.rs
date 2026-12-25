@@ -736,6 +736,7 @@ struct MergeAttempt {
     /// Local execution slot reserved at scheduling time for a definitely-local attempt.
     local_permit: Option<OwnedSemaphorePermit>,
     state: CancellableTaskState,
+    started_at: Instant,
 }
 
 struct DriverCompletion {
@@ -1411,6 +1412,7 @@ impl SeriesIndexTask {
             remote_eligible,
             local_permit,
             state: task_state.clone(),
+            started_at: Instant::now(),
         };
         // Manual passes are exclusive: the new attempt owns the entire follow-up.
         // A background pass consumes its own trigger instead.
@@ -1954,6 +1956,12 @@ async fn run_attempt(
         return classify_live_error(error);
     }
     let region_id = attempt.region.region_id;
+    info!(
+        "Series index merge started, region: {region_id}, attempt: {}, input files: {}, input bytes: {}",
+        attempt.attempt_id,
+        attempt.inputs.len(),
+        attempt.inputs.iter().map(FileHandle::size).sum::<u64>(),
+    );
     let scheduler = resources.plugins.get::<RemoteJobSchedulerRef>();
     let supports_series = scheduler
         .as_ref()
@@ -2244,6 +2252,8 @@ async fn publish_attempt(
     {
         return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
     }
+    let merge_elapsed = attempt.started_at.elapsed();
+    let output_bytes: u64 = additions.iter().map(|file| file.file_size).sum();
     let edit = RegionEdit {
         series_indexes_to_add: additions.into_iter().map(Into::into).collect(),
         series_indexes_to_remove: attempt.inputs.iter().map(FileHandle::file_id).collect(),
@@ -2262,7 +2272,16 @@ async fn publish_attempt(
     )
     .await
     {
-        Ok(()) => AttemptOutcome::Published,
+        Ok(()) => {
+            info!(
+                "Series index merge finished, region: {region_id}, attempt: {}, remote: {}, input files: {}, output bytes: {output_bytes}, merge: {merge_elapsed:?}, total: {:?}",
+                attempt.attempt_id,
+                !cleanup_local,
+                attempt.inputs.len(),
+                attempt.started_at.elapsed(),
+            );
+            AttemptOutcome::Published
+        }
         Err(error) => classify_publish_error(error),
     }
 }

@@ -30,6 +30,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
 };
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
@@ -223,6 +224,18 @@ fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> 
     Some(TableIdSelection::only(table_ids))
 }
 
+/// Hashing and weighing a mask-cache key walks the predicate tree for every block.
+/// Skip mask caching for large `IN` lists while retaining the filter.
+const PREFILTER_CACHE_MAX_LIST_LITERALS: usize = 1024;
+
+/// Whether `expr` holds, at any depth, an `IN` list past [`PREFILTER_CACHE_MAX_LIST_LITERALS`].
+fn contains_long_in_list(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(matches!(node, Expr::InList(list) if list.list.len() > PREFILTER_CACHE_MAX_LIST_LITERALS))
+    })
+    .unwrap_or(true)
+}
+
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
@@ -239,6 +252,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
     };
     let mut accepted = Vec::with_capacity(conjuncts.len());
     let mut predicates = Vec::new();
+    let mut cache_identity = true;
     for expr in conjuncts {
         let Some(filter) = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
             schema
@@ -271,11 +285,21 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
                 request.table_ids = selection;
             }
         }
-        predicates.push((*expr).clone());
+        // The identity is dropped once; the remaining filters are then neither inspected nor cloned.
+        if cache_identity {
+            if contains_long_in_list(expr) {
+                cache_identity = false;
+                predicates.clear();
+            } else {
+                predicates.push((*expr).clone());
+            }
+        }
         request.filters.push(filter);
         accepted.push(true);
     }
-    request.filter_exprs = predicates.into();
+    if cache_identity {
+        request.filter_exprs = predicates.into();
+    }
     (request, accepted)
 }
 
