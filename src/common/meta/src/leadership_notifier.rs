@@ -80,7 +80,15 @@ impl LeadershipChangeNotifier {
 
     /// Notify all listeners that the node has become a leader.
     pub async fn notify_on_leader_start(&self) {
+        self.notify_on_leader_start_while(|| true).await;
+    }
+
+    /// Checks leadership before each callback and lets a running callback finish.
+    pub async fn notify_on_leader_start_while(&self, is_leader: impl Fn() -> bool) {
         for listener in &self.listeners {
+            if !is_leader() {
+                break;
+            }
             if let Err(err) = listener.on_leader_start().await {
                 error!(
                     err;
@@ -142,9 +150,14 @@ mod tests {
     #[tokio::test]
     async fn test_leadership_change_notifier() {
         let mut notifier = LeadershipChangeNotifier::default();
+        let first_started = Arc::new(AtomicBool::new(false));
+        let started = first_started.clone();
         let listener1 = Arc::new(MockListener {
             name: "listener1".to_string(),
-            on_leader_start_fn: None,
+            on_leader_start_fn: Some(Box::new(move || {
+                started.store(true, Ordering::Relaxed);
+                Ok(())
+            })),
             on_follower_start_fn: None,
         });
         let called_on_leader_start = Arc::new(AtomicBool::new(false));
@@ -171,6 +184,12 @@ mod tests {
 
         assert_eq!(listener1.name(), "listener1");
         assert_eq!(listener2.name(), "listener2");
+
+        notifier
+            .notify_on_leader_start_while(|| !first_started.load(Ordering::Relaxed))
+            .await;
+        assert!(first_started.load(Ordering::Relaxed));
+        assert!(!called_on_leader_start.load(Ordering::Relaxed));
 
         notifier.notify_on_leader_start().await;
         assert!(!called_on_follower_start.load(Ordering::Relaxed));

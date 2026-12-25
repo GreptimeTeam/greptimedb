@@ -21,13 +21,13 @@ use common_telemetry::warn;
 use futures::future::join_all;
 use snafu::ensure;
 use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, TABLE_COLUMN_METADATA_EXTENSION_KEY};
+use store_api::metric_engine_consts::{TABLE_COLUMN_METADATA_EXTENSION_KEY, is_metric_engine};
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
 use crate::ddl::utils::raw_table_info::{
-    build_new_physical_table_info, update_table_info_column_ids,
+    append_metric_internal_columns, build_new_physical_table_info, update_table_info_column_ids,
 };
 use crate::ddl::utils::{
     add_peer_context_if_needed, convert_region_routes_to_detecting_regions, ensure_schema_exists,
@@ -190,14 +190,20 @@ impl CreateTableExecutor {
         region_wal_options: RegionWalOptions,
     ) -> Result<()> {
         if !column_metadatas.is_empty() {
-            if table_info.meta.engine == METRIC_ENGINE_NAME
-                && table_info.meta.options.is_narthex_physical_table()
-                && table_info.meta.partition_key_indices.is_empty()
+            let unpartitioned_physical_metric = is_metric_engine(&table_info.meta.engine)
+                && table_info.is_physical_table()
+                && table_info.meta.partition_key_indices.is_empty();
+            if table_info.has_metric_partition_keys()
+                || (unpartitioned_physical_metric
+                    && table_info.meta.options.is_narthex_physical_table())
             {
-                // REPARTITION can copy the identity columns and their indexes before
-                // the first logical table publishes the physical schema.
+                // Publish the region-owned identity columns and indexes before the
+                // first logical CREATE so REPARTITION can copy them.
                 table_info = build_new_physical_table_info(table_info, column_metadatas);
             } else {
+                if unpartitioned_physical_metric {
+                    append_metric_internal_columns(&mut table_info, column_metadatas);
+                }
                 update_table_info_column_ids(&mut table_info, column_metadatas);
             }
         }

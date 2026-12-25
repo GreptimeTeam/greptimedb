@@ -46,7 +46,9 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{
+    ScanInput, StatisticsSplitPlan, StreamContext, residual_properties,
+};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
@@ -56,6 +58,17 @@ use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
 use crate::region::options::MergeMode;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
+
+/// Selects how flat merged sources are deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlatDedupMode {
+    /// Deduplicate non-append scans by the configured merge mode.
+    Default,
+    /// Skip deduplication because every source is already resolved.
+    Skip,
+    /// Deduplicate append raw series rows by highest sequence, dropping deletes.
+    AppendLastRow,
+}
 
 /// Describes where flat source batches will be merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,39 +148,8 @@ impl SeqScan {
 
     /// Keeps the original deduplication groups when removing exact files.
     fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let input = &self.stream_ctx.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
-            .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
-        let ranges = self
-            .stream_ctx
-            .ranges
-            .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
-            .collect();
-        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
-            residual,
-            ranges,
-            self.stream_ctx.query_start,
-        ));
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
+        let mut part = Self::with_stream_ctx(self.stream_ctx.residual(remaining_file_indices)?);
+        part.properties = residual_properties(part.properties, &self.properties);
         Some(Box::new(part))
     }
 
@@ -311,11 +293,16 @@ impl SeqScan {
             }
         }
 
+        let dedup = if skip_dedup {
+            FlatDedupMode::Skip
+        } else {
+            FlatDedupMode::Default
+        };
         Self::merge_flat_sources(
             stream_ctx,
             sources,
             part_metrics,
-            skip_dedup,
+            dedup,
             stream_ctx
                 .input
                 .mapper
@@ -330,7 +317,7 @@ impl SeqScan {
         stream_ctx: &StreamContext,
         mut sources: Vec<BoxedRecordBatchStream>,
         part_metrics: Option<&PartitionMetrics>,
-        skip_dedup: bool,
+        dedup: FlatDedupMode,
         schema: datatypes::arrow::datatypes::SchemaRef,
         field_column_start: usize,
     ) -> Result<BoxedRecordBatchStream> {
@@ -350,10 +337,15 @@ impl SeqScan {
             Box::pin(reader.into_stream())
         };
 
-        let dedup = !skip_dedup && !stream_ctx.input.append_mode;
+        let merge_mode = match dedup {
+            FlatDedupMode::Skip => None,
+            FlatDedupMode::Default if stream_ctx.input.append_mode => None,
+            FlatDedupMode::Default => Some(stream_ctx.input.merge_mode),
+            FlatDedupMode::AppendLastRow => Some(MergeMode::LastRow),
+        };
         let dedup_metrics_reporter = part_metrics.map(|m| m.dedup_metrics_reporter());
-        let reader = if dedup {
-            match stream_ctx.input.merge_mode {
+        let reader = if let Some(merge_mode) = merge_mode {
+            match merge_mode {
                 MergeMode::LastRow => Box::pin(
                     FlatDedupReader::new(
                         reader,
@@ -552,7 +544,7 @@ impl SeqScan {
         }
 
         let stream_ctx = self.stream_ctx.clone();
-        let semaphore = self.new_semaphore();
+        let semaphore = self.new_semaphore(partition);
         let partition_ranges = self.properties.partitions[partition].clone();
         let compaction = self.stream_ctx.input.compaction;
         let file_scan_semaphore = if compaction { None } else { semaphore.clone() };
@@ -635,19 +627,15 @@ impl SeqScan {
         Ok(Box::pin(stream))
     }
 
-    fn new_semaphore(&self) -> Option<Arc<Semaphore>> {
-        if self.properties.target_partitions() > self.properties.num_partitions() {
-            // We can use additional tasks to read the data if we have more target partitions than actual partitions.
-            // This semaphore is partition level.
-            // We don't use a global semaphore to avoid a partition waiting for others. The final concurrency
-            // of tasks usually won't exceed the target partitions a lot as compaction can reduce the number of
-            // files in a part range.
-            Some(Arc::new(Semaphore::new(
-                self.properties.target_partitions() - self.properties.num_partitions() + 1,
-            )))
-        } else {
-            None
-        }
+    fn new_semaphore(&self, partition: usize) -> Option<Arc<Semaphore>> {
+        // Each partition owns an independent semaphore (never shared across partitions) whose
+        // permits sum exactly to `target_partitions` across `0..num_partitions`.
+        partition_semaphore_permits(
+            self.properties.target_partitions(),
+            self.properties.num_partitions(),
+            partition,
+        )
+        .map(|permits| Arc::new(Semaphore::new(permits)))
     }
 
     /// Creates a new partition metrics instance.
@@ -817,6 +805,9 @@ impl RegionScanner for SeqScan {
     }
 
     fn reset_state(&mut self) {
+        if let Some(preparation) = &mut self.narthex_preparation {
+            *preparation = Arc::default();
+        }
         self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
@@ -1023,11 +1014,71 @@ impl SeqScan {
     }
 }
 
+/// Computes the per-partition concurrency permit budget for `SeqScan`.
+///
+/// Distributes the scanner's total concurrency budget `scanner_target_partitions` (`C`)
+/// across `num_partitions` (`P`) via remainder-fair division so the effective permits
+/// across `0..P` sum strictly to `C`. Returns `None` when a partition needs at most one
+/// serial task (`permits <= 1`).
+pub(crate) fn partition_semaphore_permits(
+    scanner_target_partitions: usize,
+    num_partitions: usize,
+    partition: usize,
+) -> Option<usize> {
+    let p = num_partitions.max(1);
+    if scanner_target_partitions <= p || partition >= p {
+        return None;
+    }
+    let base = scanner_target_partitions / p;
+    let extra = usize::from(partition < (scanner_target_partitions % p));
+    let permits = base + extra;
+    (permits > 1).then_some(permits)
+}
+
 /// Returns the scanner type.
 fn get_scanner_type(compaction: bool) -> &'static str {
     if compaction {
         "SeqScan(compaction)"
     } else {
         "SeqScan"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_partition_semaphore_permits_exact_budget_division() {
+        let quotas = |p: usize, c: usize| -> Vec<Option<usize>> {
+            (0..p)
+                .map(|idx| partition_semaphore_permits(c, p, idx))
+                .collect()
+        };
+        let effective_sum = |p: usize, c: usize| -> usize {
+            (0..p)
+                .map(|idx| partition_semaphore_permits(c, p, idx).unwrap_or(1))
+                .sum()
+        };
+
+        // P = 1, C = 8 -> [Some(8)], sum = 8
+        assert_eq!(quotas(1, 8), vec![Some(8)]);
+        assert_eq!(effective_sum(1, 8), 8);
+
+        // P = 3, C = 8 -> [Some(3), Some(3), Some(2)], sum = 8 (never overshoots to 9)
+        assert_eq!(quotas(3, 8), vec![Some(3), Some(3), Some(2)]);
+        assert_eq!(effective_sum(3, 8), 8);
+
+        // P = 4, C = 8 -> [Some(2), Some(2), Some(2), Some(2)], sum = 8
+        assert_eq!(quotas(4, 8), vec![Some(2), Some(2), Some(2), Some(2)]);
+        assert_eq!(effective_sum(4, 8), 8);
+
+        // P = 3, C = 4 -> [Some(2), None, None], effective sum = 2 + 1 + 1 = 4
+        assert_eq!(quotas(3, 4), vec![Some(2), None, None]);
+        assert_eq!(effective_sum(3, 4), 4);
+
+        // P = C -> all None, effective sum = P
+        assert_eq!(quotas(4, 4), vec![None, None, None, None]);
+        assert_eq!(effective_sum(4, 4), 4);
     }
 }

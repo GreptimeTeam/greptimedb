@@ -63,7 +63,7 @@ use crate::flush::FlushReason;
 use crate::lease::GrantedLease;
 use crate::manifest::action::RegionEdit;
 use crate::metrics::{FLUSH_FAILURE_TOTAL, FLUSH_REQUESTS_TOTAL};
-use crate::region::{RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, RegionState};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DdlRequest, OptionOutputTx, SenderDdlRequest,
     WorkerRequest,
@@ -496,11 +496,11 @@ async fn test_leader_grant_exits_staging() {
         .await
         .unwrap();
     let state = || engine.get_region(REGION_ID).unwrap().state();
-    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), state());
 
     // A grant for a heartbeat sent before staging began may predate the staging route.
     assert!(!grant_at(&engine, RegionRole::Leader, sent_before, None));
-    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), state());
 
     // A rolled back repartition leaves the region staging, and the next one repeats the entry.
     let sent_before_repeat = Instant::now();
@@ -517,13 +517,10 @@ async fn test_leader_grant_exits_staging() {
         sent_before_repeat,
         None
     ));
-    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), state());
 
     grant(&engine, RegionRole::Leader, Instant::now() + LEASE);
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), state());
 }
 
 /// The datanode finalizes a promotion from a Leader lease after applying the lease. A staging
@@ -551,7 +548,7 @@ async fn test_promotion_finalization_keeps_new_staging() {
 
     engine.persist_backfilled_metadata(REGION_ID).await.unwrap();
     assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
+        RegionState::Leader(LeaderState::STAGING),
         engine.get_region(REGION_ID).unwrap().state()
     );
     listener.wait_for_backfill_deferrals(1).await;
@@ -786,10 +783,7 @@ async fn test_region_awaiting_leader_lease_commits_no_change(#[case] alter: bool
         lease_not_received,
     );
     assert_eq!(region.manifest_ctx.manifest_version().await, version);
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     engine.handle_request(REGION_ID, change()).await.unwrap();
@@ -809,10 +803,7 @@ async fn test_staging_leader_lease_ends_wait_for_leader_lease() {
     let region = engine.get_region(REGION_ID).unwrap();
     assert!(!region.manifest_ctx.awaits_leader_lease());
     // The lease does not change the role of a writable leader.
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
     flush(&engine).await.unwrap();
     assert_eq!(manifest_files(&engine).await, vec![3]);
 }
@@ -1241,11 +1232,11 @@ impl HeldChange {
         matches!(self, Self::FailedEnterStaging)
     }
 
-    fn state(self) -> RegionLeaderState {
+    fn state(self) -> LeaderState {
         match self {
-            Self::Alter => RegionLeaderState::Altering,
-            Self::FailedEnterStaging => RegionLeaderState::EnteringStaging,
-            _ => RegionLeaderState::Truncating,
+            Self::Alter => LeaderState::ALTERING,
+            Self::FailedEnterStaging => LeaderState::ENTERING_STAGING,
+            _ => LeaderState::TRUNCATING,
         }
     }
 
@@ -1297,7 +1288,7 @@ async fn test_lease_during_change_defers_work_to_its_end(#[case] change: HeldCha
         let engine = engine.clone();
         tokio::spawn(async move { change.send(&engine).await })
     };
-    wait_until(|| region.state() == RegionRoleState::Leader(change.state())).await;
+    wait_until(|| region.state() == RegionState::Leader(change.state())).await;
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     listener.wait_for_end().await;
@@ -1367,10 +1358,7 @@ async fn test_lease_outside_writable_leader_defers_work(#[case] again: LeaderAga
             grant_at(&engine, RegionRole::Leader, Instant::now(), None);
         }
     }
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
     listener.wait_for_backfill_persists(1).await;
     assert_eq!(wait_persisted_partition_expr(&engine).await, expr_json);
 }
@@ -1455,10 +1443,7 @@ async fn test_backfill_save_finding_change_runs_at_its_end() {
 
     listener.park_enter_staging_result.release();
     request.await.unwrap().unwrap_err();
-    assert_eq!(
-        region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
     listener.wait_for_backfill_persists(2).await;
     assert_eq!(wait_persisted_partition_expr(&engine).await, expr_json);
 }
@@ -1476,7 +1461,7 @@ async fn test_duplicate_backfill_deferrals_run_work_once() {
         let engine = engine.clone();
         tokio::spawn(async move { HeldChange::Alter.send(&engine).await })
     };
-    wait_until(|| region.state() == RegionRoleState::Leader(RegionLeaderState::Altering)).await;
+    wait_until(|| region.state() == RegionState::Leader(LeaderState::ALTERING)).await;
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     listener.wait_for_end().await;
     for _ in 0..2 {
@@ -1917,7 +1902,9 @@ async fn test_deferred_work_waits_for_next_leader_lease() {
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     listener.wait_for_ends(2).await;
-    listener.wait_for_backfill_persists(1).await;
+    // The refused index build is answered before the sweep of its batch, which may already find the
+    // lease and start the save. The end of the second wait then starts it again.
+    wait_until(|| listener.backfill_persists() >= 1).await;
 }
 
 /// A kept retry, which the missing-index pass cannot replace, survives a catchup that reopens
@@ -2121,8 +2108,7 @@ async fn test_index_build_retry_refused_awaiting_leader_lease_runs_after_it(
             let engine = engine.clone();
             tokio::spawn(async move { change.send(&engine).await })
         };
-        wait_until(|| region.state() == RegionRoleState::Leader(RegionLeaderState::Truncating))
-            .await;
+        wait_until(|| region.state() == RegionState::Leader(LeaderState::TRUNCATING)).await;
         grant_at(&engine, RegionRole::Leader, Instant::now(), None);
         listener.wait_for_end().await;
         assert!(!has_inverted_index(&engine, &retried));

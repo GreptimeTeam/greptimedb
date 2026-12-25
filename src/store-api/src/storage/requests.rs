@@ -153,8 +153,41 @@ impl MetadataAggrHint {
     }
 }
 
+/// Requests a metadata-only tag projection from live series metadata.
+///
+/// The engine derives the tag column ids from the scan's transformed
+/// projection and must not fall back to scanning samples when it cannot answer
+/// the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataTagScan {
+    /// A logical metric region; the value is its table id.
+    Logical(u32),
+    /// A physical metric region whose accepted filters carry a non-empty exact
+    /// UInt32 `__table_id` equality, `IN` list, or equality `OR` restriction.
+    ///
+    /// This is also the marker emitted before a scan enters the metric engine:
+    /// logical metric requests bind it to [`MetadataTagScan::Logical`] with the
+    /// logical region's table id, while physical requests keep it and require
+    /// the `__table_id` projection plus an exact `__table_id` filter.
+    Physical,
+}
+
+/// Replica constraint at the time the engine takes the scan snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplicaRequirement {
+    /// Allows the local replica regardless of its role.
+    #[default]
+    Any,
+    /// Rejects a follower so the caller can refresh its route.
+    Leader,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Constrains replica selection at the scan snapshot. Internal reads default to [`ReplicaRequirement::Any`].
+    pub replica_requirement: ReplicaRequirement,
+    /// Requests a metadata-only tag scan; see [`MetadataTagScan`].
+    pub metadata_tag_scan: Option<MetadataTagScan>,
     /// Requests bounded asynchronous statistics preparation for metadata
     /// aggregation. Unsupported scans retain normal execution.
     pub metadata_aggr_hint: Option<MetadataAggrHint>,
@@ -301,6 +334,14 @@ impl Display for ScanRequest {
                 delimiter.as_str()
             )?;
         }
+        if self.replica_requirement != ReplicaRequirement::Any {
+            write!(
+                f,
+                "{}replica_requirement: {:?}",
+                delimiter.as_str(),
+                self.replica_requirement
+            )?;
+        }
         if self.read_policy != ScanReadPolicy::Default {
             write!(
                 f,
@@ -339,6 +380,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest {  }");
+
+        let request = ScanRequest {
+            replica_requirement: ReplicaRequirement::Leader,
+            ..Default::default()
+        };
+        assert_eq!(
+            request.to_string(),
+            "ScanRequest { replica_requirement: Leader }"
+        );
 
         let projection = Some(vec![1, 2]);
         let request = ScanRequest {

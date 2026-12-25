@@ -200,7 +200,7 @@ impl<'a> ParserContext<'a> {
             validate_time_index(&columns, &constraints)?;
         }
 
-        let options = self.parse_create_table_options()?;
+        let options = parse_with_options(&mut self.parser)?;
         Ok(Statement::CreateExternalTable(CreateExternalTable {
             name: table_name,
             columns,
@@ -246,7 +246,7 @@ impl<'a> ParserContext<'a> {
             })?;
         }
         if let Some(append_mode) = options.get("append_mode").and_then(|x| x.as_string())
-            && append_mode == "true"
+            && append_mode.eq_ignore_ascii_case("true")
             && options.contains_key("merge_mode")
         {
             return InvalidDatabaseOptionSnafu {
@@ -288,7 +288,7 @@ impl<'a> ParserContext<'a> {
         }
 
         let engine = self.parse_table_engine(default_engine())?;
-        let options = self.parse_create_table_options()?;
+        let options = utils::parse_create_options(&mut self.parser)?;
         let create_table = CreateTable {
             if_not_exists,
             name: table_name,
@@ -580,10 +580,6 @@ impl<'a> ParserContext<'a> {
         }
 
         Ok(false)
-    }
-
-    fn parse_create_table_options(&mut self) -> Result<OptionMap> {
-        parse_with_options(&mut self.parser)
     }
 
     /// "PARTITION ON COLUMNS (...)" clause
@@ -1817,6 +1813,15 @@ mod tests {
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap_err();
         assert_eq!("Unrecognized database option key: unknown", err.to_string());
+
+        let sql = "CREATE DATABASE invalid WITH (append_mode='TrUe', merge_mode='last_non_null')";
+        let err =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap_err();
+        assert_eq!(
+            "Unrecognized database option key: merge_mode",
+            err.to_string()
+        );
     }
 
     #[test]

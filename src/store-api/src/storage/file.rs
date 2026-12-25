@@ -159,11 +159,11 @@ impl GcReport {
             );
             *self_files = dedup.into_iter().collect();
         }
+        // Deletion IDs record per-round progress and may accompany retry, so
+        // they do not imply success; retry and processed outcomes are unioned
+        // independently regardless of merge order.
         self.need_retry_regions.extend(other.need_retry_regions);
         self.processed_regions.extend(other.processed_regions);
-        // Remove regions that have succeeded from need_retry_regions
-        self.need_retry_regions
-            .retain(|region| !self.deleted_files.contains_key(region));
     }
 }
 
@@ -276,5 +276,57 @@ mod tests {
 
         assert_eq!(file_ref_none, parsed_none);
         assert_eq!(parsed_none.index_version, None);
+    }
+
+    #[test]
+    fn test_gc_report_merge_retry_progress_is_order_independent() {
+        let region = RegionId::new(1024, 1);
+        let progress_file = FileId::random();
+        let index_file = FileId::random();
+        let retry_progress = GcReport {
+            deleted_files: HashMap::from([(region, vec![progress_file])]),
+            deleted_indexes: HashMap::from([(region, vec![(index_file, 1)])]),
+            need_retry_regions: HashSet::from([region]),
+            ..Default::default()
+        };
+        let completed_empty = GcReport {
+            deleted_files: HashMap::from([(region, vec![])]),
+            processed_regions: HashSet::from([region]),
+            ..Default::default()
+        };
+        let empty_skip = GcReport {
+            deleted_files: HashMap::from([(region, vec![])]),
+            ..Default::default()
+        };
+
+        for (other, expect_processed) in [(completed_empty, true), (empty_skip, false)] {
+            for (first, second) in [
+                (retry_progress.clone(), other.clone()),
+                (other, retry_progress.clone()),
+            ] {
+                let mut merged = GcReport::default();
+                merged.merge(first);
+                merged.merge(second);
+
+                assert_eq!(merged.deleted_files[&region], vec![progress_file]);
+                assert_eq!(merged.deleted_indexes[&region], vec![(index_file, 1)]);
+                assert_eq!(merged.need_retry_regions, HashSet::from([region]));
+                assert_eq!(
+                    merged.processed_regions,
+                    if expect_processed {
+                        HashSet::from([region])
+                    } else {
+                        HashSet::new()
+                    }
+                );
+            }
+        }
+
+        let mut deduped = retry_progress.clone();
+        deduped.merge(retry_progress);
+        assert_eq!(deduped.deleted_files[&region], vec![progress_file]);
+        assert_eq!(deduped.deleted_indexes[&region], vec![(index_file, 1)]);
+        assert_eq!(deduped.need_retry_regions, HashSet::from([region]));
+        assert!(deduped.processed_regions.is_empty());
     }
 }

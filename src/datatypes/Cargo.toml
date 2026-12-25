@@ -39,6 +39,13 @@ snafu.workspace = true
 sqlparser.workspace = true
 sqlparser_derive = "0.1"
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "frame_decode"
+harness = false
+
 [package.metadata.cargo-shear]
 # `sqlparser` is required by `sqlparser_derive`: the generated code references
 # `::sqlparser` paths, so it must stay a direct dependency.

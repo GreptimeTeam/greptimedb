@@ -1023,6 +1023,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_regex_matches_empty_tag_in_separate_segment() {
+        let rows =
+            BTreeSet::from_iter([("", 1, [1, 2]), ("host1", 1, [3, 4]), ("other", 1, [5, 6])]);
+        let apply = build_applier_factory(
+            "test_regex_matches_empty_tag_in_separate_segment_",
+            rows,
+            HashSet::from([1]),
+        )
+        .await;
+
+        let expr = binary_expr(col("tag_str"), Operator::RegexMatch, lit("^(host[0-9]+)?$"));
+        assert_eq!(apply(expr.clone()).await, vec![0, 1]);
+        assert_eq!(apply(expr.and(col("tag_str").gt(lit("")))).await, vec![1]);
+    }
+
+    #[tokio::test]
     async fn test_create_and_query_regex() {
         let rows = BTreeSet::from_iter([
             ("aaa", 1, [1, 2]),

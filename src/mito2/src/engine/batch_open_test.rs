@@ -108,7 +108,7 @@ async fn test_batch_open_with_format(factory: Option<LogStoreFactory>, flat_form
     }
 
     let assert_result = |engine: MitoEngine| async move {
-        for i in 1..num_regions {
+        for i in 1..=num_regions {
             let region_id = RegionId::new(1, i);
             let request = ScanRequest::default();
             let stream = engine.scan_to_stream(region_id, request).await.unwrap();
