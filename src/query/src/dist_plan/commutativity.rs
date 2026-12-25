@@ -36,7 +36,7 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::same_table_scans;
+use crate::promql::planner::native::{same_table_scans, shared_raw_source};
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -256,19 +256,25 @@ impl Categorizer {
                     // describe what a node computes, not where the pieces of a label set are.
                     return Commutativity::NonCommutative;
                 }
-                // The raw-series reader supports one scan or an independent pair of scans over
-                // one table. This classification is for region-local execution only.
+                // The raw-series reader supports one scan, the shared source over one scan, or an
+                // independent pair of scans over one table. This classification is for
+                // region-local execution only.
                 let root = fused.tree().root();
                 let children = fused.children();
+                // A shared discovered source a route proof admitted binds several metric names over
+                // its one scan and names every chunk it reads, so a producer over it binds no name
+                // of its own. An unadmitted one is read above the regions, where every region's
+                // answer arrives, and a producer over it would name nothing there.
+                let shared = matches!(children, [child] if shared_raw_source(child).is_some());
                 if children.len() == 1 {
-                    if !matches!(children[0], LogicalPlan::TableScan(_)) {
+                    if !shared && !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
                 } else if !same_table_scans(children) || !independent_scan_pair(root) {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();
-                if binding.metric_name.is_none() {
+                if binding.metric_name.is_none() && !shared {
                     return Commutativity::NonCommutative;
                 }
                 // A `Partial` root is safe below the region boundary only when its prefix itself
@@ -500,6 +506,7 @@ pub(crate) mod tests {
     use crate::dist_plan::DistPlannerAnalyzer;
     use crate::optimizer::test_util::mock_table_provider;
     use crate::promql::native_compile::{compile, compile_selectors, statement_grid};
+    use crate::promql::planner::native::requires_whole_series_route;
     use crate::query_engine::DefaultSerializer;
 
     #[test]
@@ -744,6 +751,34 @@ pub(crate) mod tests {
         })
     }
 
+    /// The source a shared discovered selector reads `input` through: two logical metrics bound
+    /// over the one scan, which the source names per chunk once a route proof admits it.
+    fn shared_source_plan(
+        input: LogicalPlan,
+        merges_label_sets: bool,
+        names_from_scan: bool,
+    ) -> LogicalPlan {
+        let mut source = RawSeriesSource::try_new_with_bindings(
+            vec![
+                (1024, Arc::from("some_metric")),
+                (1025, Arc::from("other_metric")),
+            ],
+            vec!["__name__".to_string(), "host".to_string()],
+            vec!["v0".to_string()],
+            input,
+        )
+        .unwrap();
+        if merges_label_sets {
+            source = source.with_label_set_merge();
+        }
+        if names_from_scan {
+            source = source.with_names_from_scan();
+        }
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        })
+    }
+
     fn holds_fused_series(plan: &LogicalPlan) -> bool {
         if let LogicalPlan::Extension(extension) = plan
             && extension.node.as_any().is::<FusedSeries>()
@@ -954,8 +989,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A fused node over a raw source stays above the regions: only a bare scan is a
-    /// region-local input, whatever the source's label-set merge.
+    /// A fused node over a raw source stays above the regions: only a bare scan, or the shared
+    /// source that names its own chunks over one, is a region-local input.
     #[test]
     fn fused_series_over_raw_source_is_not_commutative() {
         for merges_label_sets in [false, true] {
@@ -970,6 +1005,14 @@ pub(crate) mod tests {
                 "merges_label_sets={merges_label_sets}: {analyzed_plan}"
             );
         }
+        // A shared source that merges one label set across regions is no region-local input
+        // either: the merge has to see every region's answer of the set.
+        let merging =
+            fused_series_plan_named(shared_source_plan(table_scan_plan(), true, true), None);
+        assert!(matches!(
+            Categorizer::check_plan(&merging, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
     }
 
     /// A canonical producer over a raw source stays above the regions, and a fused pair reads
@@ -1013,8 +1056,8 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The region asks the scan for one named metric's series, so a node binding no name cannot
-    /// be built there.
+    /// The region asks the scan for one named metric's series, so a node over a bare scan that
+    /// binds no name cannot be built there.
     #[test]
     fn fused_series_that_binds_no_metric_name_is_not_commutative() {
         let plan = fused_series_plan_named(table_scan_plan(), None);
@@ -1027,22 +1070,30 @@ pub(crate) mod tests {
 
     /// A canonical producer never runs in a region, whatever its children look like: its router
     /// collects the pieces of one label set from exactly the partitions the producer runs on, and a
-    /// region holds only part of a label set. A bare scan underneath does not on its own admit the
-    /// producer, so the node stays above the regions with its router.
+    /// region holds only part of a label set. A bare scan, or a shared source over one, underneath
+    /// does not on its own admit the producer, so the node stays above the regions with its router.
     #[test]
     fn a_canonical_producer_is_not_commutative_even_over_a_bare_scan() {
-        let plan = canonical_producer_plan(table_scan_plan());
-        let LogicalPlan::Extension(extension) = &plan else {
-            unreachable!();
-        };
-        assert!(matches!(
-            Categorizer::check_extension_plan(extension.node.as_ref(), &AliasMapping::default()),
-            Commutativity::NonCommutative
-        ));
-        assert!(matches!(
-            Categorizer::check_plan(&plan, None).unwrap(),
-            Commutativity::NonCommutative
-        ));
+        for input in [
+            table_scan_plan(),
+            shared_source_plan(table_scan_plan(), false, true),
+        ] {
+            let plan = canonical_producer_plan(input);
+            let LogicalPlan::Extension(extension) = &plan else {
+                unreachable!();
+            };
+            assert!(matches!(
+                Categorizer::check_extension_plan(
+                    extension.node.as_ref(),
+                    &AliasMapping::default()
+                ),
+                Commutativity::NonCommutative
+            ));
+            assert!(matches!(
+                Categorizer::check_plan(&plan, None).unwrap(),
+                Commutativity::NonCommutative
+            ));
+        }
     }
 
     /// A tree built by something other than the compiler can hold a node that folds several
@@ -1369,6 +1420,16 @@ pub(crate) mod tests {
     /// The compiler's tree is split into a `Partial` state-exporting node over the scan and a
     /// `Final` node above it, matching the two halves a query plans.
     fn split_aggregate_plan(input: LogicalPlan) -> LogicalPlan {
+        split_aggregate_plan_bound(input, Some("some_metric"), Vec::new())
+    }
+
+    /// The same halves, bound by the caller: a shared discovered source names each chunk's metric
+    /// itself, so its producer binds no name of its own.
+    fn split_aggregate_plan_bound(
+        input: LogicalPlan,
+        metric_name: Option<&str>,
+        tags: Vec<String>,
+    ) -> LogicalPlan {
         let stmt = promql_parser::parser::EvalStmt {
             expr: parser::parse("sum(some_metric)").unwrap(),
             ..native_statement()
@@ -1385,9 +1446,9 @@ pub(crate) mod tests {
         .unwrap();
         let binding = FusedSeriesBinding {
             grid: statement_grid(&stmt).unwrap(),
-            metric_name: Some(Arc::from("some_metric")),
+            metric_name: metric_name.map(Arc::from),
             time_index: "ts".to_string(),
-            tags: Vec::new(),
+            tags,
         };
         let output_schema: DFSchemaRef = Arc::new(
             DFSchema::new_with_metadata(
@@ -1515,6 +1576,74 @@ pub(crate) mod tests {
             any_remote_input_holds(&analyzed_plan, holds_fused_series),
             "the analyzer keeps the partial producer below the region boundary: {analyzed_plan}"
         );
+    }
+
+    /// A `Partial` over an admitted shared source is a region-local producer, and the whole-series
+    /// route it was proven on is re-verified before it runs there.
+    #[test]
+    fn an_admitted_shared_partial_is_commutative() {
+        let plan = split_aggregate_plan_bound(
+            shared_source_plan(table_scan_plan(), false, true),
+            None,
+            vec!["__name__".to_string()],
+        );
+        let final_node = as_final_split(&plan).unwrap();
+        let [partial] = final_node.children() else {
+            panic!("expected the final node to have one partial child: {plan}");
+        };
+        assert!(matches!(
+            Categorizer::check_plan(partial, None).unwrap(),
+            Commutativity::Commutative
+        ));
+        assert!(requires_whole_series_route(as_producer(partial)), "{plan}");
+    }
+
+    /// A producer over a shared source no route proof admitted stays on the frontend, and claims no
+    /// whole-series route: the regions answer it where every region's frames arrive.
+    #[test]
+    fn an_unadmitted_shared_producer_is_not_commutative() {
+        let plan =
+            fused_series_plan_named(shared_source_plan(table_scan_plan(), false, false), None);
+        assert!(matches!(
+            Categorizer::check_plan(&plan, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
+        assert!(!requires_whole_series_route(as_producer(&plan)), "{plan}");
+    }
+
+    /// The per-series prefix a regional cut carries is no aggregate, and it runs in the regions once
+    /// a route proof admitted the shared source it reads.
+    #[test]
+    fn an_admitted_cut_over_a_shared_source_runs_in_the_regions() {
+        let plan =
+            fused_series_plan_named(shared_source_plan(table_scan_plan(), false, true), None);
+        assert!(matches!(
+            Categorizer::check_plan(&plan, None).unwrap(),
+            Commutativity::Commutative
+        ));
+        assert!(requires_whole_series_route(as_producer(&plan)), "{plan}");
+
+        let analyzed_plan = analyze(DistPlannerAnalyzer::default(), plan);
+        let merge_scan = first_merge_scan(&analyzed_plan)
+            .unwrap_or_else(|| panic!("expected a merge scan for the cut: {analyzed_plan}"));
+        let cut = as_producer(merge_scan.input());
+        assert!(!cut.reads_aggregate_state(), "{analyzed_plan}");
+        assert!(
+            shared_raw_source(&cut.children()[0]).is_some(),
+            "the region reads the admitted source: {analyzed_plan}"
+        );
+    }
+
+    /// The `FusedSeries` node a one-node test plan is.
+    fn as_producer(plan: &LogicalPlan) -> &FusedSeries {
+        let LogicalPlan::Extension(extension) = plan else {
+            panic!("a producer is an extension node: {plan}");
+        };
+        extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap()
     }
 
     /// The final half of `plan`, with its partial input replaced by `producer`.

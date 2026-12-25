@@ -23028,41 +23028,49 @@ async fn dist_query_engine_state_with_routes(
     )
 }
 
-/// Metrics sharing one physical table read that table through one scan, even where the whole-series
-/// route proves the selector a regional candidate: the shared source keeps its bound metric names
-/// instead of the selector being expanded into one scan and one producer per discovered metric.
-#[tokio::test]
-async fn native_discovered_selector_regional_candidate_keeps_one_shared_scan() {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-
-    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
-    let (provider, catalog_manager, physical_table) =
-        metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
-    let state = dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+/// The plan of `query` over `provider`, and the plan the distributed analyzer makes of it.
+async fn native_plan_and_analysis(
+    query: &str,
+    provider: DfTableSourceProvider,
+    state: &QueryEngineState,
+) -> (LogicalPlan, LogicalPlan) {
     let plan = PromPlanner::stmt_to_plan_with_annotations(
         provider,
         &build_eval_stmt(query),
-        &state,
+        state,
         None,
         true,
     )
     .await
     .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is a rule of this state")
+        .analyze(plan.clone(), &config)
+        .unwrap();
+    (plan, analyzed)
+}
+
+/// A discovered selector's shared source folded by the one `Partial` that runs on the regions: the
+/// selector reads its physical table once, the producer binds no name, and the source below it
+/// restores the name of every discovered metric.
+fn assert_shared_partial_runs_on_the_regions(
+    label: &str,
+    plan: &LogicalPlan,
+    analyzed: &LogicalPlan,
+) {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
     let display = plan.display_indent().to_string();
-    let Some(final_node) = find_final_split(&plan) else {
-        panic!("`{query}` exports Partial state to the Final: {display}");
-    };
     let mut scans = Vec::new();
-    let mut shared = Vec::new();
     plan.apply(|node| {
         if let LogicalPlan::TableScan(scan) = node {
             scans.push(scan.table_name.table().to_string());
-        }
-        if let LogicalPlan::Extension(extension) = node
-            && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
-            && source.restores_bound_names()
-        {
-            shared.push(source);
         }
         Ok(TreeNodeRecursion::Continue)
     })
@@ -23070,43 +23078,157 @@ async fn native_discovered_selector_regional_candidate_keeps_one_shared_scan() {
     assert_eq!(
         vec!["phy".to_string()],
         scans,
-        "`{query}` reads its physical table once: {display}"
+        "`{label}` reads its physical table once: {display}"
     );
-    let [source] = shared.as_slice() else {
-        panic!("`{query}` keeps one shared raw source: {display}");
+    let final_node = find_final_split(plan)
+        .unwrap_or_else(|| panic!("`{label}` must split into Partial and Final: {display}"));
+    let partial = partial_below(final_node).unwrap_or_else(|| {
+        panic!("`{label}`: one state producer stays above the merge: {display}")
+    });
+    assert!(
+        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+        "`{label}`: the producer exports Partial state: {display}"
+    );
+    assert!(
+        partial.binding().metric_name.is_none(),
+        "`{label}`: the shared producer binds no metric name: {display}"
+    );
+    assert!(
+        partial.binding().tags.iter().any(|tag| tag == METRIC_NAME),
+        "`{label}`: the frames keep the name until the fold: {display}"
+    );
+    assert!(
+        partial.binding().tags.iter().any(|tag| tag == "job"),
+        "`{label}`: the frames keep the labels until the fold: {display}"
+    );
+    let [LogicalPlan::Extension(extension)] = partial.children() else {
+        panic!("`{label}`: the producer folds one shared source: {display}");
     };
+    let source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .unwrap_or_else(|| panic!("`{label}`: the shared input is a raw source: {display}"));
     assert_eq!(
         source.bindings(),
         &[
             (1024, Arc::from("alpha_total")),
             (1025, Arc::from("beta_total"))
         ],
-        "`{query}` restores every bound metric name from the one scan: {display}"
+        "`{label}`: the shared source names every discovered metric: {display}"
     );
-    let Some(partial) = partial_below(final_node) else {
-        panic!("`{query}` keeps one state producer below the Final: {display}");
-    };
-    let [LogicalPlan::Extension(extension)] = partial.children() else {
-        panic!(
-            "`{query}` folds the shared raw source rather than one source per metric: {display}"
-        );
-    };
     assert!(
-        extension
-            .node
-            .as_any()
-            .downcast_ref::<RawSeriesSource>()
-            .is_some_and(RawSeriesSource::restores_bound_names),
-        "`{query}` folds the shared raw source: {display}"
+        source.names_from_scan(),
+        "`{label}`: the route proof admits the source the producer reads: {display}"
+    );
+
+    let analyzed_display = analyzed.display_indent().to_string();
+    let final_analyzed = find_final_split(analyzed).unwrap_or_else(|| {
+        panic!("`{label}`: the final split survives the analyzer: {analyzed_display}")
+    });
+    let [LogicalPlan::Extension(extension)] = final_analyzed.children() else {
+        panic!("`{label}`: one region producer stays above the merge: {analyzed_display}");
+    };
+    let merge_scan = extension
+        .node
+        .as_any()
+        .downcast_ref::<MergeScanLogicalPlan>()
+        .unwrap_or_else(|| {
+            panic!("`{label}`: the shared partial runs in the regions: {analyzed_display}")
+        });
+    let region = find_fused_series(merge_scan.input()).unwrap_or_else(|| {
+        panic!("`{label}`: the region runs the partial producer: {analyzed_display}")
+    });
+    assert!(
+        matches!(&region.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+        "`{label}`: the region runs the Partial stage: {analyzed_display}"
+    );
+    let [LogicalPlan::Extension(extension)] = region.children() else {
+        panic!("`{label}`: the region folds one shared source: {analyzed_display}");
+    };
+    let region_source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .unwrap_or_else(|| {
+            panic!("`{label}`: the shared input is a raw source: {analyzed_display}")
+        });
+    assert_eq!(
+        region_source.bindings(),
+        &[
+            (1024, Arc::from("alpha_total")),
+            (1025, Arc::from("beta_total"))
+        ],
+        "`{label}`: the region keeps the shared source's names: {analyzed_display}"
+    );
+    assert!(
+        region_source.names_from_scan(),
+        "`{label}`: the region reads the admitted source: {analyzed_display}"
     );
 }
 
-/// A fold over a discovered selector splits per discovered metric: each metric-bound `Partial`
-/// runs on the regions of its own bare scan, the frontend concatenates their state frames without
-/// deduplicating them, and one `Final` folds the groups. The state `Union` stays above the regions;
-/// a regex discovering one metric feeds the `Final` from its one `Partial` without a `Union`.
+/// A shared discovered producer whose route the planner could not prove stays on the frontend: the
+/// merge scan sits below it, so the regions read the raw source alone.
+fn assert_partial_stays_above_the_merge_scan(label: &str, analyzed: &LogicalPlan) {
+    let display = analyzed.display_indent().to_string();
+    let final_node = find_final_split(analyzed)
+        .unwrap_or_else(|| panic!("`{label}`: the final split survives the analyzer: {display}"));
+    let [child] = final_node.children() else {
+        panic!("`{label}`: the final node keeps one input: {display}");
+    };
+    assert!(
+        !matches!(child, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<MergeScanLogicalPlan>()),
+        "`{label}`: an unproven route keeps the Partial above the merge: {display}"
+    );
+    let partial = find_fused_series(child).unwrap_or_else(|| {
+        panic!("`{label}`: the frontend Partial survives above the merge: {display}")
+    });
+    assert!(
+        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+        "`{label}`: the frontend runs the Partial stage: {display}"
+    );
+    let [LogicalPlan::Extension(extension)] = partial.children() else {
+        panic!("`{label}`: the frontend Partial reads the merge scan: {display}");
+    };
+    let merge_scan = extension
+        .node
+        .as_any()
+        .downcast_ref::<MergeScanLogicalPlan>()
+        .unwrap_or_else(|| {
+            panic!("`{label}`: the merge scan sits below the frontend Partial: {display}")
+        });
+    let region_display = merge_scan.input().display_indent().to_string();
+    let LogicalPlan::Extension(extension) = merge_scan.input() else {
+        panic!("`{label}`: the regions read the raw source alone: {region_display}");
+    };
+    let source = extension
+        .node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .unwrap_or_else(|| {
+            panic!("`{label}`: the regions run no producer over the source: {region_display}")
+        });
+    assert_eq!(
+        source.bindings(),
+        &[
+            (1024, Arc::from("alpha_total")),
+            (1025, Arc::from("beta_total"))
+        ],
+        "`{label}`: the regions keep the shared source's names: {region_display}"
+    );
+    assert!(
+        !source.names_from_scan(),
+        "`{label}`: no route proof admits the source the regions read: {region_display}"
+    );
+}
+
+/// A fold over a discovered selector splits once: the `Partial` runs on the regions above the one
+/// source that names every discovered metric, so no per-metric scan is materialized, and one
+/// `Final` above the merge scan folds the groups. A regex discovering one metric feeds the `Final`
+/// from its own single-metric `Partial`, which reads that metric's bare scan.
 #[tokio::test]
-async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_regions() {
+async fn native_discovered_selector_aggregate_pushes_one_shared_partial_to_the_regions() {
     for (query, grouped, single_metric) in [
         (r#"sum({__name__=~"alpha_total|beta_total"})"#, false, false),
         (
@@ -23134,15 +23256,7 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
             metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
         let state =
             dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &state,
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
         let display = plan.display_indent().to_string();
         let expression = parser::parse(query).unwrap().to_string();
         let mut expected = vec!["timestamp".to_string(), expression];
@@ -23159,170 +23273,88 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
                 .collect::<Vec<_>>(),
             "`{query}` declares the whole statement layout: {display}"
         );
-        let final_node = find_final_split(&plan)
-            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
-        let partial_nodes: Vec<&FusedSeries> = if single_metric {
-            let [child] = final_node.children() else {
-                panic!("`{query}`: a single discovered metric keeps no state union: {display}");
-            };
-            assert!(
-                !matches!(child, LogicalPlan::Union(_)),
-                "`{query}`: a single discovered metric keeps no state union: {display}"
-            );
-            assert_eq!(
-                2,
-                fused_stages(&plan).len(),
-                "`{query}`: one Partial and one Final: {display}"
-            );
-            let LogicalPlan::Extension(extension) = child else {
-                panic!("`{query}`: a state producer is a fused node: {display}");
-            };
-            let partial = extension
-                .node
-                .as_any()
-                .downcast_ref::<FusedSeries>()
-                .unwrap_or_else(|| {
-                    panic!("`{query}`: the state producer is not a fused node: {display}")
-                });
-            vec![partial]
-        } else {
-            let [LogicalPlan::Union(union)] = final_node.children() else {
-                panic!("`{query}`: the states are concatenated above the regions: {display}");
-            };
-            assert_eq!(
-                2,
-                union.inputs.len(),
-                "`{query}`: one state per discovered metric: {display}"
-            );
-            union
-                .inputs
-                .iter()
-                .map(|child| {
-                    let LogicalPlan::Extension(extension) = child.as_ref() else {
-                        panic!("`{query}`: a state producer is a fused node: {display}");
-                    };
-                    extension
-                        .node
-                        .as_any()
-                        .downcast_ref::<FusedSeries>()
-                        .unwrap_or_else(|| {
-                            panic!("`{query}`: the state producer is not a fused node: {display}")
-                        })
-                })
-                .collect()
-        };
-        let mut metrics = Vec::new();
-        let mut labels = Vec::new();
-        for partial in partial_nodes {
-            assert!(
-                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
-                "`{query}`: the producer exports Partial state: {display}"
-            );
-            metrics.push(
-                partial
-                    .binding()
-                    .metric_name
-                    .as_deref()
-                    .map(|metric| metric.to_string()),
-            );
-            let [LogicalPlan::TableScan(scan)] = partial.children() else {
-                panic!("`{query}`: the producer reads its bare scan: {display}");
-            };
-            assert_eq!("phy", scan.table_name.table(), "`{query}`: {display}");
-            labels = partial.binding().tags.clone();
+        if !single_metric {
+            assert_shared_partial_runs_on_the_regions(query, &plan, &analyzed);
+            continue;
         }
         assert_eq!(
-            if single_metric {
-                vec![Some("alpha_total".to_string())]
-            } else {
-                vec![
-                    Some("alpha_total".to_string()),
-                    Some("beta_total".to_string()),
-                ]
-            },
-            metrics,
-            "`{query}`: each producer names the metric it reads: {display}"
+            2,
+            fused_stages(&plan).len(),
+            "`{query}`: one Partial and one Final: {display}"
         );
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+        let [LogicalPlan::Extension(extension)] = final_node.children() else {
+            panic!("`{query}`: a single discovered metric keeps one producer: {display}");
+        };
+        let partial = extension
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("`{query}`: the state producer is a fused node: {display}"));
         assert!(
-            labels.iter().any(|tag| tag == METRIC_NAME),
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "`{query}`: the producer exports Partial state: {display}"
+        );
+        assert_eq!(
+            Some("alpha_total"),
+            partial.binding().metric_name.as_deref(),
+            "`{query}`: the producer names the metric it reads: {display}"
+        );
+        let [LogicalPlan::TableScan(scan)] = partial.children() else {
+            panic!("`{query}`: the producer reads its bare scan: {display}");
+        };
+        assert_eq!("phy", scan.table_name.table(), "`{query}`: {display}");
+        assert!(
+            partial.binding().tags.iter().any(|tag| tag == METRIC_NAME),
             "`{query}`: the frames keep the name until the fold: {display}"
         );
         assert!(
-            labels.iter().any(|tag| tag == "job"),
+            partial.binding().tags.iter().any(|tag| tag == "job"),
             "`{query}`: the frames keep the labels until the fold: {display}"
         );
 
-        let config = state.session_state().config_options().clone();
-        let analyzed = state
-            .session_state()
-            .analyzer()
-            .rules
-            .iter()
-            .find(|rule| rule.name() == "DistPlannerAnalyzer")
-            .expect("the distributed planner is a rule of this state")
-            .analyze(plan, &config)
-            .unwrap();
         let analyzed_display = analyzed.display_indent().to_string();
         let final_analyzed = find_final_split(&analyzed).unwrap_or_else(|| {
             panic!("`{query}`: the final split survives the analyzer: {analyzed_display}")
         });
-        let region_children: Vec<&LogicalPlan> = if single_metric {
-            let [child] = final_analyzed.children() else {
-                panic!(
-                    "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
-                );
-            };
-            assert!(
-                !matches!(child, LogicalPlan::Union(_)),
-                "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
+        let [LogicalPlan::Extension(extension)] = final_analyzed.children() else {
+            panic!(
+                "`{query}`: a single discovered metric keeps one region producer: {analyzed_display}"
             );
-            vec![child]
-        } else {
-            let [LogicalPlan::Union(state_union)] = final_analyzed.children() else {
-                panic!("`{query}`: the state union stays on the frontend: {analyzed_display}");
-            };
-            state_union
-                .inputs
-                .iter()
-                .map(|child| child.as_ref())
-                .collect()
         };
-        for child in region_children {
-            let LogicalPlan::Extension(extension) = child else {
-                panic!("`{query}`: a region producer is a merge scan: {analyzed_display}");
-            };
-            let merge_scan = extension
-                .node
-                .as_any()
-                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "`{query}`: each partial runs in its metric's regions: {analyzed_display}"
-                    )
-                });
-            assert!(
-                !matches!(merge_scan.input(), LogicalPlan::Union(_))
-                    && !merge_scan
-                        .input()
-                        .inputs()
-                        .iter()
-                        .any(|input| matches!(input, LogicalPlan::Union(_))),
-                "`{query}`: no state union crosses into a region: {analyzed_display}"
-            );
-            let partial = find_fused_series(merge_scan.input()).unwrap_or_else(|| {
-                panic!("`{query}`: the region runs the partial producer: {analyzed_display}")
+        let merge_scan = extension
+            .node
+            .as_any()
+            .downcast_ref::<MergeScanLogicalPlan>()
+            .unwrap_or_else(|| {
+                panic!("`{query}`: the partial runs in its metric's regions: {analyzed_display}")
             });
-            assert!(
-                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
-                "`{query}`: the region runs the Partial stage: {analyzed_display}"
-            );
-        }
+        let region = find_fused_series(merge_scan.input()).unwrap_or_else(|| {
+            panic!("`{query}`: the region runs the partial producer: {analyzed_display}")
+        });
+        assert!(
+            matches!(&region.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "`{query}`: the region runs the Partial stage: {analyzed_display}"
+        );
     }
 }
 
+/// A fold grouped by `__name__` keys its state by the names the shared source restores, so it runs
+/// in the regions like any other fold over that one scan.
+#[tokio::test]
+async fn native_discovered_selector_name_grouped_fold_runs_on_the_regions() {
+    let query = r#"sum by (__name__) ({__name__=~"alpha_total|beta_total"})"#;
+    let (provider, catalog_manager, physical_table) =
+        metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+    let state = dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+    let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
+    assert_shared_partial_runs_on_the_regions(query, &plan, &analyzed);
+}
+
 /// The whole-series route proof covers physical partition columns that are not tags: a tag one
-/// discovered metric lacks (read as NULL) and the hidden `__table_id`, `__tsid` keys. Each
-/// metric-bound `Partial` still runs on the regions and reads its own bare scan.
+/// discovered metric lacks (read as NULL) and the hidden `__table_id`, `__tsid` keys. The shared
+/// `Partial` still runs on the regions and reads that one scan.
 #[tokio::test]
 async fn native_discovered_selector_split_runs_on_regions_over_untagged_partition_keys() {
     let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
@@ -23389,69 +23421,21 @@ async fn native_discovered_selector_split_runs_on_regions_over_untagged_partitio
             expressions,
         )
         .await;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &state,
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
-        let display = plan.display_indent().to_string();
-        let final_node = find_final_split(&plan)
-            .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
-        let [LogicalPlan::Union(union)] = final_node.children() else {
-            panic!("{partition}: one Partial state per metric stays above the merge: {display}");
-        };
-        assert_eq!(
-            2,
-            union.inputs.len(),
-            "{partition}: one state per discovered metric: {display}"
-        );
-        let mut metrics = Vec::new();
-        for child in &union.inputs {
-            let LogicalPlan::Extension(extension) = child.as_ref() else {
-                panic!("{partition}: a state producer is a fused node: {display}");
-            };
-            let partial = extension
-                .node
-                .as_any()
-                .downcast_ref::<FusedSeries>()
-                .unwrap_or_else(|| {
-                    panic!("{partition}: the state producer is a fused node: {display}")
-                });
-            assert!(
-                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
-                "{partition}: the region runs the Partial stage: {display}"
-            );
-            let [LogicalPlan::TableScan(scan)] = partial.children() else {
-                panic!("{partition}: the Partial reads its bare scan: {display}");
-            };
-            assert_eq!("phy", scan.table_name.table(), "{partition}: {display}");
-            metrics.push(
-                partial
-                    .binding()
-                    .metric_name
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_string(),
-            );
-        }
-        metrics.sort();
-        assert_eq!(
-            vec!["alpha_total".to_string(), "beta_total".to_string()],
-            metrics,
-            "{partition}: each producer names its metric: {display}"
+        let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
+        assert_shared_partial_runs_on_the_regions(
+            &format!("{partition}: {query}"),
+            &plan,
+            &analyzed,
         );
     }
 }
 
-/// Time and non-key partitions may split a series, so the frontend Partial must read the
-/// shared raw source with both metric names restored.
-#[tokio::test]
-async fn native_discovered_selector_split_keeps_original_route_for_split_series_routes() {
-    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+/// `alpha_total` and `beta_total` on one physical table, over a route that may split a series along
+/// `partition_keys`.
+async fn split_series_discovery_route(
+    partition_keys: Vec<usize>,
+    expressions: Vec<PartitionExpr>,
+) -> (DfTableSourceProvider, QueryEngineState) {
     let specs = vec![
         (
             (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
@@ -23466,6 +23450,32 @@ async fn native_discovered_selector_split_keeps_original_route_for_split_series_
     ];
     let tag_names = vec![vec!["job".to_string()], vec!["job".to_string()]];
     let times = vec!["timestamp".to_string(); 2];
+    let (provider, catalog_manager, physical_table) =
+        build_test_table_provider_with_tsid_tag_fields_and_ctx(
+            &specs,
+            &tag_names,
+            None,
+            &times,
+            partition_keys,
+            QueryContext::arc(),
+            false,
+        )
+        .await;
+    let state = dist_query_engine_state_with_partitioned_regions(
+        catalog_manager,
+        physical_table,
+        expressions,
+    )
+    .await;
+    (provider, state)
+}
+
+/// Time and non-key partitions may split a series, so the frontend Partial reads the shared raw
+/// source with both names restored and the analyzer leaves it there: the merge scan below collects a
+/// split series' regions, and the regions run no producer.
+#[tokio::test]
+async fn native_discovered_selector_split_keeps_original_route_for_split_series_routes() {
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
     for (partition, partition_keys, expressions) in [
         (
             "time index",
@@ -23486,32 +23496,8 @@ async fn native_discovered_selector_split_keeps_original_route_for_split_series_
             ],
         ),
     ] {
-        let (provider, catalog_manager, physical_table) =
-            build_test_table_provider_with_tsid_tag_fields_and_ctx(
-                &specs,
-                &tag_names,
-                None,
-                &times,
-                partition_keys,
-                QueryContext::arc(),
-                false,
-            )
-            .await;
-        let state = dist_query_engine_state_with_partitioned_regions(
-            catalog_manager,
-            physical_table,
-            expressions,
-        )
-        .await;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &state,
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
+        let (provider, state) = split_series_discovery_route(partition_keys, expressions).await;
+        let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
         let display = plan.display_indent().to_string();
         let final_node = find_final_split(&plan)
             .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
@@ -23542,11 +23528,68 @@ async fn native_discovered_selector_split_keeps_original_route_for_split_series_
             ],
             "{partition}: `{query}` restores both metric names before folding: {display}"
         );
+        assert_partial_stays_above_the_merge_scan(&format!("{partition}: {query}"), &analyzed);
     }
 }
 
-/// Without a route proof, the frontend Partial folds a single shared raw source rather than
-/// binding a regional Partial to a bare scan.
+/// A discovered selector whose route may split a series keeps its read on the frontend: the analyzer
+/// puts the merge scan below the selection, and the regions read the source without the proof's mark.
+#[tokio::test]
+async fn native_discovered_selector_without_a_route_proof_stays_on_the_frontend() {
+    let query = r#"{__name__=~"alpha_total|beta_total"}"#;
+    let (provider, state) = split_series_discovery_route(
+        vec![3usize],
+        vec![
+            partition_col("timestamp").lt(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+            partition_col("timestamp").gt_eq(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+        ],
+    )
+    .await;
+    let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
+    let display = plan.display_indent().to_string();
+    let selector = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` reads its shared source natively: {display}"));
+    assert!(
+        selector.binding().metric_name.is_none(),
+        "`{query}` binds no single name: {display}"
+    );
+    let source = fused_raw_source(&plan);
+    assert_eq!(
+        source.bindings(),
+        &[
+            (1024, Arc::from("alpha_total")),
+            (1025, Arc::from("beta_total"))
+        ],
+        "`{query}` names every discovered metric: {display}"
+    );
+    assert!(
+        !source.names_from_scan(),
+        "`{query}`: no route proof admits the source: {display}"
+    );
+
+    let analyzed_display = analyzed.display_indent().to_string();
+    let selector = find_fused_series(&analyzed).unwrap_or_else(|| {
+        panic!("`{query}`: the selection survives the analyzer: {analyzed_display}")
+    });
+    let [LogicalPlan::Extension(extension)] = selector.children() else {
+        panic!("`{query}`: the selection keeps one input: {analyzed_display}");
+    };
+    let merge_scan = extension
+        .node
+        .as_any()
+        .downcast_ref::<MergeScanLogicalPlan>()
+        .unwrap_or_else(|| {
+            panic!("`{query}`: the merge scan sits below the selection: {analyzed_display}")
+        });
+    assert!(
+        find_fused_series(merge_scan.input()).is_none(),
+        "`{query}`: the regions run no producer: {analyzed_display}"
+    );
+}
+
+/// Without a route proof, the planner folds a single shared raw source rather than binding a
+/// regional Partial to a bare scan, and the analyzer keeps that: the Partial stays above the merge
+/// scan, which the regions answer from the raw shared source alone.
 #[tokio::test]
 async fn native_discovered_selector_aggregate_keeps_the_original_route_without_ownership() {
     for query in [
@@ -23555,15 +23598,8 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
     ] {
         let (provider, _, _) =
             metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
-            provider,
-            &build_eval_stmt(query),
-            &build_dist_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let state = build_dist_query_engine_state();
+        let (plan, analyzed) = native_plan_and_analysis(query, provider, &state).await;
         let display = plan.display_indent().to_string();
         let final_node = find_final_split(&plan)
             .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
@@ -23593,5 +23629,6 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
             ],
             "`{query}` restores both metric names before folding: {display}"
         );
+        assert_partial_stays_above_the_merge_scan(query, &analyzed);
     }
 }

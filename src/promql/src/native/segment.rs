@@ -1258,15 +1258,30 @@ fn is_row_series_source(plan: &LogicalPlan) -> bool {
 /// One input of a split native aggregate or one metric's raw source behind a discovered selector:
 /// the plan it reads and the metric and tag binding it is read under.
 pub struct DiscoveredRawSource {
-    /// The bare scan, or the plan a split folds when the routes did not prove the series whole.
+    /// The bare scan, the plan a split folds when the routes did not prove the series whole, or the
+    /// [`RawSeriesSource`] itself, marked with its scan's names, when it is the one source that
+    /// restores each chunk's own name.
     pub input: LogicalPlan,
-    /// The bound metric; `None` for a split that folds an unnamed discovered union.
+    /// The bound metric; `None` for a split that folds an unnamed discovered union, or for a source
+    /// whose chunks name themselves.
     pub metric: Option<Arc<str>>,
     pub tags: Vec<String>,
 }
 
 impl From<&RawSeriesSource> for DiscoveredRawSource {
     fn from(source: &RawSeriesSource) -> Self {
+        if source.restores_bound_names() {
+            // Each chunk names its own series by the logical table id it was read under, and the
+            // bare scan carries no binding to restore them from. Only a proven cut or partial hands
+            // a source to a producer through here, so no unproven source gains its scan's names.
+            return Self {
+                input: LogicalPlan::Extension(Extension {
+                    node: Arc::new(source.clone().with_names_from_scan()),
+                }),
+                metric: None,
+                tags: source.tags().to_vec(),
+            };
+        }
         Self {
             input: source.input().clone(),
             metric: Some(Arc::from(source.metric_name())),
@@ -1276,8 +1291,10 @@ impl From<&RawSeriesSource> for DiscoveredRawSource {
 }
 
 /// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
-/// reading one physical table without merging label sets or restoring names. A frame
-/// redeclaration is not accepted as a raw source. Layouts are not compared here.
+/// reading one physical table without merging label sets. A single source bound to several metric
+/// names stays the plan a cut reads, since it restores each chunk's own name; a union of sources
+/// does not come from one discovered group and keeps its refusal. A frame redeclaration is not
+/// accepted as a raw source. Layouts are not compared here.
 pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
     let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
         LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
@@ -1290,7 +1307,7 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource
             return None;
         };
         let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
-        if source.merges_label_sets() || source.restores_bound_names() {
+        if source.merges_label_sets() || (single.is_none() && source.restores_bound_names()) {
             return None;
         }
         let LogicalPlan::TableScan(table_scan) = source.input() else {
@@ -1472,8 +1489,8 @@ impl RegionalPlacement {
     }
 
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
-    /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
-    /// inputs; construction failures are errors.
+    /// does not read a raw source over one physical table, so the caller keeps the unmodified tree
+    /// and its unmarked raw inputs; construction failures are errors.
     #[allow(clippy::type_complexity)]
     pub fn into_frontend(
         self,
@@ -2055,6 +2072,22 @@ mod tests {
         raw_source_over(table_scan(name))
     }
 
+    fn shared_source(name: &str) -> RawSeriesSource {
+        RawSeriesSource::try_new_with_bindings(
+            vec![(1, Arc::from("cpu")), (2, Arc::from("mem"))],
+            vec![METRIC_NAME.to_string(), "host".to_string()],
+            vec!["value".to_string()],
+            table_scan(name),
+        )
+        .unwrap()
+    }
+
+    fn shared_table_source(name: &str) -> LogicalPlan {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(shared_source(name)),
+        })
+    }
+
     fn empty_input() -> LogicalPlan {
         LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
@@ -2269,6 +2302,78 @@ mod tests {
         assert!(
             discovered_raw_sources(&two_tables).is_none(),
             "a union over two physical tables is not one discovered selector's source"
+        );
+    }
+
+    #[test]
+    fn discovered_raw_sources_rejects_a_union_over_a_shared_source() {
+        let united = LogicalPlan::Union(
+            Union::try_new(vec![
+                Arc::new(shared_table_source("a")),
+                Arc::new(shared_table_source("a")),
+            ])
+            .unwrap(),
+        );
+        assert!(
+            discovered_raw_sources(&united).is_none(),
+            "a shared source is one discovered group's scan, not a union member"
+        );
+    }
+
+    #[test]
+    fn into_frontend_cuts_over_a_shared_source_that_restores_names() {
+        let grid = grid();
+        let tags = vec![METRIC_NAME.to_string(), "host".to_string()];
+        let mut children = vec![shared_table_source("physical")];
+        let mut source_tags = vec![tags.clone()];
+        let placement = RegionalPlacement {
+            frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
+            cuts: vec![(0, selection(raw_input_node(0), evaluated(&grid)))],
+            regional_pair: false,
+        };
+        let frontend = placement
+            .into_frontend(
+                &mut children,
+                &mut source_tags,
+                &[(None, "ts".to_string(), tags)],
+                &grid,
+                |_, tags| Some(tags.first()?.clone()),
+            )
+            .expect("no construction failure")
+            .expect("a shared raw source is a cut input");
+        assert!(matches!(frontend.root().expr, NativeExpr::EvalTime { .. }));
+
+        let [LogicalPlan::Extension(producer)] = children.as_slice() else {
+            panic!("the cut reads a plan of its own");
+        };
+        let fused = producer
+            .node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .expect("the cut reads a fused producer");
+        assert!(
+            fused.binding().metric_name.is_none(),
+            "the producer binds no single name"
+        );
+        assert!(
+            fused
+                .binding()
+                .tags
+                .iter()
+                .any(|tag| tag.as_str() == METRIC_NAME)
+        );
+        let [LogicalPlan::Extension(child)] = fused.children() else {
+            panic!("the producer reads the shared source itself");
+        };
+        let source = child
+            .node
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .expect("the shared source survives the cut");
+        assert_eq!(2, source.bindings().len());
+        assert!(
+            source.names_from_scan(),
+            "the proven cut hands the producer a source that restores its scan's names"
         );
     }
 
