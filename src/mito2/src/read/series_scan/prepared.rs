@@ -223,6 +223,13 @@ fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> 
     Some(TableIdSelection::only(table_ids))
 }
 
+/// A literal `IN` list with more literals than this keeps no mask-cache identity.
+///
+/// One mask cache entry is keyed, weighed and stored per stored block, and both the key hash
+/// and the weight walk the whole predicate tree, so a longer list would pay its literals
+/// again for every block of a request. The filter itself is unaffected.
+const PREFILTER_CACHE_MAX_LIST_LITERALS: usize = 1024;
+
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
@@ -239,6 +246,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
     };
     let mut accepted = Vec::with_capacity(conjuncts.len());
     let mut predicates = Vec::new();
+    let mut cache_identity = true;
     for expr in conjuncts {
         let Some(filter) = SimpleFilterEvaluator::try_new_with_column_type(expr, &|name| {
             schema
@@ -271,11 +279,20 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
                 request.table_ids = selection;
             }
         }
-        predicates.push((*expr).clone());
+        // A request keeps the mask-cache identity only while none of its filters is a long list.
+        if matches!(expr, Expr::InList(list) if list.list.len() > PREFILTER_CACHE_MAX_LIST_LITERALS)
+        {
+            cache_identity = false;
+            predicates.clear();
+        } else if cache_identity {
+            predicates.push((*expr).clone());
+        }
         request.filters.push(filter);
         accepted.push(true);
     }
-    request.filter_exprs = predicates.into();
+    if cache_identity {
+        request.filter_exprs = predicates.into();
+    }
     (request, accepted)
 }
 
