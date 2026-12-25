@@ -107,7 +107,8 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::json_path_index::JsonPathDirectory;
+use crate::sst::parquet::reader::{ReaderMetrics, collect_json2_non_null_paths};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -541,6 +542,72 @@ impl ScanRegion {
             || self.version.options.sst_format == Some(crate::sst::FormatType::Narthex)
     }
 
+    /// Returns whether this request reads a normal append region with field filtering.
+    fn allows_json_path_directory(&self) -> bool {
+        self.version.options.append_mode
+            && pre_filter_mode(
+                self.version.options.append_mode,
+                self.version.options.merge_mode(),
+            ) == PreFilterMode::All
+            && self.version.options.sst_format != Some(crate::sst::FormatType::Narthex)
+            && !self.use_series_scan()
+            && self.request.series_row_selector.is_none()
+            && !self.request.exact_sequence_range
+            && !self.request.skip_sst_files
+            && self.request.metadata_tag_scan.is_none()
+            && self.request.metadata_aggr_hint.is_none()
+            && self.filter_deleted
+    }
+
+    /// Selects SST files through the pinned JSON2 path directory.
+    ///
+    /// The directory returns ordinal candidates only for predicates whose paths every file
+    /// must hold. Original time and sequence filters still apply to the selected handles.
+    fn select_json_path_files(
+        &self,
+        metadata: &RegionMetadataRef,
+        extension_replaces_local_view: bool,
+    ) -> Option<(Vec<FileHandle>, Arc<JsonPathDirectory>)> {
+        if extension_replaces_local_view || !self.allows_json_path_directory() {
+            return None;
+        }
+        let targets = collect_json2_non_null_paths(&self.request.filters, metadata);
+        if targets.is_empty() {
+            return None;
+        }
+        let directory = self.version.ssts.json_path_directory();
+        let candidates = directory.candidate_ordinals(metadata.as_ref(), &targets)?;
+        let time_index = metadata.time_index_column();
+        let unit = time_index.column_schema.data_type.as_timestamp()?.unit();
+        let time_range =
+            build_time_range_predicate(&time_index.column_schema.name, unit, &self.request.filters);
+        let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
+        let levels = self.version.ssts.levels();
+        let mut files = Vec::with_capacity(candidates.len() as usize);
+        for ordinal in candidates.iter() {
+            let slot = directory.file_slot(ordinal)?;
+            let handle = levels
+                .get(slot.level as usize)?
+                .files
+                .get(&slot.region_file_id.file_id())?;
+            if handle.file_id() != slot.region_file_id || handle.level() != slot.level {
+                return None;
+            }
+            if !file_in_range(handle, &time_range) {
+                continue;
+            }
+            let meta = handle.meta_ref();
+            let selected = match (sst_min_sequence, meta.sequence) {
+                (Some(min_sequence), Some(file_sequence)) => file_sequence > min_sequence,
+                (Some(_), None) | (None, _) => true,
+            };
+            if selected {
+                files.push(handle.clone());
+            }
+        }
+        Some((files, directory))
+    }
+
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     async fn scan_input(self) -> Result<ScanInput> {
@@ -655,11 +722,20 @@ impl ScanRegion {
             mapper
         };
 
-        let (files, sequence_range) =
+        #[cfg(feature = "enterprise")]
+        let extension_replaces_local_view = replace_memtables;
+        #[cfg(not(feature = "enterprise"))]
+        let extension_replaces_local_view = false;
+        let (files, sequence_range, json_path_directory) =
             if let Some((files, sequence_range)) = self.exact_selection.take() {
-                (files, sequence_range)
+                (files, sequence_range, None)
+            } else if let Some((files, directory)) =
+                self.select_json_path_files(metadata, extension_replaces_local_view)
+            {
+                (files, None, Some(directory))
             } else {
-                exact_sequence_range(&self.request, &self.version)?
+                let (files, sequence_range) = exact_sequence_range(&self.request, &self.version)?;
+                (files, sequence_range, None)
             };
         if sst_min_sequence.is_some() && sequence_range.is_some() {
             return SequenceRangeUnsupportedSnafu {
@@ -798,6 +874,7 @@ impl ScanRegion {
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
+            .with_json_path_directory(json_path_directory)
             .with_ignore_file_not_found(*QUERY_IGNORE_FILE_NOT_FOUND)
             .with_narthex_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Narthex),
@@ -1265,6 +1342,8 @@ pub struct ScanInput {
     pub(crate) compaction_read_parallelism: usize,
     /// Compaction-only JSON2 physical rewrite targets.
     json2_rewrite_targets: Json2RewriteTargets,
+    /// File-level JSON2 path directory of the pinned version.
+    json_path_directory: Option<Arc<JsonPathDirectory>>,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     /// Remote-cache settings of the region, absent when no shared cache exists.
@@ -1344,6 +1423,7 @@ impl ScanInput {
             skip_fixed_columns: self.skip_fixed_columns,
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
+            json_path_directory: self.json_path_directory.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
             remote_read: self.remote_read.clone(),
@@ -1397,6 +1477,7 @@ impl ScanInput {
                 skip_fixed_columns: false,
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
+                json_path_directory: None,
                 query_stat_counters: None,
                 #[cfg(feature = "enterprise")]
                 remote_read: None,
@@ -1790,6 +1871,16 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets the file-level JSON2 path directory of the pinned version.
+    #[must_use]
+    pub(crate) fn with_json_path_directory(
+        mut self,
+        directory: Option<Arc<JsonPathDirectory>>,
+    ) -> Self {
+        self.input.json_path_directory = directory;
+        self
+    }
+
     #[cfg(feature = "enterprise")]
     #[must_use]
     pub(crate) fn with_extension_ranges(mut self, extension_ranges: Vec<ExtensionRange>) -> Self {
@@ -1995,6 +2086,7 @@ impl ScanInput {
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
+            .json_path_directory(self.json_path_directory.clone())
             .cache(self.cache_strategy.clone());
         #[cfg(feature = "enterprise")]
         let reader = reader.remote_read(self.remote_read.clone());
@@ -4788,5 +4880,332 @@ mod tests {
         // Each task may have read a few batches ahead into its channel before the
         // receiver went away, but must not drain the rest of its source.
         assert!(pulled.load(Ordering::Relaxed) < 100);
+    }
+
+    fn json2_scan_metadata() -> RegionMetadataRef {
+        use api::v1::SemanticType;
+
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "j".to_string(),
+                    ConcreteDataType::json2(JsonNativeType::object()),
+                    true,
+                ),
+                semantic_type: SemanticType::Field,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts".to_string(),
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        builder.primary_key(vec![]);
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn json_get_eq(path: &str, value: i64) -> Expr {
+        use common_function::scalars::json::json_get::JsonGetWithType;
+        use datafusion_expr::expr::ScalarFunction;
+
+        datafusion_expr::binary_expr(
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), lit(path)],
+            )),
+            Operator::Eq,
+            lit(value),
+        )
+    }
+
+    async fn json2_scan_version(
+        metadata: &RegionMetadataRef,
+        files: Vec<FileMeta>,
+        append_mode: bool,
+        preserve_row_sequence: bool,
+    ) -> Arc<crate::region::version::Version> {
+        use crate::memtable::time_partition::TimePartitions;
+        use crate::region::options::RegionOptions;
+        use crate::region::version::VersionBuilder;
+        use crate::test_util::memtable_util::EmptyMemtableBuilder;
+        use crate::test_util::new_noop_file_purger;
+
+        let mutable = TimePartitions::new(
+            metadata.clone(),
+            Arc::new(EmptyMemtableBuilder::default()),
+            0,
+            None,
+        );
+        Arc::new(
+            VersionBuilder::new(metadata.clone(), mutable)
+                .options(RegionOptions {
+                    append_mode,
+                    preserve_row_sequence,
+                    ..Default::default()
+                })
+                .add_files(new_noop_file_purger(), files.into_iter())
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_read_scan_region_json2_directory_cold_hot_file_selection() {
+        use store_api::storage::FileId;
+
+        let metadata = json2_scan_metadata();
+        let file_metas = (0..1000)
+            .map(|_| FileMeta {
+                region_id: metadata.region_id,
+                file_id: FileId::random(),
+                level: 0,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let version = json2_scan_version(&metadata, file_metas, true, false).await;
+        let env = SchedulerEnv::new().await;
+        let scan = |path: &'static str| {
+            let version = version.clone();
+            let access_layer = env.access_layer.clone();
+            async move {
+                ScanRegion::new(
+                    version,
+                    access_layer,
+                    ScanRequest {
+                        filters: vec![json_get_eq(path, 1)],
+                        ..Default::default()
+                    },
+                    CacheStrategy::Disabled,
+                )
+                .scan_input()
+                .await
+                .unwrap()
+            }
+        };
+
+        // Cold directory: every file is unknown and stays selected.
+        let cold = scan("rare.x").await;
+        assert_eq!(1000, cold.files.len());
+        assert!(cold.json_path_directory.is_some());
+
+        let directory = version.ssts.json_path_directory();
+        let column = metadata.column_by_name("j").unwrap();
+        for ordinal in 0..1000u32 {
+            directory.seed_covered_for_test(ordinal, column);
+        }
+        let rare_slot = directory.file_slot(997).unwrap();
+        directory.seed_present_for_test(997, column, &["rare", "x"]);
+        for ordinal in 0..4u32 {
+            directory.seed_present_for_test(ordinal, column, &["common", "x"]);
+        }
+
+        let hot = scan("rare.x").await;
+        assert_eq!(1, hot.files.len());
+        assert_eq!(rare_slot.region_file_id, hot.files[0].file_id());
+        assert!(hot.json_path_directory.is_some());
+
+        let missing = scan("missing.x").await;
+        assert!(missing.files.is_empty());
+        assert!(missing.json_path_directory.is_some());
+
+        let common = scan("common.x").await;
+        assert_eq!(4, common.files.len());
+    }
+
+    #[tokio::test]
+    async fn test_read_scan_region_json2_directory_keeps_time_and_sequence_filters() {
+        use crate::sst::file::RegionFileId;
+        use store_api::storage::FileId;
+
+        let metadata = json2_scan_metadata();
+        let make_file = |start: i64, end: i64, sequence: Option<u64>| FileMeta {
+            region_id: metadata.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            time_range: (
+                Timestamp::new_millisecond(start),
+                Timestamp::new_millisecond(end),
+            ),
+            sequence: sequence.and_then(std::num::NonZeroU64::new),
+            ..Default::default()
+        };
+        let file_a = make_file(0, 100, Some(5));
+        let file_b = make_file(200, 300, Some(20));
+        let file_c = make_file(400, 500, None);
+        let version = json2_scan_version(
+            &metadata,
+            vec![file_a.clone(), file_b.clone(), file_c.clone()],
+            true,
+            false,
+        )
+        .await;
+        let directory = version.ssts.json_path_directory();
+        let column = metadata.column_by_name("j").unwrap();
+        let expected_ids = [&file_a, &file_b, &file_c]
+            .iter()
+            .map(|file| RegionFileId::new(metadata.region_id, file.file_id))
+            .collect::<Vec<_>>();
+        for ordinal in 0..3u32 {
+            directory.seed_covered_for_test(ordinal, column);
+            directory.seed_present_for_test(ordinal, column, &["p", "x"]);
+        }
+        let sorted = |mut ids: Vec<RegionFileId>| {
+            ids.sort_by_key(|id| id.to_string());
+            ids
+        };
+        let filtered_ids = |files: &[FileHandle]| {
+            sorted(files.iter().map(FileHandle::file_id).collect::<Vec<_>>())
+        };
+        let env = SchedulerEnv::new().await;
+        let scan = |filters: Vec<Expr>| {
+            let version = version.clone();
+            let access_layer = env.access_layer.clone();
+            async move {
+                ScanRegion::new(
+                    version,
+                    access_layer,
+                    ScanRequest {
+                        filters,
+                        ..Default::default()
+                    },
+                    CacheStrategy::Disabled,
+                )
+                .scan_input()
+                .await
+                .unwrap()
+            }
+        };
+
+        let by_time = scan(vec![json_get_eq("p.x", 1), col("ts").gt_eq(ts_lit(150))]).await;
+        assert_eq!(
+            sorted(expected_ids[1..].to_vec()),
+            filtered_ids(&by_time.files)
+        );
+
+        let by_sequence = ScanRegion::new(
+            version.clone(),
+            env.access_layer.clone(),
+            ScanRequest {
+                filters: vec![json_get_eq("p.x", 1), col("ts").gt_eq(ts_lit(150))],
+                sst_min_sequence: Some(10),
+                ..Default::default()
+            },
+            CacheStrategy::Disabled,
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        assert_eq!(
+            sorted(expected_ids[1..].to_vec()),
+            filtered_ids(&by_sequence.files)
+        );
+
+        let mut request = ScanRequest {
+            filters: vec![json_get_eq("p.x", 1)],
+            sst_min_sequence: Some(20),
+            ..Default::default()
+        };
+        let by_sst_sequence = ScanRegion::new(
+            version.clone(),
+            env.access_layer.clone(),
+            request.clone(),
+            CacheStrategy::Disabled,
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        assert_eq!(
+            sorted(expected_ids[2..].to_vec()),
+            filtered_ids(&by_sst_sequence.files)
+        );
+
+        request.skip_sst_files = true;
+        let skipped = ScanRegion::new(
+            version.clone(),
+            env.access_layer.clone(),
+            request,
+            CacheStrategy::Disabled,
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        assert!(skipped.files.is_empty());
+        assert!(skipped.json_path_directory.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_read_scan_region_json2_directory_safety_fallbacks() {
+        use store_api::storage::FileId;
+
+        let metadata = json2_scan_metadata();
+        let file_metas = (0..3)
+            .map(|_| FileMeta {
+                region_id: metadata.region_id,
+                file_id: FileId::random(),
+                level: 0,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let version = json2_scan_version(&metadata, file_metas, true, true).await;
+        let directory = version.ssts.json_path_directory();
+        let column = metadata.column_by_name("j").unwrap();
+        for ordinal in 0..3u32 {
+            directory.seed_covered_for_test(ordinal, column);
+        }
+        directory.seed_present_for_test(1, column, &["p", "x"]);
+        let env = SchedulerEnv::new().await;
+        let scan = |version: Arc<crate::region::version::Version>, request: ScanRequest| {
+            let access_layer = env.access_layer.clone();
+            async move {
+                ScanRegion::new(version, access_layer, request, CacheStrategy::Disabled)
+                    .scan_input()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let exact = scan(
+            version.clone(),
+            ScanRequest {
+                filters: vec![json_get_eq("p.x", 1)],
+                exact_sequence_range: true,
+                memtable_min_sequence: Some(5),
+                memtable_max_sequence: Some(10),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(3, exact.files.len());
+        assert!(exact.json_path_directory.is_none());
+
+        let non_append_meta = metadata.clone();
+        let non_append = json2_scan_version(
+            &non_append_meta,
+            (0..3)
+                .map(|_| FileMeta {
+                    region_id: non_append_meta.region_id,
+                    file_id: FileId::random(),
+                    level: 0,
+                    ..Default::default()
+                })
+                .collect(),
+            false,
+            false,
+        )
+        .await;
+        let all_files = scan(
+            non_append.clone(),
+            ScanRequest {
+                filters: vec![json_get_eq("p.x", 1)],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(3, all_files.files.len());
+        assert!(all_files.json_path_directory.is_none());
     }
 }
