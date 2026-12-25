@@ -119,10 +119,6 @@ impl WindowedCompactionPicker {
                 .filter(|file| !expired_file_ids.contains(&file.file_id()))
                 .filter(|file| last_non_null || !file.compacting()),
         );
-        // Computed before filtering: an SST that overlaps a kept window is always one of its inputs,
-        // so the SSTs dropped below cannot hold another version of an output row.
-        let unselected_ranges = uses_unselected_ranges(&current_version.options)
-            .then(|| unselected_ranges(&windows, current_version));
         let windows = filter_time_windows(windows, self.time_range);
 
         // One SST can span several outputs. Deferring only an unsafe window
@@ -136,6 +132,8 @@ impl WindowedCompactionPicker {
             return (vec![], expired_ssts, time_window);
         }
 
+        let unselected_ranges = uses_unselected_ranges(&current_version.options)
+            .then(|| unselected_ranges(&windows, current_version));
         let outputs = build_output(windows, current_version.flushed_sequence, unselected_ranges);
         (outputs, expired_ssts, time_window)
     }
@@ -236,7 +234,8 @@ fn filter_time_windows(
     windows
 }
 
-/// Returns the time ranges of the SSTs that are in no window, such as busy and expired ones.
+/// Returns the time ranges of the SSTs that are in no window, such as busy and expired ones or
+/// those outside the requested time range.
 fn unselected_ranges(
     windows: &BTreeMap<i64, (i64, Vec<FileHandle>)>,
     current_version: &CompactionVersion,
@@ -265,14 +264,20 @@ fn build_output(
 ) -> Vec<CompactionOutput> {
     let mut outputs = Vec::with_capacity(windows.len());
     for (lower_bound, (upper_bound, files)) in windows {
-        // safety: the upper bound must > lower bound.
-        let output_time_range = Some(
-            TimestampRange::new(
-                Timestamp::new_second(lower_bound),
-                Timestamp::new_second(upper_bound),
-            )
-            .unwrap(),
+        let (start, end) = (
+            Timestamp::new_second(lower_bound),
+            Timestamp::new_second(upper_bound),
         );
+        // An output only holds rows of its window, so it does not need the other ranges.
+        let unselected_ranges = unselected_ranges.as_ref().map(|ranges| {
+            ranges
+                .iter()
+                .filter(|(first, last)| *first < end && *last >= start)
+                .copied()
+                .collect()
+        });
+        // safety: the upper bound must > lower bound.
+        let output_time_range = Some(TimestampRange::new(start, end).unwrap());
 
         let output = CompactionOutput {
             output_level: 1,
@@ -280,7 +285,7 @@ fn build_output(
             filter_deleted: false,
             flushed_sequence,
             output_time_range,
-            unselected_ranges: unselected_ranges.clone(),
+            unselected_ranges,
         };
         outputs.push(output);
     }
@@ -611,10 +616,10 @@ mod tests {
     }
 
     #[test]
-    fn test_unselected_ranges_cover_busy_and_expired_files() {
+    fn test_outputs_carry_unselected_ranges_of_their_window() {
         let [a, b, busy, expired, out_of_range] = std::array::from_fn(|_| FileId::random());
         let files = [
-            (a, 0, 2 * HOUR - 1, 0),
+            (a, -3 * HOUR / 2, 2 * HOUR - 1, 0),
             (b, HOUR, 2 * HOUR - 1, 0),
             (busy, 10, 20, 1),
             (expired, -2 * HOUR, -2 * HOUR, 0),
@@ -648,11 +653,16 @@ mod tests {
                 &version,
                 Timestamp::new_millisecond(2 * HOUR),
             );
-            assert_eq!(2, outputs.len());
-            for output in outputs {
+            assert_eq!(4, outputs.len());
+            for (output, ranges) in outputs.into_iter().zip([
+                vec![range(-2 * HOUR, -2 * HOUR)],
+                vec![],
+                vec![range(10, 20)],
+                vec![],
+            ]) {
                 assert_eq!(7, output.flushed_sequence);
                 assert_eq!(
-                    has_ranges.then(|| vec![range(-2 * HOUR, -2 * HOUR), range(10, 20)]),
+                    has_ranges.then_some(ranges),
                     output.unselected_ranges,
                     "{sst_format:?}, append: {append_mode}"
                 );
