@@ -1636,17 +1636,10 @@ impl CacheManager {
     ///
     /// A copied region keeps the file ids of its source, so this can also drop the entries of a
     /// live copy. The copy loads them again.
-    pub(crate) fn remove_narthex_meta_data(
-        &self,
-        file_id: FileId,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        let keys = self.decoded_meta_usage.take_file(file_id);
-        let cache = self.sst_decoded_meta_cache.clone();
-        async move {
-            if let Some(cache) = cache {
-                for key in keys {
-                    cache.invalidate(&key).await;
-                }
+    pub(crate) async fn remove_narthex_meta_data(&self, file_id: FileId) {
+        if let Some(cache) = &self.sst_decoded_meta_cache {
+            for key in self.decoded_meta_usage.take_file(file_id) {
+                cache.invalidate(&key).await;
             }
         }
     }

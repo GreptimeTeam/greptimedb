@@ -237,11 +237,16 @@ impl FilePurger for ObjectStoreFilePurger {
     // Manifest GC owns reclamation for this object store, possibly on another node. The metadata
     // in this node's memory is useless once the last reader releases the file.
     fn purge_file(&self, file_meta: FileMeta) {
-        if let Some(cache) = &self.cache_manager
-            && !file_meta.format.is_parquet()
-        {
-            common_runtime::spawn_global(cache.remove_narthex_meta_data(file_meta.file_id));
-        }
+        let Some(cache) = self.cache_manager.clone() else {
+            return;
+        };
+        common_runtime::spawn_global(async move {
+            if file_meta.format.is_parquet() {
+                cache.remove_parquet_meta_data(file_meta.file_id()).await;
+            } else {
+                cache.remove_narthex_meta_data(file_meta.file_id).await;
+            }
+        });
     }
 
     fn file_ref_manager(&self) -> Option<FileReferenceManagerRef> {
@@ -448,6 +453,74 @@ mod tests {
             .unwrap();
         }
         env.scheduler.stop(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_parquet_metadata_leaves_the_cache_before_gc() {
+        use parquet::file::metadata::PageIndexPolicy;
+
+        use crate::cache::test_util::sst_parquet_meta;
+        use crate::cache::{SstMetaPreparation, prepare_sst_meta};
+
+        let env = PurgeTestEnv::new().await;
+        let cache = Arc::new(
+            crate::cache::CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        );
+        let purger = create_file_purger(
+            true,
+            PathType::Bare,
+            env.scheduler.clone(),
+            env.layer.clone(),
+            Some(cache.clone()),
+            Arc::new(crate::sst::file_ref::FileReferenceManager::new(None)),
+        );
+        let meta = FileMeta {
+            region_id: env.file_id.region_id(),
+            file_id: env.file_id.file_id(),
+            ..Default::default()
+        };
+        let handle = FileHandle::new(meta, purger);
+        let metadata = sst_parquet_meta().0;
+        cache
+            .put_parquet_meta_data(env.file_id, metadata.clone(), None)
+            .await;
+        let prepared = prepare_sst_meta(
+            "test.parquet",
+            Arc::unwrap_or_clone(metadata),
+            None,
+            PageIndexPolicy::Skip,
+            &common_runtime::global_runtime(),
+        )
+        .await
+        .unwrap();
+        let SstMetaPreparation::Prepared(prepared) = prepared else {
+            panic!("expected compact metadata");
+        };
+        cache.put_compact_sst_meta(env.file_id, prepared.compact);
+        let decoded = || cache.get_sst_meta_data_from_mem_cache(env.file_id, PageIndexPolicy::Skip);
+        let compact = || cache.get_compact_sst_meta_data(env.file_id, PageIndexPolicy::Skip);
+        handle.mark_deleted();
+        assert!(decoded().await.is_some());
+        assert!(compact().await.is_some());
+
+        drop(handle);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while decoded().await.is_some() || compact().await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The file itself is left to GC.
+        assert!(
+            env.layer
+                .object_store()
+                .exists(&env.sst_path())
+                .await
+                .unwrap()
+        );
     }
 
     #[rstest::rstest]
