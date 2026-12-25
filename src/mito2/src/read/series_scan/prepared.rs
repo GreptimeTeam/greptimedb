@@ -601,7 +601,8 @@ fn start_window_fetch(state: &mut WindowState) -> Option<WindowFetch> {
                 }
             }
             .boxed()
-        } else if let Some(producer) = state.producer.take() {
+        } else {
+            let producer = state.producer.take()?;
             async move {
                 let outcome = match producer.await {
                     Ok(Ok(source)) => WindowFetchOutcome::Final(source),
@@ -617,8 +618,6 @@ fn start_window_fetch(state: &mut WindowState) -> Option<WindowFetch> {
                 }
             }
             .boxed()
-        } else {
-            return None;
         };
     state.generation = generation;
     Some(WindowFetch {

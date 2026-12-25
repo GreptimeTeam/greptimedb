@@ -5458,8 +5458,9 @@ async fn narthex_unread_window_claim_cancel_is_not_silent() {
     let error = tokio::time::timeout(Duration::from_secs(10), sibling.try_collect::<Vec<_>>())
         .await
         .expect("a sibling must observe the lost claim instead of hanging")
-        .err()
-        .expect("a sibling must not report a normal empty EOF after an unread claim was dropped");
+        .expect_err(
+            "a sibling must not report a normal empty EOF after an unread claim was dropped",
+        );
     assert!(
         error.to_string().contains("claimed series range"),
         "{error}"
@@ -5914,18 +5915,18 @@ async fn narthex_multi_partition_stream_preserves_cross_window_order() {
                 !closed.contains(&id),
                 "partition {partition} returned chunks after a series closed"
             );
-            if let Some(previous) = &previous_id {
-                if previous != &id {
-                    assert!(
-                        previous < &id,
-                        "partition {partition} returned series out of key order"
-                    );
-                    assert!(
-                        closed.contains(previous),
-                        "partition {partition} moved to another series before closing the previous one"
-                    );
-                    previous_time = None;
-                }
+            if let Some(previous) = &previous_id
+                && previous != &id
+            {
+                assert!(
+                    previous < &id,
+                    "partition {partition} returned series out of key order"
+                );
+                assert!(
+                    closed.contains(previous),
+                    "partition {partition} moved to another series before closing the previous one"
+                );
+                previous_time = None;
             }
             for index in 0..chunk.time.len() {
                 let time = chunk.time.timestamp(index).unwrap();
