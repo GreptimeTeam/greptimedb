@@ -73,14 +73,8 @@ impl HeartbeatHandler for FlowStateHandler {
             // TODO(#7987-followup): start_time_map is not yet propagated through the heartbeat
             // wire format (`api::v1::meta::FlowStat`); it will always be empty in distributed
             // mode until a follow-up PR adds heartbeat propagation.
-            // TODO: `last_exec_error_map` is also left empty for the same reason, as it is not yet
-            // included in `api::v1::meta::FlowStat`.
-            let value: FlowStateValue = FlowStateValue::new(
-                state_size,
-                last_exec_time_map,
-                Default::default(),
-                Default::default(),
-            );
+            let value: FlowStateValue =
+                FlowStateValue::new(state_size, last_exec_time_map, Default::default());
             match node_identity(req) {
                 Some(node_id) => {
                     // Merge by node so that reports from different flownodes
@@ -196,7 +190,6 @@ mod tests {
         let value = handler.flow_state_manager.get().await.unwrap().unwrap();
         assert_eq!(value.last_exec_time_map.get(&1), Some(&100));
         assert_eq!(value.last_exec_time_map.get(&2), Some(&200));
-        assert!(value.last_exec_error_map.is_empty());
     }
 
     #[tokio::test]
