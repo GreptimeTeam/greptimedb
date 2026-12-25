@@ -344,7 +344,7 @@ fn region_write_buffer_status(
     };
 
     let mutable_usage = version.memtables.mutable_usage();
-    let memory_usage = region_memtable_usage(version);
+    let memory_usage = mutable_usage + version.memtables.immutables_usage();
     region_write_buffer_status_from_usage(
         write_buffer_size,
         mutable_usage,

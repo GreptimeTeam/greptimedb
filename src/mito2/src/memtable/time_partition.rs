@@ -38,6 +38,7 @@ use store_api::metadata::RegionMetadataRef;
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
+use crate::memtable::bulk::tracked::{Derivation, MemoryUsage};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
@@ -70,7 +71,11 @@ impl TimePartition {
     }
 
     /// Write a partial [BulkPart] according to [TimePartition::time_range].
-    fn write_record_batch_partial(&self, part: &BulkPart) -> Result<()> {
+    fn write_record_batch_partial<'a>(
+        &self,
+        part: &'a BulkPart,
+        source: &mut Option<Derivation<'a>>,
+    ) -> Result<()> {
         let Some(filtered) = filter_record_batch(
             part,
             self.time_range.min_timestamp.value(),
@@ -79,6 +84,12 @@ impl TimePartition {
         else {
             return Ok(());
         };
+        if filtered.num_rows() < part.num_rows() {
+            return self.memtable.write_bulk_partition(
+                filtered,
+                source.get_or_insert_with(|| Derivation::partition(&part.batch)),
+            );
+        }
         self.write_record_batch(filtered)
     }
 }
@@ -385,8 +396,9 @@ impl TimePartitions {
             return matching_parts[0].write_record_batch(part);
         }
 
+        let mut source = None;
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part)?
+            matching.write_record_batch_partial(&part, &mut source)?
         }
 
         for missing in missing_parts {
@@ -394,7 +406,7 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            new_part.write_record_batch_partial(&part)?;
+            new_part.write_record_batch_partial(&part, &mut source)?;
         }
         Ok(())
     }
@@ -545,11 +557,11 @@ impl TimePartitions {
     /// Returns memory usage.
     pub(crate) fn memory_usage(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner
-            .parts
-            .iter()
-            .map(|part| part.memtable.stats().estimated_bytes)
-            .sum()
+        let mut usage = MemoryUsage::default();
+        for part in &inner.parts {
+            part.memtable.accumulate_memory(&mut usage);
+        }
+        usage.bytes
     }
 
     /// Returns the estimated bytes of the rows once decoded.
@@ -558,7 +570,7 @@ impl TimePartitions {
         inner
             .parts
             .iter()
-            .map(|part| part.memtable.stats().decoded_bytes())
+            .map(|part| part.memtable.decoded_bytes())
             .sum()
     }
 
