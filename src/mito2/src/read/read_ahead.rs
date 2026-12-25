@@ -34,13 +34,14 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MEMORY_PERCENT: usize = 15;
 
 /// Returns whether scans of `input` read ahead. Compaction is left out, since its
-/// memory budget does not cover read-ahead. Last-row scans are left out, since they
-/// often skip reading row groups whose last rows are cached.
+/// memory budget does not cover read-ahead. `LastRow { after_merge: false }` is left
+/// out, since it often skips reading row groups whose last rows are cached;
+/// `LastRow { after_merge: true }` reads every row group.
 pub(crate) fn read_ahead_enabled(input: &ScanInput) -> bool {
     !input.compaction
         && !matches!(
             input.series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { .. })
+            Some(TimeSeriesRowSelector::LastRow { after_merge: false })
         )
 }
 
@@ -135,5 +136,39 @@ impl ReadAhead {
     #[cfg(test)]
     pub(crate) fn live_bytes(&self) -> u64 {
         self.live.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::read::flat_projection::FlatProjectionMapper;
+    use crate::test_util::memtable_util::metadata_with_primary_key;
+    use crate::test_util::scheduler_util::SchedulerEnv;
+
+    #[tokio::test]
+    async fn test_read_ahead_enabled_skips_compaction_and_pre_merge_last_row() {
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let input = |compaction: bool, selector: Option<TimeSeriesRowSelector>| {
+            let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+            ScanInput::builder(env.access_layer.clone(), mapper)
+                .with_compaction(compaction)
+                .with_series_row_selector(selector)
+                .build()
+        };
+
+        assert!(read_ahead_enabled(&input(false, None)));
+        assert!(read_ahead_enabled(&input(
+            false,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        )));
+        assert!(!read_ahead_enabled(&input(
+            false,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: false })
+        )));
+        assert!(!read_ahead_enabled(&input(true, None)));
     }
 }

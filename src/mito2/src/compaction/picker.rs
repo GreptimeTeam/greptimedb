@@ -28,7 +28,7 @@ use crate::compaction::{CompactionOutput, SerializedCompactionOutput};
 use crate::error::Result;
 use crate::region::options::{CompactionOptions, MergeMode, RegionOptions};
 use crate::sst::FormatType;
-use crate::sst::file::{FileHandle, FileMeta};
+use crate::sst::file::{FileHandle, FileMeta, FileTimeRange};
 use crate::sst::file_purger::FilePurger;
 use crate::sst::version::LevelMeta;
 
@@ -64,6 +64,14 @@ pub struct SerializedPickerOutput {
     pub expired_ssts: Vec<FileMeta>,
     pub time_window_size: i64,
     pub max_file_size: Option<usize>,
+}
+
+impl SerializedPickerOutput {
+    /// Iterates over merge inputs in output order, excluding expired SSTs.
+    /// A file shared by multiple windows appears once per window.
+    pub fn input_files(&self) -> impl Iterator<Item = &FileMeta> {
+        self.outputs.iter().flat_map(|output| &output.inputs)
+    }
 }
 
 impl From<&PickerOutput> for SerializedPickerOutput {
@@ -190,6 +198,26 @@ pub(crate) fn new_twcs_picker(
     }
 }
 
+/// Whether merges use [`CompactionOutput::unselected_ranges`]: only Narthex with LastRow does.
+pub(super) fn uses_unselected_ranges(options: &RegionOptions) -> bool {
+    options.sst_format == Some(FormatType::Narthex)
+        && !options.append_mode
+        && options.merge_mode() == MergeMode::LastRow
+}
+
+/// Sorts inclusive time ranges and joins the ones that share a timestamp.
+pub(super) fn coalesce_time_ranges(mut ranges: Vec<FileTimeRange>) -> Vec<FileTimeRange> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let overlaps = next.0 <= last.1;
+        if overlaps {
+            last.1 = last.1.max(next.1);
+        }
+        overlaps
+    });
+    ranges
+}
+
 /// Finds all expired SSTs across levels.
 pub(super) fn get_expired_ssts(
     levels: &[LevelMeta],
@@ -258,6 +286,12 @@ mod tests {
             serde_json::to_string(&SerializedPickerOutput::from(&picker_output)).unwrap();
         let serialized_picker_output: SerializedPickerOutput =
             serde_json::from_str(&picker_output_str).unwrap();
+        assert!(
+            serialized_picker_output.input_files().eq(inputs_file_handle
+                .iter()
+                .chain(&inputs_file_handle)
+                .map(FileHandle::meta_ref))
+        );
         let picker_output_from_serialized =
             PickerOutput::from_serialized(serialized_picker_output, new_noop_file_purger());
 

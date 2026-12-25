@@ -66,8 +66,13 @@ and TSID first, then non-null labels in label-name order.
 
 ## Read path
 
-`MitoEngine::handle_query` (`engine.rs`) → `read/scan_region.rs` takes an
-immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
+`MitoEngine::handle_query` → `MitoEngine::read_snapshot` (`engine.rs`) pins
+the region version and samples its role under the version read lock.
+`RegionReadSnapshot::scan_region` checks the request's replica requirement
+against that role. Callers that check the role before collecting statistics
+or scanning must use the same snapshot for that operation.
+
+`read/scan_region.rs` scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 

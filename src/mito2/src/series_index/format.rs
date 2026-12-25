@@ -144,15 +144,18 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+    /// LastRow scans with proven disjoint source bounds (including memtables) may
+    /// decode only the last two selected values of a by-ID SST block with >2 selected
+    /// rows, strictly increasing timestamps, constant Put, and one projected non-null
+    /// shuffled Float64 field. Other blocks decode the full selection. If the last
+    /// selected block qualifies, the reader may skip earlier payloads for the same
+    /// series in that leaf.
+    pub(crate) last_row_block_tail: bool,
 }
 
 impl SamplesReadRequest {
     pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
-        self.table_id.is_none_or(|table| id.table_id == table)
-            && self
-                .selection
-                .ids()
-                .is_none_or(|ids| ids.binary_search(&id).is_ok())
+        self.table_id.is_none_or(|table| id.table_id == table) && self.selection.includes(id)
     }
 }
 
@@ -166,6 +169,10 @@ pub(crate) enum SampleSelection {
 }
 
 impl SampleSelection {
+    pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
+        self.ids().is_none_or(|ids| ids.binary_search(&id).is_ok())
+    }
+
     pub(crate) fn from_sorted_ids(ids: impl IntoIterator<Item = MetricSeriesId>) -> Self {
         let ids: Arc<[_]> = ids.into_iter().collect();
         debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));

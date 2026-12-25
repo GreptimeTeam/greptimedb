@@ -46,6 +46,7 @@ use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::sst::file::{FileHandle, IndexType};
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -523,16 +524,14 @@ impl Classification {
     }
 }
 
-/// Native indexes are newer than per-column index records, so a file whose
-/// manifest lists none of the column, or a Bloom index for it, holds no
-/// postings for it.
+/// Only a whole-column index that records the native format version holds
+/// postings for the column. Manifests before per-column records list none.
 fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
     file.meta_ref().indexes.iter().any(|index| {
         index.column_id == column_id
             && index.json_path.is_none()
             && index.created_indexes.contains(&IndexType::FulltextIndex)
-            // Only Bloom indexes record a version.
-            && index.fulltext_bloom_version == 0
+            && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
     })
 }
 
@@ -1655,6 +1654,7 @@ mod tests {
     #[test]
     fn test_term_candidates_need_column_fulltext_index() {
         use crate::sst::file::ColumnIndexMetadata;
+        use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
 
         let with_indexes = |indexes: Vec<ColumnIndexMetadata>| {
             FileHandle::new(
@@ -1670,7 +1670,7 @@ mod tests {
             column_id,
             json_path: json_path.map(|path| vec![path.to_string()]),
             created_indexes: [kind].into_iter().collect(),
-            ..Default::default()
+            fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
         };
         for (indexes, expected) in [
             // Manifests before per-column records.
@@ -1678,9 +1678,17 @@ mod tests {
             (vec![index(2, None, IndexType::FulltextIndex)], false),
             (vec![index(1, Some("a"), IndexType::FulltextIndex)], false),
             (vec![index(1, None, IndexType::InvertedIndex)], false),
+            // Bloom and legacy Tantivy indexes.
             (
                 vec![ColumnIndexMetadata {
-                    fulltext_bloom_version: 2,
+                    fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
+                    ..index(1, None, IndexType::FulltextIndex)
+                }],
+                false,
+            ),
+            (
+                vec![ColumnIndexMetadata {
+                    fulltext_bloom_version: 0,
                     ..index(1, None, IndexType::FulltextIndex)
                 }],
                 false,
