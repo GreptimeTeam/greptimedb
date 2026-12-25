@@ -19,7 +19,8 @@ use clap::Parser;
 use datatypes::arrow::record_batch::RecordBatchReader;
 use mito2::sst::parquet::metadata::DEDUPED_SST_KEY;
 use mito2::sst::parquet::{
-    MAX_ROW_GROUP_VALUE_BYTES_KEY, MAX_ROW_VALUE_WIDTH_KEY, RowGroupValueBytes,
+    JSON2_REMAINDER_PATHS_KEY, MAX_ROW_GROUP_VALUE_BYTES_KEY, MAX_ROW_VALUE_WIDTH_KEY,
+    RowGroupValueBytes,
 };
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -171,6 +172,9 @@ impl ParquetRewriteCommand {
             // Only the folding writers can certify uniqueness. These input
             // bytes may have been edited while retaining the original footer.
             kvs.retain(|kv| kv.key != DEDUPED_SST_KEY);
+            // The input's remainder path stats need not match the rewritten row groups even when
+            // their count is unchanged, so they never carry over.
+            kvs.retain(|kv| kv.key != JSON2_REMAINDER_PATHS_KEY);
         }
 
         let mut reader_builder = ParquetRecordBatchReaderBuilder::try_new(open_file(&self.input)?)
@@ -590,7 +594,32 @@ mod tests {
         let input = dir.path().join("input.parquet");
         let output = dir.path().join("output.parquet");
         // 16 rows of one repeated 1 KiB value, in row groups of 4 rows.
-        let schema = Arc::new(Schema::new(vec![Field::new("body", DataType::Utf8, false)]));
+        let stale_schema_metadata = std::collections::HashMap::from([
+            (
+                JSON2_REMAINDER_PATHS_KEY.to_string(),
+                "stale-embedded-paths".to_string(),
+            ),
+            (
+                DEDUPED_SST_KEY.to_string(),
+                "stale-embedded-dedup".to_string(),
+            ),
+            (
+                MAX_ROW_GROUP_VALUE_BYTES_KEY.to_string(),
+                "stale-embedded-bytes".to_string(),
+            ),
+            (
+                MAX_ROW_VALUE_WIDTH_KEY.to_string(),
+                "stale-embedded-width".to_string(),
+            ),
+        ]);
+        let field_metadata = std::collections::HashMap::from([(
+            mito2::sst::PARQUET_FIELD_ID_KEY.to_string(),
+            "7".to_string(),
+        )]);
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("body", DataType::Utf8, false).with_metadata(field_metadata)],
+            stale_schema_metadata,
+        ));
         let value = "x".repeat(1024);
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -601,6 +630,14 @@ mod tests {
         value_bytes.update(&batch);
         let mut metadata = value_bytes.into_key_values();
         metadata.push(KeyValue::new(DEDUPED_SST_KEY.to_string(), None));
+        metadata.push(KeyValue::new(
+            JSON2_REMAINDER_PATHS_KEY.to_string(),
+            "stale".to_string(),
+        ));
+        metadata.push(KeyValue::new(
+            "greptime:test".to_string(),
+            "value".to_string(),
+        ));
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(4))
             .set_key_value_metadata(Some(metadata))
@@ -628,7 +665,10 @@ mod tests {
         let rewritten = load_local_parquet_metadata(&output).unwrap();
         assert_eq!(2, rewritten.num_row_groups());
         let key_values = rewritten.file_metadata().key_value_metadata().unwrap();
-        assert!(key_values.iter().all(|kv| kv.key != DEDUPED_SST_KEY));
+        // A rewritten footer keeps neither the folding marker nor the stale path stats.
+        for key in [DEDUPED_SST_KEY, JSON2_REMAINDER_PATHS_KEY] {
+            assert!(key_values.iter().all(|kv| kv.key != key));
+        }
         let value_of = |key: &str| {
             let values: Vec<_> = key_values
                 .iter()
@@ -644,6 +684,40 @@ mod tests {
             value_of(MAX_ROW_GROUP_VALUE_BYTES_KEY)
         );
         assert_eq!(1024.to_string(), value_of(MAX_ROW_VALUE_WIDTH_KEY));
+        assert!(
+            key_values
+                .iter()
+                .any(|kv| kv.key == "greptime:test" && kv.value.as_deref() == Some("value"))
+        );
+
+        let arrow_metadata: Vec<_> = key_values
+            .iter()
+            .filter(|kv| kv.key == parquet::arrow::ARROW_SCHEMA_META_KEY)
+            .cloned()
+            .collect();
+        assert_eq!(1, arrow_metadata.len());
+        let embedded = parquet::arrow::parquet_to_arrow_schema(
+            rewritten.file_metadata().schema_descr(),
+            Some(&arrow_metadata),
+        )
+        .unwrap();
+        for key in [
+            JSON2_REMAINDER_PATHS_KEY,
+            DEDUPED_SST_KEY,
+            MAX_ROW_GROUP_VALUE_BYTES_KEY,
+            MAX_ROW_VALUE_WIDTH_KEY,
+        ] {
+            assert!(!embedded.metadata().contains_key(key), "{key}");
+        }
+        assert_eq!(
+            embedded
+                .field_with_name("body")
+                .unwrap()
+                .metadata()
+                .get(mito2::sst::PARQUET_FIELD_ID_KEY)
+                .map(String::as_str),
+            Some("7")
+        );
     }
 
     #[test]
