@@ -314,9 +314,11 @@ pub(crate) fn split(node: &NativeNode) -> DfResult<Option<Split>> {
 ///
 /// `first_over_time` and `last_over_time` over a subquery answer one value per series per grid
 /// point, so summing them per region and merging the groups above answers the same total, and
-/// the regions keep the scan width they already had. Only those shapes enter: another window
-/// function, a grouping, or more than one field keeps the fold above the regions. The grid width
-/// is the placement's own condition, which only cuts a window no wider than the grid it reads.
+/// the regions keep the scan width they already had. A chain of such windows over one instant
+/// sample answers one value per series per grid point the same way, so the whole chain enters.
+/// Only those shapes enter: another window function, a grouping, or more than one field keeps the
+/// fold above the regions. The grid width is the placement's own condition, which only cuts a
+/// window no wider than the grid it reads.
 pub(crate) fn split_regional_window(
     cut: &NativeNode,
     op: &BoundAggregate,
@@ -341,25 +343,32 @@ fn ungrouped_float_sum(op: &BoundAggregate, output: &NativeType) -> bool {
             .is_some_and(|schema| schema.fields.len() == 1 && schema.eval_grid.is_some())
 }
 
-/// Whether `node` is a `first_over_time` or `last_over_time` over an instant sample of a raw input,
-/// on two non-empty grids.
+/// Whether `node` is one or more consecutive `first_over_time`/`last_over_time` subquery windows
+/// over an instant sample of a raw input, every window without a modifier and on two non-empty
+/// grids.
 fn subquery_first_or_last_over_time(node: &NativeNode) -> bool {
-    let NativeExpr::Window { input, op } = &node.expr else {
-        return false;
-    };
-    let Some(input_grid) = &op.input_grid else {
-        return false;
-    };
-    if !matches!(
-        op.function,
-        RangeFunction::FirstOverTime | RangeFunction::LastOverTime
-    ) || op.window.modifier.is_some()
-        || input_grid.spec().len == 0
-        || op.output_grid.spec().len == 0
-    {
+    let mut node = node;
+    let mut windows = 0;
+    while let NativeExpr::Window { input, op } = &node.expr {
+        let Some(input_grid) = &op.input_grid else {
+            return false;
+        };
+        if !matches!(
+            op.function,
+            RangeFunction::FirstOverTime | RangeFunction::LastOverTime
+        ) || op.window.modifier.is_some()
+            || input_grid.spec().len == 0
+            || op.output_grid.spec().len == 0
+        {
+            return false;
+        }
+        windows += 1;
+        node = input;
+    }
+    if windows == 0 {
         return false;
     }
-    let NativeExpr::Instant { input, op } = &input.expr else {
+    let NativeExpr::Instant { input, op } = &node.expr else {
         return false;
     };
     op.value == InstantValue::Sample && matches!(&input.expr, NativeExpr::Input(_))

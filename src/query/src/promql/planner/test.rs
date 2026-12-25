@@ -24085,3 +24085,65 @@ async fn native_nested_subquery_window_chain_keeps_its_boundary_for_wider_or_raw
         );
     }
 }
+
+/// An ungrouped `sum` over two nested subquery windows exports `Partial` state from the regions
+/// that run both windows and keeps only the `Final` merge on the frontend. A ten-second inner
+/// subquery step leaves the chain's inner window wider than its own input grid, and the chain
+/// still cuts at one region segment, so mixing `first_over_time` in also splits.
+#[tokio::test]
+async fn native_nested_subquery_window_sum_splits_on_the_regions() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for query in [
+        "sum(last_over_time(last_over_time(some_metric[30s:5s])[30s:5s]))",
+        "sum(first_over_time(last_over_time(some_metric[30s:10s])[30s:5s]))",
+    ] {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+        let partial = partial_below(final_node)
+            .unwrap_or_else(|| panic!("`{query}` keeps a region Partial: {display}"));
+        assert!(
+            matches!(&final_node.tree().root().expr, NativeExpr::Aggregate { op, .. }
+                if op.stage == AggregateStage::Final)
+                && matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. }
+                    if op.stage == AggregateStage::Partial)
+                && windows_in(partial) == 2
+                && matches!(partial.children(), [LogicalPlan::TableScan(_)]),
+            "`{query}` folds both windows' Partial on the regions: {display}"
+        );
+    }
+}
+
+/// A nested-chain split needs the whole chain on the regions and a route that proves one whole
+/// series: an inner cut with a cheaper instant grid, an inner function or raw range the split does
+/// not carry, and an unproven route all keep the complete fold.
+#[tokio::test]
+async fn native_nested_subquery_window_sum_keeps_the_complete_fold_when_the_split_declines() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let no_route = build_dist_query_engine_state();
+    let queries = [
+        "sum(last_over_time(last_over_time(some_metric[30s:40s])[30s:5s]))",
+        "sum(last_over_time(max_over_time(some_metric[30s:5s])[30s:5s]))",
+        "sum(last_over_time(last_over_time(some_metric[30s])[30s:5s]))",
+        "sum(last_over_time(last_over_time(some_metric[30s:5s])[30s:5s]))",
+    ];
+    let routes = [&state, &state, &state, &no_route];
+    let cuts = [Some(ChainCut::InstantOverFrames(2)), None, None, None];
+    for ((query, state), cut) in queries.into_iter().zip(routes).zip(cuts) {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, state).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_final_split(&plan).is_none()
+                && !fused_stages(&plan).iter().any(|stage| matches!(
+                    &stage.tree().root().expr,
+                    NativeExpr::Aggregate { op, .. }
+                        if matches!(op.stage, AggregateStage::Partial | AggregateStage::Final)
+                ))
+                && cut.is_none_or(|expected| expected == chain_cut(&plan)),
+            "`{query}` keeps its complete fold: {display}"
+        );
+    }
+}
