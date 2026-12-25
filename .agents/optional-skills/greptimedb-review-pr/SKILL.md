@@ -186,8 +186,7 @@ English.
    know what it is about.
 2. Conclusion: approve / request changes / comment, and the main reason. Add
    the CI state from `gh pr checks <n>`; for each failing check, say whether
-   the PR caused it. When approving an external contributor's PR, remind the user
-   that the last approver shares ownership of any breakage of `main` it causes.
+   the PR caused it.
 3. Findings by severity, each with `path:line`, the problem, the evidence, its
    invariant class, and the Step 4 result. List refuted findings separately in
    one line each.

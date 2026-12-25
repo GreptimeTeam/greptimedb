@@ -178,9 +178,6 @@ Reread the body and delete every sentence that breaks a rule above.
    `gh pr edit <n> --repo GreptimeTeam/greptimedb --title ... --body-file <file>`,
    changing only sections the new commits made stale.
 3. Note the PR number.
-4. Mark the PR ready only when the notes or the user say so, local checks pass on
-   the current head, and no more edits are planned. For a larger rework after
-   review, convert it back to draft first (`gh pr ready --undo <n>`).
 
 ## Step 6: Private review context
 
