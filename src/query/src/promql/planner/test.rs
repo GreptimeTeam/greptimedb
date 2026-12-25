@@ -23028,6 +23028,79 @@ async fn dist_query_engine_state_with_routes(
     )
 }
 
+/// Metrics sharing one physical table read that table through one scan, even where the whole-series
+/// route proves the selector a regional candidate: the shared source keeps its bound metric names
+/// instead of the selector being expanded into one scan and one producer per discovered metric.
+#[tokio::test]
+async fn native_discovered_selector_regional_candidate_keeps_one_shared_scan() {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+    let (provider, catalog_manager, physical_table) =
+        metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+    let state = dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+    let display = plan.display_indent().to_string();
+    let Some(final_node) = find_final_split(&plan) else {
+        panic!("`{query}` exports Partial state to the Final: {display}");
+    };
+    let mut scans = Vec::new();
+    let mut shared = Vec::new();
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            scans.push(scan.table_name.table().to_string());
+        }
+        if let LogicalPlan::Extension(extension) = node
+            && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
+            && source.restores_bound_names()
+        {
+            shared.push(source);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    assert_eq!(
+        vec!["phy".to_string()],
+        scans,
+        "`{query}` reads its physical table once: {display}"
+    );
+    let [source] = shared.as_slice() else {
+        panic!("`{query}` keeps one shared raw source: {display}");
+    };
+    assert_eq!(
+        source.bindings(),
+        &[
+            (1024, Arc::from("alpha_total")),
+            (1025, Arc::from("beta_total"))
+        ],
+        "`{query}` restores every bound metric name from the one scan: {display}"
+    );
+    let Some(partial) = partial_below(final_node) else {
+        panic!("`{query}` keeps one state producer below the Final: {display}");
+    };
+    let [LogicalPlan::Extension(extension)] = partial.children() else {
+        panic!(
+            "`{query}` folds the shared raw source rather than one source per metric: {display}"
+        );
+    };
+    assert!(
+        extension
+            .node
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .is_some_and(RawSeriesSource::restores_bound_names),
+        "`{query}` folds the shared raw source: {display}"
+    );
+}
+
 /// A fold over a discovered selector splits per discovered metric: each metric-bound `Partial`
 /// runs on the regions of its own bare scan, the frontend concatenates their state frames without
 /// deduplicating them, and one `Final` folds the groups. The state `Union` stays above the regions;

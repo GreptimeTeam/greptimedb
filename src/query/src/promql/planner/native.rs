@@ -1014,7 +1014,6 @@ impl PromPlanner {
                 &group.members,
                 matchers,
                 alternative_groups,
-                None,
             )?;
             sources.push((source, group_fields, unit));
         }
@@ -1057,7 +1056,7 @@ impl PromPlanner {
                 Union::try_new_with_loose_types(union).context(DataFusionPlanningSnafu)?,
             )
         };
-        // Only a single physical group can supply independent regional producers.
+        // Only a single physical group can serve as the shared scan a regional candidate reads.
         let regional = match groups.as_slice() {
             [group] if (2..=MAX_DISCOVERED_SCANS).contains(&group.members.len()) => groups.pop(),
             _ => None,
@@ -1084,7 +1083,6 @@ impl PromPlanner {
         members: &[DiscoveredMember],
         matchers: &Matchers,
         alternative_groups: &[AlternativeGroup],
-        time_filter: Option<DfExpr>,
     ) -> Result<(LogicalPlan, RawTimeUnit)> {
         let DiscoveredScanGroup {
             physical, fields, ..
@@ -1139,7 +1137,6 @@ impl PromPlanner {
         let mut filters = vec![id_filter];
         filters.extend(Self::matchers_to_expr(matchers.clone(), scan_schema)?);
         filters.extend(alternative_conjuncts(alternative_groups, scan_schema)?);
-        filters.extend(time_filter);
         scan.filters = filters;
         let unit = RawTimeUnit::from(self.scan_time_unit(&scan)?);
         let scan_plan = LogicalPlan::TableScan(scan);
@@ -1901,7 +1898,10 @@ impl PromPlanner {
             )));
         }
         let original_context = self.ctx.clone();
-        let mut regional_groups = HashMap::new();
+        // The shared discovered scan a qualified selector planned, by the prepared index of its
+        // input: the regional route decides against this scan rather than one per discovered
+        // metric.
+        let mut regional_groups: HashMap<usize, DiscoveredScanGroup> = HashMap::new();
         let preparation = async {
             let mut prepared: Vec<PreparedInput> = Vec::new();
             let mut logical_scan_id: Option<u32> = None;
@@ -2082,8 +2082,7 @@ impl PromPlanner {
                         return Ok(None);
                     };
                     if let Some(group) = regional {
-                        regional_groups
-                            .insert(prepared.len(), (group, matchers, alternatives.groups));
+                        regional_groups.insert(prepared.len(), group);
                     }
                     prepared.push(one);
                     continue;
@@ -2638,14 +2637,14 @@ impl PromPlanner {
             .iter()
             .map(|(scan, ..)| scan.clone())
             .collect::<Vec<_>>();
-        // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
-        // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
-        // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
-        // series split across regions, so the routes must prove none is. Histogram inputs stay
-        // above too: the infos a `Partial` records on skipped histogram samples go to the
-        // collector of the process that runs it.
-        // The shared source can prove routing, but its placeholder name cannot bind a
-        // regional producer. Keep name-grouped folds on the shared restoration path.
+        // A splittable aggregate over one bare scan, or over a discovered selector's shared scan
+        // of one physical table, can run its `Partial` on the regions and ship aggregate state
+        // instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a series
+        // split across regions, so the routes must prove none is. Histogram inputs stay above too:
+        // the infos a `Partial` records on skipped histogram samples go to the collector of the
+        // process that runs it.
+        // The shared source proves routing over its one scan, and no per-metric scan is
+        // materialized: a producer reads that scan rather than a scan per discovered metric.
         let routing_scan = |index: usize| {
             let scan = &bare_scans[index];
             if let LogicalPlan::Extension(extension) = scan
@@ -2761,50 +2760,6 @@ impl PromPlanner {
                 let (scan, _, _, _, _, _, _, verified_narthex) = &prepared[0];
                 *verified_narthex && matches!(scan, LogicalPlan::TableScan(_))
             };
-        // Only materialize member scans for an actual regional cut. Rebuild the matchers
-        // against each member's projection so absent labels still compare as empty strings.
-        for (index, input) in compiled.inputs.iter().enumerate() {
-            if !partial_on_regions && !placement.as_ref().is_some_and(|p| p.cuts_source(index)) {
-                continue;
-            }
-            let CompiledInputOrigin::Selector {
-                binding_index,
-                requirement,
-            } = &input.origin
-            else {
-                continue;
-            };
-            let Some((group, matchers, alternatives)) = regional_groups.get(binding_index) else {
-                continue;
-            };
-            let (start, end, inclusive) = requirement
-                .raw_scan_bounds()
-                .context(DataFusionPlanningSnafu)?;
-            let Some(LogicalPlan::TableScan(scan)) = routing_scan(index) else {
-                continue;
-            };
-            let filter = scan_time_filter(
-                start,
-                end,
-                inclusive,
-                &prepared[index].3,
-                self.scan_time_unit(scan)?,
-            );
-            let mut plans = Vec::with_capacity(group.members.len());
-            for member in &group.members {
-                let (plan, _) = self.plan_discovered_scan_group(
-                    group,
-                    std::slice::from_ref(member),
-                    matchers,
-                    alternatives,
-                    Some(filter.clone()),
-                )?;
-                plans.push(Arc::new(plan));
-            }
-            prepared[index].0 = LogicalPlan::Union(
-                Union::try_new_with_loose_types(plans).context(DataFusionPlanningSnafu)?,
-            );
-        }
         let regional_pair_placed = placement
             .as_ref()
             .is_some_and(RegionalPlacement::is_regional_pair);
