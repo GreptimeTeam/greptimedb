@@ -1832,6 +1832,6 @@ async fn evaluated_immediate_publishes_each_pending_without_a_timer() {
     assert_eq!(
         4,
         polls.load(Ordering::SeqCst),
-        "two chunks and two Pendings"
+        "two chunks and two polls returning Pending"
     );
 }
