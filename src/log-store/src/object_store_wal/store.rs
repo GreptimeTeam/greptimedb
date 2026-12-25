@@ -94,6 +94,10 @@ const APPEND_BUFFER: usize = 16;
 /// answered and no create holds them, and one that does not fit waits. A larger
 /// append waits until no other is pending.
 const MAX_PENDING_APPEND_BYTES: usize = 128 * 1024 * 1024;
+/// Upper limit of the append size the store asks its callers for. It keeps an
+/// append small against [`MAX_PENDING_APPEND_BYTES`], so that several can be
+/// pending at a time.
+const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IN_FLIGHT_CREATES: usize = 4;
 const MAX_IN_FLIGHT_DELETES: usize = 4;
 /// Delay before retrying a transiently failed enqueued create, and the initial
@@ -1232,6 +1236,21 @@ impl LogStore for ObjectStoreLogStore {
             .unwrap_or_else(PoisonError::into_inner)
             .flush_candidates(FLUSH_OBJECT_THRESHOLD, FLUSH_DESCRIPTOR_THRESHOLD);
         oldest_pinned_first(candidates)
+    }
+
+    /// Returns `max_batch_bytes`, but at most 8 MiB, in the `durable` mode.
+    ///
+    /// Asks for no split in the `enqueued` mode, whose callers do not wait for
+    /// uploads, and with a `max_batch_bytes` above half of the append budget,
+    /// where the appends could use up the budget before a batch seals on size.
+    fn max_append_bytes(&self) -> Option<usize> {
+        let max_batch_bytes = self.config.max_batch_bytes.as_bytes();
+        if self.ack_mode == AckMode::Enqueued
+            || max_batch_bytes > MAX_PENDING_APPEND_BYTES as u64 / 2
+        {
+            return None;
+        }
+        Some((max_batch_bytes as usize).min(MAX_APPEND_BYTES))
     }
 
     /// Stops the store. While the I/O permit remains valid, creates in flight
@@ -8531,6 +8550,27 @@ mod tests {
         let taken = MAX_PENDING_APPEND_BYTES - entry.estimated_size();
         let permit = store.append_budget.try_acquire_many(taken as u32).unwrap();
         permit.forget();
+    }
+
+    #[tokio::test]
+    async fn test_max_append_bytes_follows_the_mode_and_the_batch_size() {
+        let _serialized = SERIALIZED.lock().await;
+        for (ack_mode, max_batch_bytes, expected) in [
+            (AckMode::Durable, 4 << 20, Some(4 << 20)),
+            (AckMode::Durable, 8 << 20, Some(8 << 20)),
+            (AckMode::Durable, 64 << 20, Some(8 << 20)),
+            (AckMode::Durable, (64 << 20) + 1, None),
+            (AckMode::Enqueued, 8 << 20, None),
+        ] {
+            let config = ObjectStoreWalConfig {
+                max_batch_bytes: ReadableSize(max_batch_bytes),
+                ack_mode,
+                ..manual()
+            };
+            let store = open(memory_store(), &config).await;
+            assert_eq!(expected, store.max_append_bytes());
+            store.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]

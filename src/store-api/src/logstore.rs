@@ -66,6 +66,20 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         Vec::new()
     }
 
+    /// Returns about how many bytes of entries a caller puts into one
+    /// submission before it starts the next, so that the store can persist
+    /// several submissions at a time. The caller compares it with its own
+    /// estimate and ends a submission before the write that would exceed it. A
+    /// submission can still be larger, as a single write is not split. The
+    /// store accepts any size. The default asks for no split.
+    ///
+    /// Only a store that assigns entry ids itself may return a size, as the
+    /// caller then submits again before it applies the previous result, see
+    /// [`Self::submit_batch`].
+    fn max_append_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Resolves a metadata provider into the namespace used by this store.
     /// Backends with node-local namespaces validate the configured root here.
     /// Providers already naming a concrete namespace remain compatible.
