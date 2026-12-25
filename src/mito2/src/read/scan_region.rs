@@ -3748,13 +3748,18 @@ mod tests {
         let neg = fingerprint(vec![col("k0").eq(lit("foo")), col("v1").eq(lit(neg_nan))]).await;
         assert_ne!(pos.filters(), neg.filters());
 
-        // A time-only filter with a NaN literal.
-        let pos = fingerprint(vec![col("k0").eq(lit("foo")), col("ts").gt(lit(f64::NAN))]).await;
-        let neg = fingerprint(vec![col("k0").eq(lit("foo")), col("ts").gt(lit(neg_nan))]).await;
-        assert_ne!(
-            (pos.filters(), pos.time_filters()),
-            (neg.filters(), neg.time_filters())
-        );
+        // A time-only filter with a NaN literal, which goes to `time_filters`.
+        let time_only = |nan: f64| {
+            vec![
+                col("k0").eq(lit("foo")),
+                col("ts").gt_eq(ts_lit(1000)).and(lit(nan).gt(lit(0.0))),
+            ]
+        };
+        let pos = fingerprint(time_only(f64::NAN)).await;
+        let neg = fingerprint(time_only(neg_nan)).await;
+        assert_eq!(1, pos.time_filters().len());
+        assert_eq!(1, neg.time_filters().len());
+        assert_ne!(pos.time_filters(), neg.time_filters());
     }
 
     #[tokio::test]
