@@ -4667,6 +4667,178 @@ mod tests {
         write_json_sst(metadata, batch, 2, "json2_leaf_v1").await
     }
 
+    /// Hints `status` and `region` as leaves and leaves `note` in the remainder.
+    fn two_json_leaf_settings() -> JsonSettings {
+        JsonSettings::try_new(
+            vec![
+                json_type_hint(&["region"], ConcreteDataType::string_datatype()),
+                json_type_hint(&["status"], ConcreteDataType::int64_datatype()),
+            ],
+            Some(0),
+        )
+        .unwrap()
+    }
+
+    fn two_json_leaf_metadata(settings: &JsonSettings) -> Arc<RegionMetadata> {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        for (column_id, name) in [(0, "j"), (1, "r")] {
+            let mut json_schema = ColumnSchema::new(
+                name,
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            json_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings.clone(),
+            ))));
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: json_schema,
+                semantic_type: SemanticType::Field,
+                column_id,
+            });
+        }
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 2,
+        });
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn json2_object_column(
+        rows: &[(Option<i64>, Option<&str>, Option<&str>)],
+        name: &str,
+        settings: &JsonSettings,
+        options: &mut crate::sst::FlatSchemaOptions,
+    ) -> ArrayRef {
+        let legacy: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Arc::new(Field::new("status", DataType::Int64, true)),
+                Arc::new(Field::new("region", DataType::Utf8, true)),
+                Arc::new(Field::new("note", DataType::Utf8, true)),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ],
+            None,
+        ));
+        let extension = Field::new(name, legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2_with_type_hint_mismatch_policy(
+                &extension,
+                settings,
+                settings,
+                TypeHintMismatchPolicy::CoerceOrNull,
+            )
+            .unwrap();
+        options
+            .concretized_json_types
+            .insert(name.to_string(), physical.data_type().clone());
+        physical
+    }
+
+    /// Writes two JSON2 objects per row whose siblings and remainders differ between the
+    /// columns, so a read that mixes them up is visible.
+    async fn two_json_leaf_sst() -> WrittenJsonSst {
+        let settings = two_json_leaf_settings();
+        let mut options = crate::sst::FlatSchemaOptions::default();
+        let j = json2_object_column(
+            &[
+                (Some(500), Some("us-east"), Some("a0")),
+                (Some(404), Some("eu-west"), Some("a1")),
+                (Some(200), Some("us"), Some("a2")),
+                (Some(404), None, Some("a3")),
+                (Some(500), Some("us-west"), None),
+                (Some(300), Some("US-EAST"), Some("a5")),
+                (Some(500), Some("us-east-1"), Some("a6")),
+                (Some(418), Some("us-"), Some("a7")),
+            ],
+            "j",
+            &settings,
+            &mut options,
+        );
+        let r = json2_object_column(
+            &[
+                (Some(200), Some("eu-west"), Some("b0")),
+                (Some(500), Some("ap-south"), Some("b1")),
+                (Some(500), None, Some("b2")),
+                (Some(404), Some("us-east"), Some("b3")),
+                (Some(201), Some("us-west"), Some("b4")),
+                (Some(200), Some("eu-central"), Some("b5")),
+                (Some(200), Some("us-east-1"), Some("b6")),
+                (Some(418), Some("us-"), Some("b7")),
+            ],
+            "r",
+            &settings,
+            &mut options,
+        );
+        let metadata = two_json_leaf_metadata(&settings);
+        let schema = crate::sst::to_flat_sst_arrow_schema(&metadata, &options);
+        let rows = 8;
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "j" => j.clone(),
+                "r" => r.clone(),
+                "ts" => Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64))
+                    as ArrayRef,
+                "__primary_key" => dictionary_pk(rows),
+                "__sequence" => Arc::new(UInt64Array::from_value(1, rows)) as ArrayRef,
+                "__op_type" => {
+                    Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)) as ArrayRef
+                }
+                other => panic!("unexpected column {other}"),
+            })
+            .collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(schema, columns).unwrap();
+        write_json_sst(metadata, batch, 2, "json2_leaf_objects").await
+    }
+
+    fn two_json_read_columns(sst: &WrittenJsonSst) -> ReadColumns {
+        let ts = sst.metadata.time_index_column().column_id;
+        ReadColumns::new(vec![0, 1, ts]).with_json_target_types(BTreeMap::from([
+            (0, JsonNativeType::Variant),
+            (1, JsonNativeType::Variant),
+        ]))
+    }
+
+    fn json_leaf(sst: &WrittenJsonSst, path: &[&str]) -> usize {
+        find_json_leaf_index(
+            sst.parquet_schema(),
+            &path
+                .iter()
+                .map(|segment| segment.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn json_remainder_leaf(sst: &WrittenJsonSst, root: &str) -> usize {
+        let prefix = format!("{}.{}", root, datatypes::json::JSON2_REMAINDER_FIELD_NAME);
+        (0..sst.parquet_schema().num_columns())
+            .find(|leaf| {
+                sst.parquet_schema()
+                    .column(*leaf)
+                    .path()
+                    .string()
+                    .starts_with(&prefix)
+            })
+            .unwrap()
+    }
+
     fn behavior_read_columns(sst: &WrittenJsonSst) -> ReadColumns {
         let ids = sst
             .metadata
@@ -4773,6 +4945,90 @@ mod tests {
         assert_eq!(ordinary_rows, json_rows, "rows");
         assert_eq!(expected_groups, json_groups.as_slice(), "row groups");
         assert_eq!(expected_rows, json_rows.as_slice(), "rows");
+    }
+
+    /// Returns the time index and both complete JSON2 objects of every emitted row.
+    fn json_object_rows(
+        batches: &[RecordBatch],
+    ) -> Vec<(i64, serde_json::Value, serde_json::Value)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ts_index = batch.schema().index_of("ts").unwrap();
+            let ts = batch
+                .column(ts_index)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            let j = JsonArray::from(batch.column_by_name("j").unwrap());
+            let r = JsonArray::from(batch.column_by_name("r").unwrap());
+            for i in 0..batch.num_rows() {
+                rows.push((
+                    ts.value(i),
+                    j.try_get_value(i).unwrap(),
+                    r.try_get_value(i).unwrap(),
+                ));
+            }
+        }
+        rows
+    }
+
+    async fn read_json_objects(
+        sst: &WrittenJsonSst,
+        predicate: Option<Predicate>,
+        read_cols: ReadColumns,
+    ) -> Vec<(i64, serde_json::Value, serde_json::Value)> {
+        let (context, selection, _) = build_reader_input_for(behavior_builder(
+            sst,
+            predicate,
+            Some(read_cols),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap();
+        let mut reader = ParquetReader::new(context, selection).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        json_object_rows(&batches)
+    }
+
+    /// Reads without a predicate and evaluates `expr` above the reader, the way the
+    /// `FilterExec` above a scan does.
+    async fn read_json_objects_filtered_above(
+        sst: &WrittenJsonSst,
+        expr: Expr,
+        read_cols: ReadColumns,
+    ) -> Vec<(i64, serde_json::Value, serde_json::Value)> {
+        let (context, selection, _) = build_reader_input_for(behavior_builder(
+            sst,
+            None,
+            Some(read_cols),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap();
+        let mut reader = ParquetReader::new(context, selection).await.unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = reader.next_record_batch().await.unwrap() {
+            batches.push(batch);
+        }
+        let schema = batches
+            .first()
+            .map(RecordBatch::schema)
+            .unwrap_or_else(|| sst.metadata.schema.arrow_schema().clone());
+        let upper = Predicate::to_physical_expr(&expr, &schema).unwrap();
+        let filtered = batches
+            .iter()
+            .map(|batch| batch_filter(batch, &upper).unwrap())
+            .collect::<Vec<_>>();
+        json_object_rows(&filtered)
     }
 
     #[tokio::test]
@@ -5054,7 +5310,7 @@ mod tests {
         let reuse_context = build_reader_input_for(behavior_builder(
             &sst,
             Some(reuse_predicate),
-            Some(read_cols),
+            Some(read_cols.clone()),
             PreFilterMode::All,
             false,
             Arc::default(),
@@ -5075,6 +5331,50 @@ mod tests {
             .filter(|leaf| reuse_projection.leaf_included(*leaf))
             .collect::<Vec<_>>();
         assert_eq!(vec![i_leaf], included);
+
+        // The same string leaf reached through the default and an explicit `Utf8` return
+        // type still narrows to that one leaf.
+        let string_reuse_context = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![
+                json_str_eq("j", "s", "x"),
+                json_str_typed_eq("j", "s", "x"),
+            ])),
+            Some(read_cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap()
+        .0;
+        let string_reuse_prefilter = string_reuse_context
+            .reader_builder()
+            .prefilter_builder
+            .as_ref()
+            .unwrap()
+            .build(2);
+        let string_reuse_projection =
+            prefilter_read_projection(&string_reuse_prefilter, sst.parquet_schema()).unwrap();
+        let included = (0..sst.parquet_schema().num_columns())
+            .filter(|leaf| string_reuse_projection.leaf_included(*leaf))
+            .collect::<Vec<_>>();
+        assert_eq!(vec![json_leaf(&sst, &["j", "s"])], included);
+
+        // A different type on the same path is not bound to the leaf of the access above, so
+        // it neither narrows the prefilter nor fails the scan.
+        let (groups, rows) = run_behavior(
+            &sst,
+            Predicate::new(vec![
+                json_i64_eq("j", "i", 50),
+                json_get_typed("j", "i", Some(ScalarValue::Float64(None)))
+                    .eq(lit(ScalarValue::Float64(Some(50.0)))),
+            ]),
+        )
+        .await;
+        assert_eq!(vec![2], groups);
+        assert_eq!(vec![4], rows);
 
         let (groups, rows) = run_behavior(
             &sst,
@@ -5105,6 +5405,160 @@ mod tests {
         assert_eq!(ord_rows, json_rows);
         assert!(json_rows.contains(&0));
         assert!(json_rows.contains(&4));
+    }
+
+    /// A predicate on one JSON2 leaf keeps the complete objects of that column and of
+    /// another JSON2 column.
+    ///
+    /// The prefilter reads only `j.status`, so the main read must not reuse that narrow
+    /// projection: the siblings and the remainder of `j` must survive and `r` must keep its
+    /// own values. The reference scan reads the same projection without a predicate and
+    /// evaluates the original predicate above the reader.
+    #[tokio::test]
+    async fn test_json_leaf_pushdown_returns_complete_json2_objects() {
+        let sst = two_json_leaf_sst().await;
+        let read_cols = two_json_read_columns(&sst);
+        let predicate_expr = json_i64_eq("j", "status", 500);
+
+        let (context, selection, _) = build_reader_input_for(behavior_builder(
+            &sst,
+            Some(Predicate::new(vec![predicate_expr.clone()])),
+            Some(read_cols.clone()),
+            PreFilterMode::All,
+            false,
+            Arc::default(),
+            CacheStrategy::Disabled,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![0, 2, 3],
+            selection
+                .iter()
+                .map(|(group, _)| *group)
+                .collect::<Vec<_>>(),
+            "statistics rule out the group without a matching `j.status`"
+        );
+        let prefilter = context
+            .reader_builder()
+            .prefilter_builder
+            .as_ref()
+            .unwrap()
+            .build(0);
+        let projection = prefilter_read_projection(&prefilter, sst.parquet_schema()).unwrap();
+        assert!(projection.leaf_included(json_leaf(&sst, &["j", "status"])));
+        assert!(!projection.leaf_included(json_remainder_leaf(&sst, "j")));
+        assert!(!projection.leaf_included(json_leaf(&sst, &["j", "region"])));
+
+        let optimized = read_json_objects(
+            &sst,
+            Some(Predicate::new(vec![predicate_expr.clone()])),
+            read_cols.clone(),
+        )
+        .await;
+        let reference = read_json_objects_filtered_above(&sst, predicate_expr, read_cols).await;
+        assert_eq!(
+            vec![0, 4, 6],
+            reference.iter().map(|row| row.0).collect::<Vec<_>>(),
+            "the predicate keeps the rows whose `j.status` is 500"
+        );
+        assert_eq!(
+            reference, optimized,
+            "the pushed-down read keeps every row and complete object of the reference"
+        );
+
+        let (_, j, r) = &reference[0];
+        assert_eq!(serde_json::Value::from(500_i64), j["status"]);
+        assert_eq!(serde_json::Value::from("us-east"), j["region"]);
+        assert_eq!(serde_json::Value::from("a0"), j["note"]);
+        assert_eq!(serde_json::Value::from(200_i64), r["status"]);
+        assert_eq!(serde_json::Value::from("eu-west"), r["region"]);
+        assert_eq!(serde_json::Value::from("b0"), r["note"]);
+
+        let (_, j, r) = &reference[1];
+        assert_eq!(serde_json::Value::from("us-west"), j["region"]);
+        assert_eq!(serde_json::Value::from(201_i64), r["status"]);
+        assert_eq!(serde_json::Value::from("us-west"), r["region"]);
+        assert_eq!(serde_json::Value::from("b4"), r["note"]);
+
+        let (_, j, r) = &reference[2];
+        assert_eq!(serde_json::Value::from("us-east-1"), j["region"]);
+        assert_eq!(serde_json::Value::from("a6"), j["note"]);
+        assert_eq!(serde_json::Value::from(200_i64), r["status"]);
+        assert_eq!(serde_json::Value::from("us-east-1"), r["region"]);
+        assert_eq!(serde_json::Value::from("b6"), r["note"]);
+    }
+
+    /// A regex on a bound string leaf keeps the rows the original predicate keeps.
+    ///
+    /// JSON2 string leaves are `Utf8View` columns, so the prefilter has to evaluate a regex
+    /// on views instead of failing the scan. Matching, non-matching and NULL values cover
+    /// both the positive and the negated operator, and the reference scan applies the
+    /// original regex above the reader.
+    #[tokio::test]
+    async fn test_json_leaf_prefilter_regex_matches_upper_filter() {
+        let sst = two_json_leaf_sst().await;
+        let read_cols = two_json_read_columns(&sst);
+        let region_leaf = json_leaf(&sst, &["j", "region"]);
+        let status_leaf = json_leaf(&sst, &["j", "status"]);
+        let remainder_leaf = json_remainder_leaf(&sst, "j");
+
+        for (op, expected) in [
+            (Operator::RegexMatch, vec![0, 4]),
+            (Operator::RegexNotMatch, vec![1, 2, 5, 6]),
+        ] {
+            let expr = json_str_cmp("j", "region", op, "^us-[a-z]+$");
+
+            let (context, selection, _) = build_reader_input_for(behavior_builder(
+                &sst,
+                Some(Predicate::new(vec![expr.clone()])),
+                Some(read_cols.clone()),
+                PreFilterMode::All,
+                false,
+                Arc::default(),
+                CacheStrategy::Disabled,
+            ))
+            .await
+            .unwrap();
+            let reader_builder = context.reader_builder();
+            let prefilter = reader_builder.prefilter_builder.as_ref().unwrap().build(0);
+            let projection = prefilter_read_projection(&prefilter, sst.parquet_schema()).unwrap();
+            assert!(
+                projection.leaf_included(region_leaf),
+                "{op:?} must prefilter on the bound string leaf"
+            );
+            assert!(!projection.leaf_included(status_leaf));
+            assert!(!projection.leaf_included(remainder_leaf));
+
+            // The leaf predicate drops rows in the prefilter pass instead of being skipped.
+            let mut filtered_rows = 0;
+            for group in selection.iter().map(|(group, _)| *group) {
+                filtered_rows += execute_test_prefilter(reader_builder, group)
+                    .await
+                    .filtered_rows;
+            }
+            assert!(
+                filtered_rows > 0,
+                "{op:?} must drop rows in the prefilter, not only above the reader"
+            );
+
+            let optimized = read_json_objects(
+                &sst,
+                Some(Predicate::new(vec![expr.clone()])),
+                read_cols.clone(),
+            )
+            .await;
+            let reference = read_json_objects_filtered_above(&sst, expr, read_cols.clone()).await;
+            assert_eq!(
+                expected,
+                reference.iter().map(|row| row.0).collect::<Vec<_>>(),
+                "{op:?} must keep the rows the regex selects"
+            );
+            assert_eq!(
+                reference, optimized,
+                "{op:?} must keep every row and complete object of the upper filter"
+            );
+        }
     }
 
     #[tokio::test]
