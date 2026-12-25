@@ -102,10 +102,13 @@ use promql_parser::parser::{
 };
 use regex::{self, Regex};
 use snafu::{OptionExt, ResultExt, ensure};
+use sql::util::{extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial};
+use sqlparser::ast::{ObjectName, ObjectNamePart};
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, is_metric_engine_internal_column,
 };
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::parser::{
@@ -116,11 +119,11 @@ use crate::promql::error::{
     CatalogSnafu, ColumnNotFoundSnafu, DataFusionPlanningSnafu, ExpectRangeSelectorSnafu,
     FunctionInvalidArgumentSnafu, InvalidDestinationLabelNameSnafu, InvalidLabelNameSnafu,
     InvalidRegularExpressionSnafu, InvalidTimeRangeSnafu, MultiFieldsNotSupportedSnafu,
-    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NoMetricMatcherSnafu,
-    RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu, TableNameNotFoundSnafu,
-    TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu, UnknownTableSnafu,
-    UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu, ZeroRangeSelectorSnafu,
-    ZeroSubqueryStepSnafu,
+    MultipleMetricMatchersSnafu, MultipleVectorSnafu, NarthexTableUnsupportedSnafu,
+    NoMetricMatcherSnafu, RangeVectorInRangeQuerySnafu, Result, SubqueryTimestampOutOfRangeSnafu,
+    TableNameNotFoundSnafu, TimeIndexNotFoundSnafu, UnexpectedPlanExprSnafu, UnexpectedTokenSnafu,
+    UnknownTableSnafu, UnsupportedExprSnafu, UnsupportedMatcherOpSnafu, ValueNotFoundSnafu,
+    ZeroRangeSelectorSnafu, ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
 use crate::query_engine::QueryEngineState;
@@ -172,6 +175,8 @@ const MAX_SCATTER_POINTS: i64 = 400;
 /// Interval 1 hour in millisecond
 const INTERVAL_1H: i64 = 60 * 60 * 1000;
 
+const NARTHEX_SST_FORMAT: &str = "narthex";
+
 #[derive(Default, Debug, Clone)]
 struct PromPlannerContext {
     // query parameters
@@ -211,6 +216,7 @@ struct PromPlannerContext {
     /// The matcher for selectors (normal matchers).
     selector_matcher: Vec<Matcher>,
     schema_name: Option<String>,
+    allow_legacy_narthex: bool,
     /// The range in millisecond of range selector. None if there is no range selector.
     range: Option<Millisecond>,
     /// The offset in milliseconds the window of the last planned range selector is folded with,
@@ -386,9 +392,30 @@ impl PromPlanner {
         promql_annotations: Option<PromqlAnnotationCollector>,
         native_fused: bool,
     ) -> Result<LogicalPlan> {
+        Self::stmt_to_plan_with_native_route(
+            table_provider,
+            stmt,
+            query_engine_state,
+            promql_annotations,
+            native_fused,
+            native_fused,
+        )
+        .await
+    }
+
+    pub(crate) async fn stmt_to_plan_with_native_route(
+        table_provider: DfTableSourceProvider,
+        stmt: &EvalStmt,
+        query_engine_state: &QueryEngineState,
+        promql_annotations: Option<PromqlAnnotationCollector>,
+        native_fused: bool,
+        allow_legacy_narthex: bool,
+    ) -> Result<LogicalPlan> {
+        let mut ctx = PromPlannerContext::from_eval_stmt(stmt)?;
+        ctx.allow_legacy_narthex = allow_legacy_narthex;
         let mut planner = Self {
             table_provider,
-            ctx: PromPlannerContext::from_eval_stmt(stmt)?,
+            ctx,
             promql_annotations,
             native_fused,
             // The statement's own expression is offered below before anything else is planned, so
@@ -2592,18 +2619,9 @@ impl PromPlanner {
         // let promql_parser::parser::ast::Extension { expr } = ext_expr;
         let expr = &ext_expr.expr;
         let children = expr.children();
-        if self.native_fused
-            && !matches!(
-                expr.name(),
-                ANALYZE_NODE_NAME
-                    | ANALYZE_VERBOSE_NODE_NAME
-                    | EXPLAIN_NODE_NAME
-                    | EXPLAIN_VERBOSE_NODE_NAME
-                    | ALIAS_NODE_NAME
-            )
-        {
+        if self.native_fused && !is_statement_wrapper(expr.name()) {
             return Err(native::declined_statement(
-                "unsupported_statement_extension",
+                "this PromQL extension is not supported by the native route",
             ));
         }
         let native_plan = match expr.name() {
@@ -3139,13 +3157,7 @@ impl PromPlanner {
     }
 
     fn table_from_source(&self, source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
-        Ok(source
-            .downcast_ref::<DefaultTableSource>()
-            .context(UnknownTableSnafu)?
-            .table_provider
-            .downcast_ref::<DfTableProviderAdapter>()
-            .context(UnknownTableSnafu)?
-            .table())
+        table_from_source(source)
     }
 
     fn table_ref(&self) -> Result<TableReference> {
@@ -3332,6 +3344,10 @@ impl PromPlanner {
             return Ok(None);
         }
         let physical_table = self.table_from_source(&physical_provider)?;
+        self.ensure_legacy_backing_supported(
+            &logical_info.name,
+            physical_table.table_info().as_ref(),
+        )?;
         let has_table_id = physical_table
             .schema()
             .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
@@ -3362,8 +3378,9 @@ impl PromPlanner {
             .resolve_table(table_ref.clone())
             .await
             .context(CatalogSnafu)?;
-
         let logical_table = self.table_from_source(&provider)?;
+        let logical_info = logical_table.table_info();
+        self.ensure_legacy_backing_supported(&logical_info.name, logical_info.as_ref())?;
 
         // Try to rewrite the table scan to physical table scan if possible.
         let mut maybe_phy_table_ref = table_ref.clone();
@@ -3376,7 +3393,7 @@ impl PromPlanner {
         {
             maybe_phy_table_ref = physical_table_ref;
             scan_provider = physical_provider;
-            table_id_filter = Some(logical_table.table_info().ident.table_id);
+            table_id_filter = Some(logical_info.ident.table_id);
         }
 
         let scan_table = self.table_from_source(&scan_provider)?;
@@ -3546,6 +3563,20 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)?;
         Ok(result)
+    }
+
+    fn ensure_legacy_backing_supported(
+        &self,
+        logical_table: &str,
+        backing_table: &table::metadata::TableInfo,
+    ) -> Result<()> {
+        ensure!(
+            self.ctx.allow_legacy_narthex || !is_narthex_table_info(backing_table),
+            NarthexTableUnsupportedSnafu {
+                table: logical_table.to_string(),
+            }
+        );
+        Ok(())
     }
 
     fn collect_row_key_tag_columns_from_plan(
@@ -6931,6 +6962,130 @@ impl PromPlanner {
             .build()
             .context(DataFusionPlanningSnafu)
     }
+}
+
+fn table_from_source(source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
+    Ok(source
+        .downcast_ref::<DefaultTableSource>()
+        .context(UnknownTableSnafu)?
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()
+        .context(UnknownTableSnafu)?
+        .table())
+}
+
+fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
+    if table_info.meta.engine == METRIC_ENGINE_NAME {
+        return table_info.meta.options.is_narthex_physical_table();
+    }
+    table_info
+        .meta
+        .options
+        .extra_options
+        .get(SST_FORMAT_KEY)
+        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT))
+}
+
+fn selector_table(name: ObjectName) -> Option<(Option<String>, String)> {
+    let parts = name
+        .0
+        .into_iter()
+        .filter_map(|part| match part {
+            ObjectNamePart::Identifier(ident) => Some(ident.value),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    match parts.as_slice() {
+        [table] => Some((None, table.clone())),
+        [schema, table] => Some((Some(schema.clone()), table.clone())),
+        _ => None,
+    }
+}
+
+/// Whether `name` is a TQL statement wrapper the planner builds around the expression it carries.
+fn is_statement_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        ANALYZE_NODE_NAME
+            | ANALYZE_VERBOSE_NODE_NAME
+            | EXPLAIN_NODE_NAME
+            | EXPLAIN_VERBOSE_NODE_NAME
+            | ALIAS_NODE_NAME
+    )
+}
+
+/// The expression a TQL statement carries under its wrappers, peeling nested ones. Any other
+/// extension stays in place, so table extraction keeps treating it as unresolved.
+fn unwrap_statement_wrappers(mut expr: &PromExpr) -> &PromExpr {
+    while let PromExpr::Extension(extension) = expr {
+        if !is_statement_wrapper(extension.expr.name()) {
+            break;
+        }
+        let [child] = extension.expr.children() else {
+            break;
+        };
+        expr = child;
+    }
+    expr
+}
+
+pub(crate) fn statement_tables(stmt: &EvalStmt) -> (bool, Vec<(Option<String>, String)>) {
+    let expr = unwrap_statement_wrappers(&stmt.expr);
+    let discovers = extract_tables_from_prom_expr_checked(expr).is_none();
+    let named = extract_tables_from_prom_expr_partial(expr)
+        .into_iter()
+        .filter_map(selector_table)
+        .collect();
+    (discovers, named)
+}
+
+pub(crate) async fn named_tables_back_narthex(
+    table_provider: &mut DfTableSourceProvider,
+    tables: &[(Option<String>, String)],
+) -> Result<Option<String>> {
+    let mut seen = HashSet::new();
+    for (schema, table) in tables {
+        if !seen.insert((schema.as_deref(), table.as_str())) {
+            continue;
+        }
+        let table_ref = match schema {
+            Some(schema) => TableReference::partial(schema.as_str(), table.as_str()),
+            None => TableReference::bare(table.as_str()),
+        };
+        let provider = match table_provider.resolve_table(table_ref).await {
+            Ok(provider) => provider,
+            Err(error) if error.status_code() == StatusCode::TableNotFound => continue,
+            Err(error) => return Err(error).context(CatalogSnafu),
+        };
+        let logical_table = table_from_source(&provider)?;
+        let info = logical_table.table_info();
+        if is_narthex_table_info(&info) {
+            return Ok(Some(info.name.clone()));
+        }
+        if info.meta.engine == METRIC_ENGINE_NAME
+            && let Some(physical_name) = info
+                .meta
+                .options
+                .extra_options
+                .get(LOGICAL_TABLE_METADATA_KEY)
+        {
+            let physical_ref = match schema {
+                Some(schema) => TableReference::partial(schema.as_str(), physical_name.as_str()),
+                None => TableReference::bare(physical_name.as_str()),
+            };
+            match table_provider.resolve_table(physical_ref).await {
+                Ok(provider) => {
+                    let physical_table = table_from_source(&provider)?;
+                    if is_narthex_table_info(physical_table.table_info().as_ref()) {
+                        return Ok(Some(info.name.clone()));
+                    }
+                }
+                Err(error) if error.status_code() == StatusCode::TableNotFound => {}
+                Err(error) => return Err(error).context(CatalogSnafu),
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Default, Debug)]

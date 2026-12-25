@@ -1003,10 +1003,36 @@ pub fn fused_output_schema(
     time_index: &str,
     field_kind: FieldKind,
 ) -> datafusion::common::Result<DFSchemaRef> {
-    let field_type = match field_kind {
-        FieldKind::Float => ArrowDataType::Float64,
-        FieldKind::Histogram => native_histogram_value_type().as_arrow_type(),
-    };
+    rows_schema(
+        fields.iter().map(|name| (name.as_str(), field_kind)),
+        tags,
+        time_index,
+    )
+}
+
+/// A bare discovery has one logical field but can return either sample kind on each row.
+pub fn mixed_selector_schema(
+    expression: &str,
+    tags: &[String],
+    time_index: &str,
+) -> datafusion::common::Result<DFSchemaRef> {
+    let histogram = format!("{expression}.histogram");
+    rows_schema(
+        [
+            (expression, FieldKind::Float),
+            (histogram.as_str(), FieldKind::Histogram),
+        ]
+        .into_iter(),
+        tags,
+        time_index,
+    )
+}
+
+fn rows_schema<'a>(
+    fields: impl ExactSizeIterator<Item = (&'a str, FieldKind)>,
+    tags: &[String],
+    time_index: &str,
+) -> datafusion::common::Result<DFSchemaRef> {
     let mut columns = Vec::with_capacity(fields.len() + tags.len() + 1);
     // Marked as the existing planner marks it, for `RANGE` queries and schema conversion.
     columns.push((
@@ -1023,8 +1049,12 @@ pub fn fused_output_schema(
             )])),
         ),
     ));
-    for name in fields {
-        columns.push((None, Arc::new(Field::new(name, field_type.clone(), true))));
+    for (name, kind) in fields {
+        let field_type = match kind {
+            FieldKind::Float => ArrowDataType::Float64,
+            FieldKind::Histogram => native_histogram_value_type().as_arrow_type(),
+        };
+        columns.push((None, Arc::new(Field::new(name, field_type, true))));
     }
     for name in tags {
         let mut field = Field::new(name, ArrowDataType::Utf8, true);

@@ -403,10 +403,23 @@ metadata_cache_tti = "5m"
 [query]
 
 ## Enable experimental native PromQL execution for compatible queries.
-## This is the engine-wide default: a session
-## SET query.experimental_native_promql = true or a per-request
-## query.experimental_native_promql option overrides it, in that order.
-## Default: false
+##
+## The query option `query.experimental_native_promql` can be set per session
+## with `SET` or per request, overriding this engine-wide default in that order.
+## When stated, `true` routes compatible queries natively and `false` keeps the
+## legacy planner, which rejects named Narthex-backed tables. When the query
+## option is unset and this default is `false`, routing depends on the
+## statement: discovery selectors and queries naming a Narthex-backed table use
+## Native PromQL, while other queries stay on the legacy planner. A `true`
+## engine default routes every compatible query natively unless the query option
+## states `false`.
+##
+## On the Prometheus HTTP instant and range endpoints, automatic and explicit
+## Native routing evaluate discovery as one query, including bare selectors.
+## The limit is 1024 independent scans per discovered selector; compatible
+## metrics can share a scan. Explicit Legacy routing expands one discovery
+## selector and rejects more than 1024 names instead of truncating.
+## Default: `false`
 #+ experimental_native_promql = false
 
 ## Parallelism of the query engine.

@@ -63,7 +63,9 @@ use common_query::series_frame::{
     unpack_aggregate_state, unpack_evaluated_series, unpack_raw_series,
 };
 use common_recordbatch::adapter::{NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics};
-use datafusion::arrow::array::{ArrayRef, Float64Array, StringArray, TimestampMillisecondArray};
+use datafusion::arrow::array::{
+    ArrayRef, BooleanArray, Float64Array, StringArray, TimestampMillisecondArray, new_null_array,
+};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -85,15 +87,17 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use datatypes::data_type::DataType as _;
-use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateSchema as FrameStateSchema, StateSeries};
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, SeriesFrameDeclaration, aggregate_state_frame_schema,
 };
 use datatypes::series::histogram::{BucketSideView, HistogramView};
 use datatypes::series::raw::RawSeriesChunk;
-use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesSchema};
+use datatypes::series::samples::{
+    DenseSamplesRef, FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema,
+};
 use datatypes::series::time::{EvalGrid, GridSpec};
+use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RawLabelSource;
@@ -109,7 +113,7 @@ use crate::extension_plan::{RawSeriesSourceExec, SeriesRouting};
 use crate::grid_series::METADATA_LABELS;
 use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
 use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, SourceFacts};
-use crate::native::metrics::NodeMetricsSnapshot;
+use crate::native::metrics::{NodeMetrics, NodeMetricsSnapshot};
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
     NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
@@ -117,7 +121,7 @@ use crate::native::plan::{
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
-use crate::source::materialize_raw_labels;
+use crate::source::{is_stale_sample, materialize_raw_labels};
 use crate::vector_match::{BinaryMatching, DuplicateCandidate, DuplicateEvidence, MatchingLabels};
 
 #[cfg(test)]
@@ -642,6 +646,29 @@ impl FusedSeries {
         };
         let trees = split.into_trees()?;
         Ok(Some((trees.partial, trees.final_tree)))
+    }
+
+    /// A sub-millisecond range selector must reach its row sink as raw samples. The input
+    /// binding already names the finest unit across all members, including on empty partitions.
+    pub fn raw_matrix_window(
+        tree: &NativeTree,
+        format: FusedOutputFormat,
+    ) -> Option<(RawTimeUnit, GridSpec)> {
+        if format == FusedOutputFormat::PlainRows
+            && let NativeExpr::Instant { input, op } = &tree.root().expr
+            && op.value == InstantValue::MatrixRows
+            && op.lookback_ms == 0
+            && op.offset_ms == 0
+            && op.at_ms.is_none()
+            && op.output_grid.spec().step_ms == 1
+            && let NativeExpr::Input(bound) = &input.expr
+            && bound.output.samples()?.eval_grid.is_none()
+            && !bound.time_unit.is_whole_millis()
+        {
+            Some((bound.time_unit, op.output_grid.spec()))
+        } else {
+            None
+        }
     }
 
     /// The evaluated series-frame schema declared by a native tree's root.
@@ -1857,7 +1884,30 @@ fn classify_plain_output(
     promql: &str,
 ) -> DataFusionResult<Vec<OutputColumn>> {
     match &tree.root().output {
-        NativeType::Samples(series) => classify_output(schema, &series.fields, tags, time, promql),
+        NativeType::Samples(series) => {
+            if series.fields.len() == 1
+                && schema.fields().len() == tags.len() + 3
+                && tags.iter().any(|tag| tag == METRIC_NAME)
+                && let NativeExpr::Instant { input, op } = &tree.root().expr
+                && matches!(op.value, InstantValue::Row | InstantValue::MatrixRows)
+                && let NativeExpr::Input(bound) = &input.expr
+                && bound
+                    .output
+                    .samples()
+                    .is_some_and(|s| s.eval_grid.is_none())
+                && crate::native::segment::mixed_selector_schema(promql, tags, time)?.inner()
+                    == schema
+            {
+                let mut columns = vec![
+                    OutputColumn::Time,
+                    OutputColumn::MixedField(FieldKind::Float),
+                    OutputColumn::MixedField(FieldKind::Histogram),
+                ];
+                columns.extend((0..tags.len()).map(OutputColumn::Tag));
+                return Ok(columns);
+            }
+            classify_output(schema, &series.fields, tags, time, promql)
+        }
         NativeType::Scalar(_) => {
             let fields = scalar_root_fields(schema, tags, time)?;
             classify_output(schema, &fields, tags, time, promql)
@@ -1902,8 +1952,7 @@ fn validate_physical_tree(
 
 /// The sample kind an output field column carries.
 ///
-/// A field's samples are floats or native histograms: the raw frame keeps those two payloads apart,
-/// and a field never mixes them. The kind decides the Arrow column the conversion writes.
+/// The sample payload a typed operator consumes or a value column publishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FieldKind {
     /// One `Float64` cell per row.
@@ -1919,6 +1968,8 @@ pub(crate) enum OutputColumn {
     Time,
     /// Series field by index in the bound series schema.
     Field { index: usize, kind: FieldKind },
+    /// One of the two mutually exclusive projections of a bare selector's single field.
+    MixedField(FieldKind),
     /// Declared logical tag by index in the caller-supplied tag list.
     Tag(usize),
 }
@@ -2897,8 +2948,10 @@ impl ExecutionPlan for FusedSeriesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        if let Some((unit, window)) = FusedSeries::raw_matrix_window(&self.tree, self.format) {
+            return self.raw_matrix_stream(partition, context, unit, window);
+        }
         match self.output_kind()? {
-            // A row table is the query's answer, not a publication another native operator reads.
             FusedOutputKind::Rows => Ok(Box::pin(FusedSeriesStream {
                 execution: self.output_stream(partition, context)?,
                 classification: Arc::clone(&self.classification),
@@ -2988,11 +3041,7 @@ impl FusedSeriesExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<FusedExecution> {
-        if partition >= self.properties.partitioning.partition_count() {
-            return Err(DataFusionError::Execution(
-                "FusedSeries output partition is out of range".into(),
-            ));
-        }
+        self.check_partition(partition)?;
         let partitions = self.properties.partitioning.partition_count();
         let needs_evidence = partitions > 1 && native_tree_has_vector_binary(self.tree.root());
         let evidence = if needs_evidence {
@@ -3037,8 +3086,136 @@ impl FusedSeriesExec {
             state.set_annotations(Some(collector.clone()));
         }
         state.register_metrics(&self.metric, partition);
-        let mut streams: Vec<futures::stream::BoxStream<'static, Result<FusedFeed, BoxedError>>> =
-            Vec::new();
+        let streams = self.input_streams(partition, context)?;
+        let input_ids = (0..self.series_schemas.len())
+            .map(|source| state.input_ids(source).collect())
+            .collect();
+        let mut executor = NativeExecutor::new(state);
+        let inputs = if streams.is_empty() {
+            executor.end_of_input()?;
+            None
+        } else {
+            Some(futures::stream::select_all(streams))
+        };
+        Ok(FusedExecution {
+            evidence_claim,
+            inputs,
+            executor: Some(executor),
+            input_ids,
+            done: false,
+        })
+    }
+
+    fn check_partition(&self, partition: usize) -> DataFusionResult<()> {
+        if partition >= self.properties.partitioning.partition_count() {
+            return Err(DataFusionError::Execution(
+                "FusedSeries output partition is out of range".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn raw_matrix_stream(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        unit: RawTimeUnit,
+        window: GridSpec,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        self.check_partition(partition)?;
+        let streams = self.input_streams(partition, context)?;
+        let [stream]: [FusedFeedStream; 1] = streams.try_into().map_err(|_| {
+            DataFusionError::Execution("matrix rows require exactly one input".into())
+        })?;
+        let root = NodeMetrics::default();
+        let input = NodeMetrics::default();
+        root.register("root", &self.metric, partition);
+        input.register("root.input", &self.metric, partition);
+        let classification = Arc::clone(&self.classification);
+        let tags = Arc::clone(&self.tags);
+        let schema = Arc::clone(&self.output_schema);
+        let convert = move |feed: FusedFeed| {
+            // Borrow the chunk so the producer's charge covers the entire conversion.
+            let FusedChunk::Raw(chunk) = &feed.chunk else {
+                return Err(DataFusionError::Execution(
+                    "matrix rows require raw samples".into(),
+                ));
+            };
+            let ticks = chunk.time.as_buffer();
+            input.record_input(1, ticks.len());
+            input.record_output(1, ticks.len());
+            root.record_input(1, ticks.len());
+            let _timer = root.timer();
+            let metric = chunk
+                .metric
+                .as_ref()
+                .ok_or_else(|| DataFusionError::Execution("matrix rows require labels".into()))?;
+            // The folded @ and offset give (start_ms - 1, last_ms]. Compare before truncating
+            // payloads: even distinct ticks with identical published timestamps are separate rows.
+            let mut keep = Vec::with_capacity(ticks.len());
+            let mut timestamps = Vec::with_capacity(ticks.len());
+            for &tick in ticks.iter() {
+                let position = i128::from(unit.window_ms(tick, 0)?) - i128::from(window.start_ms);
+                keep.push((0..i128::from(window.len)).contains(&position));
+                timestamps.push(unit.payload_ms(tick, 0)?);
+            }
+            for field in chunk.fields.iter() {
+                for (keep, sample) in keep.iter_mut().zip(field.iter()) {
+                    *keep &= !is_stale_sample(&sample);
+                }
+            }
+            let mut batch = samples_to_record_batch(
+                &classification,
+                &tags,
+                &schema,
+                timestamps.into(),
+                metric,
+                &chunk.fields,
+            )?;
+            if keep.contains(&false) {
+                batch = datafusion::arrow::compute::filter_record_batch(
+                    &batch,
+                    &BooleanArray::from(keep),
+                )?;
+            }
+            if chunk.is_last {
+                input.record_completed_series(1);
+                root.record_completed_series(1);
+            }
+            let values = classification
+                .iter()
+                .zip(batch.columns())
+                .filter(|(column, _)| {
+                    matches!(
+                        column,
+                        OutputColumn::Field { .. } | OutputColumn::MixedField(_)
+                    )
+                })
+                .map(|(_, array)| array.len() - array.null_count())
+                .sum();
+            root.record_output(1, values);
+            Ok::<_, DataFusionError>(batch)
+        };
+        let batches =
+            futures::stream::try_unfold((stream, convert), |(mut stream, convert)| async move {
+                let Some(feed) = stream.next().await else {
+                    return Ok(None);
+                };
+                let feed = feed.map_err(|error| DataFusionError::External(Box::new(error)))?;
+                Ok(Some((convert(feed)?, (stream, convert))))
+            });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.output_schema.clone(),
+            batches,
+        )))
+    }
+
+    fn input_streams(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DataFusionResult<Vec<FusedFeedStream>> {
+        let mut streams = Vec::new();
         let bound_inputs = self.tree.root().inputs();
         for (source, (input, _, ordering)) in self.inputs.iter().enumerate() {
             let kind = self.source_kinds[source];
@@ -3145,23 +3322,7 @@ impl FusedSeriesExec {
                 }
             }
         }
-        let input_ids = (0..self.series_schemas.len())
-            .map(|source| state.input_ids(source).collect())
-            .collect();
-        let mut executor = NativeExecutor::new(state);
-        let inputs = if streams.is_empty() {
-            executor.end_of_input()?;
-            None
-        } else {
-            Some(futures::stream::select_all(streams))
-        };
-        Ok(FusedExecution {
-            evidence_claim,
-            inputs,
-            executor: Some(executor),
-            input_ids,
-            done: false,
-        })
+        Ok(streams)
     }
 }
 
@@ -3189,6 +3350,24 @@ pub(crate) fn series_to_record_batch(
             .map(|timestamps| ScalarBuffer::from(timestamps.into_owned())),
     }
     .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    samples_to_record_batch(
+        classification,
+        tags,
+        output_schema,
+        timestamps,
+        &series.metric,
+        &series.fields,
+    )
+}
+
+fn samples_to_record_batch(
+    classification: &[OutputColumn],
+    tags: &[String],
+    output_schema: &SchemaRef,
+    timestamps: ScalarBuffer<i64>,
+    metric: &SeriesLabels,
+    fields: &SeriesFields,
+) -> DataFusionResult<RecordBatch> {
     let rows = timestamps.len();
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(classification.len());
     for (position, column) in classification.iter().enumerate() {
@@ -3198,7 +3377,7 @@ pub(crate) fn series_to_record_batch(
                 None,
             ))),
             OutputColumn::Field { index, kind } => {
-                let samples = series.fields.get(*index).ok_or_else(|| {
+                let samples = fields.get(*index).ok_or_else(|| {
                     DataFusionError::Execution(format!(
                         "evaluated series has no field at index {index}"
                     ))
@@ -3211,6 +3390,14 @@ pub(crate) fn series_to_record_batch(
                 }
                 columns.push(field_column(samples, *kind)?);
             }
+            OutputColumn::MixedField(kind) => {
+                let [samples] = fields.as_slice() else {
+                    return Err(DataFusionError::Execution(
+                        "mixed selector requires one value field".into(),
+                    ));
+                };
+                columns.push(mixed_field_column(samples, *kind));
+            }
             OutputColumn::Tag(index) => {
                 // `__name__` resolves to the metric name, every other tag through the label set.
                 let name = tags.get(*index).ok_or_else(|| {
@@ -3218,7 +3405,7 @@ pub(crate) fn series_to_record_batch(
                         "output column {position} declares unavailable tag {index}"
                     ))
                 })?;
-                let value = series.metric.get(name);
+                let value = metric.get(name);
                 columns.push(Arc::new(StringArray::from(vec![value; rows])));
             }
         }
@@ -3236,6 +3423,38 @@ fn field_column(samples: &Samples, kind: FieldKind) -> DataFusionResult<ArrayRef
     match kind {
         FieldKind::Float => float_column(samples),
         FieldKind::Histogram => histogram_column(samples),
+    }
+}
+
+fn mixed_field_column(samples: &Samples, kind: FieldKind) -> ArrayRef {
+    match (kind, samples.dense()) {
+        (FieldKind::Float, Some(DenseSamplesRef::Float(values))) => Arc::new(values.clone()),
+        (FieldKind::Float, Some(DenseSamplesRef::Mixed(values))) => {
+            Arc::new(values.floats().clone())
+        }
+        (FieldKind::Float, Some(DenseSamplesRef::Histogram(_))) => {
+            new_null_array(&DataType::Float64, samples.len())
+        }
+        (FieldKind::Float, None) => Arc::new(Float64Array::from_iter(samples.iter().map(
+            |sample| match sample {
+                SampleRef::Float(value) => Some(value),
+                SampleRef::Missing | SampleRef::Histogram(_) => None,
+            },
+        ))),
+        (FieldKind::Histogram, Some(DenseSamplesRef::Float(_))) => new_null_array(
+            &native_histogram_value_type().as_arrow_type(),
+            samples.len(),
+        ),
+        (FieldKind::Histogram, _) => {
+            let values = samples
+                .iter()
+                .map(|sample| match sample {
+                    SampleRef::Histogram(view) => Some(canonical_histogram(&view)),
+                    SampleRef::Missing | SampleRef::Float(_) => None,
+                })
+                .collect::<Vec<_>>();
+            build_histogram_array(&values)
+        }
     }
 }
 
@@ -3291,6 +3510,8 @@ struct FusedStateOutput {
     /// The series schema the export is of.
     series: Arc<SeriesSchema>,
 }
+
+type FusedFeedStream = futures::stream::BoxStream<'static, Result<FusedFeed, BoxedError>>;
 
 /// One chunk and the source index it belongs to, and what the producer charged it to.
 ///
@@ -3489,7 +3710,7 @@ struct FusedExecution {
     /// Each decoder holds its current batch, decoded chunks and upstream source. Dropping this on
     /// error releases them even if the consumer keeps the terminated stream; a partition read on a
     /// spawned task is released once its runtime cancels the task, not by the time this returns.
-    inputs: Option<SelectAll<futures::stream::BoxStream<'static, Result<FusedFeed, BoxedError>>>>,
+    inputs: Option<SelectAll<FusedFeedStream>>,
     /// The execution of this node's tree, or `None` once it has been closed.
     executor: Option<NativeExecutor>,
     /// Runtime input IDs for each source index.

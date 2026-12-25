@@ -154,17 +154,6 @@ lazy_static! {
         &["result"]
     )
     .unwrap();
-
-    /// Statements the native PromQL route refused, by the cause it recorded.
-    ///
-    /// A refused statement fails: no other route plans it, so the counter and the log line beside
-    /// it are what make its rate observable per cause.
-    pub static ref NATIVE_PROMQL_DECLINED_TOTAL: IntCounterVec = register_int_counter_vec!(
-        "greptime_query_native_promql_declined_total",
-        "native PromQL expressions the route refused, by cause",
-        &["reason"]
-    )
-    .unwrap();
 }
 
 /// A stream to call the callback once a RecordBatch stream is done.

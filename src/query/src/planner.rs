@@ -61,7 +61,7 @@ use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
-use crate::promql::planner::PromPlanner;
+use crate::promql::planner::{NATIVE_PROMQL_EXTENSION_KEY, PromPlanner};
 use crate::query_engine::{DefaultPlanDecoder, QueryEngineState};
 use crate::range_select::plan_rewrite::RangePlanRewriter;
 use crate::{DfContextProviderAdapter, QueryEngineContext};
@@ -106,51 +106,23 @@ fn contains_native_fused(plan: &LogicalPlan) -> bool {
         .any(|input| contains_native_fused(input))
 }
 
-/// Whether `expr` holds a selector that names no metric and is answered by discovering metric
-/// tables. The label selector of `info` names no metric either, but it stands for the info table
-/// rather than a discovery.
-fn discovers_any_metric(expr: &promql_parser::parser::Expr) -> bool {
-    use promql_parser::parser::Expr as PromExpr;
+fn discovers_any_metric(stmt: &EvalStmt) -> bool {
+    crate::promql::planner::statement_tables(stmt).0
+}
 
-    #[derive(Default)]
-    struct Visitor {
-        discovers: bool,
-        /// Addresses of `info` label selectors, compared only.
-        info_label_selectors: Vec<usize>,
+async fn default_native_route(
+    table_provider: &mut DfTableSourceProvider,
+    stmt: &EvalStmt,
+) -> Result<bool> {
+    let (discovers, named) = crate::promql::planner::statement_tables(stmt);
+    if discovers {
+        return Ok(true);
     }
-
-    impl promql_parser::util::ExprVisitor for Visitor {
-        type Error = std::convert::Infallible;
-
-        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
-            match expr {
-                PromExpr::Call(call) if call.func.name == "info" => {
-                    if let Some(PromExpr::VectorSelector(labels)) =
-                        call.args.args.get(1).map(|labels| labels.as_ref())
-                    {
-                        self.info_label_selectors
-                            .push(std::ptr::from_ref(labels) as usize);
-                    }
-                }
-                PromExpr::VectorSelector(selector)
-                    if !self
-                        .info_label_selectors
-                        .contains(&(std::ptr::from_ref(selector) as usize)) =>
-                {
-                    self.discovers |= crate::promql::planner::discovers_metric_name(selector);
-                }
-                PromExpr::MatrixSelector(selector) => {
-                    self.discovers |= crate::promql::planner::discovers_metric_name(&selector.vs);
-                }
-                _ => {}
-            }
-            Ok(!self.discovers)
-        }
-    }
-
-    let mut visitor = Visitor::default();
-    let _ = promql_parser::util::walk_expr(&mut visitor, expr);
-    visitor.discovers
+    crate::promql::planner::named_tables_back_narthex(table_provider, &named)
+        .await
+        .map(|table| table.is_some())
+        .map_err(BoxedError::new)
+        .context(QueryPlanSnafu)
 }
 
 /// Whether `schema` is a series frame's declaration, which describes the columns below it.
@@ -425,9 +397,78 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     ))
 }
 
+/// The native relation, with its per-row metric-name column removed.
+///
+/// A Narthex-backed table has no existing plan to publish over the native answer, so the relation
+/// publishes the native rows themselves. The per-row name column serves the Prometheus HTTP
+/// response and is not a column the existing planner publishes, so it is the one column left out.
+fn publish_native_relation(plan: LogicalPlan) -> Option<LogicalPlan> {
+    let schema = plan.schema();
+    let metadata = schema.metadata().clone();
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (qualifier, field) in schema.iter() {
+        if datatypes::schema::is_metric_name_field(field) {
+            continue;
+        }
+        fields.push((qualifier.cloned(), Arc::clone(field)));
+        columns.push(
+            DfExpr::Column(datafusion_common::Column::new(
+                qualifier.cloned(),
+                field.name().clone(),
+            ))
+            .alias(field.name().clone()),
+        );
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    if columns.len() == schema.fields().len() {
+        return Some(plan);
+    }
+    let expected = DFSchema::new_with_metadata(fields, metadata).ok()?;
+    let published = LogicalPlanBuilder::from(plan)
+        .project(columns)
+        .ok()?
+        .build()
+        .ok()?;
+    publishes_columns(published.schema().as_ref(), &expected).then_some(published)
+}
+
 pub struct DfLogicalPlanner {
     engine_state: Arc<QueryEngineState>,
     session_state: SessionState,
+}
+
+fn table_provider_for(
+    engine_state: &QueryEngineState,
+    scheduled_state: &SessionState,
+    query_ctx: &QueryContextRef,
+) -> Result<DfTableSourceProvider> {
+    let plan_decoder = Arc::new(DefaultPlanDecoder::new(scheduled_state.clone(), query_ctx)?);
+    Ok(DfTableSourceProvider::new(
+        engine_state.catalog_manager().clone(),
+        engine_state.disallow_cross_catalog_query(),
+        query_ctx.clone(),
+        plan_decoder,
+        scheduled_state
+            .config_options()
+            .sql_parser
+            .enable_ident_normalization,
+    ))
+}
+
+pub async fn first_narthex_table(
+    engine_state: &QueryEngineState,
+    engine_context: &QueryEngineContext,
+    tables: &[(Option<String>, String)],
+) -> Result<Option<String>> {
+    let query_ctx = engine_context.query_ctx();
+    let mut table_provider = table_provider_for(engine_state, engine_context.state(), &query_ctx)?;
+    crate::promql::planner::named_tables_back_narthex(&mut table_provider, tables)
+        .await
+        .map_err(BoxedError::new)
+        .context(QueryPlanSnafu)
 }
 
 impl DfLogicalPlanner {
@@ -684,14 +725,14 @@ impl DfLogicalPlanner {
         Ok(sql_to_rel.sql_to_expr(sql, schema, &mut PlannerContext::new())?)
     }
 
-    /// Plans a PromQL statement, offering it to the native fused-series route when the statement
-    /// may take it and the query options it is planned with ask for it.
-    ///
+    /// Plans a PromQL statement, offering it to the native route when the resolved query option
+    /// is true, or when the option is unstated with the engine default off and the statement
+    /// discovers metrics or names a Narthex-backed table.
     /// `native_route_allowed` states whether the statement may take the route at all: it is off
     /// only when [`Self::plan_pql_relation`] plans the existing plan whose columns it publishes.
-    /// Everything else the route depends on is read from the query options snapshot the
-    /// statement is planned with, where every option is already resolved as request > session
-    /// `SET` > engine default.
+    /// The query option is resolved from the snapshot the statement is planned with, as request >
+    /// session `SET` > engine default; an unstated query whose engine default is off chooses the
+    /// route from the expression and its backing tables.
     #[tracing::instrument(skip_all)]
     async fn plan_pql(
         &self,
@@ -710,6 +751,7 @@ impl DfLogicalPlanner {
             .extensions
             .get::<NativePromqlExtension>()
             .is_some_and(|options| options.requested);
+        let native_option_stated = query_ctx.extension(NATIVE_PROMQL_EXTENSION_KEY).is_some();
         let promql_annotations = query_ctx.remote_query_id().map(promql_annotation_collector);
         if let Some(collector) = &promql_annotations {
             scheduled_state
@@ -718,27 +760,23 @@ impl DfLogicalPlanner {
                 .extensions
                 .insert(collector.clone());
         }
-        let plan_decoder = Arc::new(DefaultPlanDecoder::new(
-            scheduled_state.clone(),
-            &query_ctx,
-        )?);
-        let table_provider = DfTableSourceProvider::new(
-            self.engine_state.catalog_manager().clone(),
-            self.engine_state.disallow_cross_catalog_query(),
-            query_ctx.clone(),
-            plan_decoder,
-            scheduled_state
-                .config_options()
-                .sql_parser
-                .enable_ident_normalization,
-        );
-        let native_requested = native_route_allowed && native_promql;
-        let plan = PromPlanner::stmt_to_plan_with_annotations(
+        let mut table_provider =
+            table_provider_for(&self.engine_state, &scheduled_state, &query_ctx)?;
+        let native_requested = native_route_allowed
+            && if native_promql {
+                true
+            } else if native_option_stated {
+                false
+            } else {
+                default_native_route(&mut table_provider, stmt).await?
+            };
+        let plan = PromPlanner::stmt_to_plan_with_native_route(
             table_provider,
             stmt,
             &self.engine_state,
             promql_annotations,
             native_requested,
+            native_requested || !native_route_allowed,
         )
         .await
         .map_err(BoxedError::new)
@@ -865,8 +903,38 @@ impl DfLogicalPlanner {
         // The existing planner refuses a selector that names no metric, so the native answer's own
         // columns are the relation's. A series frame is not a table SQL reads, so it still goes to
         // the existing planner, which refuses it.
-        if discovers_any_metric(&eval.expr) && !publishes_series_frame(plan.schema()) {
+        if discovers_any_metric(eval) && !publishes_series_frame(plan.schema()) {
             return Ok(plan);
+        }
+        let native: Vec<String> = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        // A Narthex-backed table has no existing plan to publish over the native answer: the
+        // existing planner refuses to read it. The relation publishes the native rows themselves,
+        // without the per-row name column the Prometheus HTTP response reads.
+        if !publishes_series_frame(plan.schema()) {
+            let (_, named) = crate::promql::planner::statement_tables(eval);
+            if !named.is_empty() {
+                let engine_context =
+                    self.derive_session_state_with_scheduled_time(query_ctx.clone())?;
+                if first_narthex_table(&self.engine_state, &engine_context, &named)
+                    .await?
+                    .is_some()
+                {
+                    let expected: Vec<String> = plan
+                        .schema()
+                        .iter()
+                        .filter(|(_, field)| !datatypes::schema::is_metric_name_field(field))
+                        .map(|(_, field)| field.name().clone())
+                        .collect();
+                    return publish_native_relation(plan).ok_or_else(|| {
+                        NativeColumnsNotPublishableSnafu { native, expected }.build()
+                    });
+                }
+            }
         }
         // The relation's columns are SQL-visible, and this route names and orders its output its own
         // way, so its own schema cannot stand in for the existing planner's: plan the statement for
@@ -874,12 +942,6 @@ impl DfLogicalPlanner {
         // projection cannot fill faithfully is refused: publishing the existing plan instead would
         // answer a statement this route was asked to plan.
         let existing = self.plan_pql(eval, query_ctx, false).await?;
-        let native: Vec<String> = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
         let expected: Vec<String> = existing
             .schema()
             .fields()
@@ -1269,11 +1331,11 @@ mod tests {
     use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
     use promql::range_eval::RangeFunction;
     use session::context::{
-        MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
+        Channel, MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
     };
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-        METRIC_ENGINE_NAME,
+        METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
     };
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::test_util::EmptyTable;
@@ -1282,7 +1344,7 @@ mod tests {
     use crate::datafusion::QUERY_FALLBACK_HINT;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
-    use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
+    use crate::promql::planner::native::take_native_attempts;
     use crate::{QueryEngineFactory, QueryEngineRef};
 
     async fn create_test_engine() -> QueryEngineRef {
@@ -1360,7 +1422,26 @@ mod tests {
         with_dist_planner: bool,
         tags: [&str; 2],
     ) -> QueryEngineRef {
-        create_promql_test_engine_with_partitions(query_options, with_dist_planner, tags, None)
+        create_promql_test_engine_with_partitions_and_narthex(
+            query_options,
+            with_dist_planner,
+            tags,
+            None,
+            false,
+        )
+    }
+
+    fn create_promql_test_engine_with_narthex(
+        query_options: crate::options::QueryOptions,
+        with_dist_planner: bool,
+    ) -> QueryEngineRef {
+        create_promql_test_engine_with_partitions_and_narthex(
+            query_options,
+            with_dist_planner,
+            ["tag_0", "tag_1"],
+            None,
+            true,
+        )
     }
 
     fn create_promql_test_engine_with_partitions(
@@ -1368,6 +1449,22 @@ mod tests {
         with_dist_planner: bool,
         tags: [&str; 2],
         partition_rule_manager: Option<partition::manager::PartitionRuleManagerRef>,
+    ) -> QueryEngineRef {
+        create_promql_test_engine_with_partitions_and_narthex(
+            query_options,
+            with_dist_planner,
+            tags,
+            partition_rule_manager,
+            false,
+        )
+    }
+
+    fn create_promql_test_engine_with_partitions_and_narthex(
+        query_options: crate::options::QueryOptions,
+        with_dist_planner: bool,
+        tags: [&str; 2],
+        partition_rule_manager: Option<partition::manager::PartitionRuleManagerRef>,
+        narthex: bool,
     ) -> QueryEngineRef {
         let catalog_manager = MemoryCatalogManager::with_default_setup();
         let physical_table_name = "phy";
@@ -1387,12 +1484,12 @@ mod tests {
             ColumnSchema::new(
                 tags[0].to_string(),
                 ConcreteDataType::string_datatype(),
-                false,
+                true,
             ),
             ColumnSchema::new(
                 tags[1].to_string(),
                 ConcreteDataType::string_datatype(),
-                false,
+                true,
             ),
             ColumnSchema::new(
                 "timestamp",
@@ -1402,11 +1499,22 @@ mod tests {
             .with_time_index(true),
             ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
         ]));
+        let mut physical_options = table::requests::TableOptions::default();
+        physical_options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        if narthex {
+            physical_options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "narthex".to_string(),
+            );
+        }
         let physical_meta = TableMetaBuilder::empty()
             .schema(physical_schema)
             .primary_key_indices(vec![0, 1, 2, 3])
             .value_indices(vec![4, 5])
             .engine(METRIC_ENGINE_NAME.to_string())
+            .options(physical_options)
             .next_column_id(1024)
             .build()
             .unwrap();
@@ -1425,6 +1533,30 @@ mod tests {
                 table: EmptyTable::from_table_info(&physical_info),
             })
             .unwrap();
+        if narthex {
+            let mut flat_physical_info = physical_info.clone();
+            flat_physical_info.ident.table_id = 998;
+            flat_physical_info.name = "phy_flat".to_string();
+            flat_physical_info.meta.options = table::requests::TableOptions::default();
+            flat_physical_info
+                .meta
+                .options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+            flat_physical_info.meta.options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "NARTHEX".to_string(),
+            );
+            catalog_manager
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: flat_physical_info.name.clone(),
+                    table_id: flat_physical_info.ident.table_id,
+                    table: EmptyTable::from_table_info(&flat_physical_info),
+                })
+                .unwrap();
+        }
 
         let mut options = table::requests::TableOptions::default();
         options.extra_options.insert(
@@ -1435,12 +1567,12 @@ mod tests {
             ColumnSchema::new(
                 tags[0].to_string(),
                 ConcreteDataType::string_datatype(),
-                false,
+                true,
             ),
             ColumnSchema::new(
                 tags[1].to_string(),
                 ConcreteDataType::string_datatype(),
-                false,
+                true,
             ),
             ColumnSchema::new(
                 "timestamp",
@@ -1477,6 +1609,17 @@ mod tests {
         let mut other_info = logical_info.clone();
         other_info.ident.table_id = 1025;
         other_info.name = "other_metric".to_string();
+        if narthex {
+            other_info.meta.options = table::requests::TableOptions::default();
+            other_info.meta.options.extra_options.insert(
+                LOGICAL_TABLE_METADATA_KEY.to_string(),
+                "phy_flat".to_string(),
+            );
+            other_info.meta.options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "narthex".to_string(),
+            );
+        }
         catalog_manager
             .register_table_sync(RegisterTableRequest {
                 catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -1610,19 +1753,6 @@ mod tests {
                 table: EmptyTable::from_table_info(&hist_info),
             })
             .unwrap();
-        let mut pair_info = split_info.clone();
-        pair_info.ident.table_id = 1031;
-        pair_info.name = "pair_metric".to_string();
-        pair_info.meta.partition_key_indices = vec![0];
-        catalog_manager
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: pair_info.name.clone(),
-                table_id: pair_info.ident.table_id,
-                table: EmptyTable::from_table_info(&pair_info),
-            })
-            .unwrap();
         let pair_table_schema = |tag_0_nullable: bool, tag_1_nullable: bool| {
             Arc::new(Schema::new(vec![
                 ColumnSchema::new(
@@ -1644,6 +1774,20 @@ mod tests {
                 ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
             ]))
         };
+        let mut pair_info = split_info.clone();
+        pair_info.ident.table_id = 1031;
+        pair_info.name = "pair_metric".to_string();
+        pair_info.meta.partition_key_indices = vec![0];
+        pair_info.meta.schema = pair_table_schema(false, false);
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: pair_info.name.clone(),
+                table_id: pair_info.ident.table_id,
+                table: EmptyTable::from_table_info(&pair_info),
+            })
+            .unwrap();
         let mut nullable_pair_info = split_info.clone();
         nullable_pair_info.ident.table_id = 1032;
         nullable_pair_info.name = "nullable_pair_metric".to_string();
@@ -1967,6 +2111,408 @@ mod tests {
                 native,
                 "engine default={engine_default}, session={session:?}, request={request:?}: {plan}"
             );
+        }
+    }
+
+    fn prom_query(query: &str) -> PromQuery {
+        PromQuery {
+            query: query.to_string(),
+            start: "0".to_string(),
+            end: "10".to_string(),
+            step: "5s".to_string(),
+            lookback: "300s".to_string(),
+            alias: None,
+        }
+    }
+
+    async fn plan_promql_query(
+        engine: &QueryEngineRef,
+        query: &str,
+        query_ctx: &QueryContextRef,
+    ) -> crate::error::Result<LogicalPlan> {
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), query_ctx)?;
+        engine.planner().plan(&stmt, query_ctx.clone()).await
+    }
+
+    fn promql_query_ctx(extension: Option<&str>, scope: MetricDiscoveryScope) -> QueryContextRef {
+        let mut ctx = QueryContext::with_db_name(None);
+        ctx.set_metric_discovery_scope(scope);
+        if let Some(value) = extension {
+            ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), value.to_string());
+        }
+        Arc::new(ctx)
+    }
+
+    fn promql_query_ctx_with_channel(
+        channel: Channel,
+        extension: Option<&str>,
+        scope: MetricDiscoveryScope,
+    ) -> QueryContextRef {
+        let mut ctx = (*promql_query_ctx(extension, scope)).clone();
+        ctx.set_channel(channel);
+        Arc::new(ctx)
+    }
+
+    fn allowed_discovery_scope(tables: &[&str]) -> MetricDiscoveryScope {
+        MetricDiscoveryScope::allowed(tables.iter().map(|table| {
+            (
+                DEFAULT_CATALOG_NAME.to_string(),
+                DEFAULT_SCHEMA_NAME.to_string(),
+                (*table).to_string(),
+            )
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_default_route_auto_selects_native_only_for_narthex() {
+        let engine =
+            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
+        let ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
+        let flat = plan_promql_query(&engine, "other_metric", &ctx)
+            .await
+            .unwrap();
+        assert!(
+            fused_series_nodes(&flat).is_empty(),
+            "a flat-only statement stays legacy: {}",
+            flat.display_indent()
+        );
+        let narthex_queries = [
+            "some_metric",
+            "some_metric + other_metric",
+            "other_metric + some_metric",
+        ];
+        for query in narthex_queries {
+            let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
+            assert!(
+                !fused_series_nodes(&plan).is_empty(),
+                "{query}: {}",
+                plan.display_indent()
+            );
+        }
+        let stmt = QueryLanguageParser::parse_promql(&prom_query("some_metric"), &ctx).unwrap();
+        let relation = engine
+            .planner()
+            .plan_relation(&stmt, ctx.clone())
+            .await
+            .unwrap();
+        assert!(
+            !fused_series_nodes(&relation).is_empty(),
+            "{}",
+            relation.display_indent()
+        );
+
+        let explicit_false = promql_query_ctx(Some("false"), MetricDiscoveryScope::Unavailable);
+        let flat = plan_promql_query(&engine, "other_metric", &explicit_false)
+            .await
+            .unwrap();
+        assert!(
+            fused_series_nodes(&flat).is_empty(),
+            "explicit false keeps a flat statement legacy: {}",
+            flat.display_indent()
+        );
+        for query in narthex_queries {
+            let error = plan_promql_query(&engine, query, &explicit_false)
+                .await
+                .unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&error).to_lowercase();
+            assert!(
+                message.contains("narthex") && message.contains("native promql"),
+                "{query}: {message}"
+            );
+        }
+        let session_ctx = QueryContext::with_db_name(None);
+        session_ctx
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_EXTENSION_KEY, "false")
+            .unwrap();
+        let error = plan_promql_query(&engine, "some_metric", &Arc::new(session_ctx))
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error).to_lowercase();
+        assert!(
+            message.contains("narthex") && message.contains("native promql"),
+            "session false: {message}"
+        );
+
+        let unavailable = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
+        for query in [
+            r#"info(some_metric, {version="v1"})"#,
+            "info(some_metric)",
+            "quantile(scalar(some_metric), other_metric)",
+        ] {
+            let plan = plan_promql_query(&engine, query, &unavailable)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(
+                !fused_series_nodes(&plan).is_empty(),
+                "{query}: {}",
+                plan.display_indent()
+            );
+        }
+        let query = r#"{__name__=~".+"}"#;
+        let aggregate_ctx = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
+        let aggregate = r#"quantile(scalar({__name__=~".+"}), other_metric)"#;
+        let plan = plan_promql_query(&engine, aggregate, &aggregate_ctx)
+            .await
+            .unwrap_or_else(|error| panic!("{aggregate}: {error}"));
+        assert!(
+            !fused_series_nodes(&plan).is_empty(),
+            "{aggregate}: {}",
+            plan.display_indent()
+        );
+        let formatted = format!("{plan:?}");
+        assert!(formatted.contains("some_metric"), "{formatted}");
+        assert!(formatted.contains("other_metric"), "{formatted}");
+        let allowed_narthex = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
+        let narthex = plan_promql_query(&engine, query, &allowed_narthex)
+            .await
+            .unwrap();
+        assert!(
+            !fused_series_nodes(&narthex).is_empty(),
+            "{}",
+            narthex.display_indent()
+        );
+        let formatted = format!("{narthex:?}");
+        assert!(formatted.contains("some_metric"), "{formatted}");
+        assert!(!formatted.contains("other_metric"), "{formatted}");
+        let allowed_flat = promql_query_ctx(None, allowed_discovery_scope(&["other_metric"]));
+        let flat = plan_promql_query(&engine, query, &allowed_flat)
+            .await
+            .unwrap();
+        assert!(
+            !fused_series_nodes(&flat).is_empty(),
+            "pure Flat discovery stays native: {}",
+            flat.display_indent()
+        );
+        let formatted = format!("{flat:?}");
+        assert!(formatted.contains("other_metric"), "{formatted}");
+        assert!(!formatted.contains("some_metric"), "{formatted}");
+        for mixed in [
+            r#"other_metric + {__name__=~".+"}"#,
+            r#"{__name__=~".+"} + other_metric"#,
+        ] {
+            let plan = plan_promql_query(&engine, mixed, &allowed_flat)
+                .await
+                .unwrap();
+            assert!(
+                !fused_series_nodes(&plan).is_empty(),
+                "{mixed}: {}",
+                plan.display_indent()
+            );
+        }
+        let allowed_empty = promql_query_ctx(None, allowed_discovery_scope(&[]));
+        let empty = plan_promql_query(&engine, query, &allowed_empty)
+            .await
+            .unwrap();
+        assert!(
+            !fused_series_nodes(&empty).is_empty(),
+            "zero-hit discovery stays native: {}",
+            empty.display_indent()
+        );
+        let error = plan_promql_query(&engine, query, &unavailable)
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(
+            message.contains("metric discovery is unavailable for this query"),
+            "{message}"
+        );
+        let explicit_false =
+            promql_query_ctx(Some("false"), allowed_discovery_scope(&["other_metric"]));
+        let error = plan_promql_query(&engine, query, &explicit_false)
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(message.contains("not supported"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_native_discovery_ignores_ordinary_tables() {
+        let engine = create_promql_test_engine();
+        let query = r#"{__name__=~"split.*"}"#;
+        for (channel, extension) in [
+            (Channel::HttpSql, None),
+            (Channel::HttpSql, Some("true")),
+            (Channel::Prometheus, None),
+            (Channel::Promql, None),
+        ] {
+            let ctx = promql_query_ctx_with_channel(
+                channel,
+                extension,
+                MetricDiscoveryScope::Unrestricted,
+            );
+            let plan = plan_promql_query(&engine, query, &ctx).await.unwrap();
+            assert_typed_empty_inputs(&plan, query);
+        }
+
+        for extension in [None, Some("true")] {
+            let ctx = promql_query_ctx_with_channel(
+                Channel::HttpSql,
+                extension,
+                allowed_discovery_scope(&["some_metric", "split_metric"]),
+            );
+            let plan = plan_promql_query(&engine, r#"{__name__=~".*_metric"}"#, &ctx)
+                .await
+                .unwrap();
+            let formatted = format!("{plan:?}");
+            assert!(formatted.contains("some_metric"), "{formatted}");
+            assert!(!formatted.contains("other_metric"), "{formatted}");
+            assert!(!formatted.contains("split_metric"), "{formatted}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tql_discovery_ignores_ordinary_tables_but_named_reads_work() {
+        let engine = create_promql_test_engine();
+        let ctx = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            MetricDiscoveryScope::Unrestricted,
+        );
+        let query = r#"{__name__=~"split.*"}"#;
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &ctx).unwrap();
+        let relation = engine
+            .planner()
+            .plan_relation(&stmt, ctx.clone())
+            .await
+            .unwrap();
+        assert_typed_empty_inputs(&relation, query);
+
+        for query in ["split_metric", r#"{__name__="split_metric"}"#] {
+            let named = plan_promql_query(&engine, query, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(
+                named.display_indent().to_string().contains("split_metric"),
+                "{query}: {}",
+                named.display_indent()
+            );
+        }
+    }
+
+    /// A Narthex-backed relation publishes the native rows, without the per-row name column the
+    /// Prometheus HTTP response reads.
+    ///
+    /// The existing planner refuses a Narthex table, so there is no legacy schema to publish over
+    /// the native answer. `count` is the shape that tells the two planners apart: the native rows
+    /// hold a `Float64`, while the existing planner counts in an integer.
+    #[tokio::test]
+    async fn a_narthex_relation_publishes_the_native_rows_without_the_name_column() {
+        let engine =
+            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
+        let query_ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
+        let query = "count(some_metric)";
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &query_ctx).unwrap();
+        let relation = engine
+            .planner()
+            .plan_relation(&stmt, query_ctx)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert!(
+            !fused_series_nodes(&relation).is_empty(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        let value = promql_parser::parser::parse(query).unwrap().to_string();
+        let fields = relation.schema().fields();
+        assert_eq!(
+            vec!["timestamp".to_string(), value],
+            fields
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        assert_eq!(
+            &DataType::Float64,
+            fields[1].data_type(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        assert!(
+            fields
+                .iter()
+                .all(|field| !datatypes::schema::is_metric_name_field(field)),
+            "the relation publishes no per-row name column: {}",
+            relation.schema()
+        );
+    }
+
+    /// A Flat-backed relation still refuses a column the existing planner cannot fill.
+    #[tokio::test]
+    async fn a_flat_relation_whose_planners_disagree_on_a_column_is_refused() {
+        let engine = create_promql_test_engine();
+        let query_ctx = promql_query_ctx(Some("true"), MetricDiscoveryScope::Unavailable);
+        let query = "count(some_metric)";
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &query_ctx).unwrap();
+        let error = engine
+            .planner()
+            .plan_relation(&stmt, query_ctx)
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(
+            message.contains("Native PromQL columns cannot be published"),
+            "{query}: {message}"
+        );
+    }
+
+    #[test]
+    fn test_statement_tables_covers_info_targets_without_discovery() {
+        let ctx = QueryContext::arc();
+        for (query, expected) in [
+            (
+                r#"info(some_metric, {version="v1"})"#,
+                ["some_metric", "target_info"],
+            ),
+            (
+                r#"info(some_metric, {__name__="build_info", version="v1"})"#,
+                ["build_info", "some_metric"],
+            ),
+        ] {
+            let QueryStatement::Promql(eval, _) =
+                QueryLanguageParser::parse_promql(&prom_query(query), &ctx).unwrap()
+            else {
+                unreachable!()
+            };
+            let (discovers, named) = crate::promql::planner::statement_tables(&eval);
+            assert!(!discovers, "{query}");
+            let mut names = named
+                .iter()
+                .map(|(_, table)| table.as_str())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(expected.to_vec(), names, "{query}");
+        }
+    }
+
+    #[test]
+    fn test_statement_tables_unwraps_tql_statement_wrappers() {
+        let ctx = QueryContext::arc();
+        for (query, discovers, table) in [
+            ("count by (k) (test)", false, Some("test")),
+            ("some_metric", false, Some("some_metric")),
+            (r#"{__name__=~".+"}"#, true, None),
+        ] {
+            let mut prom_query = prom_query(query);
+            prom_query.alias = Some("c".to_string());
+            let stmt = QueryLanguageParser::parse_promql(&prom_query, &ctx)
+                .unwrap()
+                .post_process(HashMap::from([(
+                    "name".to_string(),
+                    crate::parser::EXPLAIN_NODE_NAME.to_string(),
+                )]))
+                .unwrap();
+            let QueryStatement::Promql(eval, _) = stmt else {
+                unreachable!()
+            };
+            let (actual_discovers, named) = crate::promql::planner::statement_tables(&eval);
+            let expected: Vec<(Option<String>, String)> = table
+                .map(|table| vec![(None, table.to_string())])
+                .unwrap_or_default();
+            assert_eq!(discovers, actual_discovers, "{query}");
+            assert_eq!(expected, named, "{query}");
         }
     }
 
@@ -3497,7 +4043,6 @@ mod tests {
         for _ in 0..5 {
             query = format!("{query} + sum by (tag_0) (rate(other_metric[5m]))");
             let _ = take_native_attempts();
-            let _ = take_reported_decline();
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
                     query: query.clone(),
@@ -3515,10 +4060,10 @@ mod tests {
                 .plan(&stmt, query_ctx.clone())
                 .await
                 .expect_err("the native route refuses a fold with no field kind");
-            assert_eq!(
-                Some("root_declares_no_field_kind"),
-                take_reported_decline(),
-                "`{query}` reports the cause its composition gives: {error}"
+            let message = common_error::ext::ErrorExt::output_msg(&error).to_lowercase();
+            assert!(
+                message.contains("root expression does not declare a sample type"),
+                "a fold with no field kind should be declined because its root has no sample columns: {message}"
             );
             attempts.push(take_native_attempts());
         }

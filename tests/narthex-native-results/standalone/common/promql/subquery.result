@@ -341,7 +341,7 @@ Error: 3000(PlanQuery), Internal error during building DataFusion plan: Error du
 
 tql eval (44, 35, '10s') sum_over_time(subquery_offset_offgrid[5s:10s]);
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: statement_grid_unavailable
+Error: 1001(Unsupported), Native PromQL route declined this expression: the statement evaluation grid is unavailable
 
 drop table subquery_offset_offgrid;
 

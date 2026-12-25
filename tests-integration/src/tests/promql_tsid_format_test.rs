@@ -16,7 +16,6 @@
 //!
 //! A Narthex physical table hashes its series ids with XXH3-128 while every other format keeps
 //! FxHash, so two label sets whose ids collide under one hash stay two series under the other.
-//! PromQL over a Narthex table runs on the native route, so the queries here ask for it explicitly.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,20 +72,35 @@ async fn create_logical_table(instance: &Arc<Instance>, physical: &str, logical:
     .await;
 }
 
-/// The `(host, value)` samples a `TQL EVAL` of `expr` on the route `native` selects, sorted by
-/// `host`.
-async fn eval_series(instance: &Arc<Instance>, expr: &str, native: bool) -> Vec<(String, f64)> {
-    let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
-    let mut context = QueryContext::with_db_name(None);
-    context.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
-    let mut outputs = instance.do_query(&sql, Arc::new(context)).await;
-    assert_eq!(1, outputs.len(), "{expr}");
-    let output = outputs.remove(0).unwrap();
-    let batches = match output.data {
+async fn query_batches(
+    instance: &Arc<Instance>,
+    sql: &str,
+    context: Arc<QueryContext>,
+) -> common_recordbatch::RecordBatches {
+    let mut outputs = instance.do_query(sql, context).await;
+    assert_eq!(1, outputs.len(), "{sql}");
+    match outputs.remove(0).unwrap().data {
         OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
         OutputData::RecordBatches(batches) => batches,
-        _ => panic!("TQL EVAL answers record batches"),
-    };
+        _ => panic!("{sql}: answers record batches"),
+    }
+}
+
+fn tql_context(native: Option<bool>) -> Arc<QueryContext> {
+    let mut context = QueryContext::with_db_name(None);
+    if let Some(native) = native {
+        context.set_extension(NATIVE_PROMQL_EXTENSION_KEY, native.to_string());
+    }
+    Arc::new(context)
+}
+
+async fn eval_series(
+    instance: &Arc<Instance>,
+    expr: &str,
+    native: Option<bool>,
+) -> Vec<(String, f64)> {
+    let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
+    let batches = query_batches(instance, &sql, tql_context(native)).await;
     let mut rows = Vec::new();
     for batch in batches.iter() {
         let values = batch
@@ -114,11 +128,102 @@ async fn eval_series(instance: &Arc<Instance>, expr: &str, native: bool) -> Vec<
     rows
 }
 
+async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) -> String {
+    let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
+    let mut outputs = instance.do_query(&sql, tql_context(native)).await;
+    assert_eq!(1, outputs.len(), "{expr}");
+    match outputs.remove(0) {
+        Ok(output) => match output.data {
+            OutputData::Stream(stream) => match collect_batches(stream).await {
+                Ok(_) => panic!("{expr}: expected an error, got an answer"),
+                Err(error) => error.to_string(),
+            },
+            OutputData::RecordBatches(_) => panic!("{expr}: expected an error, got an answer"),
+            _ => panic!("{expr}: TQL EVAL answers record batches"),
+        },
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+async fn assert_guard_routes(instance: &Arc<Instance>, stage: &str) {
+    for expr in [
+        "narthex_guard",
+        "narthex_guard + flat_guard",
+        "flat_guard + narthex_guard",
+    ] {
+        let error = eval_error(instance, expr, Some(false)).await.to_lowercase();
+        assert!(
+            error.contains("narthex") && error.contains("native promql"),
+            "{stage}: {expr} (explicit legacy): {error}"
+        );
+    }
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        eval_series(instance, "narthex_guard", None).await,
+        "{stage}: default route Narthex"
+    );
+    for expr in ["narthex_guard + flat_guard", "flat_guard + narthex_guard"] {
+        assert_eq!(
+            vec![("host1".to_string(), 3.0)],
+            eval_series(instance, expr, None).await,
+            "{stage}: {expr} on the default route"
+        );
+    }
+    for (native, route) in [(None, "default"), (Some(false), "legacy")] {
+        assert_eq!(
+            vec![("host1".to_string(), 2.0)],
+            eval_series(instance, "flat_guard", native).await,
+            "{stage}: {route} TQL"
+        );
+    }
+    for (table, value) in [("narthex_guard", 1.0), ("flat_guard", 2.0)] {
+        assert_eq!(
+            vec![("host1".to_string(), value)],
+            eval_series(instance, table, Some(true)).await,
+            "{stage}: native TQL {table}"
+        );
+    }
+    assert_eq!(
+        vec![("host1".to_string(), 1.0)],
+        eval_series(instance, "narthex_guard AS v", None).await,
+        "{stage}: default route alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
+    common_telemetry::init_default_ut_logging();
+    let standalone = GreptimeDbStandaloneBuilder::new("promql_narthex_legacy_guard")
+        .build()
+        .await;
+    let instance = standalone.fe_instance();
+    create_physical_table(instance, "phy_narthex_guard", Some("narthex")).await;
+    create_physical_table(instance, "phy_flat_guard", None).await;
+    create_logical_table(instance, "phy_narthex_guard", "narthex_guard").await;
+    create_logical_table(instance, "phy_flat_guard", "flat_guard").await;
+    for (table, value) in [("narthex_guard", 1), ("flat_guard", 2)] {
+        run_sql(
+            instance,
+            &format!("INSERT INTO {table} (host, ts, val) VALUES ('host1', 0, {value})"),
+        )
+        .await;
+    }
+
+    assert_guard_routes(instance, "before rename").await;
+
+    run_sql(
+        instance,
+        "ALTER TABLE phy_narthex_guard RENAME phy_narthex_guard_renamed",
+    )
+    .await;
+
+    assert_guard_routes(instance, "after rename").await;
+}
+
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
 /// come from XXH3. The ids the table stores are what separates the hashes: the labels share one
 /// `__tsid` in the flat table and hold one each in the Narthex table. The `TQL EVAL` at the end
-/// covers what a client reads back, not which hash stored the ids. A Narthex table answers PromQL
-/// on the native route only, so the query asks for it.
+/// takes the default route.
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
     common_telemetry::init_default_ut_logging();
@@ -149,7 +254,7 @@ async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
         eval_series(
             instance,
             "narthex_coll{host=~\"host_000480|host_002100\"}",
-            true
+            None
         )
         .await,
     );

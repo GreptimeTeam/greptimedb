@@ -2576,9 +2576,9 @@ async fn prom_range_frames_are_opt_in() -> FrameResult {
             .err()
             .ok_or("expected a native vector error")?;
         assert!(
-            error
-                .to_string()
-                .contains("series_frame_requires_native_vector"),
+            error.to_string().contains(
+                "series frame output requires a vector expression evaluated by Native PromQL"
+            ),
             "{error}"
         );
     }

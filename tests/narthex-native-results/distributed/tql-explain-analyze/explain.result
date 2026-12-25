@@ -285,7 +285,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 -- SQLNESS REPLACE (RepartitionExec:.*) RepartitionExec: REDACTED
 TQL EXPLAIN VERBOSE (0, 10, '5s') test AS series;
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: no_kernel_for_the_statement_shape
+Error: 1001(Unsupported), Native PromQL route declined this expression: no native kernel supports this statement shape
 
 CREATE TABLE test_nano(i DOUBLE, j TIMESTAMP(9) TIME INDEX, k STRING PRIMARY KEY);
 

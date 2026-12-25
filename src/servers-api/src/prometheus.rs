@@ -27,7 +27,7 @@ use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE
 use crate::error::{self, Result};
 
 /// The maximum number of metrics at one time.
-const MAX_METRICS_NUM: usize = 1024;
+pub const MAX_METRICS_NUM: usize = 1024;
 
 /// Create a DataFrame from promql `__name__` matchers.
 /// # Panics
@@ -38,6 +38,7 @@ pub fn metric_name_matchers_to_plan(
     matchers: Vec<Matcher>,
     schema: &str,
     ctx: &QueryContextRef,
+    limit: Option<usize>,
 ) -> Result<LogicalPlan> {
     assert!(!matchers.is_empty());
 
@@ -95,7 +96,7 @@ pub fn metric_name_matchers_to_plan(
         .context(error::DataFrameSnafu)?
         .select(vec![col(TABLE_NAME)])
         .context(error::DataFrameSnafu)?
-        .limit(0, Some(MAX_METRICS_NUM))
+        .limit(0, limit)
         .context(error::DataFrameSnafu)?;
 
     Ok(dataframe.into_parts().1)
@@ -159,6 +160,7 @@ mod tests {
             vec![Matcher::new(MatchOp::NotEqual, "__name__", "")],
             "private",
             &query_ctx,
+            Some(MAX_METRICS_NUM),
         )
         .unwrap();
         let batches = session
