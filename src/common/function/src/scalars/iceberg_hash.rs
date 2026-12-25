@@ -47,7 +47,7 @@ use crate::function_registry::FunctionRegistry;
 /// `iceberg_hash_bounds` hard limit. Each region carries its own WAL, memtable,
 /// manifest and compaction stream, so four-digit bucket counts are already far
 /// beyond any practical table.
-const MAX_BUCKETS: i64 = 1024;
+pub const MAX_BUCKETS: i64 = 1024;
 
 /// `iceberg_hash(col)`: registers the UDF partition rules already plan.
 ///
@@ -487,20 +487,14 @@ fn into_hashed_scalar(
 
 /// Returns the `n - 1` equal-width breakpoints of `buckets` over `INT32`,
 /// following `bi = i32::MIN + floor(i * 2^32 / n)`.
-fn equal_split_breakpoints(name: &str, buckets: i64) -> datafusion_common::Result<Vec<i32>> {
+pub fn equal_split_breakpoints(name: &str, buckets: i64) -> datafusion_common::Result<Vec<i32>> {
     if !(2..=MAX_BUCKETS).contains(&buckets) {
         return Err(DataFusionError::Execution(format!(
             "{name} expects a bucket count in [2, {MAX_BUCKETS}], got {buckets}"
         )));
     }
 
-    Ok((1..buckets)
-        .map(|i| {
-            let offset = ((i as i128) << 32) / buckets as i128;
-            i32::MIN as i64 + offset as i64
-        })
-        .map(|bound| bound as i32)
-        .collect())
+    Ok(IcebergHash::split_points(i32::MIN..=i32::MAX, buckets as usize).collect())
 }
 
 #[cfg(test)]

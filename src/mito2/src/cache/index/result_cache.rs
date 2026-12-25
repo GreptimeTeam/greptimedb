@@ -28,8 +28,7 @@ use crate::error::{Error, Result, ScanSeriesSnafu};
 use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, cache_loading_metrics};
 use crate::series_index::columnar::reader::{Decoded, DecodedProjection};
 use crate::sst::index::fulltext_index::applier::builder::{
-    FulltextLike, FulltextQuery, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch,
-    OrBranchLeaf,
+    FulltextLike, FulltextRegex, FulltextRequest, FulltextTerm, OrBranch, OrBranchLeaf,
 };
 use crate::sst::parquet::row_selection::RowGroupSelection;
 
@@ -206,6 +205,12 @@ impl IndexResultCache {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn invalidate_all(&self) {
+        self.cache.invalidate_if(|_, _| true).unwrap();
+        self.cache.run_pending_tasks().await;
+    }
+
     /// Removes cached Parquet results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache
@@ -323,17 +328,12 @@ pub struct FulltextIndexKey {
 
 impl FulltextIndexKey {
     /// Creates a new fulltext index key with the given predicates.
-    /// Calculates memory usage based on the size of queries and terms.
+    /// Calculates memory usage based on the size of terms and patterns.
     pub fn new(predicates: Arc<BTreeMap<IndexTarget, FulltextRequest>>) -> Self {
         let mem_usage = predicates
             .iter()
             .map(|(target, request)| {
                 let target_size = target.approx_mem_size();
-                let query_size = request
-                    .queries
-                    .iter()
-                    .map(|query| query.0.len() + size_of::<FulltextQuery>())
-                    .sum::<usize>();
                 let term_size = request
                     .terms
                     .iter()
@@ -372,7 +372,7 @@ impl FulltextIndexKey {
                             .sum::<usize>()
                     })
                     .sum::<usize>();
-                target_size + query_size + term_size + like_size + regex_size + or_size
+                target_size + term_size + like_size + regex_size + or_size
             })
             .sum();
         Self {

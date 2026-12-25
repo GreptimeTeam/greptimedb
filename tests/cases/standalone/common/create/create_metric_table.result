@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -13,12 +13,14 @@ SHOW TABLES;
 
 DESC TABLE phy;
 
-+--------+----------------------+-----+------+---------+---------------+
-| Column | Type                 | Key | Null | Default | Semantic Type |
-+--------+----------------------+-----+------+---------+---------------+
-| ts     | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
-| val    | Float64              |     | YES  |         | FIELD         |
-+--------+----------------------+-----+------+---------+---------------+
++------------+----------------------+-----+------+---------+---------------+
+| Column     | Type                 | Key | Null | Default | Semantic Type |
++------------+----------------------+-----+------+---------+---------------+
+| ts         | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
+| val        | Float64              |     | YES  |         | FIELD         |
+| __table_id | UInt32               | PRI | NO   |         | TAG           |
+| __tsid     | UInt64               | PRI | NO   |         | TAG           |
++------------+----------------------+-----+------+---------+---------------+
 
 -- create table with duplicate column def
 CREATE TABLE t1(ts timestamp time index, val double, host text, host string) engine=metric with ("on_physical_table" = "phy");
@@ -89,9 +91,9 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),               |
 |       |   PRIMARY KEY ("host", "job")      |
 |       | )                                  |
-|       |                                    |
 |       | ENGINE=metric                      |
 |       | WITH(                              |
+|       |   metric_table_partitions = '1',   |
 |       |   physical_metric_table = ''       |
 |       | )                                  |
 +-------+------------------------------------+
@@ -149,20 +151,22 @@ DROP TABLE phy;
 Affected Rows: 0
 
 -- create one with other primary keys
-CREATE TABLE phy2 (ts timestamp time index, val double, abc string, def string, primary key (abc, def)) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy2 (ts timestamp time index, val double, abc string, def string, primary key (abc, def)) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
 DESC TABLE phy2;
 
-+--------+----------------------+-----+------+---------+---------------+
-| Column | Type                 | Key | Null | Default | Semantic Type |
-+--------+----------------------+-----+------+---------+---------------+
-| ts     | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
-| val    | Float64              |     | YES  |         | FIELD         |
-| abc    | String               | PRI | YES  |         | TAG           |
-| def    | String               | PRI | YES  |         | TAG           |
-+--------+----------------------+-----+------+---------+---------------+
++------------+----------------------+-----+------+---------+---------------+
+| Column     | Type                 | Key | Null | Default | Semantic Type |
++------------+----------------------+-----+------+---------+---------------+
+| ts         | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
+| val        | Float64              |     | YES  |         | FIELD         |
+| abc        | String               | PRI | YES  |         | TAG           |
+| def        | String               | PRI | YES  |         | TAG           |
+| __table_id | UInt32               | PRI | NO   |         | TAG           |
+| __tsid     | UInt64               | PRI | NO   |         | TAG           |
++------------+----------------------+-----+------+---------+---------------+
 
 DROP TABLE phy2;
 
@@ -175,7 +179,7 @@ CREATE TABLE `auT`(
   `cOMmodi` STRING,
   `PERfERENdIS` STRING,
   PRIMARY KEY(`cOMmodi`, `PERfERENdIS`)
-) ENGINE = metric with ("physical_metric_table" = "");
+) ENGINE = metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 Affected Rows: 0
 
@@ -188,6 +192,8 @@ DESC TABLE `auT`;
 | REPREHenDERIt | Float64              |     | YES  | 0.70978713 | FIELD         |
 | cOMmodi       | String               | PRI | YES  |            | TAG           |
 | PERfERENdIS   | String               | PRI | YES  |            | TAG           |
+| __table_id    | UInt32               | PRI | NO   |            | TAG           |
+| __tsid        | UInt64               | PRI | NO   |            | TAG           |
 +---------------+----------------------+-----+------+------------+---------------+
 
 DROP TABLE `auT`;
@@ -199,7 +205,7 @@ CREATE TABLE
   phy (ts timestamp time index, val double) engine = metric
 with
 (
-  "physical_metric_table" = "",
+  "physical_metric_table" = "", "metric_table_partitions" = "1",
   "append_mode" = "true"
 );
 
@@ -244,7 +250,7 @@ DROP TABLE phy;
 
 Affected Rows: 0
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "index.type" = "skipping", "index.granularity" = "8192", "index.false_positive_rate" = "0.05");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1", "index.type" = "skipping", "index.granularity" = "8192", "index.false_positive_rate" = "0.05");
 
 Affected Rows: 0
 
@@ -258,12 +264,12 @@ SHOW CREATE TABLE phy;
 |       |   "val" DOUBLE NULL,                    |
 |       |   TIME INDEX ("ts")                     |
 |       | )                                       |
-|       |                                         |
 |       | ENGINE=metric                           |
 |       | WITH(                                   |
 |       |   'index.false_positive_rate' = '0.05', |
 |       |   'index.granularity' = '8192',         |
 |       |   'index.type' = 'skipping',            |
+|       |   metric_table_partitions = '1',        |
 |       |   physical_metric_table = ''            |
 |       | )                                       |
 +-------+-----------------------------------------+
@@ -284,12 +290,12 @@ SHOW CREATE TABLE phy;
 |       |   TIME INDEX ("ts"),                                                                                          |
 |       |   PRIMARY KEY ("host")                                                                                        |
 |       | )                                                                                                             |
-|       |                                                                                                               |
 |       | ENGINE=metric                                                                                                 |
 |       | WITH(                                                                                                         |
 |       |   'index.false_positive_rate' = '0.05',                                                                       |
 |       |   'index.granularity' = '8192',                                                                               |
 |       |   'index.type' = 'skipping',                                                                                  |
+|       |   metric_table_partitions = '1',                                                                              |
 |       |   physical_metric_table = ''                                                                                  |
 |       | )                                                                                                             |
 +-------+---------------------------------------------------------------------------------------------------------------+
@@ -315,7 +321,7 @@ DROP TABLE phy;
 
 Affected Rows: 0
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "index.type" = "hihi", "index.granularity" = "8192", "index.false_positive_rate" = "0.01");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1", "index.type" = "hihi", "index.granularity" = "8192", "index.false_positive_rate" = "0.01");
 
 Error: 1004(InvalidArguments), Failed to parse region options: Invalid index type: hihi
 

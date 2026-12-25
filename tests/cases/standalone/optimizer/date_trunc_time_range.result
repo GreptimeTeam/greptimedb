@@ -143,6 +143,7 @@ EXPLAIN ANALYZE SELECT count(*) FROM power_per_day WHERE day >= '2023-06-12 00:0
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[date_trunc(day, ts@1) as date_trunc(Utf8("day"),greptime.public.power_day.ts), topic@0 as topic], aggr=[] REDACTED
 |_|_|_FilterExec: date_trunc(day, ts@1) >= 1686528000000000000 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, "partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["topic", "ts"], "filters": ["date_trunc(Utf8(\"day\"), ts) >= TimestampNanosecond(1686528000000000000, None)"], "time_range": "TimestampRange{[1686528000000000000ns,#)}", "file_summary":REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|
@@ -175,6 +176,7 @@ EXPLAIN ANALYZE SELECT count(*) FROM power_per_day WHERE day < '2023-06-11 00:00
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[date_trunc(day, ts@1) as date_trunc(Utf8("day"),greptime.public.power_day.ts), topic@0 as topic], aggr=[] REDACTED
 |_|_|_FilterExec: date_trunc(day, ts@1) < 1686441600000000000 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, "partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["topic", "ts"], "filters": ["date_trunc(Utf8(\"day\"), ts) < TimestampNanosecond(1686441600000000000, None)"], "time_range": "TimestampRange{[#,1686528000000000000ns)}", "file_summary":REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|

@@ -544,6 +544,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::write_queue::ledger::{MemoryBudget, ReservedComponents};
+    use crate::write_queue::tests::{
+        BASE_RECORD_METADATA_BYTES, BINARY_DEFAULT_METADATA_BYTES, insert_request,
+        plan_meta_with_binary_default, record_init,
+    };
 
     const TEST_TABLE_ID: u32 = 1024;
 
@@ -556,27 +560,6 @@ pub(crate) mod tests {
     /// request and record charges distinguishable.
     const TEST_REQUEST_ALLOWANCE: u64 = 24;
     const TEST_RECORD_ALLOWANCE: u64 = 40;
-
-    fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
-        insert_request_at_version(region_ids, Some(TEST_PARTITION_EXPR_VERSION))
-    }
-
-    fn insert_request_at_version(region_ids: &[RegionId], version: Option<u64>) -> RegionRequest {
-        RegionRequest {
-            header: None,
-            body: Some(Body::Inserts(InsertRequests {
-                requests: region_ids
-                    .iter()
-                    .map(|region_id| InsertRequest {
-                        region_id: region_id.as_u64(),
-                        rows: None,
-                        partition_expr_version: version.map(|value| PartitionExprVersion { value }),
-                        skip_wal: false,
-                    })
-                    .collect(),
-            })),
-        }
-    }
 
     fn delete_request(region_ids: &[RegionId]) -> RegionRequest {
         RegionRequest {
@@ -676,43 +659,9 @@ pub(crate) mod tests {
         charge: RecordCharge,
         retry_budget: Duration,
     ) -> RecordInit {
-        RecordInit {
-            first_peer: Peer {
-                id: 1,
-                addr: "127.0.0.1:4001".to_string(),
-            },
-            first_round_ordinal: 7,
-            peer_batch_slot: 3,
-            first_round_outcome: FirstRoundOutcome::RetryableFailure,
-            retry_hint: RetryHint::Retryable,
-            attribution: Default::default(),
-            request,
-            plan_meta: PlanMeta {
-                table: TableIdent {
-                    table_id: TEST_TABLE_ID,
-                    version: 0,
-                },
-                route_version: 1,
-                columns: Vec::new(),
-            },
-            replay_policy: ReplayPolicy {
-                engine: "mito".to_string(),
-                append_mode: false,
-                instant_ttl: false,
-                primary_key_encoding: PrimaryKeyEncoding::Dense,
-                flow_decision: FlowDecision::NonFlow,
-            },
-            retry_budget,
-            charge,
-        }
-    }
-
-    fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
-        record_init_for(
-            insert_request(&[RegionId::new(TEST_TABLE_ID, 1)]),
-            charge,
-            retry_budget,
-        )
+        let mut init = record_init(charge, retry_budget, Some(TEST_PARTITION_EXPR_VERSION));
+        init.request = request;
+        init
     }
 
     fn estimated_charge(
@@ -736,26 +685,12 @@ pub(crate) mod tests {
     }
 
     fn record_with_charge(charge: RecordCharge) -> Record {
-        Record::new(record_init(charge, Duration::from_secs(60))).unwrap()
-    }
-
-    fn plan_meta_with_binary_default(payload: Bytes) -> PlanMeta {
-        PlanMeta {
-            table: TableIdent {
-                table_id: TEST_TABLE_ID,
-                version: 0,
-            },
-            route_version: 1,
-            columns: vec![ColumnCompatibility {
-                column_id: 1,
-                schema: ColumnSchema::new("payload", ConcreteDataType::binary_datatype(), true)
-                    .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::Binary(
-                        payload.into(),
-                    ))))
-                    .unwrap(),
-                semantic_type: SemanticType::Field,
-            }],
-        }
+        Record::new(record_init(
+            charge,
+            Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
+        ))
+        .unwrap()
     }
 
     #[test]
@@ -765,7 +700,11 @@ pub(crate) mod tests {
             (
                 "inconsistent retry evidence",
                 {
-                    let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+                    let mut init = record_init(
+                        RecordCharge::Unmeasurable,
+                        Duration::from_secs(60),
+                        Some(TEST_PARTITION_EXPR_VERSION),
+                    );
                     init.first_round_outcome = FirstRoundOutcome::RetryableFailure;
                     init.retry_hint = RetryHint::NonRetryable;
                     init
@@ -784,7 +723,11 @@ pub(crate) mod tests {
             (
                 "attribution row-count mismatch",
                 {
-                    let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+                    let mut init = record_init(
+                        RecordCharge::Unmeasurable,
+                        Duration::from_secs(60),
+                        Some(TEST_PARTITION_EXPR_VERSION),
+                    );
                     init.request = insert_request_with_rows(&[region_id], &[3]);
                     init.attribution = attribution_with_progress(2);
                     init
@@ -799,7 +742,8 @@ pub(crate) mod tests {
         for (name, mut init, expected_error) in cases {
             let ledger = MemoryBudget::new(u64::MAX, 10);
             let shared = Arc::new(ledger.reserve(50).unwrap());
-            init.charge = estimated_charge(10, 20, shared_guard_vec(&shared));
+            init.charge =
+                estimated_charge(10, BASE_RECORD_METADATA_BYTES, shared_guard_vec(&shared));
 
             assert_eq!(Record::new(init).unwrap_err(), expected_error, "{name}");
             // Rejection consumes the initializer, which drops its shared guard.
@@ -818,7 +762,7 @@ pub(crate) mod tests {
         ] {
             let region_id = RegionId::new(TEST_TABLE_ID, 9);
             let init = record_init_for(
-                insert_request_at_version(&[region_id], version),
+                insert_request(&[region_id], version),
                 RecordCharge::Unmeasurable,
                 Duration::from_secs(60),
             );
@@ -887,11 +831,17 @@ pub(crate) mod tests {
             RegionId::new(TEST_TABLE_ID, 2),
         ];
         let cases = [
-            ("empty insert", insert_request(&[])),
-            ("multi-region insert", insert_request(&regions)),
+            (
+                "empty insert",
+                insert_request(&[], Some(TEST_PARTITION_EXPR_VERSION)),
+            ),
+            (
+                "multi-region insert",
+                insert_request(&regions, Some(TEST_PARTITION_EXPR_VERSION)),
+            ),
             (
                 "duplicate-region insert",
-                insert_request(&[regions[0], regions[0]]),
+                insert_request(&[regions[0], regions[0]], Some(TEST_PARTITION_EXPR_VERSION)),
             ),
         ];
 
@@ -949,7 +899,11 @@ pub(crate) mod tests {
         ];
 
         for (name, attribution, row_count) in cases {
-            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            let mut init = record_init(
+                RecordCharge::Unmeasurable,
+                Duration::from_secs(60),
+                Some(TEST_PARTITION_EXPR_VERSION),
+            );
             init.request = insert_request_with_rows(&[region_id], &[3]);
             init.attribution = attribution;
 
@@ -964,7 +918,11 @@ pub(crate) mod tests {
     fn test_record_new_accepts_unconfirmed_insert_with_write_progress() {
         let region_id = RegionId::new(TEST_TABLE_ID, 1);
         let progress = Arc::new(WriteProgress::default());
-        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        let mut init = record_init(
+            RecordCharge::Unmeasurable,
+            Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
+        );
         init.request = insert_request_with_rows(&[region_id], &[3]);
         // Remote Write v2 can carry progress through an untracked execution
         // path; progress presence alone is not a confirmed-write marker.
@@ -984,7 +942,11 @@ pub(crate) mod tests {
         let progress = Arc::new(WriteProgress::default());
         let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&progress)));
         attribution.extend(WriteAttribution::new(1, None));
-        let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+        let mut init = record_init(
+            RecordCharge::Unmeasurable,
+            Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
+        );
         init.request = insert_request_with_rows(&[region_id], &[3]);
         init.attribution = attribution;
 
@@ -1009,7 +971,11 @@ pub(crate) mod tests {
         ];
 
         for (name, attribution, expected, actual) in cases {
-            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            let mut init = record_init(
+                RecordCharge::Unmeasurable,
+                Duration::from_secs(60),
+                Some(TEST_PARTITION_EXPR_VERSION),
+            );
             init.request = insert_request_with_rows(&[region_id], &[3]);
             init.attribution = attribution;
 
@@ -1042,7 +1008,11 @@ pub(crate) mod tests {
         ];
 
         for (name, attribution) in cases {
-            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            let mut init = record_init(
+                RecordCharge::Unmeasurable,
+                Duration::from_secs(60),
+                Some(TEST_PARTITION_EXPR_VERSION),
+            );
             init.request = insert_request_with_rows(&[region_id], &[3]);
             init.attribution = attribution;
 
@@ -1131,7 +1101,9 @@ pub(crate) mod tests {
             plan_meta: plan_meta.clone(),
             replay_policy: replay_policy.clone(),
             retry_budget: Duration::from_secs(60),
-            charge: estimated_charge(10, 20, Vec::new()),
+            // The three-column fixture carries more exclusive metadata than
+            // the base fixture; 1024 is its conservative metadata estimate.
+            charge: estimated_charge(10, 1024, Vec::new()),
         };
 
         let record = Record::new(init).unwrap();
@@ -1144,7 +1116,7 @@ pub(crate) mod tests {
         assert_eq!(record.replay_policy(), &replay_policy);
         assert_eq!(record.retry_budget(), Duration::from_secs(60));
         assert_eq!(record.exclusive_bytes(), Some(10));
-        assert_eq!(record.record_bytes(), Some(20));
+        assert_eq!(record.record_bytes(), Some(1024));
         // `WriteAttribution` is not `PartialEq`; its retained row count and the
         // presence of a progress owner distinguish it from the default.
         assert_eq!(record.attribution().row_count(), 4);
@@ -1171,12 +1143,13 @@ pub(crate) mod tests {
         let mut init = record_init(
             estimated_charge(
                 10,
-                20,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
                 // The passed charge is the guard's only owner. An extra clone
                 // would keep the reservation alive and hide a wrong order.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
             ),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         init.plan_meta = plan_meta_with_binary_default(payload);
 
@@ -1208,12 +1181,13 @@ pub(crate) mod tests {
         let mut init = record_init(
             estimated_charge(
                 10,
-                20,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
                 // The passed charge is the guard's only owner. An extra clone
                 // would keep the reservation alive and hide a wrong order.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
             ),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         init.request = insert_request_with_rows(&[region_id], &[3]);
         init.attribution = attribution_with_progress(2);
@@ -1240,10 +1214,11 @@ pub(crate) mod tests {
     fn test_retain_request_transfers_request_and_shared_charges_once() {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
-        let mut record = record_with_shared(10, 20, shared_guard_vec(&shared));
+        let mut record =
+            record_with_shared(10, BASE_RECORD_METADATA_BYTES, shared_guard_vec(&shared));
         assert_eq!(record.shared_charges().len(), 1);
         assert_eq!(record.exclusive_bytes(), Some(10));
-        assert_eq!(record.record_bytes(), Some(20));
+        assert_eq!(record.record_bytes(), Some(BASE_RECORD_METADATA_BYTES));
         assert_eq!(Arc::strong_count(&shared), 2);
 
         // Model admission: the request charge covers the request estimate plus
@@ -1268,7 +1243,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(ledger.retained_bytes(), 50 + 10 + TEST_REQUEST_ALLOWANCE);
         assert_eq!(record.exclusive_bytes(), Some(10));
-        assert_eq!(record.record_bytes(), Some(20));
+        assert_eq!(record.record_bytes(), Some(BASE_RECORD_METADATA_BYTES));
         assert_eq!(record.shared_charges().len(), 1);
         assert_eq!(Arc::strong_count(&shared), 3);
 
@@ -1321,14 +1296,24 @@ pub(crate) mod tests {
         });
 
         let mut first_init = record_init(
-            estimated_charge(10, 20, shared_guard_vec(&shared)),
+            estimated_charge(
+                10,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
+                shared_guard_vec(&shared),
+            ),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         first_init.plan_meta = plan_meta_with_binary_default(payload.clone());
         let mut first = Record::new(first_init).unwrap();
         let mut second_init = record_init(
-            estimated_charge(10, 20, shared_guard_vec(&shared)),
+            estimated_charge(
+                10,
+                BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES,
+                shared_guard_vec(&shared),
+            ),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         second_init.plan_meta = plan_meta_with_binary_default(payload);
         let mut second = Record::new(second_init).unwrap();
@@ -1394,38 +1379,46 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let dropped = Arc::new(AtomicBool::new(false));
         let request_bytes = 10 + TEST_REQUEST_ALLOWANCE;
-        let record_bytes = 20 + TEST_RECORD_ALLOWANCE;
+        let metadata_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
+        let record_charge_bytes = metadata_bytes + TEST_RECORD_ALLOWANCE;
         let payload = Bytes::from_owner(BudgetProbePayload {
             data: vec![7_u8; 32],
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
             // The shared guard, request charge and record charge are still
             // reserved when the metadata payload drops.
-            expected_retained_bytes: 50 + request_bytes + record_bytes,
+            expected_retained_bytes: 50 + request_bytes + record_charge_bytes,
         });
         let mut init = record_init(
             estimated_charge(
                 10,
-                20,
+                metadata_bytes,
                 // The retained handle below becomes the guard's remaining owner
                 // after the record drops.
                 vec![Arc::new(ledger.reserve(50).unwrap())],
             ),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         init.plan_meta = plan_meta_with_binary_default(payload);
         let mut record = Record::new(init).unwrap();
         let request_charge = ledger.reserve(request_bytes).unwrap();
-        let record_charge = ledger.reserve(record_bytes).unwrap();
+        let record_charge = ledger.reserve(record_charge_bytes).unwrap();
         let retained = record.retain_request(request_charge).unwrap();
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
         assert!(!dropped.load(Ordering::SeqCst));
 
         // Dropping the record destroys metadata while the retained handle
         // still owns the request allocation and its shared guards.
         drop(record);
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
         assert!(retained.request().body.is_some());
 
         // The owner releases the record charge after the record is gone.
@@ -1442,17 +1435,19 @@ pub(crate) mod tests {
         let ledger = MemoryBudget::new(u64::MAX, 10);
         let shared = Arc::new(ledger.reserve(50).unwrap());
         let request_bytes = 10 + TEST_REQUEST_ALLOWANCE;
-        let record_bytes = 20 + TEST_RECORD_ALLOWANCE;
+        let metadata_bytes = BASE_RECORD_METADATA_BYTES + BINARY_DEFAULT_METADATA_BYTES;
+        let record_charge_bytes = metadata_bytes + TEST_RECORD_ALLOWANCE;
         let dropped = Arc::new(AtomicBool::new(false));
         let payload = Bytes::from_owner(BudgetProbePayload {
             data: vec![7_u8; 32],
             budget: ledger.clone(),
             dropped: Arc::clone(&dropped),
-            expected_retained_bytes: 50 + record_bytes,
+            expected_retained_bytes: 50 + record_charge_bytes,
         });
         let mut init = record_init(
-            estimated_charge(10, 20, shared_guard_vec(&shared)),
+            estimated_charge(10, metadata_bytes, shared_guard_vec(&shared)),
             Duration::from_secs(60),
+            Some(TEST_PARTITION_EXPR_VERSION),
         );
         init.plan_meta = plan_meta_with_binary_default(payload);
         let mut record = Record::new(init).unwrap();
@@ -1464,26 +1459,29 @@ pub(crate) mod tests {
             completion,
             record_slot,
         } = ledger
-            .reserve_components(request_bytes, record_bytes, 0)
+            .reserve_components(request_bytes, record_charge_bytes, 0)
             .unwrap();
         drop(completion);
         drop(record_slot);
         let retained = record.retain_request(request).unwrap();
         let request_weak = retained.request_weak();
-        assert_eq!(ledger.retained_bytes(), 50 + request_bytes + record_bytes);
+        assert_eq!(
+            ledger.retained_bytes(),
+            50 + request_bytes + record_charge_bytes
+        );
 
         // The retained handle can end first: its request charge is released
         // while the record still owns its metadata and shared guard.
         drop(retained);
         assert_eq!(request_weak.strong_count(), 0);
-        assert_eq!(ledger.retained_bytes(), 50 + record_bytes);
+        assert_eq!(ledger.retained_bytes(), 50 + record_charge_bytes);
         assert!(!dropped.load(Ordering::SeqCst));
 
         // Dropping the record destroys metadata while its shared guard is
         // still reserved, then releases the record's shared guard.
         drop(record);
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(ledger.retained_bytes(), record_bytes);
+        assert_eq!(ledger.retained_bytes(), record_charge_bytes);
 
         drop(record_charge);
         assert_eq!(ledger.retained_bytes(), 0);
@@ -1541,7 +1539,11 @@ pub(crate) mod tests {
             ),
         ];
         for (first_round_outcome, retry_hint) in accepted {
-            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            let mut init = record_init(
+                RecordCharge::Unmeasurable,
+                Duration::from_secs(60),
+                Some(TEST_PARTITION_EXPR_VERSION),
+            );
             init.first_round_outcome = first_round_outcome;
             init.retry_hint = retry_hint;
             let record = Record::new(init).unwrap();
@@ -1557,7 +1559,11 @@ pub(crate) mod tests {
             (FirstRoundOutcome::Unknown, RetryHint::NonRetryable),
         ];
         for (first_round_outcome, retry_hint) in rejected {
-            let mut init = record_init(RecordCharge::Unmeasurable, Duration::from_secs(60));
+            let mut init = record_init(
+                RecordCharge::Unmeasurable,
+                Duration::from_secs(60),
+                Some(TEST_PARTITION_EXPR_VERSION),
+            );
             init.first_round_outcome = first_round_outcome;
             init.retry_hint = retry_hint;
             assert_eq!(

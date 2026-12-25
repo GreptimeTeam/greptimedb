@@ -11,7 +11,7 @@ CREATE TABLE test_alter_preserve_row_sequence(
 INSERT INTO test_alter_preserve_row_sequence VALUES ('host1', 0, 1.0), ('host2', 1, 2.0);
 
 -- SET preserve_row_sequence on the append-only table should succeed
-ALTER TABLE test_alter_preserve_row_sequence SET 'preserve_row_sequence' = 'true';
+ALTER TABLE test_alter_preserve_row_sequence SET 'PRESERVE_ROW_SEQUENCE' = 'True';
 
 -- SHOW CREATE TABLE should show both append_mode and preserve_row_sequence
 SHOW CREATE TABLE test_alter_preserve_row_sequence;

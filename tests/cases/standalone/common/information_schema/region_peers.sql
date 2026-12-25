@@ -1,7 +1,7 @@
 --- test information_schema.region_peers ----
 USE public;
 
-CREATE TABLE region_peers_phy (ts timestamp time index, val double) engine = metric with ("physical_metric_table" = "");
+CREATE TABLE region_peers_phy (ts timestamp time index, val double) engine = metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE region_peers_t1 (
     ts timestamp time index,

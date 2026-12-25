@@ -24,7 +24,7 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, isolated_candidate_ranking, native_node_supported, reads_across_series,
+    fused_output_tags, isolated_candidate_ranking, node_admission, reads_across_series,
     unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
@@ -454,10 +454,7 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
     let parameter = scalar_of_on(evaluated_field_input(1, Arc::clone(&out)));
     let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
     node.validate().expect("a per-point window is a legal tree");
-    assert!(
-        native_node_supported(&node),
-        "the admission predicate refuses a tree `validate` admits"
-    );
+    assert!(node_admission(&node).is_ok());
     assert!(
         reads_across_series(&node),
         "a window folding a parameter read from a whole vector is not region-local"
@@ -473,10 +470,7 @@ fn a_parameterized_window_reads_its_parameter_across_series() {
         error.to_string().contains("not a literal"),
         "the literal parameter was refused for another reason: {error}"
     );
-    assert!(
-        !native_node_supported(&literal),
-        "the admission predicate admits a tree `validate` refuses"
-    );
+    assert!(node_admission(&literal).is_err());
     // Only `quantile_over_time` reads a parameter per point.
     let mut other = parameterized_window_on(
         input(),
@@ -556,10 +550,7 @@ fn a_literal_quantile_parameter_is_refused() {
         error.to_string().contains("not a literal"),
         "the literal parameter was refused for another reason: {error}"
     );
-    assert!(
-        !native_node_supported(&literal),
-        "the admission predicate admits a tree `validate` refuses"
-    );
+    assert!(node_admission(&literal).is_err());
     assert!(
         node(NativeNode {
             expr: NativeExpr::EvalTime { date: None },
@@ -2830,6 +2821,60 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
     );
 }
 
+/// The planner reports what the kernel's Prometheus v0.317 `generateGroupingLabels` answers:
+/// `without` drops `__type__` and `__unit__` with the name, for an aggregate and `count_values`
+/// alike; `by` keeps the ones it names.
+#[test]
+fn a_without_grouping_reports_no_metadata_labels() {
+    let out = grid(0, 60_000, 4);
+    let source_tags = vec![
+        ["instance", "job", "__type__", "__unit__", "__name__"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    let input = || Box::new(evaluated_field_input(0, Arc::clone(&out)));
+    let aggregate = |group| NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: input(),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let count_values = |group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: input(),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from("value"),
+                group,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let without_instance = || Grouping::Without(Arc::new([Arc::from("instance")]));
+    let tags = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+
+    assert_eq!(
+        tags(&["job"]),
+        fused_output_tags(&aggregate(without_instance()), &source_tags)
+    );
+    assert_eq!(
+        tags(&["__type__"]),
+        fused_output_tags(
+            &aggregate(Grouping::By(Arc::new([Arc::from("__type__")]))),
+            &source_tags
+        )
+    );
+    assert_eq!(
+        tags(&["job", "value"]),
+        fused_output_tags(&count_values(without_instance()), &source_tags)
+    );
+}
+
 #[test]
 fn a_merge_answers_one_series_per_set() {
     let out = grid(0, 60_000, 4);
@@ -3412,16 +3457,6 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
             },
         ),
         (
-            "an aggregate whose `by` names a value field",
-            aggregate_with(
-                one_field(),
-                Arc::clone(&out),
-                AggregateKind::Sum,
-                Grouping::By(Arc::new(["f0".into()])),
-                AggregateStage::Complete,
-            ),
-        ),
-        (
             "topk over a vector of two fields",
             vector(
                 two_fields(),
@@ -3429,17 +3464,6 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
                     k: 1.0,
                     top: true,
                     group: Grouping::By(Arc::new([])),
-                },
-            ),
-        ),
-        (
-            "topk grouped by a value field",
-            vector(
-                one_field(),
-                BoundVectorOp::TopK {
-                    k: 1.0,
-                    top: true,
-                    group: Grouping::By(Arc::new(["f0".into()])),
                 },
             ),
         ),
@@ -3524,20 +3548,75 @@ fn native_tree_supported_declines_the_shapes_the_runtime_refuses() {
     }
 }
 
-/// Each case nests an aggregate grouped by a value field under a node the runtime builds, so
-/// admission must recurse into every input and parameter.
 #[test]
-fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
+fn native_tree_supported_admits_grouping_by_value_fields() {
     let out = grid(0, 60_000, 4);
     let one_field = || window_fields(input_with_fields(1), Arc::clone(&out), 1);
-    let refused = || {
+    assert_admission(
         aggregate_with(
             one_field(),
             Arc::clone(&out),
             AggregateKind::Sum,
             Grouping::By(Arc::new(["f0".into()])),
             AggregateStage::Complete,
-        )
+        ),
+        true,
+        "an aggregate grouped by a value field",
+    );
+    assert_admission(
+        NativeNode {
+            output: evaluated(fields(1), Arc::clone(&out)),
+            expr: NativeExpr::Vector {
+                input: Box::new(one_field()),
+                op: BoundVectorOp::TopK {
+                    k: 1.0,
+                    top: true,
+                    group: Grouping::By(Arc::new(["f0".into()])),
+                },
+            },
+        },
+        true,
+        "topk grouped by a value field",
+    );
+}
+
+/// The nested scalar node must be rejected even when wrapped by another runtime-built node.
+#[test]
+fn native_tree_failure_reports_nested_scalar_requirement() {
+    let out = grid(0, 60_000, 4);
+    let two_fields = window_fields(input_with_fields(2), Arc::clone(&out), 2);
+    let scalar = NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(two_fields),
+        },
+        output: NativeType::Scalar(Arc::clone(&out)),
+    };
+    let root = NativeNode {
+        expr: NativeExpr::VectorOf {
+            input: Box::new(scalar),
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let tree = NativeTree::try_new(root).unwrap();
+    assert_eq!(
+        super::native_tree_failure(&tree),
+        Some("scalar_requires_one_field")
+    );
+}
+
+#[test]
+fn native_tree_supported_declines_a_refused_shape_nested_under_another() {
+    let out = grid(0, 60_000, 4);
+    let one_field = || window_fields(input_with_fields(1), Arc::clone(&out), 1);
+    let refused = || NativeNode {
+        output: evaluated(fields(1), Arc::clone(&out)),
+        expr: NativeExpr::Vector {
+            input: Box::new(one_field()),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from(""),
+                group: Grouping::By(Arc::new(["f0".into()])),
+            },
+        },
     };
     let info_times = || {
         merge_over(NativeNode {

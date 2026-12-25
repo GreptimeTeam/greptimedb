@@ -66,6 +66,18 @@ pub enum Error {
         error: tikv_jemalloc_ctl::Error,
     },
 
+    #[snafu(display("Failed to read jemalloc option opt.background_thread"))]
+    ReadOptBackgroundThread {
+        #[snafu(source)]
+        error: tikv_jemalloc_ctl::Error,
+    },
+
+    #[snafu(display("Failed to enable jemalloc background threads"))]
+    EnableBackgroundThreads {
+        #[snafu(source)]
+        error: tikv_jemalloc_ctl::Error,
+    },
+
     #[snafu(display("Failed to read heap profiling status"))]
     ReadProfActive {
         #[snafu(source)]
@@ -95,6 +107,8 @@ impl ErrorExt for Error {
             Error::DumpProfileData { .. } => StatusCode::StorageUnavailable,
             Error::ActivateProf { .. } => StatusCode::Internal,
             Error::DeactivateProf { .. } => StatusCode::Internal,
+            Error::ReadOptBackgroundThread { .. } => StatusCode::Internal,
+            Error::EnableBackgroundThreads { .. } => StatusCode::Internal,
             Error::ReadProfActive { .. } => StatusCode::Internal,
             Error::ReadGdump { .. } => StatusCode::Internal,
             Error::UpdateGdump { .. } => StatusCode::Internal,

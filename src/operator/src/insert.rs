@@ -112,6 +112,7 @@ use crate::error::{
 use crate::expr_helper;
 use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::TablePartitioner;
+use crate::req_convert::common::partitioner::{Partitioner, PendingKeys};
 use crate::req_convert::common::preprocess_row_insert_requests;
 use crate::req_convert::insert::{
     ColumnToRow, ImpureDefaultFiller, RowToRegion, StatementToRegion, TableToRegion,
@@ -200,6 +201,7 @@ pub struct InstantAndNormalInsertRequests {
     /// Requests with ttl=instant.
     /// Discarded at the frontend: they never reach a memtable and never mark flow windows dirty.
     pub instant_requests: RegionInsertRequests,
+    pub(crate) pending_keys: PendingKeys,
 }
 
 /// Metric writes bound to the same resolved tables used by their exemplars.
@@ -319,6 +321,7 @@ impl Inserter {
                     .collect(),
             },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
         let cost = write_meter!(
             ctx.current_catalog(),
@@ -1006,6 +1009,7 @@ impl Inserter {
                     .collect(),
             },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
         let table_info = table_infos.values().next();
         let catalog = table_info.map_or(ctx.current_catalog(), |info| info.catalog_name.as_str());
@@ -1337,16 +1341,9 @@ impl Inserter {
                     sparse_envelopes.push(region_req);
                 }
             } else {
-                let partitioned = crate::req_convert::common::partitioner::Partitioner::new(
-                    &self.partition_manager,
-                )
-                .partition_insert_requests(info, rows, skip_wal)
-                .await?;
-                if is_instant {
-                    metered.instant_requests.requests.extend(partitioned);
-                } else {
-                    metered.normal_requests.requests.extend(partitioned);
-                }
+                Partitioner::new(&self.partition_manager)
+                    .append_inserts(info, rows, skip_wal, &mut metered, is_instant)
+                    .await?;
             }
         }
 
@@ -1387,6 +1384,7 @@ impl Inserter {
             )
             .await;
             let notifications = flow_notification_task.row_notifications(&dense_inserts.requests);
+            metered.pending_keys.apply(&mut dense_inserts);
             results.push(
                 self.dispatch_normal_region_requests(
                     dense_inserts,
@@ -1712,11 +1710,13 @@ fn build_exemplar_metered_requests(
         InstantAndNormalInsertRequests {
             normal_requests: RegionInsertRequests::default(),
             instant_requests: wrapped,
+            pending_keys: Default::default(),
         }
     } else {
         InstantAndNormalInsertRequests {
             normal_requests: wrapped,
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         }
     }
 }
@@ -1800,8 +1800,9 @@ impl Inserter {
         .context(WriteRejectedSnafu)?;
 
         let InstantAndNormalInsertRequests {
-            normal_requests,
+            mut normal_requests,
             instant_requests: _,
+            pending_keys,
         } = requests;
 
         // Instant rows are discarded instead of stored and are never notified.
@@ -1815,6 +1816,7 @@ impl Inserter {
         )
         .await;
         let notifications = flow_notification_task.row_notifications(&normal_requests.requests);
+        pending_keys.apply(&mut normal_requests);
 
         self.dispatch_normal_region_requests(
             normal_requests,
@@ -4199,7 +4201,7 @@ fn release_notification_pending_timestamps(
     timestamps: u64,
 ) {
     let prev = notification_pending_timestamps
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
             Some(pending.saturating_sub(timestamps))
         })
         .unwrap_or_else(|prev| prev);
@@ -4707,6 +4709,7 @@ mod tests {
                             .to_vec(),
                     },
                     instant_requests: RegionInsertRequests::default(),
+                    pending_keys: Default::default(),
                 };
                 let caller =
                     tokio::spawn(
@@ -5074,6 +5077,7 @@ mod tests {
             InstantAndNormalInsertRequests {
                 normal_requests: build(3),
                 instant_requests: build(2),
+                pending_keys: Default::default(),
             }
         };
 
@@ -6506,6 +6510,7 @@ mod tests {
             } else {
                 timestamp_inserts(1, normal)
             },
+            pending_keys: Default::default(),
             instant_requests: if instant.is_empty() {
                 RegionInsertRequests::default()
             } else {
@@ -6641,6 +6646,7 @@ mod tests {
                 InstantAndNormalInsertRequests {
                     normal_requests: timestamp_inserts(1, &[10, 70_000]),
                     instant_requests: RegionInsertRequests::default(),
+                    pending_keys: Default::default(),
                 },
                 &table_infos,
                 &ctx,
@@ -6991,6 +6997,7 @@ mod tests {
         let make_request = || InstantAndNormalInsertRequests {
             normal_requests: timestamp_inserts(1, &[-1, 3]),
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         // A persisted write marks the written timestamps dirty, without row payloads.
@@ -7128,6 +7135,7 @@ mod tests {
         let request = |entries: Vec<RegionInsertRequest>| InstantAndNormalInsertRequests {
             normal_requests: RegionInsertRequests { requests: entries },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         // Both stored: both windows are marked, in both modes.
@@ -7355,6 +7363,7 @@ mod tests {
         let request = InstantAndNormalInsertRequests {
             normal_requests: timestamp_inserts(1, &[10]),
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         for confirmed in [false, true] {
@@ -8342,6 +8351,238 @@ mod tests {
             catalog,
             kv_backend,
         )
+    }
+
+    #[tokio::test]
+    async fn test_mixed_case_sst_format_in_create_expr() {
+        let (_, executor, ddl, _, _) = make_ddl_test_harness(&[], false).await;
+        let name = TableReference::full(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "phy");
+        let mut expr =
+            build_metric_physical_create_table_expr(&name, TimeUnit::Millisecond, true).unwrap();
+        expr.table_options = std::collections::HashMap::from([
+            ("PHYSICAL_METRIC_TABLE".to_string(), "true".to_string()),
+            ("SST_FORMAT".to_string(), "Narthex".to_string()),
+            ("METRIC_TABLE_PARTITIONS".to_string(), "4".to_string()),
+        ]);
+
+        let table = executor
+            .create_table_inner(&mut expr, None, QueryContext::arc(), TriggerReason::Manual)
+            .await
+            .unwrap();
+        assert!(table.table_info().meta.options.is_narthex_physical_table());
+        let requests = ddl.requests.lock().unwrap();
+        let common_meta::rpc::ddl::DdlTask::CreateTable(task) = &requests[0].task else {
+            panic!("expected a create table task");
+        };
+        assert_eq!(task.create_table.table_options[SST_FORMAT_KEY], "narthex");
+        assert!(!task.create_table.table_options.contains_key("SST_FORMAT"));
+        assert_eq!(task.partitions.len(), 4);
+        assert!(
+            !task
+                .create_table
+                .table_options
+                .contains_key(table::requests::METRIC_TABLE_PARTITIONS_KEY)
+        );
+        assert!(
+            !task
+                .create_table
+                .table_options
+                .contains_key("METRIC_TABLE_PARTITIONS")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_like_skips_legacy_mixed_case_ttl_option() {
+        let (_, executor, _, _, _) = make_ddl_test_harness(&[], false).await;
+        let src = make_custom_table_ref_with_options(
+            1024,
+            DEFAULT_SCHEMA_NAME,
+            "legacy_src",
+            common_catalog::consts::MITO_ENGINE,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("v", ConcreteDataType::int32_datatype())],
+            &[],
+            &[("TTL", "instant"), ("Extension.Key", "KeepCase")],
+        );
+        let mut create_stmt = query::sql::create_table_stmt(&src.table_info(), None, '"').unwrap();
+        create_stmt.name = sql::ast::ObjectName(vec![sql::ast::ObjectNamePart::Identifier(
+            sql::ast::Ident::new("legacy_dst"),
+        )]);
+        let ctx = QueryContext::arc();
+        let mut create_expr = crate::expr_helper::create_to_expr(&create_stmt, &ctx).unwrap();
+        let dst = executor
+            .create_table_inner(&mut create_expr, None, ctx, TriggerReason::Manual)
+            .await
+            .unwrap();
+        let dst_info = dst.table_info();
+        assert!(!dst_info.is_ttl_instant_table());
+        assert_eq!(dst_info.meta.options.ttl, None);
+        assert!(!dst_info.meta.options.extra_options.contains_key("TTL"));
+        assert_eq!(
+            dst_info
+                .meta
+                .options
+                .extra_options
+                .get("Extension.Key")
+                .map(String::as_str),
+            Some("KeepCase")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_mixed_case_schema_options_not_inherited_as_storage_options() {
+        let (_, executor, _, _, kv_backend) = make_ddl_test_harness(&[], false).await;
+        let schema_name = "legacy_schema_opts";
+        let schema_manager = common_meta::key::schema_name::SchemaManager::new(kv_backend);
+        schema_manager
+            .create(
+                common_meta::key::schema_name::SchemaNameKey::new(
+                    DEFAULT_CATALOG_NAME,
+                    schema_name,
+                ),
+                Some(common_meta::key::schema_name::SchemaNameValue {
+                    ttl: None,
+                    extra_options: std::collections::BTreeMap::from([
+                        ("TTL".to_string(), "instant".to_string()),
+                        ("COMPACTION.TYPE".to_string(), "twcs".to_string()),
+                        ("INGEST_ROWS_RATE_LIMIT".to_string(), "100".to_string()),
+                        ("append_mode".to_string(), "true".to_string()),
+                        ("Extension.Key".to_string(), "KeepCase".to_string()),
+                    ]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let parse_create = |sql: &str| match sql::parser::ParserContext::create_with_dialect(
+            sql,
+            &sql::dialect::GreptimeDbDialect {},
+            sql::parser::ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0)
+        {
+            sql::statements::statement::Statement::CreateTable(stmt) => stmt,
+            other => panic!("expected CreateTable, got {other:?}"),
+        };
+
+        let table = executor
+            .create_table(
+                parse_create(&format!(
+                    "CREATE TABLE {schema_name}.t_plain (ts TIMESTAMP TIME INDEX, v INT)"
+                )),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        let info = table.table_info();
+        assert!(!info.is_ttl_instant_table());
+        assert_eq!(info.meta.options.ttl, None);
+        assert!(!info.meta.options.extra_options.contains_key("TTL"));
+        assert!(!info.meta.options.extra_options.contains_key("ttl"));
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key("compaction.type")
+        );
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key("ingest_rows_rate_limit")
+        );
+        assert_eq!(
+            info.meta
+                .options
+                .extra_options
+                .get("append_mode")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            info.meta
+                .options
+                .extra_options
+                .get("Extension.Key")
+                .map(String::as_str),
+            Some("KeepCase")
+        );
+
+        let table_explicit = executor
+            .create_table(
+                parse_create(&format!(
+                    "CREATE TABLE {schema_name}.t_explicit (ts TIMESTAMP TIME INDEX, v INT) WITH (ttl = '7d')"
+                )),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            table_explicit.table_info().meta.options.ttl,
+            Some(common_time::TimeToLive::from_humantime_or_str("7d").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alter_table_rejects_case_colliding_options_before_ddl() {
+        let table = make_custom_table_ref_with_options(
+            1024,
+            DEFAULT_SCHEMA_NAME,
+            "t_alter_collision",
+            common_catalog::consts::MITO_ENGINE,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("v", ConcreteDataType::int32_datatype())],
+            &["host"],
+            &[("append_mode", "false"), ("merge_mode", "last_non_null")],
+        );
+        let (_, executor, ddl, _, _) = make_ddl_test_harness(&[&table], false).await;
+
+        for options in [
+            vec![
+                api::v1::Option {
+                    key: "ttl".to_string(),
+                    value: "30d".to_string(),
+                },
+                api::v1::Option {
+                    key: "TTL".to_string(),
+                    value: "1d".to_string(),
+                },
+            ],
+            vec![
+                api::v1::Option {
+                    key: "APPEND_MODE".to_string(),
+                    value: "true".to_string(),
+                },
+                api::v1::Option {
+                    key: "append_mode".to_string(),
+                    value: "false".to_string(),
+                },
+            ],
+        ] {
+            let expr = AlterTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "t_alter_collision".to_string(),
+                kind: Some(api::v1::alter_table_expr::Kind::SetTableOptions(
+                    api::v1::SetTableOptions {
+                        table_options: options,
+                    },
+                )),
+            };
+            let err = executor
+                .alter_table_inner(expr, QueryContext::arc(), TriggerReason::Manual)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        }
+        assert!(ddl.requests.lock().unwrap().is_empty());
     }
 
     #[allow(clippy::too_many_arguments)]

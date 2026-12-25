@@ -23,10 +23,9 @@ use table::metadata::TableId;
 use table::table_name::TableName;
 use table::table_reference::TableReference;
 
-use crate::error::{Error, InvalidMetadataSnafu, Result};
+use crate::error::{InvalidMetadataSnafu, Result};
 use crate::key::{MetadataKey, MetadataValue, TABLE_NAME_KEY_PATTERN, TABLE_NAME_KEY_PREFIX};
 use crate::kv_backend::KvBackendRef;
-use crate::kv_backend::memory::MemoryKvBackend;
 use crate::kv_backend::txn::{Txn, TxnOp};
 use crate::range_stream::{DEFAULT_PAGE_SIZE, PaginationStream};
 use crate::rpc::KeyValue;
@@ -153,24 +152,6 @@ impl<'a> From<TableNameKey<'a>> for TableReference<'a> {
     }
 }
 
-impl<'a> TryFrom<&'a str> for TableNameKey<'a> {
-    type Error = Error;
-
-    fn try_from(s: &'a str) -> Result<Self> {
-        let captures = TABLE_NAME_KEY_PATTERN
-            .captures(s)
-            .context(InvalidMetadataSnafu {
-                err_msg: format!("Illegal TableNameKey format: '{s}'"),
-            })?;
-        // Safety: pass the regex check above
-        Ok(Self {
-            catalog: captures.get(1).unwrap().as_str(),
-            schema: captures.get(2).unwrap().as_str(),
-            table: captures.get(3).unwrap().as_str(),
-        })
-    }
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct TableNameValue {
     table_id: TableId,
@@ -191,12 +172,6 @@ pub type TableNameManagerRef = Arc<TableNameManager>;
 #[derive(Clone)]
 pub struct TableNameManager {
     kv_backend: KvBackendRef,
-}
-
-impl Default for TableNameManager {
-    fn default() -> Self {
-        Self::new(Arc::new(MemoryKvBackend::default()))
-    }
 }
 
 impl TableNameManager {
@@ -304,6 +279,7 @@ mod tests {
 
     use super::*;
     use crate::kv_backend::KvBackend;
+    use crate::kv_backend::memory::MemoryKvBackend;
     use crate::rpc::store::PutRequest;
 
     #[test]
@@ -363,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_prefix_scan_tables() {
-        let memory_kv = Arc::new(MemoryKvBackend::<crate::error::Error>::new());
+        let memory_kv = Arc::new(MemoryKvBackend::new());
         memory_kv
             .put(PutRequest {
                 key: TableNameKey {

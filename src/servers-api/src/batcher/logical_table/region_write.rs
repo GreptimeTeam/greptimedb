@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use api::v1::region::{
     BulkInsertRequest, RegionRequest, RegionRequestHeader, bulk_insert_request, region_request,
 };
 use api::v1::{ArrowIpc, PartitionExprVersion};
+use arrow::array::UInt64Array;
 use arrow::compute;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use catalog::CatalogManagerRef;
@@ -31,6 +34,7 @@ use operator::write_dispatcher::WriteDispatcherRef;
 use partition::manager::PartitionRuleManagerRef;
 use partition::partition::PartitionRuleRef;
 use snafu::ResultExt;
+use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableInfo, TableInfoRef};
 
@@ -162,12 +166,31 @@ pub(crate) struct PlannedRegionBatch {
 
 pub(in crate::batcher::logical_table) fn split_combined_batch_by_region(
     combined_batch: &RecordBatch,
+    routing_tsids: Option<UInt64Array>,
     partition_rule: &dyn partition::partition::PartitionRule,
 ) -> Result<HashMap<u32, partition::partition::RegionMask>> {
     let _timer = metrics::PENDING_ROWS_BATCH_FLUSH_STAGE_ELAPSED
         .with_label_values(&["flush_physical_split_record_batch"])
         .start_timer();
-    let map = partition_rule.split_record_batch(combined_batch)?;
+    // The RPC payload already carries the TSIDs in its sparse keys. Only the
+    // partition expressions need a separate column for the initial split.
+    let routing_batch;
+    let batch = if let Some(tsids) = routing_tsids {
+        let mut fields = combined_batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            DataType::UInt64,
+            false,
+        )));
+        let mut columns = combined_batch.columns().to_vec();
+        columns.push(Arc::new(tsids));
+        routing_batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+            .context(error::ArrowSnafu)?;
+        &routing_batch
+    } else {
+        combined_batch
+    };
+    let map = partition_rule.split_record_batch(batch)?;
     Ok(map)
 }
 

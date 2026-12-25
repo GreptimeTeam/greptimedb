@@ -11,7 +11,7 @@ Usage:
 
 Options:
   --repo OWNER/REPO          GitHub repository. Defaults to GITHUB_REPOSITORY.
-  --current-run-id ID        Current workflow run id to exclude. Defaults to GITHUB_RUN_ID.
+  --current-run-id ID        Only consider runs with an earlier ID. Defaults to GITHUB_RUN_ID.
   --workflow-path PATH       Workflow path, for example .github/workflows/nightly-jsonbench.yaml.
   --artifact-name NAME       Artifact name to find.
   --status STATUS            Workflow run status filter. Defaults to success.
@@ -39,17 +39,6 @@ debug_log() {
   if [[ "${debug}" == "true" ]]; then
     printf '[debug] %s\n' "$*" >&2
   fi
-}
-
-log_stderr_file() {
-  if [[ "${debug}" != "true" || ! -s "${err_file}" ]]; then
-    return
-  fi
-
-  while read -r line; do
-    debug_log "stderr: ${line}"
-  done < "${err_file}"
-  : > "${err_file}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -121,33 +110,34 @@ if [[ -z "${artifact_name}" ]]; then
   exit 2
 fi
 
-err_file=$(mktemp)
-trap 'rm -f "${err_file}"' EXIT
+if [[ -n "${current_run_id}" && ! "${current_run_id}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--current-run-id must be a positive integer." >&2
+  exit 2
+fi
 
-debug_log "request: gh api --method GET repos/${repo}/actions/runs -f status=${status} -f per_page=${per_page} --paginate"
+# Repository-wide searches can hit GitHub's 1,000-run limit before the previous nightly.
+runs_endpoint="repos/${repo}/actions/workflows/${workflow_path##*/}/runs"
+debug_log "request: gh api --method GET ${runs_endpoint} -f status=${status} -f per_page=${per_page} --paginate"
 candidate_run_ids=$(
-  gh api --method GET "repos/${repo}/actions/runs" \
+  gh api --method GET "${runs_endpoint}" \
     -f "status=${status}" \
     -f "per_page=${per_page}" \
     --paginate \
-    --jq ".workflow_runs[] | select(.path == \"${workflow_path}\") | .id" \
-    2> "${err_file}" || true
+    --jq '.workflow_runs[].id' || true
 )
-log_stderr_file
 debug_log "response run ids: ${candidate_run_ids:-<none>}"
 
 while read -r run_id; do
-  if [[ -z "${run_id}" || "${run_id}" == "${current_run_id}" ]]; then
+  if [[ ! "${run_id}" =~ ^[0-9]+$ ]] ||
+    [[ -n "${current_run_id}" && "${run_id}" -ge "${current_run_id}" ]]; then
     debug_log "skip run id: ${run_id:-<empty>}"
     continue
   fi
 
   debug_log "request: gh api repos/${repo}/actions/runs/${run_id}/artifacts"
   artifacts_response=$(
-    gh api "repos/${repo}/actions/runs/${run_id}/artifacts" \
-      2> "${err_file}" || true
+    gh api "repos/${repo}/actions/runs/${run_id}/artifacts" || true
   )
-  log_stderr_file
   debug_log "response for run ${run_id}: ${artifacts_response}"
 
   artifact_id=$(

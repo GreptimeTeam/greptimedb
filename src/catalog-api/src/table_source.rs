@@ -160,8 +160,10 @@ impl DfTableSourceProvider {
                 name: &table.table_info().name,
             })?;
 
-        // Build the catalog list provider for deserialization.
-        let catalog_list = Arc::new(DummyCatalogList::new(self.catalog_manager.clone()));
+        let catalog_list = Arc::new(DummyCatalogList::new_with_query_ctx(
+            self.catalog_manager.clone(),
+            self.query_ctx.clone(),
+        ));
         let logical_plan = self
             .plan_decoder
             .decode(view_info.view_info.clone().into(), catalog_list, false)

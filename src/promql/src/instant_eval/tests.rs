@@ -298,6 +298,87 @@ fn a_selection_reads_its_axis_once() {
 }
 
 #[test]
+fn single_point_candidate_preserves_boundaries_duplicates_and_staleness() {
+    let stale = f64::from_bits(common_query::prometheus::PROMETHEUS_STALE_NAN_BITS);
+    let boundary_fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+        Some(1.0),
+        Some(2.0),
+    ])));
+    // Lookback excludes its lower bound and only an exact timestamp satisfies lookback zero.
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 20..=20, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        select(&[11, 30], &boundary_fields, 20..=20, 1, 10, 0).unwrap(),
+        (vec![0], vec![20])
+    );
+    assert_eq!(
+        select(&[9, 20], &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![], vec![])
+    );
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select(&[10, 30], &boundary_fields, 10..=14, 10, 10, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select(&[100, 200], &boundary_fields, 110..=110, 1, 20, 10).unwrap(),
+        (vec![0], vec![110])
+    );
+
+    let times = [10, 10];
+    assert_eq!(
+        select_instants(&times, &boundary_fields, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0, 1], vec![10, 10])
+    );
+    assert_eq!(
+        select_instants(&times, &boundary_fields, 10..=10, 1, 10, 0).unwrap(),
+        (vec![1], vec![10])
+    );
+    let stale_duplicates = SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+        Some(1.0),
+        Some(stale),
+    ])));
+    assert_eq!(
+        select_instants(&times, &stale_duplicates, 10..=10, 1, 0, 0).unwrap(),
+        (vec![0], vec![10])
+    );
+    assert_eq!(
+        select_instants(&times, &stale_duplicates, 10..=10, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+    let histograms = SeriesFields::one(
+        Samples::try_from_histogram(UInt32Array::from(vec![Some(0)]), histogram_batch(&[stale]))
+            .unwrap(),
+    );
+    assert_eq!(
+        select(&[10], &histograms, 10..=10, 1, 10, 0).unwrap(),
+        (vec![], vec![])
+    );
+}
+
+#[test]
+fn single_point_selection_reads_only_its_candidate_row() {
+    let rows = 5_000;
+    let times: Vec<i64> = (0..rows).map(|row| row as i64).collect();
+    let fields = SeriesFields::one(Samples::from_float(Float64Array::from(vec![1.0; rows])));
+    AXIS_ROWS_READ.set(0);
+    let at = rows as i64 - 1;
+    let selected = select_instants(&times, &fields, at..=at, 1, 10, 0).unwrap();
+    assert_eq!(selected, (vec![rows as u64 - 1], vec![at]));
+    assert_eq!(
+        AXIS_ROWS_READ.get(),
+        1,
+        "single point read {} rows of a {rows} row axis",
+        AXIS_ROWS_READ.get()
+    );
+}
+
+#[test]
 fn regular_dense_selection_matches_scalar_across_stale_rows_and_duplicate_times() {
     let mut times: Vec<i64> = (0..160).map(|index| 50 + index * 30).collect();
     times[64] = times[63];

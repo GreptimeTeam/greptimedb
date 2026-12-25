@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS `delete_reinsert` (
   `mem` BIGINT NULL,
   PRIMARY KEY (`host`)
 ) ENGINE=mito WITH(
-  merge_mode = 'last_non_null'
+  merge_mode = 'last_non_null',
+  max_row_group_row_count = '2'
 );
 
 Affected Rows: 0
@@ -211,6 +212,31 @@ SELECT * FROM `delete_reinsert` ORDER BY `host`, `ts`;
 | h1   | 1970-01-01T00:00:02 |     |     |
 | h2   | 1970-01-01T00:00:02 | 1.0 |     |
 +------+---------------------+-----+-----+
+
+-- A delete and the older value can land in different row groups of one SST.
+ADMIN FLUSH_TABLE('delete_reinsert');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('delete_reinsert') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+SELECT * FROM `delete_reinsert` WHERE `host` = 'h1' AND `ts` = 1000;
+
++------+---------------------+-----+-----+
+| host | ts                  | cpu | mem |
++------+---------------------+-----+-----+
+| h1   | 1970-01-01T00:00:01 |     | 10  |
++------+---------------------+-----+-----+
+
+SELECT COUNT(*) FROM `delete_reinsert`;
+
++----------+
+| count(*) |
++----------+
+| 3        |
++----------+
 
 DROP TABLE `delete_reinsert`;
 
