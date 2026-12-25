@@ -94,6 +94,13 @@ impl Drop for WriteNotify {
     }
 }
 
+/// The result of converting adjacent mutations into one part.
+pub(crate) struct ConvertedPart {
+    part: Result<BulkPart>,
+    has_delete: bool,
+    num_mutations: usize,
+}
+
 /// Source of writes installed into memtables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteSource {
@@ -133,12 +140,9 @@ pub(crate) struct RegionWriteCtx {
     /// The i-th notify is for the i-th mutation in `wal_entry`. While the mutations are being
     /// converted, only the notifiers are here.
     wal_notifiers: Vec<WriteNotify>,
-    /// Mutations taken out of `wal_entry` and converted to columns, in request order, each with
-    /// whether it may write deletes.
-    converted_parts: Vec<Result<(BulkPart, bool)>>,
-    /// Notifiers of the converted mutations.
-    ///
-    /// The i-th notify is for the i-th part in `converted_parts`.
+    /// Mutations taken out of `wal_entry` and converted to columns, in request order.
+    converted_parts: Vec<ConvertedPart>,
+    /// Notifiers of the converted mutations, in the same order.
     converted_notifiers: Vec<WriteNotify>,
     /// Notifiers for bulk requests.
     bulk_notifiers: Vec<WriteNotify>,
@@ -268,7 +272,7 @@ impl RegionWriteCtx {
     /// `last_non_null` is left to [Self::write_in_sequence_order].
     pub(crate) fn start_conversion(
         &mut self,
-    ) -> Option<impl FnOnce() -> Vec<Result<(BulkPart, bool)>> + use<>> {
+    ) -> Option<impl FnOnce() -> Vec<ConvertedPart> + use<>> {
         let mutable = &self.version.memtables.mutable;
         if self.failed
             || self.wal_entry.mutations.is_empty()
@@ -291,22 +295,19 @@ impl RegionWriteCtx {
                 region_id,
                 &version_control,
             ));
-            mutations
+            let writes = mutations
                 .into_iter()
-                .map(|mutation| {
-                    // Safety: The worker only pushes mutations that have rows.
-                    let kvs = KeyValues::new(&metadata, mutation).unwrap();
-                    let has_delete = has_delete(&kvs);
-                    let part = mutable.partitions().convert_mutations(&[kvs])?;
-                    Ok((part, has_delete))
-                })
-                .collect()
+                // Safety: The worker only pushes mutations that have rows.
+                .map(|mutation| Write::Mutation(KeyValues::new(&metadata, mutation).unwrap()))
+                .collect();
+            convert_groups(writes, mutable.partitions())
         })
     }
 
     /// Takes the result of the function that [Self::start_conversion] returned.
-    pub(crate) fn finish_conversion(&mut self, parts: Vec<Result<(BulkPart, bool)>>) {
-        debug_assert_eq!(self.wal_notifiers.len(), parts.len());
+    pub(crate) fn finish_conversion(&mut self, parts: Vec<ConvertedPart>) {
+        let num_mutations = parts.iter().map(|part| part.num_mutations).sum::<usize>();
+        debug_assert_eq!(self.wal_notifiers.len(), num_mutations);
         self.converted_parts = parts;
         self.converted_notifiers = mem::take(&mut self.wal_notifiers);
     }
@@ -564,13 +565,17 @@ impl RegionWriteCtx {
     /// Writes the converted mutations into mutable memtables in request order.
     fn write_converted(&mut self) {
         let partitions = self.version.memtables.mutable.partitions();
-        let parts = self.converted_parts.drain(..);
-        for (part, notify) in parts.zip(&mut self.converted_notifiers) {
-            // The waiter may already have an error, which a successful write must not clear.
-            if let Err(err) =
-                part.and_then(|(part, has_delete)| partitions.write_converted(part, has_delete))
-            {
-                notify.err = Some(Arc::new(err));
+        let mut notifiers = self.converted_notifiers.iter_mut();
+        for converted in self.converted_parts.drain(..) {
+            let result = converted
+                .part
+                .and_then(|part| partitions.write_converted(part, converted.has_delete))
+                .map_err(Arc::new);
+            for notify in notifiers.by_ref().take(converted.num_mutations) {
+                // The waiter may already have an error, which a successful write must not clear.
+                if let Err(err) = &result {
+                    notify.err = Some(err.clone());
+                }
             }
         }
     }
@@ -803,6 +808,30 @@ fn group_writes(
         }
     };
     writes.into_iter().map(to_group).coalesce(join)
+}
+
+/// Converts mutations to bulk parts in request order. Adjacent ones can share a part, see
+/// [group_writes].
+fn convert_groups(mutations: Vec<Write>, partitions: &TimePartitions) -> Vec<ConvertedPart> {
+    let mut parts = Vec::with_capacity(mutations.len());
+    for group in group_writes(mutations, partitions, MAX_SHARED_BYTES) {
+        let Group::Mutations(group, _) = group else {
+            unreachable!("bulk writes are not converted ahead of the append");
+        };
+        let convert = |mutations: &[KeyValues]| ConvertedPart {
+            has_delete: mutations.iter().any(has_delete),
+            part: partitions.convert_mutations(mutations),
+            num_mutations: mutations.len(),
+        };
+        let shared = convert(&group);
+        if shared.part.is_err() && group.len() > 1 {
+            // Alone, each of the mutations gets its own result.
+            parts.extend(group.chunks(1).map(convert));
+        } else {
+            parts.push(shared);
+        }
+    }
+    parts
 }
 
 /// Test-only hooks to make write ordering races deterministic.
@@ -2334,5 +2363,79 @@ mod tests {
         let current = region.current();
         assert_eq!(12, current.version.memtables.num_rows());
         assert_eq!((18, 3), (current.committed_sequence, current.last_entry_id));
+    }
+
+    /// Small writes next to each other convert into one part, which gives each of them its result.
+    #[tokio::test]
+    async fn test_small_writes_converted_together() {
+        let many = (0..UNORDERED_PART_THRESHOLD as i64).collect::<Vec<_>>();
+        let memtable = Arc::new(EmptyMemtable::new(0).fail_first_bulk_write());
+        let builder = Arc::new(SingleMemtableBuilder(memtable.clone()));
+        let mut ctx = new_object_wal_ctx(&new_region_with(builder, MergeMode::LastRow));
+        let waiters = [&[0][..], &[1], &[DAY], &[DAY, DAY + 1], &many, &[0], &[0]]
+            .map(|ts| (ts.len(), push_value(&mut ctx, Via::Wal, ts, Some(1.0))));
+        convert_ahead(&mut ctx);
+        ctx.write_memtables().await;
+        // The sequence of a part is that of its last row.
+        assert_eq!(vec![2, 5, 1029, 1031], memtable.bulk_writes());
+        drop(ctx);
+        for (i, (num_rows, waiter)) in waiters.into_iter().enumerate() {
+            // The memtable refuses the first part, which the first two writes share.
+            let written = waiter.await.unwrap().ok();
+            assert_eq!((i > 1).then_some(num_rows), written, "write {i}");
+        }
+    }
+
+    /// A write that can't be converted or stored fails alone, wherever it is among small writes.
+    #[tokio::test]
+    async fn test_failed_small_write_leaves_the_others() {
+        for failed in 0..4 {
+            for is_broken in [true, false] {
+                let builder = Arc::new(BulkMemtableBuilder::default());
+                let region = new_region_with(builder, MergeMode::LastRow);
+                let mut ctx = new_object_wal_ctx(&region);
+                let mut waiters = vec![push_value(&mut ctx, Via::Wal, &[0], Some(1.0))];
+                for i in 0..4 {
+                    // No time partition can hold the largest timestamp.
+                    let is_max = i == failed && !is_broken;
+                    let ts = i64::MAX - i64::from(!is_max) * (i + 1);
+                    waiters.push(push_value(&mut ctx, Via::Wal, &[ts], Some(1.0)));
+                    if i == failed && is_broken {
+                        break_last_mutation(&mut ctx);
+                    }
+                }
+                convert_ahead(&mut ctx);
+                ctx.write_memtables().await;
+                drop(ctx);
+                assert_eq!(4, region.current().version.memtables.num_rows());
+                assert_eq!(5, region.committed_sequence());
+                for (i, waiter) in waiters.into_iter().enumerate() {
+                    let result = waiter.await.unwrap();
+                    assert_eq!(i as i64 != failed + 1, result.is_ok(), "{i}: {result:?}");
+                }
+            }
+        }
+    }
+
+    /// Rows far apart must not create the time partitions between them.
+    #[tokio::test]
+    async fn test_small_writes_create_no_empty_memtable() {
+        let builder = Arc::new(BulkMemtableBuilder::default());
+        let region = new_region_with(builder, MergeMode::LastRow);
+        let mut ctx = new_object_wal_ctx(&region);
+        let mut waiters = Vec::new();
+        // More rows than days between the first and the last one.
+        for ts in [0, 1, 2, 3, 4, 5, 6, 5 * DAY] {
+            waiters.push(push_value(&mut ctx, Via::Wal, &[ts], Some(1.0)));
+        }
+        convert_ahead(&mut ctx);
+        ctx.write_memtables().await;
+        drop(ctx);
+        let memtables = region.current().version.memtables.list_memtables();
+        let num_rows = memtables.iter().map(|memtable| memtable.stats().num_rows);
+        assert_eq!(vec![7, 1], num_rows.collect::<Vec<_>>());
+        for waiter in waiters {
+            assert_eq!(1, waiter.await.unwrap().unwrap());
+        }
     }
 }

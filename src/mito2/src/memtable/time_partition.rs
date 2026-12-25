@@ -338,10 +338,10 @@ impl TimePartitions {
     }
 
     /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
-    /// if there is no such partition.
+    /// if there is no such partition or a row has no timestamp.
     pub(crate) fn partition_of(&self, kvs: &KeyValues) -> Option<Timestamp> {
         let mut starts = kvs.iter().map(|kv| {
-            let ts = kv.timestamp().try_into_timestamp().ok()??;
+            let ts = kv.try_timestamp()?.try_into_timestamp().ok()??;
             partition_start_timestamp(ts, self.part_duration)
         });
         let start = starts.next()??;
