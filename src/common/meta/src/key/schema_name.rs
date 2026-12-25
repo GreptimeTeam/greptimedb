@@ -24,6 +24,7 @@ use snafu::{OptionExt, ResultExt, ensure};
 use store_api::mito_engine_options::{
     TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM, normalize_twcs_trigger_options,
 };
+use table::requests::normalize_storage_options;
 
 use crate::ensure_values;
 use crate::error::{
@@ -88,6 +89,7 @@ impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
 
     fn try_from(value: &HashMap<String, String>) -> std::result::Result<Self, Self::Error> {
         let mut value = value.clone();
+        normalize_storage_options(&mut value).context(error::TableSnafu)?;
         normalize_twcs_trigger_options(&mut value).map_err(|conflict| {
             ConflictingSchemaOptionsSnafu {
                 first_key: TWCS_TRIGGER_FILE_NUM,
@@ -557,6 +559,24 @@ mod tests {
 
         let err_empty = SchemaNameValue::try_from_raw_value("".as_bytes());
         assert!(err_empty.is_err());
+    }
+
+    #[test]
+    fn test_schema_value_normalizes_storage_options() {
+        let mut options = HashMap::from([
+            ("COMPACTION.TYPE".to_string(), "Twcs".to_string()),
+            ("SST_FORMAT".to_string(), "Narthex".to_string()),
+            ("Storage".to_string(), "ArchiveStore".to_string()),
+            ("Extension.Key".to_string(), "KeepCase".to_string()),
+        ]);
+        let value = SchemaNameValue::try_from(&options).unwrap();
+        assert_eq!(value.extra_options["compaction.type"], "twcs");
+        assert_eq!(value.extra_options["sst_format"], "narthex");
+        assert_eq!(value.extra_options["storage"], "ArchiveStore");
+        assert_eq!(value.extra_options["Extension.Key"], "KeepCase");
+
+        options.insert("sst_format".to_string(), "flat".to_string());
+        assert!(SchemaNameValue::try_from(&options).is_err());
     }
 
     #[test]

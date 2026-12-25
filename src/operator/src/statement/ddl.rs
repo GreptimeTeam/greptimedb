@@ -104,14 +104,15 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
+use store_api::mito_engine_options::{self, APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{self, TableId, TableInfo, TableMeta, TableType};
 use table::requests::{
     AlterKind, AlterTableRequest, COMMENT_KEY, DDL_TIMEOUT, DDL_WAIT, INGEST_ROWS_RATE_LIMIT_KEY,
-    TableOptions, validate_and_normalize_annotation_options,
+    TableOptions, canonical_storage_key, normalize_storage_options,
+    validate_and_normalize_annotation_options,
 };
 use table::table_name::TableName;
 use table::table_reference::TableReference;
@@ -615,6 +616,9 @@ impl StatementExecutor {
         trigger_reason: TriggerReason,
     ) -> Result<TableRef> {
         ensure_table_definition_writable(&create_table.schema_name, &create_table.table_name)?;
+        // Direct gRPC DDL bypasses SQL key normalization. Resolve the table kind afterwards.
+        normalize_storage_options(&mut create_table.table_options)
+            .context(UnrecognizedTableOptionSnafu)?;
 
         if create_table.engine == METRIC_ENGINE_NAME
             && create_table
@@ -763,6 +767,8 @@ impl StatementExecutor {
             .iter()
             .cloned()
             .map(|mut create| {
+                normalize_storage_options(&mut create.table_options)
+                    .context(UnrecognizedTableOptionSnafu)?;
                 if create
                     .table_options
                     .get(TTL_KEY)
@@ -770,9 +776,9 @@ impl StatementExecutor {
                 {
                     create.table_options.remove(TTL_KEY);
                 }
-                create
+                Ok(create)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
 
         // Check table names
         for create_table in &create_table_exprs {
@@ -2215,7 +2221,7 @@ impl StatementExecutor {
     #[tracing::instrument(skip_all)]
     pub async fn alter_table_inner(
         &self,
-        expr: AlterTableExpr,
+        mut expr: AlterTableExpr,
         query_context: QueryContextRef,
         trigger_reason: TriggerReason,
     ) -> Result<Output> {
@@ -2250,6 +2256,14 @@ impl StatementExecutor {
             })?;
 
         let table_id = table.table_info().ident.table_id;
+        if let Some(Kind::SetTableOptions(options)) = &mut expr.kind {
+            for option in &mut options.table_options {
+                if let Some(key) = canonical_storage_key(&option.key) {
+                    option.key = key;
+                }
+                mito_engine_options::normalize_option_value(&option.key, &mut option.value);
+            }
+        }
         let need_alter = verify_alter(table_id, table.table_info(), expr.clone())?;
         if !need_alter {
             return Ok(Output::new_with_affected_rows(0));

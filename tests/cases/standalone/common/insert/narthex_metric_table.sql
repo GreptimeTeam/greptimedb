@@ -2,7 +2,7 @@ CREATE TABLE narthex_physical (
     ts TIMESTAMP TIME INDEX,
     host STRING PRIMARY KEY,
     cpu DOUBLE
-) ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex');
+) ENGINE=metric WITH (physical_metric_table='true', sst_format='Narthex');
 
 CREATE TABLE narthex_cpu (
     ts TIMESTAMP TIME INDEX,

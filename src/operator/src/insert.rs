@@ -8353,6 +8353,30 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn test_mixed_case_sst_format_in_create_expr() {
+        let (_, executor, ddl, _, _) = make_ddl_test_harness(&[], false).await;
+        let name = TableReference::full(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "phy");
+        let mut expr =
+            build_metric_physical_create_table_expr(&name, TimeUnit::Millisecond, true).unwrap();
+        expr.table_options = std::collections::HashMap::from([
+            ("PHYSICAL_METRIC_TABLE".to_string(), "true".to_string()),
+            ("SST_FORMAT".to_string(), "Narthex".to_string()),
+        ]);
+
+        let table = executor
+            .create_table_inner(&mut expr, None, QueryContext::arc(), TriggerReason::Manual)
+            .await
+            .unwrap();
+        assert!(table.table_info().meta.options.is_narthex_physical_table());
+        let requests = ddl.requests.lock().unwrap();
+        let common_meta::rpc::ddl::DdlTask::CreateTable(task) = &requests[0].task else {
+            panic!("expected a create table task");
+        };
+        assert_eq!(task.create_table.table_options[SST_FORMAT_KEY], "narthex");
+        assert!(!task.create_table.table_options.contains_key("SST_FORMAT"));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_custom_table_ref_with_options(
         table_id: TableId,

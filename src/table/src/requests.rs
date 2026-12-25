@@ -46,14 +46,15 @@ use store_api::mito_engine_options::{
     TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
-    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
+    TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_option_value,
+    normalize_twcs_trigger_options,
 };
 pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
 use crate::error::{
-    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu,
-    ReservedTableOptionSnafu, Result, UnsupportedSnafu,
+    ConflictingTableOptionsSnafu, DuplicateOptionSnafu, ParseTableOptionSnafu,
+    PhysicalTableOptionSnafu, ReservedTableOptionSnafu, Result, UnsupportedSnafu,
 };
 use crate::metadata::{TableId, TableVersion};
 
@@ -222,6 +223,42 @@ pub fn validate_database_option(key: &str) -> bool {
     VALID_DB_OPT_KEYS.contains(&key)
 }
 
+/// Returns the lowercase spelling of a mixed-case storage key. Extension keys retain their case.
+pub fn canonical_storage_key(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    (is_mito_engine_option_key(&lower)
+        || is_metric_engine_option_key(&lower)
+        || validate_database_option(&lower)
+        || lower == SKETCH_TIME_WINDOW)
+        .then_some(lower)
+}
+
+/// Normalizes new DDL options without letting map iteration order resolve duplicate keys.
+pub fn normalize_storage_options(options: &mut HashMap<String, String>) -> Result<()> {
+    let mut renamed = Vec::new();
+    options.retain(|key, value| {
+        if let Some(lower) = canonical_storage_key(key) {
+            renamed.push((lower, std::mem::take(value)));
+            false
+        } else {
+            true
+        }
+    });
+    for (key, value) in renamed {
+        if options.contains_key(&key) {
+            return DuplicateOptionSnafu { key }.fail();
+        }
+        options.insert(key, value);
+    }
+    for (key, value) in options {
+        normalize_option_value(key, value);
+    }
+    Ok(())
+}
+
 /// Validates a database option value, returning the violated constraint on error.
 pub fn validate_database_option_value(
     key: &str,
@@ -357,6 +394,7 @@ impl TableOptions {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        normalize_storage_options(&mut kvs)?;
 
         // Direct gRPC CREATE bypasses the SQL allowlist. Keep accepting unknown
         // extension options, but never forward internal markers from clients.
@@ -1400,6 +1438,63 @@ mod tests {
         let serialized_map = HashMap::from(&options);
         let serialized = TableOptions::try_from_iter(&serialized_map).unwrap();
         assert_eq!(options, serialized);
+    }
+
+    #[test]
+    fn test_storage_option_case() {
+        use store_api::mito_engine_options::{PRESERVE_ROW_SEQUENCE, TWCS_REMOTE_COMPACTION};
+
+        for (key, value) in [
+            (SST_FORMAT_KEY, "Narthex"),
+            (MERGE_MODE_KEY, "LAST_NON_NULL"),
+            (MEMTABLE_TYPE, "Bulk"),
+            (COMPACTION_TYPE, "TWCS"),
+            (EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING, "Byte_Stream_Split"),
+            (APPEND_MODE_KEY, "TrUe"),
+            (SKIP_WAL_KEY, "TRUE"),
+            (PRESERVE_ROW_SEQUENCE, "True"),
+            (TWCS_REMOTE_COMPACTION, "FALSE"),
+            (TWCS_FALLBACK_TO_LOCAL, "False"),
+        ] {
+            let options =
+                TableOptions::try_from_iter([(key.to_ascii_uppercase(), value.to_string())])
+                    .unwrap();
+            assert_eq!(
+                options.extra_options[key],
+                value.to_ascii_lowercase(),
+                "{key}"
+            );
+        }
+
+        let options = TableOptions::try_from_iter([
+            ("TTL", "1M"),
+            ("Write_Buffer_Size", "128MiB"),
+            ("ON_PHYSICAL_TABLE", "MyMetrics"),
+            ("Extension.Key", "KeepCase"),
+        ])
+        .unwrap();
+        assert_eq!(
+            options.ttl,
+            Some(TimeToLive::from_humantime_or_str("1month").unwrap())
+        );
+        assert_eq!(options.write_buffer_size, Some(ReadableSize::mb(128)));
+        assert_eq!(
+            options.extra_options[LOGICAL_TABLE_METADATA_KEY],
+            "MyMetrics"
+        );
+        assert_eq!(options.extra_options["Extension.Key"], "KeepCase");
+    }
+
+    #[test]
+    fn test_reject_case_colliding_storage_options() {
+        for key in ["sst_format", "Sst_Format"] {
+            let err = TableOptions::try_from_iter([(key, "flat"), ("SST_FORMAT", "Narthex")])
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert!(
+                matches!(err, crate::error::Error::DuplicateOption { key, .. } if key == SST_FORMAT_KEY)
+            );
+        }
     }
 
     #[test]

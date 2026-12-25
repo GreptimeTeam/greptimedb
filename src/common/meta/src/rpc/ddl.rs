@@ -52,6 +52,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_with::{DefaultOnNull, serde_as};
 use snafu::{OptionExt, ResultExt};
+use store_api::mito_engine_options;
 use table::metadata::{TableId, TableInfo};
 use table::requests::{validate_database_option, validate_database_option_value};
 use table::table_name::TableName;
@@ -1231,8 +1232,9 @@ const TTL_KEY: &str = "ttl";
 impl TryFrom<PbOption> for SetDatabaseOption {
     type Error = error::Error;
 
-    fn try_from(PbOption { key, value }: PbOption) -> Result<Self> {
+    fn try_from(PbOption { key, mut value }: PbOption) -> Result<Self> {
         let key_lower = key.to_ascii_lowercase();
+        mito_engine_options::normalize_option_value(&key_lower, &mut value);
         match key_lower.as_str() {
             TTL_KEY => {
                 let ttl = DatabaseTimeToLive::from_humantime_or_str(&value)

@@ -141,6 +141,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Duplicate option key '{}' after case normalization", key))]
+    DuplicateOption {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to parse table option, key: {}, value: {}", key, value))]
     ParseTableOption {
         key: String,
@@ -259,6 +266,7 @@ impl ErrorExt for Error {
             Error::Unsupported { .. } => StatusCode::Unsupported,
             Error::PhysicalTableOption { .. }
             | Error::ReservedTableOption { .. }
+            | Error::DuplicateOption { .. }
             | Error::ParseTableOption { .. }
             | Error::ConflictingTableOptions { .. } => StatusCode::InvalidArguments,
             Error::MissingTimeIndexColumn { .. } => StatusCode::IllegalState,
