@@ -2719,7 +2719,7 @@ async fn test_ingest_ssts_write_statistics() {
         .ingest_ssts(region_id, vec![stale.clone()], 1)
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     assert_eq!(statistic(), 0);
     assert!(

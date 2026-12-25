@@ -259,7 +259,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         )
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     assert_matches!(
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::PartitionExprVersionMismatch { .. }
@@ -342,7 +342,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         )
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
 
     let compat_rows = Rows {
         schema: column_schemas.clone(),
@@ -1071,7 +1071,7 @@ async fn test_write_stall_on_enter_staging(
         StalledWrite::Bulk => ["a0", "a1", "a2"],
         StalledWrite::BulkWithStaleVersion => {
             let err = result.unwrap_err();
-            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert_eq!(err.status_code(), StatusCode::RequestOutdated);
             assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
             assert_matches!(
                 err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
