@@ -48,6 +48,7 @@ use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
+use datatypes::value::Value;
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
@@ -275,16 +276,42 @@ pub async fn test_metric_table_region_migration_by_sql(
     .await
     .unwrap();
 
-    // The region distribution
-    let mut distribution = find_region_distribution_by_sql(&cluster, "phy").await;
-    // Selecting target of region migration.
-    let (from_peer_id, from_regions) = distribution.pop_first().unwrap();
-    info!(
-        "Selecting from peer: {from_peer_id}, and regions: {:?}",
-        from_regions.leader_regions[0]
-    );
-    let to_peer_id = (from_peer_id + 1) % 3;
-    let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
+    let distribution = find_region_distribution_by_sql(&cluster, "phy").await;
+    assert_eq!(distribution.len(), 3, "{distribution:?}");
+    let regions = distribution
+        .values()
+        .map(|roles| roles.leader_regions.len())
+        .sum::<usize>();
+    assert_eq!(regions, 16, "{distribution:?}");
+
+    // Migrate the region that holds the rows of t1. Most of the other regions are empty.
+    let instance = cluster.fe_instance();
+    let find_table = async |name: &str| {
+        instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&find_table("phy").await)
+        .await
+        .unwrap();
+    let t1_id = find_table("t1").await.table_id();
+    let region_number = rule
+        .find_region(&[Value::UInt32(t1_id), Value::UInt64(0)])
+        .unwrap();
+    let from_peer_id = *distribution
+        .iter()
+        .find(|(_, roles)| roles.leader_regions.contains(&region_number))
+        .unwrap()
+        .0;
+    let to_peer_id = from_peer_id % 3 + 1;
+    let region_id = RegionId::new(table_id, region_number);
+    info!("Migrating region {region_id} from peer {from_peer_id} to peer {to_peer_id}");
     // Trigger region migration.
     let procedure_id =
         trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id).await;
@@ -299,6 +326,21 @@ pub async fn test_metric_table_region_migration_by_sql(
     )
     .await;
 
+    let distribution = find_region_distribution_by_sql(&cluster, "phy").await;
+    assert!(
+        distribution[&to_peer_id]
+            .leader_regions
+            .contains(&region_number),
+        "{distribution:?}"
+    );
+    run_sql(
+        cluster.fe_instance(),
+        "INSERT INTO t1 VALUES ('host3', 2, 2)",
+        query_ctx.clone(),
+    )
+    .await
+    .unwrap();
+
     let result = cluster
         .frontend
         .instance
@@ -310,6 +352,7 @@ pub async fn test_metric_table_region_migration_by_sql(
 +-------+-------------------------+-----+
 | host  | ts                      | val |
 +-------+-------------------------+-----+
+| host3 | 1970-01-01T00:00:00.002 | 2.0 |
 | host2 | 1970-01-01T00:00:00.001 | 1.0 |
 | host1 | 1970-01-01T00:00:00     | 0.0 |
 +-------+-------------------------+-----+";
@@ -1150,9 +1193,16 @@ impl Selector for ConstNodeSelector {
     async fn select(
         &self,
         _ctx: &Self::Context,
-        _opts: SelectorOptions<'_>,
+        opts: SelectorOptions<'_>,
     ) -> MetaResult<Self::Output> {
-        Ok(self.peers.clone())
+        // Like the real selectors, reuse peers when there are more regions than datanodes.
+        Ok(self
+            .peers
+            .iter()
+            .cycle()
+            .take(opts.min_required_items())
+            .cloned()
+            .collect())
     }
 }
 
