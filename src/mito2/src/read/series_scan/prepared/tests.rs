@@ -1913,6 +1913,172 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
 }
 
 #[tokio::test]
+async fn raw_series_scan_applies_safe_last_row_after_merge() {
+    use datafusion_common::ScalarValue;
+    use table::predicate::build_time_range_predicate;
+
+    let (_env, engine, region) = fixture().await;
+    write(&engine, &region, 0, 1500, Some(2.0)).await;
+    write(&engine, &region, 0, 2500, Some(3.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let metadata = region.version().metadata.clone();
+    let lower = col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(500), None)));
+    let upper = col("ts").lt_eq(lit(ScalarValue::TimestampMillisecond(Some(1500), None)));
+    let unit = metadata.time_index_type().unit();
+    let time_name = &metadata.time_index_column().column_schema.name;
+    let bounds = [lower.clone(), upper.clone()];
+    let time_range = build_time_range_predicate(time_name, unit, &bounds);
+    let make_scan = || {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.predicate = PredicateGroup::new(
+            &metadata,
+            &[col("tag_0").eq(lit("a")), lower.clone(), upper.clone()],
+        )
+        .unwrap();
+        input.time_range = Some(time_range);
+        input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+        SeriesScan::new(input)
+    };
+
+    let scan = make_scan();
+    let binding = labels(scan.metadata());
+    assert!(scan.raw_series_schema(&binding).unwrap().is_some());
+    let stream = scan
+        .scan_series_partition(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            0,
+            &binding,
+        )
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(samples(&chunks), vec![(1500, 2.0)]);
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::direct(false)]
+#[case::flat(true)]
+#[tokio::test]
+async fn append_last_row_skips_historical_delete(#[case] force_flat: bool) {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    write(&engine, &region, 0, 1000, Some(7.0)).await;
+    write(&engine, &region, 0, 2000, Some(9.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    write(&engine, &region, 0, 2000, None).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    if force_flat {
+        // A sample partition disables direct output but admits both timestamps.
+        let mut metadata = region.metadata().as_ref().clone();
+        metadata.partition_expr = Some(before_first_minute().as_json_str().unwrap());
+        region.version_control.alter_metadata(Arc::new(metadata));
+    }
+    let metadata = region.version().metadata.clone();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    // Enabling append mode does not remove deletes from existing files.
+    input.append_mode = true;
+    input.predicate = PredicateGroup::new(&metadata, &[col("tag_0").eq(lit("a"))]).unwrap();
+    input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+    let scan = SeriesScan::new(input);
+    let rows = all_raw_samples(
+        &scan,
+        &QueryScanContext::default(),
+        &ExecutionPlanMetricsSet::new(),
+        &labels(scan.metadata()),
+        SeriesOrdering::KeyThenTime,
+    )
+    .await;
+    assert_eq!(rows, vec![(1000, 7.0)]);
+    let data = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    assert_eq!(data.direct_raw_output(), !force_flat);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_series_scan_uses_direct_path_for_safe_last_row_after_merge() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for timestamp in (1000..=8000).step_by(1000) {
+        for tsid in [0, 1] {
+            write(&engine, &region, tsid, timestamp, Some(1.0)).await;
+        }
+    }
+    write(&engine, &region, 0, 9000, Some(2.0)).await;
+    write(&engine, &region, 1, 8500, Some(3.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let metadata = region.version().metadata.clone();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    input.predicate = PredicateGroup::new(&metadata, &[col("tag_0").eq(lit("a"))]).unwrap();
+    input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+    let scan = SeriesScan::new(input);
+    let binding = labels(scan.metadata());
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    assert!(scan.raw_series_schema(&binding).unwrap().is_some());
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(samples(&chunks), vec![(9000, 2.0), (8500, 3.0)]);
+    assert_eq!(2, chunks.len());
+    assert!(chunks.iter().all(|chunk| chunk.is_last));
+
+    let reported = verbose_metrics(&scan);
+    let metrics = &reported[0]["metrics"];
+    let counts = &metrics["narthex_metrics"]["counts"];
+    assert!(counts["float_put_blocks"].as_u64().unwrap() > 0);
+    assert!(metrics["num_sst_batches"].as_u64().unwrap() > 0);
+    assert_eq!(0, metrics["num_sst_record_batches"].as_u64().unwrap());
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_series_scan_rejects_unsafe_last_row_selectors() {
+    use datafusion_common::ScalarValue;
+
+    let (_env, engine, region) = fixture().await;
+    build(&engine, &region).await;
+    let metadata = region.version().metadata.clone();
+    let cases = [
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: false },
+            vec![],
+            None,
+        ),
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: true },
+            vec![col("field_0").gt(lit(0.0))],
+            None,
+        ),
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: true },
+            vec![col("ts").not_eq(lit(ScalarValue::TimestampMillisecond(Some(1500), None)))],
+            Some(common_time::range::TimestampRange::min_to_max()),
+        ),
+    ];
+    for (selector, filters, time_range) in cases {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.predicate = PredicateGroup::new(&metadata, &filters).unwrap();
+        input.time_range = time_range;
+        input.series_row_selector = Some(selector);
+        let scan = SeriesScan::new(input);
+        let binding = labels(scan.metadata());
+        assert!(!matches!(scan.raw_series_schema(&binding), Ok(Some(_))));
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn residual_conjuncts_still_filter_discovered_series() {
     let (_env, engine, region) = fixture().await;
     // The first series has `tag_1 = "x"` and fails the residual; the second (`"y"`) survives.

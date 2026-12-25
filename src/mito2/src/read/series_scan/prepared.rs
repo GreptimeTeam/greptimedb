@@ -66,11 +66,11 @@ use crate::error::{
 use crate::metrics::columnar_timer;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
 };
-use crate::read::seq_scan::SeqScan;
+use crate::read::seq_scan::{FlatDedupMode, SeqScan};
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
@@ -280,7 +280,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
 }
 
 /// Flattens the scanner predicate into the conjuncts shared by pushdown and residual filters.
-fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
+pub(super) fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
     predicate
         .into_iter()
         .flat_map(|predicate| predicate.exprs())
@@ -299,8 +299,7 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
 /// whole only when the block crosses neither bound, and a source that does not clip is filtered
 /// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
 /// which is "unknown" rather than "no rows", so it keeps its replay.
-fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
-    let input = &context.input;
+pub(super) fn scan_range_implies_time_conjuncts(input: &ScanInput, conjuncts: &[&Expr]) -> bool {
     let Some(range) = input.time_range.as_ref() else {
         return false;
     };
@@ -1115,7 +1114,6 @@ impl PreparedData {
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
             && input.filter_deleted
-            && input.series_row_selector.is_none()
             && ((!input.append_mode && input.merge_mode == MergeMode::LastRow)
                 || self.dedup_append_raw)
             && self.sample_schema.as_ref().is_some_and(|schema| {
@@ -1142,7 +1140,7 @@ impl PreparedData {
         if empty_residuals_covered && residuals.is_empty() {
             return true;
         }
-        scan_range_implies_time_conjuncts(&self.context, &residuals)
+        scan_range_implies_time_conjuncts(&self.context.input, &residuals)
     }
 
     fn last_row_source_order(&self) -> Option<LastRowSources> {
@@ -1262,7 +1260,7 @@ impl PreparedData {
                 filters.push(filter);
             }
         }
-        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+        if scan_range_implies_time_conjuncts(&context.input, &time_conjuncts) {
             time_filters.clear();
         }
         Ok((time_filters, filters))
@@ -1662,8 +1660,16 @@ impl PreparedData {
             };
             if direct_raw {
                 let start = Instant::now();
-                let mut merged =
-                    merge_raw_float(sources, context.input.batch_size(), Some(metrics.clone()));
+                let last_row_only = matches!(
+                    context.input.series_row_selector,
+                    Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+                );
+                let mut merged = merge_raw_float(
+                    sources,
+                    context.input.batch_size(),
+                    Some(metrics.clone()),
+                    last_row_only,
+                );
                 metrics.inc_build_reader_cost(start.elapsed());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
@@ -1674,19 +1680,14 @@ impl PreparedData {
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
             // The merge eagerly polls multiple sources. Each source already times its reader.
+            let dedup = if dedup_append_raw {
+                FlatDedupMode::AppendLastRow
+            } else {
+                FlatDedupMode::Default
+            };
             let mut merged = SeqScan::merge_flat_sources(
-                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+                &context, sources, Some(&metrics), dedup, sample_schema, field_column_start,
             ).await?;
-            // Append mode skips dedup in the merge reader, but raw series reads
-            // require unique timestamps. Non-append reads use the configured merge
-            // mode above; batch reads retain append semantics.
-            if dedup_append_raw {
-                merged = Box::pin(crate::read::flat_dedup::FlatDedupReader::new(
-                    merged,
-                    crate::read::flat_dedup::FlatLastRow::new(context.input.filter_deleted),
-                    Some(metrics.dedup_metrics_reporter()),
-                ).into_stream());
-            }
             while let Some(mut batch) = merged.try_next().await? {
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
@@ -1993,7 +1994,15 @@ pub(crate) async fn compact_samples(
         }));
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
-    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+    SeqScan::merge_flat_sources(
+        context,
+        sources,
+        Some(metrics),
+        FlatDedupMode::Default,
+        schema,
+        0,
+    )
+    .await
 }
 
 /// Tagged pages share one dictionary per page. Expanding that dictionary to plain
