@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
 use arrow_schema::extension::ExtensionType;
-use common_telemetry::error;
+use common_telemetry::{debug, error};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
@@ -195,32 +195,65 @@ impl CompactionSstReaderBuilder<'_> {
         plans: &Json2RewritePlans,
         scope: JsonPathStatsScope,
     ) -> Option<PathStatsCarry> {
+        // Naming the first reason keeps a merge that carries nothing explainable from its log
+        // alone, without changing what it decides or the order it decides in.
+        let reject = |reason: &str| -> Option<PathStatsCarry> {
+            debug!(
+                "Not carrying JSON2 path statistics for region {}: {} (rows: {}, row group size: {}, file size limit: {:?})",
+                self.metadata.region_id,
+                reason,
+                scope.rows,
+                scope.row_group_size,
+                scope.max_file_size
+            );
+            None
+        };
+
         // Everything that makes the carried statistics unusable is settled before their footers
         // are decoded: no consumer, or a merge that cannot be one row group, keeps nothing.
-        if !scope.reuse
-            || self.cache.write_cache().is_some()
-            || !self.append_mode
-            || self.filter_deleted
-            || self.narthex_format
-            || self.ignore_file_not_found
-            || !self.reads_every_row()
-            || parquet_metadata.len() != self.inputs.len()
-            || !fits_one_row_group(
-                usize::try_from(scope.rows).ok()?,
-                scope.row_group_size,
-                scope.max_file_size,
-            )
-        {
-            return None;
+        if !scope.reuse {
+            return reject("the output does not consume carried statistics");
+        }
+        if self.cache.write_cache().is_some() {
+            return reject("the write cache writes this file");
+        }
+        if !self.append_mode {
+            return reject("the merge deduplicates rows");
+        }
+        if self.filter_deleted {
+            return reject("the merge filters deleted rows");
+        }
+        if self.narthex_format {
+            return reject("the inputs are Narthex samples");
+        }
+        if self.ignore_file_not_found {
+            return reject("a missing input is read as empty");
+        }
+        if !self.reads_every_row() {
+            return reject("the output time window drops rows");
+        }
+        if parquet_metadata.len() != self.inputs.len() {
+            return reject("an input has no footer");
+        }
+        let Some(rows) = usize::try_from(scope.rows).ok() else {
+            return reject("the input row count overflows");
+        };
+        if !fits_one_row_group(rows, scope.row_group_size, scope.max_file_size) {
+            return reject("the merge does not fit one row group");
         }
 
         let mut sources = Vec::with_capacity(parquet_metadata.len());
-        for (footer, (schema, _)) in parquet_metadata.iter().zip(input_schemas) {
-            let stats = PathStats::from_metadata(footer)?;
+        for (index, (footer, (schema, _))) in parquet_metadata.iter().zip(input_schemas).enumerate()
+        {
+            let Some(stats) = PathStats::from_metadata(footer) else {
+                return reject(&format!("input {index} has no usable statistics"));
+            };
             // Rejecting the statistics here, before the writer is told it may skip its own
             // recording, is what keeps them from being lost: an inexact description falls back.
             if !stats.is_exact() {
-                return None;
+                return reject(&format!(
+                    "input {index} describes its paths only approximately"
+                ));
             }
             let described = stats.described_columns();
             // The output describes exactly the JSON2 columns of this region, so an input that
@@ -229,22 +262,32 @@ impl CompactionSstReaderBuilder<'_> {
             if described.len() != plans.len()
                 || !described.iter().all(|column| plans.contains_key(*column))
             {
-                return None;
+                return reject(&format!("input {index} describes columns {:?}", described));
             }
             for column in described {
-                if !keeps_column_id(footer, &self.metadata, column)
-                    || !keeps_json2_layout(schema, column, plans.get(column)?)
-                {
-                    return None;
+                if !keeps_column_id(footer, &self.metadata, column) {
+                    return reject(&format!(
+                        "input {index} stores {column} under another column id"
+                    ));
+                }
+                let Some(plan) = plans.get(column) else {
+                    return reject(&format!("input {index} has no plan for {column}"));
+                };
+                if !keeps_json2_layout(schema, column, plan) {
+                    return reject(&format!("input {index} writes {column} in another layout"));
                 }
             }
             sources.push(stats);
         }
 
-        Some(PathStatsCarry::new(
-            sources,
-            usize::try_from(scope.rows).ok()?,
-        ))
+        let rows = usize::try_from(scope.rows).ok()?;
+        debug!(
+            "Carrying JSON2 path statistics for region {}: {} rows from {} inputs",
+            self.metadata.region_id,
+            rows,
+            sources.len()
+        );
+        Some(PathStatsCarry::new(sources, rows))
     }
 
     /// Returns whether the read of this merge returns every row of every input.
