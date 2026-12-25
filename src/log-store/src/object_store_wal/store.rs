@@ -56,9 +56,9 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS, METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL, METRIC_OBJECT_STORE_WAL_CREATED_OBJECTS_TOTAL,
     METRIC_OBJECT_STORE_WAL_CREATES_IN_FLIGHT, METRIC_OBJECT_STORE_WAL_DELETED_OBJECTS_TOTAL,
-    METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL, METRIC_OBJECT_STORE_WAL_FAILING,
-    METRIC_OBJECT_STORE_WAL_INDEXED_BYTES, METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS,
-    METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
+    METRIC_OBJECT_STORE_WAL_EARLY_SEAL, METRIC_OBJECT_STORE_WAL_FAILED_DELETES_TOTAL,
+    METRIC_OBJECT_STORE_WAL_FAILING, METRIC_OBJECT_STORE_WAL_INDEXED_BYTES,
+    METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS, METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE,
     METRIC_OBJECT_STORE_WAL_MISSING_HISTORY_ACCEPTED_TOTAL, METRIC_OBJECT_STORE_WAL_OBJECT_BYTES,
     METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES, METRIC_OBJECT_STORE_WAL_POISONED_TOTAL,
     METRIC_OBJECT_STORE_WAL_READ_SECONDS, METRIC_OBJECT_STORE_WAL_RECOVERED_OBJECTS_TOTAL,
@@ -70,6 +70,7 @@ use crate::metrics::{
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
 use crate::object_store_wal::catalog::ObjectCatalog;
+use crate::object_store_wal::early_seal::{self, EarlySealPolicy};
 use crate::object_store_wal::format::{
     ChainLink, EncodedObject, FooterEntry, HEADER_LEN, Header, RELEASE_REGION_ID, Record, Release,
     decode_header, decode_releases, decode_segment, encode_object, encode_releases, object_len,
@@ -116,9 +117,11 @@ const RECOVERY_CONCURRENCY: usize = 64;
 /// A log store over the immutable WAL objects under one prefix.
 ///
 /// Appends are admitted into an open batch. A background actor seals the batch
-/// when it reaches the size limit or the flush interval elapses and creates
-/// the object under the next sequence while it keeps admitting entries into
-/// the next batch; up to [`MAX_IN_FLIGHT_CREATES`] creates run at a time.
+/// when it reaches the size limit or the flush interval elapses, or in the
+/// `durable` mode earlier, see
+/// [`durable_batch_wait`](ObjectStoreWalConfig::durable_batch_wait), and creates
+/// the object under the next sequence while it keeps admitting entries into the
+/// next batch; up to [`MAX_IN_FLIGHT_CREATES`] creates run at a time.
 /// Objects are indexed in the catalog in sequence order. In the `durable`
 /// acknowledgement mode an append returns once its object is durable and
 /// indexed, so an acknowledged entry never has a missing predecessor; in the
@@ -438,6 +441,11 @@ impl ObjectStoreLogStore {
         let (durability_waits_tx, durability_waits_rx) = watch::channel(0);
 
         let started_regions = StartedRegions::default();
+        let early_seal_wait = (config.ack_mode == AckMode::Durable
+            && config.durable_batch_wait < config.flush_interval)
+            .then_some(config.durable_batch_wait);
+        let early_seal_policy = (early_seal_wait.is_some() && config.durable_batch_wait_adaptive)
+            .then(|| EarlySealPolicy::new(Instant::now()));
         let actor = Actor {
             io: io.clone(),
             started_regions: started_regions.clone(),
@@ -484,6 +492,9 @@ impl ObjectStoreLogStore {
             deletes: FuturesUnordered::new(),
             failed_deletes: HashSet::new(),
             flush_interval: config.flush_interval,
+            early_seal_wait,
+            early_seal_policy,
+            published_early_seal: 0,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
@@ -1414,7 +1425,8 @@ impl LogStore for ObjectStoreLogStore {
     /// watermark is durable and indexed in an object at or above that
     /// sequence. A store opened later takes its next sequence from that
     /// object, and the watermark does not move. The record joins the next
-    /// sealed batch, so hand-offs within one flush interval share an object.
+    /// sealed batch, so hand-offs within one flush interval share an object
+    /// unless another seal comes between them.
     ///
     /// In the `enqueued` mode a bound at or below an id the store already
     /// assigned the region needs no raised sequence, as that mode never
@@ -1854,6 +1866,13 @@ struct Actor {
     /// Deletes that failed since the last collection started.
     failed_deletes: HashSet<u64>,
     flush_interval: Duration,
+    /// How long after its first append a batch may seal early, `None` when
+    /// batches never do.
+    early_seal_wait: Option<Duration>,
+    /// Decides when `early_seal_wait` applies, `None` when it always does.
+    early_seal_policy: Option<EarlySealPolicy>,
+    /// What the actor last added to the early sealing gauge.
+    published_early_seal: i64,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Sender<usize>,
     #[cfg(any(test, feature = "testing"))]
@@ -1874,10 +1893,28 @@ impl Actor {
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // The first tick completes immediately.
         interval.tick().await;
+        let mut early_seal_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + early_seal::TICK,
+            early_seal::TICK,
+        );
+        early_seal_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        self.publish_early_seal();
 
         loop {
             let probe_at = self.failing.as_ref().and_then(|failing| failing.retry.at);
+            let early_seal_at = self.early_seal_at();
             tokio::select! {
+                Some(()) = OptionFuture::from(early_seal_at.map(|at| tokio::time::sleep_until(at.into()))) => {
+                    // Stop may have begun since the deadline was set.
+                    if !self.is_stopped() {
+                        self.flush_open_batch();
+                    }
+                }
+                _ = early_seal_tick.tick(), if self.early_seal_policy.is_some() => {
+                    if let Some(policy) = &mut self.early_seal_policy {
+                        policy.tick(Instant::now());
+                    }
+                }
                 _ = interval.tick() => {
                     if !self.io_allowed() {
                         self.expire_io_permission();
@@ -1948,11 +1985,59 @@ impl Actor {
                     None => return,
                 },
             }
+            self.observe_waiting_entries();
             if self.finish_stop() {
                 return;
             }
             self.publish_queue();
+            self.publish_early_seal();
         }
+    }
+
+    /// Returns when the open batch seals ahead of the flush interval, if it
+    /// does. No batch seals early while [`MAX_IN_FLIGHT_CREATES`] creates are in
+    /// flight or as many sealed batches are not indexed yet, the created ones
+    /// behind a slow create included, so appends gather in the open batch
+    /// instead.
+    fn early_seal_at(&self) -> Option<Instant> {
+        let wait = self.early_seal_wait?;
+        if self.sealed.len() >= MAX_IN_FLIGHT_CREATES
+            || self.creates.len() >= MAX_IN_FLIGHT_CREATES
+            || self.is_stopped()
+            || !self.seals_early()
+        {
+            return None;
+        }
+        self.open_batch.first_admitted_at()?.checked_add(wait)
+    }
+
+    fn seals_early(&self) -> bool {
+        self.early_seal_wait.is_some()
+            && self
+                .early_seal_policy
+                .as_ref()
+                .is_none_or(EarlySealPolicy::seals_early)
+    }
+
+    /// Tells the early sealing policy whether sealed entries wait for their
+    /// acknowledgement.
+    fn observe_waiting_entries(&mut self) {
+        if let Some(policy) = &mut self.early_seal_policy {
+            let waiting = self.sealed.iter().any(|batch| !batch.waiters.is_empty());
+            policy.observe(Instant::now(), waiting);
+        }
+    }
+
+    /// Moves the early sealing gauge by the change of this actor, as
+    /// [`QueueGauges`] does the upload queue gauges.
+    fn publish_early_seal(&mut self) {
+        let testing = self
+            .early_seal_policy
+            .as_ref()
+            .is_some_and(EarlySealPolicy::is_testing);
+        let current = i64::from(self.seals_early()) + 2 * i64::from(testing);
+        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.add(current - self.published_early_seal);
+        self.published_early_seal = current;
     }
 
     fn publish_queue(&mut self) {
@@ -2020,6 +2105,7 @@ impl Actor {
             let _ = response.send(Err(shared(&error)));
             return;
         };
+        let bytes_before = self.open_batch.estimated_bytes();
         let last_entry_ids = match self.open_batch.admit(object_seq, entries) {
             Ok(last_entry_ids) => last_entry_ids,
             // Nothing was admitted: the append alone runs past the position
@@ -2029,6 +2115,12 @@ impl Actor {
                 return;
             }
         };
+        // Batches may have been sealed or acknowledged since the last
+        // observation.
+        self.observe_waiting_entries();
+        if let Some(policy) = &mut self.early_seal_policy {
+            policy.appended(self.open_batch.estimated_bytes() - bytes_before);
+        }
         for (region_id, entry_id) in &last_entry_ids {
             self.issued_entry_ids
                 .entry(*region_id)
@@ -2173,6 +2265,12 @@ impl Actor {
 
         let (entries, first_admitted_at) = self.open_batch.seal();
         let entry_count = entries.len();
+        // Encoding holds up the actor, and its entries wait meanwhile.
+        if !self.pending.is_empty()
+            && let Some(policy) = &mut self.early_seal_policy
+        {
+            policy.observe(Instant::now(), true);
+        }
         let header = Header {
             object_seq,
             epoch: self.epoch,
@@ -3380,6 +3478,7 @@ impl Drop for Actor {
             METRIC_OBJECT_STORE_WAL_IO_PERMISSION_UNAVAILABLE.dec();
         }
         self.published_queue.publish(QueueGauges::default());
+        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.sub(self.published_early_seal);
         #[cfg(test)]
         LIVE_ACTORS.fetch_sub(1, Ordering::SeqCst);
     }
@@ -3955,6 +4054,8 @@ mod tests {
         ObjectStoreWalConfig {
             storage_provider: String::new(),
             flush_interval,
+            // No batch seals early.
+            durable_batch_wait: flush_interval,
             max_batch_bytes: ReadableSize(max_batch_bytes),
             ..Default::default()
         }
@@ -4650,6 +4751,10 @@ mod tests {
             (
                 config(Duration::from_millis(9), 1),
                 r#"flush_interval = "9ms": must be at least 10ms"#,
+            ),
+            (
+                early_sealing(Duration::from_secs(1), Duration::from_secs(2), true),
+                r#"durable_batch_wait = "2s": must be greater than 0 and at most flush_interval (1s)"#,
             ),
             (
                 config(Duration::from_secs(1), 0),
@@ -8155,6 +8260,297 @@ mod tests {
         .expect("submit a batch")
     }
 
+    /// Batches of the `durable` mode that may seal early after `wait`.
+    fn early_sealing(
+        flush_interval: Duration,
+        wait: Duration,
+        adaptive: bool,
+    ) -> ObjectStoreWalConfig {
+        ObjectStoreWalConfig {
+            durable_batch_wait: wait,
+            durable_batch_wait_adaptive: adaptive,
+            ..config(flush_interval, u64::MAX)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_waits_from_the_first_append() {
+        let _serialized = SERIALIZED.lock().await;
+        let interval = Duration::from_secs(60);
+        let wait = Duration::from_secs(7);
+        for (cfg, expected) in [
+            (early_sealing(interval, wait, false), Some(wait)),
+            // A wait of the flush interval turns early sealing off, adaptive
+            // or not.
+            (early_sealing(interval, interval, false), None),
+            (early_sealing(interval, interval, true), None),
+            (enqueued(early_sealing(interval, wait, false)), None),
+            (enqueued(early_sealing(interval, wait, true)), None),
+        ] {
+            let store = open(memory_store(), &cfg).await;
+            // Published before the actor handles anything.
+            let published = inspect_actor(&store, |a| a.published_early_seal).await;
+            assert_eq!(i64::from(expected.is_some()), published, "{cfg:?}");
+            let first = submit(&store, region(1), "a1").await;
+            store.wait_for_admitted_appends(1).await.unwrap();
+            let admitted_at =
+                inspect_actor(&store, |a| a.open_batch.first_admitted_at().unwrap()).await;
+            let second = submit(&store, region(1), "a2").await;
+            store.wait_for_admitted_appends(2).await.unwrap();
+            let (seal_at, has_policy) = inspect_actor(&store, |a| {
+                (a.early_seal_at(), a.early_seal_policy.is_some())
+            })
+            .await;
+            assert_eq!(expected, seal_at.map(|at| at - admitted_at), "{cfg:?}");
+            assert!(!has_policy, "{cfg:?}");
+            store.seal_open_batch().await.unwrap();
+            assert_eq!(id(1, 1), first.await.unwrap().last_entry_ids[&region(1)]);
+            assert_eq!(id(1, 2), second.await.unwrap().last_entry_ids[&region(1)]);
+            store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_applies_while_the_policy_seals_early() {
+        let _serialized = SERIALIZED.lock().await;
+        let wait = Duration::from_secs(7);
+        let store = open(
+            memory_store(),
+            &early_sealing(Duration::from_secs(60), wait, true),
+        )
+        .await;
+        let append = submit(&store, region(1), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        for (early, expected) in [(false, None), (true, Some(wait))] {
+            let sealed_after = inspect_actor(&store, move |a| {
+                a.early_seal_policy = Some(EarlySealPolicy::fixed(early));
+                let admitted_at = a.open_batch.first_admitted_at().unwrap();
+                a.early_seal_at().map(|at| at - admitted_at)
+            })
+            .await;
+            assert_eq!(expected, sealed_after);
+            // The actor publishes the gauge before it takes the next command.
+            let published = inspect_actor(&store, |a| a.published_early_seal).await;
+            assert_eq!(i64::from(early), published);
+        }
+        store.seal_open_batch().await.unwrap();
+        timeout(WAIT, append).await.unwrap().unwrap();
+        store.stop().await.unwrap();
+    }
+
+    /// A deadline that was set before stop began does not seal once it did, so
+    /// a pending hand-off still gets the outcome of stop's last object.
+    #[tokio::test]
+    async fn test_early_seal_deadline_does_not_seal_after_stop_began() {
+        let _serialized = SERIALIZED.lock().await;
+        let wait = Duration::from_secs(1);
+        let cfg = early_sealing(Duration::from_secs(3600), wait, false);
+        let store = open(memory_store(), &cfg).await;
+        let handoff = {
+            let store = store.clone();
+            tokio::spawn(async move { store.handoff(&provider(region(1)), 0).await })
+        };
+        wait_for_handoff_waiters(&store, 1).await;
+        let append = submit(&store, region(2), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        // Lets the actor set the deadline. Nothing wakes it before that.
+        tokio::time::sleep(wait / 10).await;
+        store.begin_stop();
+        tokio::time::sleep(wait).await;
+
+        store.stop().await.unwrap();
+        timeout(WAIT, handoff).await.unwrap().unwrap().unwrap();
+        assert!(matches!(
+            timeout(WAIT, append).await.unwrap(),
+            Err(Error::ObjectStoreWalStopped { .. })
+        ));
+        assert_eq!(
+            vec![release(region(1), 0)],
+            releases_of(store.io.as_ref(), 1).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_without_io_permission_fails_the_batch() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_millis(1), false);
+        let store = open(memory_store(), &cfg).await;
+        let permit = Arc::new(TestIoPermit::default());
+        store.set_io_permit(permit.clone()).unwrap();
+        let expired = submit(&store, region(1), "expired").await;
+        let error = timeout(WAIT, expired)
+            .await
+            .expect("the batch seals long before the flush interval ends")
+            .unwrap_err();
+        assert_eq!(RetryHint::RetryAfterRouteRefresh, error.retry_hint());
+        assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
+
+        // The failed batch used up object 1.
+        permit.0.store(true, Ordering::Release);
+        let next = submit(&store, region(1), "next").await;
+        let next = timeout(WAIT, next).await.unwrap().unwrap();
+        assert_eq!(id(2, 1), next.last_entry_ids[&region(1)]);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_waits_for_the_creates_of_failed_batches() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_millis(1), false);
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &cfg).await;
+        let permit = Arc::new(TestIoPermit(AtomicBool::new(true)));
+        store.set_io_permit(permit.clone()).unwrap();
+        let mut failed = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT_CREATES {
+            failed.push(submit(&store, region(1), "failed").await);
+            releases.push(next_parked_operation(&mut parked).await.1);
+        }
+        // The batches fail, and their creates still hold every slot.
+        permit.0.store(false, Ordering::Release);
+        assert!(store.seal_open_batch().await.is_err());
+        for ticket in failed {
+            assert!(timeout(WAIT, ticket).await.unwrap().is_err());
+        }
+        permit.0.store(true, Ordering::Release);
+
+        let next = submit(&store, region(1), "next").await;
+        store
+            .wait_for_admitted_appends(MAX_IN_FLIGHT_CREATES + 1)
+            .await
+            .unwrap();
+        let state = inspect_actor(&store, |a| {
+            (
+                a.sealed.len(),
+                a.creates.len(),
+                a.open_batch.is_empty(),
+                a.early_seal_at(),
+            )
+        })
+        .await;
+        assert_eq!((0, MAX_IN_FLIGHT_CREATES, false, None), state);
+
+        // The batch seals once one of them returns.
+        releases.remove(0).send(true).unwrap();
+        let (_, release) = next_parked_operation(&mut parked).await;
+        release.send(true).unwrap();
+        timeout(WAIT, next).await.unwrap().unwrap();
+        for release in releases {
+            release.send(true).unwrap();
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_stops_at_the_in_flight_limit_and_keeps_the_ack_order() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_millis(1), false);
+        let store = open(memory_store(), &cfg).await;
+        store.hold_creates();
+        let mut tickets = Vec::new();
+        for count in 1..=MAX_IN_FLIGHT_CREATES {
+            tickets.push(submit(&store, region(1), "a1").await);
+            timeout(WAIT, store.wait_for_parked_creates(count))
+                .await
+                .expect("the batch seals long before the flush interval ends")
+                .unwrap();
+        }
+        tickets.push(submit(&store, region(1), "a2").await);
+        store
+            .wait_for_admitted_appends(tickets.len())
+            .await
+            .unwrap();
+        let (open_batch_empty, seal_at) =
+            inspect_actor(&store, |a| (a.open_batch.is_empty(), a.early_seal_at())).await;
+        assert!(!open_batch_empty);
+        assert_eq!(None, seal_at);
+        for ticket in &mut tickets {
+            assert!(ticket.now_or_never().is_none());
+        }
+
+        store.release_creates();
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            let response = timeout(WAIT, ticket).await.unwrap().unwrap();
+            assert_eq!(id(index as u64 + 1, 1), response.last_entry_ids[&region(1)]);
+        }
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_policy_counts_the_time_and_bytes_of_waiting_entries() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_secs(1), true);
+        let store = open(memory_store(), &cfg).await;
+        store.hold_creates();
+        inspect_actor(&store, |a| {
+            a.early_seal_policy = Some(EarlySealPolicy::fixed(false));
+        })
+        .await;
+        let first = submit(&store, region(1), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        // The entries wait from the seal on, the encoding included.
+        let waiting = inspect_actor(&store, |a| {
+            let is_waiting = |a: &Actor| a.early_seal_policy.as_ref().unwrap().is_waiting();
+            let before = is_waiting(a);
+            a.flush_open_batch();
+            (before, is_waiting(a))
+        })
+        .await;
+        assert_eq!((false, true), waiting);
+        let second = submit(&store, region(1), "a2").await;
+        store.wait_for_admitted_appends(2).await.unwrap();
+        let (waiting, waiting_bytes, idle_bytes) = timeout(WAIT, async {
+            loop {
+                let counted =
+                    inspect_actor(&store, |a| a.early_seal_policy.as_ref().unwrap().counted())
+                        .await;
+                if counted.1 > 0 {
+                    return counted;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!waiting.is_zero());
+        assert!(idle_bytes > 0);
+        assert_eq!(idle_bytes, waiting_bytes);
+
+        store.release_creates();
+        store.seal_open_batch().await.unwrap();
+        timeout(WAIT, first).await.unwrap().unwrap();
+        timeout(WAIT, second).await.unwrap().unwrap();
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_policy_starts_for_a_writer_that_waits() {
+        let _serialized = SERIALIZED.lock().await;
+        let cfg = early_sealing(Duration::from_millis(100), Duration::from_millis(1), true);
+        let store = open(memory_store(), &cfg).await;
+        inspect_actor(&store, |a| {
+            a.early_seal_policy = Some(EarlySealPolicy::one_pair_short());
+        })
+        .await;
+        // The writer sends its next append once the last one is acknowledged,
+        // which is sooner for a batch that seals early.
+        timeout(WAIT, async {
+            loop {
+                submit(&store, region(1), "a").await.await.unwrap();
+                let on = |a: &mut Actor| {
+                    let policy = a.early_seal_policy.as_ref().unwrap();
+                    policy.seals_early() && !policy.is_testing()
+                };
+                if inspect_actor(&store, on).await {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        store.stop().await.unwrap();
+    }
+
     /// Records the order in which tickets first wake the task polling them.
     struct WakeRecorder {
         index: usize,
@@ -8763,6 +9159,7 @@ mod tests {
             "greptime_logstore_object_store_wal_stalled_append_seconds",
             "greptime_logstore_object_store_wal_io_permission_unavailable",
             "greptime_logstore_object_store_wal_failing",
+            "greptime_logstore_object_store_wal_early_seal",
         ]);
         assert_eq!(OBJECT_STORE_WAL_METRIC_COUNT, expected.len());
         let exported: BTreeSet<_> = abandoned
@@ -8781,6 +9178,7 @@ mod tests {
             "greptime_logstore_object_store_wal_sealed_batches",
             "greptime_logstore_object_store_wal_unpersisted_bytes",
             "greptime_logstore_object_store_wal_failing",
+            "greptime_logstore_object_store_wal_early_seal",
         ] {
             let family = families
                 .iter()
@@ -11499,6 +11897,7 @@ mod tests {
         let _serialized = SERIALIZED.lock().await;
         let config = ObjectStoreWalConfig {
             flush_interval: MIN_FLUSH_INTERVAL,
+            durable_batch_wait: MIN_FLUSH_INTERVAL,
             ..manual()
         };
         let (store, io, mut parked) = open_parking_creates(memory_store(), &config).await;

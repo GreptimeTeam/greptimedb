@@ -384,8 +384,20 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
+    /// Whether the object store logstore seals `durable` batches before the
+    /// flush interval ends: 0 it does not, 1 it does, and 2 and 3 the same
+    /// during a test of whether that raises the throughput. It stays at 0 in
+    /// the `enqueued` mode and with `durable_batch_wait` at `flush_interval`,
+    /// and at 1 without `durable_batch_wait_adaptive`. These codes hold for one
+    /// store: the value is the sum over the stores of the process.
+    pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL: IntGauge = register_int_gauge!(
+        "greptime_logstore_object_store_wal_early_seal",
+        "whether the object store logstore seals batches early: 0 no, 1 yes, 2 and 3 the same during a test; the sum over the stores of the process",
+    )
+    .unwrap();
+
     /// Counter of appends the object store logstore rejected while its
-    /// backlog is refused, see the gauge above. They take no entry id and
+    /// backlog is refused, see [`METRIC_OBJECT_STORE_WAL_FAILING`]. They take no entry id and
     /// fail with a retryable error. Releases of dropped regions failed in
     /// that state count too; their records wait for the next object.
     pub static ref METRIC_OBJECT_STORE_WAL_REJECTED_APPENDS_TOTAL: IntCounter = register_int_counter!(
