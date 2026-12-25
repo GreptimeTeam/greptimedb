@@ -32,6 +32,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
+use std::sync::Arc;
 
 use datatypes::arrow::array::{Array, StructArray};
 use datatypes::arrow::datatypes::SchemaRef;
@@ -40,6 +41,8 @@ use datatypes::arrow_array::binary_array_value;
 use datatypes::extension::json::{
     JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type, json2_remainder_field,
 };
+use datatypes::vectors::json::ShapedJson2Array;
+use datatypes::vectors::json::variant::RemainderShape;
 use parquet::file::metadata::KeyValue;
 use parquet::variant::{Variant, VariantArray};
 use serde::Serialize;
@@ -51,6 +54,9 @@ const ROOT: u32 = 0;
 
 /// Version of the encoded payload.
 const FORMAT_VERSION: u8 = 2;
+
+/// Trie node placeholder of a structure node no row of a batch uses.
+const UNUSED_NODE: u32 = u32::MAX;
 
 /// Child name of the Variant metadata part.
 const VARIANT_METADATA_FIELD: &str = "metadata";
@@ -103,6 +109,20 @@ impl PathStatsBuilder {
 
     /// Adds the next batch written to the file.
     pub(crate) fn update(&mut self, batch: &RecordBatch) {
+        self.update_with_shapes(batch, &[]);
+    }
+
+    /// Adds the next batch written to the file, describing each JSON2 remainder from the
+    /// structure recorded while its column was encoded.
+    ///
+    /// `shapes` holds one `(column index, shaped column)` pair per column that has one. The
+    /// structure of a shaped column is only used for the very array it is bound to; any other
+    /// array keeps the Variant path.
+    pub(crate) fn update_with_shapes(
+        &mut self,
+        batch: &RecordBatch,
+        shapes: &[(usize, &ShapedJson2Array)],
+    ) {
         let rows = batch.num_rows();
         if self.disabled || self.dropped || rows == 0 {
             return;
@@ -111,7 +131,7 @@ impl PathStatsBuilder {
             return;
         }
 
-        let columns = self.remainders(batch);
+        let columns = self.remainders(batch, shapes);
         let mut offset = 0;
         while offset < rows {
             let len = (self.row_group_rows - self.current.rows).min(rows - offset);
@@ -198,36 +218,121 @@ impl PathStatsBuilder {
         Some(root)
     }
 
-    /// Locates the remainder parts of the described root columns of `batch`.
-    fn remainders(&self, batch: &RecordBatch) -> Vec<RootColumn> {
+    /// Locates the remainder parts of the described root columns of `batch` and installs the
+    /// recorded remainder structures the batch holds.
+    fn remainders<'a>(
+        &mut self,
+        batch: &RecordBatch,
+        shapes: &[(usize, &'a ShapedJson2Array)],
+    ) -> Vec<RootColumn<'a>> {
         let mut columns = Vec::with_capacity(self.columns.len());
-        for (index, root) in &self.columns {
-            let variants = batch
-                .column(*index)
+        for position in 0..self.columns.len() {
+            let (index, root) = self.columns[position];
+            let column = batch.column(index);
+            let variants = column
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .and_then(|column| column.column_by_name(JSON2_REMAINDER_FIELD_NAME))
                 .and_then(|remainder| remainder.as_any().downcast_ref::<StructArray>())
                 .and_then(unshredded_variant);
+            let shaped = variants.as_ref().and_then(|_| {
+                let shaped = shapes
+                    .iter()
+                    .find(|(column, _)| *column == index)
+                    .map(|(_, shaped)| *shaped)?;
+                // A structure only describes the exact array it was recorded for, so a reordered,
+                // sliced or otherwise derived column keeps the Variant path.
+                if !Arc::ptr_eq(shaped.array(), column) || !shaped.remainder_shape().is_complete() {
+                    return None;
+                }
+                let shape = shaped.remainder_shape();
+                let nodes = self.install_shape(root, shape)?;
+                Some(ShapedColumn { shape, nodes })
+            });
             columns.push(RootColumn {
-                root: *root,
+                root,
                 variants,
+                shaped,
             });
         }
         columns
     }
 
+    /// Installs the nodes the rows of the batch use, with their ancestors, and returns the trie
+    /// node of every node of `shape`, whose node `0` maps to `root`.
+    ///
+    /// Only the structures a row of the batch holds are walked. A node no row uses is not
+    /// installed, so a structure that still holds the paths of rows a caller dropped does not add
+    /// them to the file. Returns `None` when the trie has no room left for the nodes of the batch.
+    fn install_shape(&mut self, root: u32, shape: &RemainderShape) -> Option<Vec<u32>> {
+        let nodes = shape.nodes();
+        let mut used = vec![false; nodes.len()];
+        let mut walked = vec![false; shape.shape_count()];
+        for index in 0..shape.row_count() {
+            let id = shape.row_id(index)?;
+            if std::mem::replace(walked.get_mut(id as usize)?, true) {
+                continue;
+            }
+            let row = shape.row(index)?;
+            for &node in &row.nodes {
+                *used.get_mut(node as usize)? = true;
+            }
+        }
+        // An ancestor of a used node is a used path too, and a node's parent always precedes it.
+        for id in (1..used.len()).rev() {
+            if used[id]
+                && let Some(parent) = nodes[id].parent
+            {
+                used[parent as usize] = true;
+            }
+        }
+
+        let installed = used.iter().filter(|used| **used).count();
+        if self.trie.nodes.len().saturating_add(installed) > u32::MAX as usize {
+            return None;
+        }
+
+        let mut mapping = vec![UNUSED_NODE; nodes.len()];
+        for (id, node) in nodes.iter().enumerate() {
+            if !used[id] {
+                continue;
+            }
+            let trie_node = match node.parent {
+                None => root,
+                Some(parent) => {
+                    let parent = *mapping.get(parent as usize)?;
+                    if parent == UNUSED_NODE {
+                        return None;
+                    }
+                    if node.array {
+                        self.trie.intern_array(parent)?
+                    } else {
+                        self.trie.intern(parent, &node.segment)?
+                    }
+                }
+            };
+            mapping[id] = trie_node;
+        }
+
+        Some(mapping)
+    }
+
     /// Records rows `offset..offset + len` of `batch` into the row group being built.
-    fn record_slice(&mut self, columns: &[RootColumn], offset: usize, len: usize) {
+    fn record_slice(&mut self, columns: &[RootColumn<'_>], offset: usize, len: usize) {
         {
             let mut recorder = Recorder {
                 trie: &mut self.trie,
                 group: &mut self.current,
             };
             for column in columns {
-                match &column.variants {
-                    Some(variants) => recorder.record_column(column.root, variants, offset, len),
-                    None => recorder.group.mark_opaque(column.root),
+                match (&column.variants, &column.shaped) {
+                    (Some(variants), Some(shaped)) => {
+                        recorder.record_shape(column.root, variants, shaped, offset, len)
+                    }
+                    (Some(variants), None) => {
+                        recorder.record_column(column.root, variants, offset, len)
+                    }
+                    (None, _) => recorder.group.mark_opaque(column.root),
                 }
             }
         }
@@ -286,11 +391,20 @@ impl PathStatsBuilder {
 }
 
 /// One JSON2 root column of a batch and the location of its remainders.
-struct RootColumn {
+struct RootColumn<'a> {
     /// Trie node of the column name.
     root: u32,
     /// Unshredded Variant parts, or `None` when the column does not use that layout.
     variants: Option<VariantArray>,
+    /// Structure recorded while the column was encoded, when the batch holds that very column.
+    shaped: Option<ShapedColumn<'a>>,
+}
+
+/// The remainder structure of one column of a batch, with the trie node of each of its nodes.
+struct ShapedColumn<'a> {
+    shape: &'a RemainderShape,
+    /// Trie node of every node of the structure, [`UNUSED_NODE`] for the ones no row uses.
+    nodes: Vec<u32>,
 }
 
 /// Returns the parts of an unshredded Variant struct.
@@ -329,26 +443,86 @@ impl Recorder<'_> {
             return;
         }
 
-        let metadata = variants.metadata_column();
-        let value = variants.value_column();
         for index in offset..offset + len {
-            // A null Variant cell, or a null part, describes no path.
-            if variants.is_null(index) || value.is_null(index) || metadata.is_null(index) {
-                continue;
-            }
-            // `binary_array_value` documents that it does not check for nulls.
-            let metadata_bytes = binary_array_value(metadata, index);
-            let value_bytes = binary_array_value(value, index);
-            if metadata_bytes.is_empty() || value_bytes.is_empty() {
-                self.group.mark_opaque(root);
-                return;
-            }
-            let variant = Variant::new(metadata_bytes, value_bytes);
-            // Nothing below the column can be decided once a row made it unknown.
-            if !self.record_row(root, variant) {
+            if !self.record_variant_row(root, variants, index) {
                 return;
             }
         }
+    }
+
+    /// Records rows `offset..offset + len` of `root` from the structure recorded while the column
+    /// was encoded, reading the encoded remainder only for the rows that structure gave up on.
+    fn record_shape(
+        &mut self,
+        root: u32,
+        variants: &VariantArray,
+        shaped: &ShapedColumn<'_>,
+        offset: usize,
+        len: usize,
+    ) {
+        self.group.add(root);
+        // Nothing below a column that is already unknown can be decided by later rows.
+        if self.group.is_opaque(root) {
+            return;
+        }
+
+        // The structure of the row recorded last, so a run of equal structures is recorded once.
+        // The ids belong to one column of one batch, and every call starts a fresh run, so the skip
+        // never reaches a structure of another batch or another row group.
+        let mut previous = None;
+        for index in offset..offset + len {
+            let Some(shape) = shaped.shape.row_id(index) else {
+                self.group.mark_opaque(root);
+                return;
+            };
+            let Some(row) = shaped.shape.row(index) else {
+                self.group.mark_opaque(root);
+                return;
+            };
+            if row.unknown {
+                // An undescribed row has no structure to compare, and is read row by row.
+                previous = None;
+                if !self.record_variant_row(root, variants, index) {
+                    return;
+                }
+                continue;
+            }
+            if previous == Some(shape) {
+                continue;
+            }
+            previous = Some(shape);
+            for &node in &row.nodes {
+                match shaped.nodes.get(node as usize) {
+                    Some(&node) if node != UNUSED_NODE => self.group.add(node),
+                    _ => {
+                        self.group.mark_opaque(root);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records one row of one root column from its encoded remainder.
+    ///
+    /// Returns `false` when the column became unknown, which ends the row group for it.
+    fn record_variant_row(&mut self, root: u32, variants: &VariantArray, index: usize) -> bool {
+        let metadata = variants.metadata_column();
+        let value = variants.value_column();
+        // A null Variant cell, or a null part, describes no path.
+        if variants.is_null(index) || value.is_null(index) || metadata.is_null(index) {
+            return true;
+        }
+        // `binary_array_value` documents that it does not check for nulls.
+        let metadata_bytes = binary_array_value(metadata, index);
+        let value_bytes = binary_array_value(value, index);
+        if metadata_bytes.is_empty() || value_bytes.is_empty() {
+            self.group.mark_opaque(root);
+            return false;
+        }
+        let variant = Variant::new(metadata_bytes, value_bytes);
+        // `record_row` marks the column unknown itself when a row cannot be enumerated.
+        self.record_row(root, variant)
     }
 
     /// Records the paths of one remainder value of the root column `root`.
@@ -559,19 +733,24 @@ struct EncodedGroup {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use datatypes::arrow::array::{ArrayRef, BinaryViewArray, Int64Array, StringArray};
     use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::JsonSettings;
+    use datatypes::vectors::json::{
+        ShapedJson2Array, json2_array, json2_array_with_remainder_shape,
+    };
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaData;
     use parquet::file::properties::WriterProperties;
     use parquet::variant::{VariantType, json_to_variant};
     use serde_json::json;
 
-    use super::test_util::path_stats_json;
+    use super::test_util::{CHECKSUM_CHARS, path_stats_json};
     use super::*;
 
     /// Returns a JSON2 layout v2 root column holding `values` as its remainder.
@@ -689,6 +868,713 @@ mod tests {
             builder.update(batch);
         }
         builder.finish()
+    }
+
+    /// Builds the footer entry of `batches`, describing each shaped column from the structure
+    /// recorded while it was encoded.
+    fn build_shaped_stats(
+        batches: &[RecordBatch],
+        shapes: &[(usize, &ShapedJson2Array)],
+        row_group_rows: usize,
+    ) -> Option<KeyValue> {
+        let mut builder = PathStatsBuilder::new(row_group_rows);
+        for batch in batches {
+            builder.update_with_shapes(batch, shapes);
+        }
+        builder.finish()
+    }
+
+    /// Returns a JSON2 layout v2 column built by the JSON2 builder, with the remainder structure
+    /// recorded while encoding it.
+    fn shaped_column(values: &[Option<&str>], settings: &JsonSettings) -> ShapedJson2Array {
+        json2_array_with_remainder_shape(values, settings).expect("encoded column")
+    }
+
+    /// Returns a batch holding `data` as the JSON2 column named `data`.
+    fn shaped_batch(data: &ArrayRef, settings: &JsonSettings) -> RecordBatch {
+        let DataType::Struct(children) = data.data_type() else {
+            panic!("JSON2 column must be a struct");
+        };
+        let field = Field::new("data", DataType::Struct(children.clone()), true)
+            .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings.clone(),
+            ))));
+        RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![data.clone()]).expect("batch")
+    }
+
+    /// Returns the settings of a column whose whole layout is the Variant remainder.
+    fn pure_remainder_settings() -> JsonSettings {
+        JsonSettings::try_new(Vec::new(), Some(0)).expect("settings")
+    }
+
+    /// Returns rows covering the shapes a remainder can take.
+    fn variety_rows() -> Vec<Option<&'static str>> {
+        vec![
+            Some(r#"{"conflict": 1, "empty": {}, "null": null}"#),
+            Some(r#"{"conflict": "text", "empty": {}, "list": [1, 2]}"#),
+            None,
+            Some(r#"{"conflict": true, "list": [], "nested": {"deep": {"empty": {}}}}"#),
+            Some(r#"{"arrays": [[{"k": 1}], [{"k": 2}]], "list": [{}]}"#),
+            Some(r#"{}"#),
+            Some(r#"{"conflict": 1.5, "null": null, "unicode": "\u503c"}"#),
+        ]
+    }
+
+    /// One segment of a recorded path: an exact object field name or one array layer.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum StatsSegment {
+        Key(String),
+        Elements,
+    }
+
+    /// Returns the path segment of the object field `name`.
+    fn key(name: &str) -> StatsSegment {
+        StatsSegment::Key(name.to_string())
+    }
+
+    /// The paths two describers of the same batch must agree on.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct StatsView {
+        /// Every interned path of every column, keyed by column name.
+        dictionary: BTreeMap<String, BTreeSet<Vec<StatsSegment>>>,
+        /// Rows of each row group and the paths it records per column.
+        groups: Vec<(u64, BTreeMap<String, GroupView>)>,
+    }
+
+    /// The paths one row group records for one column.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct GroupView {
+        recorded: BTreeSet<Vec<StatsSegment>>,
+        opaque: BTreeSet<Vec<StatsSegment>>,
+    }
+
+    /// Returns the paths of `entry`, with trie node ids replaced by the paths they stand for.
+    ///
+    /// Two describers intern the same paths in a different order, so their payloads differ in node
+    /// ids while recording the same paths.
+    fn stats_view(entry: &Option<KeyValue>) -> StatsView {
+        let Some(entry) = entry else {
+            return StatsView::default();
+        };
+        let payload = entry.value.as_deref().expect("path stats value");
+        let stats: serde_json::Value =
+            serde_json::from_str(&payload[CHECKSUM_CHARS..]).expect("path stats json");
+        let nodes = stats["nodes"].as_array().expect("nodes");
+        let columns = stats["roots"]
+            .as_array()
+            .expect("roots")
+            .iter()
+            .map(|root| {
+                let root = root.as_u64().expect("root") as usize;
+                let column = nodes[root]["segment"].as_str().expect("column");
+                (column.to_string(), root)
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let mut view = StatsView::default();
+        for node in 0..nodes.len() {
+            for (column, root) in &columns {
+                if let Some(path) = path_below(nodes, node, *root) {
+                    view.dictionary
+                        .entry(column.clone())
+                        .or_default()
+                        .insert(path);
+                }
+            }
+        }
+        for entry in stats["groups"].as_array().expect("groups") {
+            let rows = entry["rows"].as_u64().expect("group rows");
+            let mut groups = BTreeMap::new();
+            for (column, root) in &columns {
+                let mut group = GroupView::default();
+                for (kind, paths) in [
+                    ("nodes", &mut group.recorded),
+                    ("opaque", &mut group.opaque),
+                ] {
+                    for node in entry[kind].as_array().expect("node ids") {
+                        let node = node.as_u64().expect("node") as usize;
+                        if let Some(path) = path_below(nodes, node, *root) {
+                            paths.insert(path);
+                        }
+                    }
+                }
+                groups.insert(column.clone(), group);
+            }
+            view.groups.push((rows, groups));
+        }
+        view
+    }
+
+    /// Returns the segments leading from `root` to `node`, or `None` when `node` is not below
+    /// `root`.
+    fn path_below(
+        nodes: &[serde_json::Value],
+        node: usize,
+        root: usize,
+    ) -> Option<Vec<StatsSegment>> {
+        let mut segments = Vec::new();
+        let mut current = node;
+        loop {
+            if current == root {
+                segments.reverse();
+                return Some(segments);
+            }
+            let entry = &nodes[current];
+            // Only the synthetic node above every column has no parent, so `node` is not below
+            // `root`. A node without a segment below a parent is the empty object key.
+            let parent = entry["parent"].as_u64()?;
+            if entry["array"].as_bool() == Some(true) {
+                segments.push(StatsSegment::Elements);
+            } else {
+                segments.push(key(entry["segment"].as_str().unwrap_or_default()));
+            }
+            current = parent as usize;
+        }
+    }
+
+    /// Returns the median of `samples`.
+    fn median(samples: &[std::time::Duration]) -> std::time::Duration {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    }
+
+    #[test]
+    fn test_shape_matches_variant_rescan() {
+        for settings in [JsonSettings::default(), pure_remainder_settings()] {
+            let column = shaped_column(&variety_rows(), &settings);
+            let batch = shaped_batch(column.array(), &settings);
+            for row_group_rows in [1, 2, 3, 4, 7, 1000] {
+                let rescan = stats_view(&build_stats(std::slice::from_ref(&batch), row_group_rows));
+                let described = stats_view(&build_shaped_stats(
+                    std::slice::from_ref(&batch),
+                    &[(0, &column)],
+                    row_group_rows,
+                ));
+                assert!(
+                    described.dictionary["data"].len() > 2,
+                    "the remainder of the test rows must hold paths to describe"
+                );
+                assert_eq!(rescan, described, "row groups of {row_group_rows} rows");
+            }
+        }
+    }
+
+    #[test]
+    fn test_shape_keeps_exact_field_boundaries() {
+        // The explicit-only layout keeps every path in the remainder, so the recorded paths are
+        // exactly the field names of the input.
+        let settings = pure_remainder_settings();
+        let column = shaped_column(
+            &[
+                Some(r#"{"a.b": 1, "[]": 2}"#),
+                Some(r#"{"a": {"b": 3}}"#),
+                Some(r#"{"events": [{"[]": 4}]}"#),
+            ],
+            &settings,
+        );
+        let batch = shaped_batch(column.array(), &settings);
+        let described = stats_view(&build_shaped_stats(
+            std::slice::from_ref(&batch),
+            &[(0, &column)],
+            1,
+        ));
+        assert_eq!(
+            stats_view(&build_stats(std::slice::from_ref(&batch), 1)),
+            described
+        );
+
+        let expected = BTreeSet::from([
+            vec![],
+            vec![key("[]")],
+            vec![key("a.b")],
+            vec![key("a")],
+            vec![key("a"), key("b")],
+            vec![key("events")],
+            vec![key("events"), StatsSegment::Elements],
+            vec![key("events"), StatsSegment::Elements, key("[]")],
+        ]);
+        assert_eq!(&expected, &described.dictionary["data"]);
+    }
+
+    #[test]
+    fn test_shape_needs_the_encoded_column() {
+        let settings = pure_remainder_settings();
+        // Both columns are non-null everywhere and hold `a` in one row only, so neither the row
+        // count nor the null cells can tell the two structures apart.
+        let column = shaped_column(&[Some(r#"{"a": null}"#), Some(r#"{}"#)], &settings);
+        let other = shaped_column(&[Some(r#"{}"#), Some(r#"{"a": null}"#)], &settings);
+        let batch = shaped_batch(column.array(), &settings);
+        let rescan = stats_view(&build_stats(std::slice::from_ref(&batch), 1));
+        assert!(
+            rescan.groups[0].1["data"]
+                .recorded
+                .contains(&vec![key("a")]),
+            "the first row holds the field to keep"
+        );
+        assert_eq!(
+            BTreeSet::from([vec![]]),
+            rescan.groups[1].1["data"].recorded
+        );
+
+        // Neither the structure of the other column nor a slice of this one describes the batch,
+        // so the recorded path of the first row is not pruned away.
+        let sliced = column.slice(0, 2);
+        for candidate in [&other, &sliced] {
+            let described = stats_view(&build_shaped_stats(
+                std::slice::from_ref(&batch),
+                &[(0, candidate)],
+                1,
+            ));
+            assert_eq!(rescan, described);
+        }
+
+        // The same holds for a column reordered without its structure.
+        let taken = column.take(&[1, 0]).expect("taken column");
+        let taken_batch = shaped_batch(taken.array(), &settings);
+        let taken_rescan = stats_view(&build_stats(std::slice::from_ref(&taken_batch), 1));
+        assert_ne!(rescan, taken_rescan);
+        assert_eq!(
+            taken_rescan,
+            stats_view(&build_shaped_stats(
+                std::slice::from_ref(&taken_batch),
+                &[(0, &column)],
+                1
+            ))
+        );
+        assert_eq!(
+            taken_rescan,
+            stats_view(&build_shaped_stats(
+                std::slice::from_ref(&taken_batch),
+                &[(0, &taken)],
+                1
+            ))
+        );
+    }
+
+    #[test]
+    fn test_shape_follows_the_row_order() {
+        let settings = pure_remainder_settings();
+        let column = shaped_column(&variety_rows(), &settings);
+        // Repeats and a subset both keep the structure of the rows they take.
+        let taken = column
+            .take(&[4, 1, 1, 6, 3, 3, 5, 0, 2])
+            .expect("taken column");
+        let subset = column.take(&[4, 1, 6]).expect("subset column");
+        let sliced = column.slice(1, 4);
+
+        for shaped in [&taken, &subset, &sliced] {
+            let batch = shaped_batch(shaped.array(), &settings);
+            for row_group_rows in [1, 2, 3, 1000] {
+                let rescan = stats_view(&build_stats(std::slice::from_ref(&batch), row_group_rows));
+                let described = stats_view(&build_shaped_stats(
+                    std::slice::from_ref(&batch),
+                    &[(0, shaped)],
+                    row_group_rows,
+                ));
+                assert_eq!(rescan, described, "row groups of {row_group_rows} rows");
+            }
+        }
+
+        let batch = shaped_batch(column.array(), &settings);
+        assert_ne!(
+            stats_view(&build_stats(std::slice::from_ref(&batch), 1)),
+            stats_view(&build_stats(
+                std::slice::from_ref(&shaped_batch(taken.array(), &settings)),
+                1
+            ))
+        );
+    }
+
+    #[test]
+    fn test_shape_skips_repeats_of_one_batch_only() {
+        let settings = pure_remainder_settings();
+
+        // A structure repeated across row groups is recorded in every group it occurs in.
+        let repeated = shaped_column(
+            &[
+                Some(r#"{"a": 1}"#),
+                Some(r#"{"a": 2}"#),
+                Some(r#"{"a": 3}"#),
+            ],
+            &settings,
+        );
+        let batch = shaped_batch(repeated.array(), &settings);
+        for row_group_rows in [1, 2, 3] {
+            let rescanned = stats_view(&build_stats(std::slice::from_ref(&batch), row_group_rows));
+            let described = stats_view(&build_shaped_stats(
+                std::slice::from_ref(&batch),
+                &[(0, &repeated)],
+                row_group_rows,
+            ));
+            assert_eq!(rescanned, described, "row groups of {row_group_rows} rows");
+        }
+
+        // The structure ids of a batch start at zero, so two batches hold the same ids for
+        // different paths and one group may span both.
+        let first = shaped_column(&[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)], &settings);
+        let second = shaped_column(&[Some(r#"{"b": 3}"#), Some(r#"{"b": 4}"#)], &settings);
+        let batches = [
+            shaped_batch(first.array(), &settings),
+            shaped_batch(second.array(), &settings),
+        ];
+        for row_group_rows in [1, 2, 4] {
+            let rescanned = stats_view(&build_stats(&batches, row_group_rows));
+            // One shape per batch, the way a writer hands over the shape of the batch it writes.
+            let mut builder = PathStatsBuilder::new(row_group_rows);
+            builder.update_with_shapes(&batches[0], &[(0, &first)]);
+            builder.update_with_shapes(&batches[1], &[(0, &second)]);
+            let described = stats_view(&builder.finish());
+            assert_eq!(rescanned, described, "row groups of {row_group_rows} rows");
+        }
+    }
+
+    #[test]
+    fn test_shape_does_not_describe_dropped_paths() {
+        let settings = pure_remainder_settings();
+        let column = shaped_column(
+            &[
+                Some(r#"{"dropped": 1}"#),
+                Some(r#"{"kept": 2}"#),
+                Some(r#"{"kept": 3}"#),
+            ],
+            &settings,
+        );
+        let taken = column.take(&[1, 2]).expect("taken column");
+        let batch = shaped_batch(taken.array(), &settings);
+        let described = stats_view(&build_shaped_stats(
+            std::slice::from_ref(&batch),
+            &[(0, &taken)],
+            10,
+        ));
+        assert_eq!(
+            stats_view(&build_stats(std::slice::from_ref(&batch), 10)),
+            described
+        );
+
+        let dictionary = &described.dictionary["data"];
+        assert!(!dictionary.contains(&vec![key("dropped")]));
+        assert!(dictionary.contains(&vec![key("kept")]));
+    }
+
+    /// One timing case of [`test_json2_remainder_shape_timing`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TimingCase {
+        /// A few fields per row, one file of several batches.
+        Plain,
+        /// An array of objects per row.
+        Array,
+        /// Two thousand fields per row, the same ones every row.
+        WideRepeated,
+        /// Rows of one batch carry different key sets, so the path space grows within the batch.
+        HighCardinality,
+    }
+
+    impl TimingCase {
+        /// Returns the rows of the one batch the case reuses.
+        fn rows(self) -> usize {
+            match self {
+                Self::Plain => 2_000,
+                Self::Array => 1_000,
+                Self::WideRepeated => 20,
+                Self::HighCardinality => 2_000,
+            }
+        }
+
+        /// Returns the number of batches one file of the case holds.
+        ///
+        /// The plain case writes one file of eight batches through one builder, so a repetition
+        /// covers the batches and row groups of a real write; the other cases encode one batch per
+        /// file.
+        fn batches_per_file(self) -> usize {
+            match self {
+                Self::Plain => 8,
+                _ => 1,
+            }
+        }
+
+        /// Returns the number of files one arm writes per round.
+        ///
+        /// Raise `JSON2_SHAPE_TIMING_REPEATS` until a round of each arm takes about a second.
+        fn repetitions(self) -> usize {
+            match self {
+                Self::Plain => 100,
+                Self::Array => 200,
+                Self::WideRepeated => 100,
+                Self::HighCardinality => 200,
+            }
+        }
+
+        /// Returns the JSON object text of row `index` of the reused batch.
+        fn row(self, index: usize) -> String {
+            match self {
+                Self::Plain => format!(
+                    r#"{{"msg": "request {index} finished", "level": "{}", "status": {}, "path": "/api/v1/{}"}}"#,
+                    ["info", "warn", "error"][index % 3],
+                    index % 7,
+                    index % 5
+                ),
+                Self::Array => format!(
+                    r#"{{"events": [{{"name": "a", "count": {}}}, {{"name": "b", "count": {}}}], "source": "s{}"}}"#,
+                    index % 5,
+                    index % 11,
+                    index % 3
+                ),
+                Self::WideRepeated => format!(
+                    "{{{}}}",
+                    (0..2000)
+                        .map(|key| format!(r#""f{key}": {}"#, index % (key + 3)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                Self::HighCardinality => format!(
+                    r#"{{"common": {{"level": "{}", "status": {}}}, "k{index}": {}, "k{}": {}}}"#,
+                    ["info", "warn"][index % 2],
+                    index % 7,
+                    index % 13,
+                    index + 1,
+                    index % 17
+                ),
+            }
+        }
+
+        /// Returns the row texts of the one batch the case reuses.
+        fn batch(self) -> Vec<String> {
+            (0..self.rows()).map(|index| self.row(index)).collect()
+        }
+    }
+
+    /// Returns the CPU time the current thread spent so far.
+    ///
+    /// `/proc/thread-self/schedstat` reports the time the task ran on a CPU as its first field, in
+    /// nanoseconds, which needs no dependency. A platform without it reports nothing; the entry
+    /// prints the thread id as well, so the time can also be taken from outside (`perf stat -t`).
+    fn thread_cpu_time() -> Option<Duration> {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanos = stat.split_whitespace().next()?.parse::<u64>().ok()?;
+        Some(Duration::from_nanos(nanos))
+    }
+
+    /// Returns the OS id of the current thread, for measuring it from outside.
+    fn thread_id() -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+        stat.split_whitespace().next()?.parse::<u64>().ok()
+    }
+
+    /// Returns the wall clock and CPU time `run` took.
+    fn measured(mut run: impl FnMut()) -> (Duration, Option<Duration>) {
+        let start = thread_cpu_time();
+        let wall = Instant::now();
+        run();
+        let wall = wall.elapsed();
+        let cpu = start.and_then(|start| thread_cpu_time().map(|cpu| cpu.saturating_sub(start)));
+        (wall, cpu)
+    }
+
+    /// Writes `repetitions` files of `case` from the one encoded column of `values` and finishes
+    /// each of them.
+    fn run_shape_arm(
+        case: TimingCase,
+        values: &[Option<&str>],
+        settings: &JsonSettings,
+        repetitions: usize,
+        row_group_rows: usize,
+    ) {
+        for _ in 0..repetitions {
+            let column =
+                json2_array_with_remainder_shape(values, settings).expect("encoded column");
+            let batch = shaped_batch(column.array(), settings);
+            let mut builder = PathStatsBuilder::new(row_group_rows);
+            for _ in 0..case.batches_per_file() {
+                builder.update_with_shapes(&batch, &[(0, &column)]);
+            }
+            assert!(
+                builder.finish().is_some(),
+                "the shaped arm must describe each file"
+            );
+        }
+    }
+
+    /// Writes `repetitions` files of `case` from the one encoded column of `values` and describes
+    /// them by reading the encoded remainder.
+    fn run_variant_arm(
+        case: TimingCase,
+        values: &[Option<&str>],
+        settings: &JsonSettings,
+        repetitions: usize,
+        row_group_rows: usize,
+    ) {
+        for _ in 0..repetitions {
+            let array = json2_array(values, settings).expect("encoded column");
+            let batch = shaped_batch(&array, settings);
+            let mut builder = PathStatsBuilder::new(row_group_rows);
+            for _ in 0..case.batches_per_file() {
+                builder.update(&batch);
+            }
+            assert!(
+                builder.finish().is_some(),
+                "the Variant arm must describe each file"
+            );
+        }
+    }
+
+    /// One described file of a timing case, with the memory the two arms hold for it.
+    struct TimingFile {
+        described: StatsView,
+        rescanned: StatsView,
+        /// Retained structure bytes of the shaped arm.
+        structure: u64,
+        /// Bytes of the encoded column both arms build.
+        column: u64,
+    }
+
+    /// Returns the file both arms describe for `case`, for checking them outside the timing.
+    fn verify_timing_case(
+        case: TimingCase,
+        values: &[Option<&str>],
+        settings: &JsonSettings,
+        row_group_rows: usize,
+    ) -> TimingFile {
+        let column = json2_array_with_remainder_shape(values, settings).expect("encoded column");
+        let batch = shaped_batch(column.array(), settings);
+        let mut shaped_builder = PathStatsBuilder::new(row_group_rows);
+        for _ in 0..case.batches_per_file() {
+            shaped_builder.update_with_shapes(&batch, &[(0, &column)]);
+        }
+        let described = stats_view(&shaped_builder.finish());
+        let structure = column.remainder_shape().aux_bytes() as u64;
+        let column_bytes = column.array().get_array_memory_size() as u64;
+
+        let array = json2_array(values, settings).expect("encoded column");
+        let batch = shaped_batch(&array, settings);
+        let mut variant_builder = PathStatsBuilder::new(row_group_rows);
+        for _ in 0..case.batches_per_file() {
+            variant_builder.update(&batch);
+        }
+        let rescanned = stats_view(&variant_builder.finish());
+
+        TimingFile {
+            described,
+            rescanned,
+            structure,
+            column: column_bytes,
+        }
+    }
+
+    /// Timing entry of the prototype: measures writing files and describing them from the remainder
+    /// structure recorded while their columns were encoded against writing the same files and
+    /// describing them by reading the encoded remainder, each side running from the encode through
+    /// the footer entry.
+    ///
+    /// The row texts, their borrowed form, the settings and both memory estimates are prepared
+    /// before any measurement and the same batch is reused by every repetition; encoding it parses
+    /// the texts, so parsing is part of what each arm measures. The plain case writes one file of
+    /// eight batches through one builder, so its repetitions cover the batches and row groups of a
+    /// real write; the other cases encode one batch per file. Both arms are warmed up first, then
+    /// measured over six rounds that alternate which arm runs first, so neither always runs after
+    /// the other. The printed structure size is what a structure retains
+    /// (`RemainderShape::aux_bytes`, shared dictionaries counted once), not the peak of a recording.
+    ///
+    /// Run it explicitly with `cargo nextest run -p mito2 --run-ignored ignored -E
+    /// 'test(test_json2_remainder_shape_timing)' --no-capture`, and raise
+    /// `JSON2_SHAPE_TIMING_REPEATS` until one round of each arm takes about a second.
+    #[test]
+    #[ignore = "timing entry, not part of the test suite"]
+    #[allow(clippy::print_stdout)]
+    fn test_json2_remainder_shape_timing() {
+        let rounds = 6;
+        let row_group_rows = 4096;
+        println!(
+            "JSON2 remainder shape timing on thread {:?} of process {}; its CPU time can also be \
+             taken from outside (`perf stat -t <tid>`)",
+            thread_id(),
+            std::process::id(),
+        );
+
+        for case in [
+            TimingCase::Plain,
+            TimingCase::Array,
+            TimingCase::WideRepeated,
+            TimingCase::HighCardinality,
+        ] {
+            let settings = pure_remainder_settings();
+            let texts = case.batch();
+            let values = texts
+                .iter()
+                .map(|text| Some(text.as_str()))
+                .collect::<Vec<_>>();
+            let repetitions = std::env::var("JSON2_SHAPE_TIMING_REPEATS")
+                .ok()
+                .and_then(|repeats| repeats.parse::<usize>().ok())
+                .unwrap_or_else(|| case.repetitions());
+
+            let file = verify_timing_case(case, &values, &settings, row_group_rows);
+            assert_eq!(
+                file.rescanned, file.described,
+                "{case:?} must describe the same paths"
+            );
+            assert!(
+                !file.described.dictionary["data"].is_empty(),
+                "{case:?} must describe paths"
+            );
+
+            // Warm up both arms on the same input.
+            run_shape_arm(case, &values, &settings, 1, row_group_rows);
+            run_variant_arm(case, &values, &settings, 1, row_group_rows);
+
+            let mut shape_rounds = Vec::with_capacity(rounds);
+            let mut variant_rounds = Vec::with_capacity(rounds);
+            for round in 0..rounds {
+                let shape_first = round.is_multiple_of(2);
+                let (shape, variant) = if shape_first {
+                    let shape = measured(|| {
+                        run_shape_arm(case, &values, &settings, repetitions, row_group_rows)
+                    });
+                    let variant = measured(|| {
+                        run_variant_arm(case, &values, &settings, repetitions, row_group_rows)
+                    });
+                    (shape, variant)
+                } else {
+                    let variant = measured(|| {
+                        run_variant_arm(case, &values, &settings, repetitions, row_group_rows)
+                    });
+                    let shape = measured(|| {
+                        run_shape_arm(case, &values, &settings, repetitions, row_group_rows)
+                    });
+                    (shape, variant)
+                };
+                println!(
+                    "{case:?} round {round} ({} first): shape {} cpu {:?}, variant {} cpu {:?}",
+                    if shape_first { "shape" } else { "variant" },
+                    fmt_duration(shape.0),
+                    shape.1,
+                    fmt_duration(variant.0),
+                    variant.1,
+                );
+                shape_rounds.push(shape.0);
+                variant_rounds.push(variant.0);
+            }
+
+            println!(
+                "{case:?}: {} rows per batch, {} batches per file, {repetitions} files per round, \
+                 row groups of {row_group_rows}\n  shape   min {} median {}\n  variant min {} \
+                 median {}\n  retained structure {} bytes ({:.1} B/row), encoded column {} bytes",
+                case.rows(),
+                case.batches_per_file(),
+                fmt_duration(*shape_rounds.iter().min().expect("rounds")),
+                fmt_duration(median(&shape_rounds)),
+                fmt_duration(*variant_rounds.iter().min().expect("rounds")),
+                fmt_duration(median(&variant_rounds)),
+                file.structure,
+                file.structure as f64 / case.rows() as f64,
+                file.column,
+            );
+        }
+    }
+
+    /// Returns `duration` in milliseconds, so two runs can be compared at a glance.
+    fn fmt_duration(duration: Duration) -> String {
+        format!("{:.1} ms", duration.as_secs_f64() * 1e3)
     }
 
     /// Writes `batches` as one file with the footer entry built from them.
@@ -1160,7 +2046,7 @@ pub(crate) mod test_util {
     use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
     use crate::test_util::sst_util::new_json2_record_batch_with_settings;
 
-    const CHECKSUM_CHARS: usize = 8;
+    pub(crate) const CHECKSUM_CHARS: usize = 8;
 
     pub(crate) fn json2_batch_with_key(key: &str) -> (RegionMetadataRef, RecordBatch) {
         let root = StructArray::from(vec![(

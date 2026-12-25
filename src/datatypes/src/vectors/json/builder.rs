@@ -24,8 +24,8 @@ use snafu::{ResultExt, ensure};
 
 use crate::data_type::ConcreteDataType;
 use crate::error::{
-    ArrowComputeSnafu, Result, TryFromValueSnafu, UnexpectedSnafu, UnimplementedSnafu,
-    UnsupportedOperationSnafu,
+    ArrowComputeSnafu, InvalidJson2LayoutSnafu, InvalidJsonSnafu, Result, TryFromValueSnafu,
+    UnexpectedSnafu, UnimplementedSnafu, UnsupportedOperationSnafu,
 };
 use crate::extension::json::JSON2_REMAINDER_FIELD_NAME;
 use crate::json::value::{JsonNumber, JsonVariant, JsonVariantRef, encode_json_variant};
@@ -36,7 +36,10 @@ use crate::prelude::{ValueRef, Vector, VectorRef};
 use crate::types::StructType;
 use crate::types::json_type::{JsonNativeType, JsonStringEncoding, is_include};
 use crate::value::{ListValue, ListValueRef, StructValue, StructValueRef, Value};
-use crate::vectors::json::variant::{append_json_variant, append_json_variant_ref, variant_field};
+use crate::vectors::json::variant::{
+    RemainderShape, RemainderShapeRecorder, ShapeRecorder, ShapedJson2Array, append_json_variant,
+    append_json_variant_ref, variant_field,
+};
 use crate::vectors::{Helper, MutableVector, NullVector, StructVectorBuilder};
 
 type JsonObjectValue = BTreeMap<String, JsonVariant>;
@@ -66,6 +69,8 @@ enum JsonVectorBuilderState {
         explicit: StructVectorBuilder,
         /// Builder for all values outside the explicit type hints.
         remainder: VariantArrayBuilder,
+        /// Records the remainder structure while rows are appended, once a capture asked for it.
+        shape: Option<ShapeRecorder>,
     },
     AutoExpanding {
         /// Paths declared by type hints and always stored as dedicated Struct fields.
@@ -106,10 +111,12 @@ impl JsonVectorBuilderState {
             Self::ExplicitOnly {
                 explicit,
                 remainder,
+                shape,
                 ..
             } => {
-                let remainder = std::mem::replace(remainder, VariantArrayBuilder::new(0)).build();
-                finish_vector(explicit.to_vector(), ArrayRef::from(remainder))
+                // A batch that is finished without a capture leaves nothing behind for the next one.
+                *shape = None;
+                build_explicit_only(explicit, remainder)
             }
             Self::AutoExpanding {
                 explicit_type,
@@ -118,8 +125,44 @@ impl JsonVectorBuilderState {
             } => {
                 let expanded_type =
                     infer_expanded_type(explicit_type, *max_auto_expanded_paths, values);
-                build_with_remainder(values, &expanded_type, strings)
+                build_with_remainder(values, &expanded_type, strings, &mut ())
             }
+        }
+    }
+
+    fn try_build_with_shape(&mut self, strings: JsonStringEncoding) -> Result<ShapedJson2Array> {
+        match self {
+            Self::ExplicitOnly {
+                explicit,
+                remainder,
+                shape,
+                ..
+            } => {
+                let Some(shape) = shape.take() else {
+                    return InvalidJson2LayoutSnafu {
+                        reason: "the explicit-only layout was not asked to record the remainder \
+                                 structure before its rows were appended",
+                    }
+                    .fail();
+                };
+                let vector = build_explicit_only(explicit, remainder)?;
+                bind_shape(vector, shape.finish())
+            }
+            Self::AutoExpanding {
+                explicit_type,
+                max_auto_expanded_paths,
+                values,
+            } => {
+                let expanded_type =
+                    infer_expanded_type(explicit_type, *max_auto_expanded_paths, values);
+                let mut recorder = ShapeRecorder::new();
+                let vector = build_with_remainder(values, &expanded_type, strings, &mut recorder)?;
+                bind_shape(vector, recorder.finish())
+            }
+            Self::Legacy { .. } => UnimplementedSnafu {
+                feat: "json2 remainder shape for the legacy layout",
+            }
+            .fail(),
         }
     }
 
@@ -188,15 +231,29 @@ impl JsonVectorBuilderState {
                 struct_type,
                 explicit,
                 remainder,
+                shape,
             } => {
                 if value.is_null() {
                     explicit.push_null();
                     remainder.append_null();
+                    if let Some(shape) = shape {
+                        shape.push_null();
+                    }
                 } else {
                     let (value, rest) =
                         split_to_explicit_ref(value.variant(), explicit_type, struct_type)?;
                     explicit.push_struct_value_ref(value)?;
-                    append_json_variant_ref(remainder, &rest).context(ArrowComputeSnafu)?;
+                    match shape {
+                        Some(shape) => {
+                            append_json_variant_ref(remainder, &rest, shape)
+                                .context(ArrowComputeSnafu)?;
+                            shape.end_row();
+                        }
+                        None => {
+                            append_json_variant_ref(remainder, &rest, &mut ())
+                                .context(ArrowComputeSnafu)?;
+                        }
+                    }
                 }
             }
             Self::AutoExpanding { values, .. } => {
@@ -214,10 +271,14 @@ impl JsonVectorBuilderState {
             Self::ExplicitOnly {
                 explicit,
                 remainder,
+                shape,
                 ..
             } => {
                 explicit.push_null();
                 remainder.append_null();
+                if let Some(shape) = shape {
+                    shape.push_null();
+                }
             }
         }
     }
@@ -296,6 +357,7 @@ impl JsonVectorBuilder {
                 ),
                 struct_type,
                 remainder: VariantArrayBuilder::new(capacity),
+                shape: None,
             }
         } else {
             JsonVectorBuilderState::AutoExpanding {
@@ -312,6 +374,116 @@ impl JsonVectorBuilder {
     pub(crate) fn try_build(&mut self) -> Result<VectorRef> {
         self.state.try_build(self.strings)
     }
+
+    /// Asks the explicit-only layout to record the remainder structure of the rows appended next.
+    ///
+    /// Recording is off by default, so an ordinary encode pays nothing for it, and a normal build
+    /// drops it again. Asking after rows were appended, or asking twice, would leave the rows and
+    /// the structure out of step, so both are refused.
+    pub(crate) fn enable_remainder_shape(&mut self) -> Result<()> {
+        let JsonVectorBuilderState::ExplicitOnly {
+            explicit, shape, ..
+        } = &mut self.state
+        else {
+            return Ok(());
+        };
+        ensure!(
+            shape.is_none() && explicit.len() == 0,
+            InvalidJson2LayoutSnafu {
+                reason: "the remainder structure has to be asked for once, before the first row",
+            }
+        );
+        *shape = Some(ShapeRecorder::new());
+        Ok(())
+    }
+
+    /// Builds the vector and the remainder structure recorded while encoding it.
+    ///
+    /// The returned value binds the structure to the vector it describes. It is only available
+    /// once, because the explicit-only layout hands out the structure it recorded while rows were
+    /// appended.
+    pub(crate) fn try_build_with_shape(&mut self) -> Result<ShapedJson2Array> {
+        self.state.try_build_with_shape(self.strings)
+    }
+}
+
+/// Binds `shape`, recorded while `vector` was encoded, to `vector`.
+///
+/// The two only travel together when they describe the same rows, so a mismatch is an error rather
+/// than a column whose structure would prune the paths of another row.
+fn bind_shape(vector: VectorRef, shape: RemainderShape) -> Result<ShapedJson2Array> {
+    ensure!(
+        shape.row_count() == vector.len(),
+        InvalidJson2LayoutSnafu {
+            reason: format!(
+                "the recorded remainder structure has {} rows for the {} rows of the column",
+                shape.row_count(),
+                vector.len()
+            )
+        }
+    );
+    Ok(ShapedJson2Array::new(vector.to_arrow_array(), shape))
+}
+
+fn build_explicit_only(
+    explicit: &mut StructVectorBuilder,
+    remainder: &mut VariantArrayBuilder,
+) -> Result<VectorRef> {
+    let remainder = std::mem::replace(remainder, VariantArrayBuilder::new(0)).build();
+    finish_vector(explicit.to_vector(), ArrayRef::from(remainder))
+}
+
+/// Prototype: encodes JSON object texts into an unshredded JSON2 runtime column.
+///
+/// This is an in-process experiment entry point. No production path calls it and nothing carries
+/// its result to a writer.
+#[doc(hidden)]
+pub fn json2_array(values: &[Option<&str>], settings: &JsonSettings) -> Result<ArrayRef> {
+    let mut builder =
+        JsonVectorBuilder::with_settings(settings, values.len(), JsonStringEncoding::Utf8View);
+    push_json_texts(&mut builder, values, settings)?;
+    Ok(builder.try_build()?.to_arrow_array())
+}
+
+/// Prototype: encodes JSON object texts into an unshredded JSON2 runtime column and returns the
+/// remainder structure recorded while encoding it.
+///
+/// This is an in-process experiment entry point. No production path calls it and nothing carries
+/// the structure to a writer.
+#[doc(hidden)]
+pub fn json2_array_with_remainder_shape(
+    values: &[Option<&str>],
+    settings: &JsonSettings,
+) -> Result<ShapedJson2Array> {
+    let mut builder =
+        JsonVectorBuilder::with_settings(settings, values.len(), JsonStringEncoding::Utf8View);
+    builder.enable_remainder_shape()?;
+    push_json_texts(&mut builder, values, settings)?;
+    builder.try_build_with_shape()
+}
+
+fn push_json_texts(
+    builder: &mut JsonVectorBuilder,
+    texts: &[Option<&str>],
+    settings: &JsonSettings,
+) -> Result<()> {
+    for text in texts {
+        let Some(text) = text else {
+            builder.push_null();
+            continue;
+        };
+        let value: serde_json::Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(error) => {
+                return InvalidJsonSnafu {
+                    value: format!("{text}: {error}"),
+                }
+                .fail();
+            }
+        };
+        builder.try_push_value_ref(&settings.encode(value)?.as_value_ref())?;
+    }
+    Ok(())
 }
 
 fn build_legacy(
@@ -329,20 +501,23 @@ fn build_legacy(
     })
 }
 
-fn build_with_remainder(
+fn build_with_remainder<R: RemainderShapeRecorder>(
     values: &mut Vec<JsonVariant>,
     expanded_type: &JsonNativeType,
     strings: JsonStringEncoding,
+    recorder: &mut R,
 ) -> Result<VectorRef> {
     let mut remainder = VariantArrayBuilder::new(values.len());
     let explicit = build_explicit(values, expanded_type, strings, true, |value| {
         if matches!(value, JsonVariant::Null) {
             remainder.append_null();
+            recorder.push_null();
             return Ok(None);
         }
         let (value, rest) = split_to_explicit(value, expanded_type)?;
-        append_json_variant(&mut remainder, &JsonVariant::Object(rest))
+        append_json_variant(&mut remainder, &JsonVariant::Object(rest), recorder)
             .context(ArrowComputeSnafu)?;
+        recorder.end_row();
         Ok(Some(value))
     })?;
     finish_vector(explicit, ArrayRef::from(remainder.build()))
@@ -956,12 +1131,12 @@ mod tests {
     use crate::data_type::ConcreteDataType;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::JsonTypeHint;
-    use crate::json::value::decode_json_variant;
+    use crate::json::value::{JsonValue, decode_json_variant};
     use crate::types::StructField;
     use crate::types::json_type::JsonObjectType;
     use crate::value::{ListValue, StructValue, Value, ValueRef};
     use crate::vectors::json::array::JsonArray;
-    use crate::vectors::json::variant::variant_to_json_values;
+    use crate::vectors::json::variant::{RemainderShape, variant_to_json_values};
 
     #[test]
     fn test_inferred_strings_keep_encoding_in_snapshots() -> Result<()> {
@@ -1464,6 +1639,309 @@ mod tests {
                 if fields.contains_key("hinted") && fields.contains_key("leaf")
         ));
 
+        Ok(())
+    }
+
+    /// One segment of a described path: an exact object field name or one array layer.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum PathSegment {
+        Key(String),
+        Elements,
+    }
+
+    /// Returns the path segment of the object field `name`.
+    fn key(name: &str) -> PathSegment {
+        PathSegment::Key(name.to_string())
+    }
+
+    /// Returns the segments of `node`, from the root of the shape.
+    fn shape_path(shape: &RemainderShape, node: u32) -> Vec<PathSegment> {
+        let nodes = shape.nodes();
+        let mut segments = Vec::new();
+        let mut current = node as usize;
+        while let Some(parent) = nodes[current].parent {
+            let node = &nodes[current];
+            segments.push(if node.array {
+                PathSegment::Elements
+            } else {
+                PathSegment::Key(node.segment.clone())
+            });
+            current = parent as usize;
+        }
+        segments.reverse();
+        segments
+    }
+
+    /// Returns the described paths of every row of `shape`.
+    fn shape_rows(shape: &RemainderShape) -> Vec<Vec<Vec<PathSegment>>> {
+        (0..shape.row_count())
+            .map(|index| {
+                let row = shape.row(index).expect("recorded row");
+                row.nodes
+                    .iter()
+                    .map(|&node| shape_path(shape, node))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_remainder_shape_describes_the_encoded_remainder() -> Result<()> {
+        let settings = JsonSettings::default();
+        let values = [
+            Some(r#"{"conflict": 1, "empty": {}, "null": null}"#),
+            Some(r#"{"conflict": "text", "list": [1, 2]}"#),
+            None,
+            Some(r#"{"list": [], "nested": {"deep": {"empty": {}}}}"#),
+            Some(r#"{"arrays": [[{"k": 1}]]}"#),
+            Some(r#"{"conflict": true, "list": [{}]}"#),
+        ];
+        let column = json2_array_with_remainder_shape(&values, &settings)?;
+        let structs = column.array().as_struct();
+        let remainder = variant_to_json_values(&structs[JSON2_REMAINDER_FIELD_NAME])?;
+        assert_eq!(
+            remainder,
+            vec![
+                Some(json!({"conflict": 1, "empty": {}, "null": null})),
+                Some(json!({"conflict": "text", "list": [1, 2]})),
+                None,
+                Some(json!({"list": [], "nested": {"deep": {"empty": {}}}})),
+                Some(json!({})),
+                Some(json!({"conflict": true, "list": [{}]})),
+            ]
+        );
+
+        let shape = column.remainder_shape();
+        assert_eq!(
+            shape_rows(shape),
+            vec![
+                vec![vec![key("conflict")], vec![key("empty")], vec![key("null")]],
+                vec![
+                    vec![key("conflict")],
+                    vec![key("list")],
+                    vec![key("list"), PathSegment::Elements],
+                ],
+                vec![],
+                vec![
+                    vec![key("list")],
+                    vec![key("nested")],
+                    vec![key("nested"), key("deep")],
+                    vec![key("nested"), key("deep"), key("empty")],
+                ],
+                vec![],
+                vec![
+                    vec![key("conflict")],
+                    vec![key("list")],
+                    vec![key("list"), PathSegment::Elements],
+                ],
+            ]
+        );
+        assert!(shape.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_keeps_exact_field_boundaries() -> Result<()> {
+        // The explicit-only layout keeps every path in the remainder, so the recorded paths are
+        // exactly the field names of the input.
+        let settings = JsonSettings::try_new(Vec::new(), Some(0))?;
+        let values = [
+            Some(r#"{"a.b": 1, "[]": 2}"#),
+            Some(r#"{"a": {"b": 3}}"#),
+            Some(r#"{"events": [{"[]": 4}], "": 5}"#),
+            None,
+        ];
+        let column = json2_array_with_remainder_shape(&values, &settings)?;
+        let shape = column.remainder_shape();
+        assert_eq!(
+            shape_rows(shape),
+            vec![
+                vec![vec![key("[]")], vec![key("a.b")]],
+                vec![vec![key("a")], vec![key("a"), key("b")]],
+                vec![
+                    vec![key("")],
+                    vec![key("events")],
+                    vec![key("events"), PathSegment::Elements],
+                    vec![key("events"), PathSegment::Elements, key("[]")],
+                ],
+                vec![],
+            ]
+        );
+        assert!(shape.is_complete());
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_shares_repeated_structures() -> Result<()> {
+        let settings = JsonSettings::try_new(Vec::new(), Some(0))?;
+        let values = [
+            Some(r#"{"a": 1, "b": 2}"#),
+            Some(r#"{"b": 2, "a": 1}"#),
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"a": 1}"#),
+        ];
+        let column = json2_array_with_remainder_shape(&values, &settings)?;
+        let shape = column.remainder_shape();
+        assert_eq!(4, shape.row_count());
+        // Two rows of one key set and two rows of another share one structure each.
+        assert_eq!(2, shape.shape_count());
+        assert_eq!(
+            shape_rows(shape),
+            vec![
+                vec![vec![key("a")], vec![key("b")]],
+                vec![vec![key("a")], vec![key("b")]],
+                vec![vec![key("a")]],
+                vec![vec![key("a")]],
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_follows_take_and_slice() -> Result<()> {
+        let settings = JsonSettings::try_new(Vec::new(), Some(0))?;
+        let values = [
+            Some(r#"{"a": 1}"#),
+            Some(r#"{"b": 2}"#),
+            Some(r#"{"c": 3}"#),
+        ];
+        let column = json2_array_with_remainder_shape(&values, &settings)?;
+
+        let taken = column.take(&[2, 0, 0])?;
+        assert_eq!(taken.array().len(), 3);
+        let mut expected = Vec::new();
+        for index in [2, 0, 0] {
+            expected.push(
+                variant_to_json_values(&column.array().as_struct()[JSON2_REMAINDER_FIELD_NAME])?
+                    [index]
+                    .clone(),
+            );
+        }
+        assert_eq!(
+            expected,
+            variant_to_json_values(&taken.array().as_struct()[JSON2_REMAINDER_FIELD_NAME])?
+        );
+        assert_eq!(
+            shape_rows(taken.remainder_shape()),
+            vec![
+                vec![vec![key("c")]],
+                vec![vec![key("a")]],
+                vec![vec![key("a")]],
+            ]
+        );
+
+        let sliced = column.slice(1, 2);
+        assert_eq!(
+            shape_rows(sliced.remainder_shape()),
+            vec![vec![vec![key("b")]], vec![vec![key("c")]]]
+        );
+
+        // A take the structure cannot follow is refused instead of mislabelling rows.
+        assert!(column.take(&[0, 3]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_explicit_only_capture_is_off_until_asked() -> Result<()> {
+        let settings = JsonSettings::try_new(Vec::new(), Some(0))?;
+        let value = |text: &str| -> Result<Value> {
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            Ok(Value::Json(Box::new(json.into())))
+        };
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 2, JsonStringEncoding::Utf8View);
+
+        // A builder that never asked for the structure records nothing, so reusing it for a second
+        // batch only holds the rows of that batch.
+        for text in [r#"{"a": 1}"#, r#"{"b": 2}"#] {
+            builder.try_push_value_ref(&value(text)?.as_value_ref())?;
+        }
+        let first = builder.try_build()?;
+        assert_eq!(
+            vec![Some(json!({"a": 1})), Some(json!({"b": 2}))],
+            variant_to_json_values(
+                &first.to_arrow_array().as_struct()[JSON2_REMAINDER_FIELD_NAME]
+            )?
+        );
+        builder.try_push_value_ref(&value(r#"{"c": 3}"#)?.as_value_ref())?;
+        let second = builder.try_build()?;
+        assert_eq!(
+            vec![Some(json!({"c": 3}))],
+            variant_to_json_values(
+                &second.to_arrow_array().as_struct()[JSON2_REMAINDER_FIELD_NAME]
+            )?
+        );
+        // Nothing was recorded, so asking for a structure afterwards fails instead of describing
+        // the rows of an earlier batch.
+        assert!(builder.try_build_with_shape().is_err());
+
+        // Asking after a row was appended would bind the rows of two batches to a structure of one
+        // row and prune the first row away, so it is refused, and the column keeps every row.
+        builder.try_push_value_ref(&value(r#"{"d": 4}"#)?.as_value_ref())?;
+        assert!(builder.enable_remainder_shape().is_err());
+        builder.try_push_value_ref(&value(r#"{}"#)?.as_value_ref())?;
+        let both = builder.try_build()?;
+        assert_eq!(2, both.len());
+        assert_eq!(
+            vec![Some(json!({"d": 4})), Some(json!({}))],
+            variant_to_json_values(&both.to_arrow_array().as_struct()[JSON2_REMAINDER_FIELD_NAME])?
+        );
+
+        // Asking twice would restart the recording over the rows already appended; the second ask
+        // is refused and the first recording still describes exactly its rows.
+        builder.enable_remainder_shape()?;
+        assert!(builder.enable_remainder_shape().is_err());
+        builder.try_push_value_ref(&value(r#"{"e": 5}"#)?.as_value_ref())?;
+        let shaped = builder.try_build_with_shape()?;
+        assert_eq!(1, shaped.array().len());
+        assert_eq!(shaped.array().len(), shaped.remainder_shape().row_count());
+        assert_eq!(
+            vec![vec![vec![key("e")]]],
+            shape_rows(shaped.remainder_shape())
+        );
+
+        // A capture asked for before the first row describes every appended row.
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 2, JsonStringEncoding::Utf8View);
+        builder.enable_remainder_shape()?;
+        for text in [r#"{"f": 6}"#, r#"{"g": 7}"#] {
+            builder.try_push_value_ref(&value(text)?.as_value_ref())?;
+        }
+        let shaped = builder.try_build_with_shape()?;
+        assert_eq!(2, shaped.array().len());
+        assert_eq!(
+            vec![vec![vec![key("f")]], vec![vec![key("g")]]],
+            shape_rows(shaped.remainder_shape())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_marks_a_remainder_it_cannot_describe() -> Result<()> {
+        let settings = JsonSettings::default();
+        let json = |variant: JsonVariant| Value::Json(Box::new(JsonValue::from(variant)));
+        let undecodable =
+            JsonVariant::Variant(jsonb::parse_value(br#"{"hidden": 1}"#).unwrap().to_vec());
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 3, JsonStringEncoding::Utf8View);
+        for value in [
+            json(JsonVariant::Object(JsonObjectValue::from([(
+                "conflict".to_string(),
+                undecodable,
+            )]))),
+            json(JsonVariant::from([("conflict", JsonVariant::from(1i64))])),
+            json(JsonVariant::from([("conflict", JsonVariant::from("text"))])),
+        ] {
+            builder.try_push_value_ref(&value.as_value_ref())?;
+        }
+        let column = builder.try_build_with_shape()?;
+        let shape = column.remainder_shape();
+
+        // The encoder described the whole dictionary, but the JSONB node of the first row has to
+        // be read from the encoded remainder.
+        assert!(shape.is_complete());
+        assert!(shape.row(0).expect("row").unknown);
+        assert!(!shape.row(1).expect("row").unknown);
         Ok(())
     }
 

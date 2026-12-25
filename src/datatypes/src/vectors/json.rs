@@ -16,4 +16,8 @@ pub mod array;
 pub(crate) mod builder;
 pub mod variant;
 
-pub use builder::{json2_physical_data_type, json2_physical_data_type_with_strings};
+pub use builder::{
+    json2_array, json2_array_with_remainder_shape, json2_physical_data_type,
+    json2_physical_data_type_with_strings,
+};
+pub use variant::ShapedJson2Array;
