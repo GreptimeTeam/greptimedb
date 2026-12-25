@@ -521,8 +521,15 @@ async fn test_merge_mode_write_query_with_format(flat_format: bool) {
 }
 
 #[rstest::rstest]
+#[case::separate_files(true, None)]
+#[case::separate_groups(false, Some(2))]
+#[case::one_row_per_group(false, Some(1))]
 #[tokio::test]
-async fn test_last_non_null_reinsert_after_delete(#[values(false, true)] flat_format: bool) {
+async fn test_last_non_null_reinsert_after_delete(
+    #[case] flush_before_delete: bool,
+    #[case] row_group_size: Option<usize>,
+    #[values(false, true)] flat_format: bool,
+) {
     common_telemetry::init_default_ut_logging();
 
     let mut env = TestEnv::new().await;
@@ -550,9 +557,11 @@ async fn test_last_non_null_reinsert_after_delete(#[values(false, true)] flat_fo
         rows: build_rows_with_fields("a", &[1], &[(Some(1), Some(100))]),
     };
     put_rows(&engine, region_id, rows).await;
-    flush_region(&engine, region_id, None).await;
+    if flush_before_delete {
+        flush_region(&engine, region_id, None).await;
+    }
 
-    // Deletes the flushed row and writes it again with a null field before the next flush.
+    // Delete and reinsert the same key with a null field.
     let rows = Rows {
         schema: delete_schema,
         rows: build_delete_rows_for_key("a", 1, 2),
@@ -578,7 +587,8 @@ async fn test_last_non_null_reinsert_after_delete(#[values(false, true)] flat_fo
     let batches = RecordBatches::try_collect(stream).await.unwrap();
     assert_eq!(expected, batches.pretty_print().unwrap());
 
-    flush_region(&engine, region_id, None).await;
+    // A single SST can keep the delete and the older put in different row groups.
+    flush_region(&engine, region_id, row_group_size).await;
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
         .await

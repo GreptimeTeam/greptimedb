@@ -65,6 +65,11 @@ def parse_args() -> argparse.Namespace:
         "--from-versions-extra",
         help="Comma-separated extra from-versions appended to the ci.toml window (for nightly runs).",
     )
+    parser.add_argument(
+        "--extra-only",
+        action="store_true",
+        help="Run only --from-versions-extra, without the ci.toml window and downgrades.",
+    )
     return parser.parse_args()
 
 
@@ -245,6 +250,10 @@ def main() -> int:
     downgrade_to_versions = load_versions(
         config_path, "downgrade_to_versions", required=False
     )
+    if args.extra_only:
+        if not extra_versions:
+            raise SystemExit("--extra-only requires versions outside the ci.toml window")
+        from_versions, downgrade_to_versions = [], []
 
     print("Compatibility from-version window:", flush=True)
     for version in from_versions:

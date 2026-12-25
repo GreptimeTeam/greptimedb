@@ -47,7 +47,7 @@ use crate::function_registry::FunctionRegistry;
 /// `iceberg_hash_bounds` hard limit. Each region carries its own WAL, memtable,
 /// manifest and compaction stream, so four-digit bucket counts are already far
 /// beyond any practical table.
-const MAX_BUCKETS: i64 = 1024;
+pub const MAX_BUCKETS: i64 = 1024;
 
 /// `iceberg_hash(col)`: registers the UDF partition rules already plan.
 ///

@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use api::v1::Rows;
 use common_meta::cache::{TableRoute, TableRouteCacheRef};
+use common_meta::instruction::CacheIdent;
 use common_meta::key::table_info::TableInfoManager;
 use common_meta::key::table_route::{PhysicalTableRouteValue, TableRouteManager};
 use common_meta::kv_backend::KvBackendRef;
@@ -89,6 +90,14 @@ impl PartitionRuleManager {
         table_id: TableId,
     ) -> Result<Arc<PhysicalTableRouteValue>> {
         Ok(self.find_physical_table_route_with_id(table_id).await?.1)
+    }
+
+    /// Evicts the physical route shared by a table and its logical tables.
+    pub async fn invalidate_physical_route(&self, table_id: TableId) -> Result<()> {
+        self.table_route_cache
+            .invalidate(&[CacheIdent::TableId(table_id)])
+            .await
+            .context(error::TableRouteManagerSnafu)
     }
 
     /// Returns the resolved physical table id and its route.

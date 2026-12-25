@@ -5,7 +5,7 @@
 CREATE TABLE tsid_binary_join_physical (
   ts TIMESTAMP(3) TIME INDEX,
   greptime_value DOUBLE,
-) ENGINE = metric WITH ("physical_metric_table" = "");
+) ENGINE = metric WITH ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE tsid_binary_join_left (
   host STRING NULL,

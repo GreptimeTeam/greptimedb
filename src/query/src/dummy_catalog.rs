@@ -46,8 +46,8 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
-    MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
-    TimeSeriesRowSelector, TimeTopK,
+    MetadataAggrHint, MetadataTagScan, RegionId, ReplicaRequirement, ScanRequest,
+    TimeSeriesDistribution, TimeSeriesRowSelector, TimeTopK,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -469,11 +469,13 @@ impl DummyTableProvider {
 pub struct DummyTableProviderFactory;
 
 impl DummyTableProviderFactory {
+    /// Builds a region provider with the replica constraint of the routed request.
     pub async fn create_table_provider(
         &self,
         region_id: RegionId,
         engine: RegionEngineRef,
         query_ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<DummyTableProvider> {
         let metadata =
             engine
@@ -489,6 +491,7 @@ impl DummyTableProviderFactory {
         } else {
             ScanRequest::default()
         };
+        scan_request.replica_requirement = replica_requirement;
         scan_request.preserve_pk_dictionary_encoding =
             supports_pk_dictionary_encoding(engine.name());
 
@@ -680,19 +683,24 @@ impl TableProviderFactory for DummyTableProviderFactory {
         region_id: RegionId,
         engine: RegionEngineRef,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>> {
-        let provider = self.create_table_provider(region_id, engine, ctx).await?;
+        let provider = self
+            .create_table_provider(region_id, engine, ctx, replica_requirement)
+            .await?;
         Ok(Arc::new(provider))
     }
 }
 
 #[async_trait]
 pub trait TableProviderFactory: Send + Sync {
+    /// Creates a provider for scans with the specified replica requirement.
     async fn create(
         &self,
         region_id: RegionId,
         engine: RegionEngineRef,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>>;
 }
 

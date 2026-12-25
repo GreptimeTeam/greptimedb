@@ -246,7 +246,7 @@ async fn test_metadata_count_logical_metric_skips_other_table_footers() {
     execute_sql(
         frontend,
         "CREATE TABLE physical_count (ts TIMESTAMP TIME INDEX, v DOUBLE, host STRING PRIMARY KEY)
-         ENGINE=metric WITH (physical_metric_table = 'true', primary_key_encoding = 'sparse',
+         ENGINE=metric WITH (physical_metric_table = 'true', metric_table_partitions = '1', primary_key_encoding = 'sparse',
                              append_mode = 'false', 'memtable.type' = 'bulk')",
     )
     .await;

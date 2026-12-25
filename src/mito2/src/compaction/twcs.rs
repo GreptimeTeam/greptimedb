@@ -35,7 +35,9 @@ use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::CompactionRegion;
 #[cfg(test)]
 use crate::compaction::compactor::CompactionRegionBase;
-use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
+use crate::compaction::picker::{
+    Picker, PickerOutput, coalesce_time_ranges, get_expired_ssts, uses_unselected_ranges,
+};
 use crate::compaction::run::{
     Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
     find_sorted_runs_by_time_range, merge_primary_key_ranges, primary_key_ranges_overlap,
@@ -44,7 +46,6 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::{CompactionOptions, MergeMode};
-use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileTimeRange, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
@@ -1160,18 +1161,11 @@ fn overlapping_unselected_ranges(
     windows: &BTreeMap<i64, Window>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<FileTimeRange> {
-    let mut ranges = overlapping_unselected_files(selected, windows.values(), mapper)
-        .map(Ranged::range)
-        .collect::<Vec<_>>();
-    ranges.sort_unstable();
-    ranges.dedup_by(|next, last| {
-        let overlaps = next.0 <= last.1;
-        if overlaps {
-            last.1 = last.1.max(next.1);
-        }
-        overlaps
-    });
-    ranges
+    coalesce_time_ranges(
+        overlapping_unselected_files(selected, windows.values(), mapper)
+            .map(Ranged::range)
+            .collect(),
+    )
 }
 
 fn log_pick_result(
@@ -1412,9 +1406,7 @@ impl TwcsPicker {
                 max_outputs,
                 primary_key_mapper,
                 flushed_sequence: compaction_region.current_version.flushed_sequence,
-                narthex_last_row: region_options.sst_format == Some(FormatType::Narthex)
-                    && !region_options.append_mode
-                    && region_options.merge_mode() == MergeMode::LastRow,
+                narthex_last_row: uses_unselected_ranges(region_options),
             },
         )
         .await
