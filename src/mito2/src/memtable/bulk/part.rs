@@ -1584,8 +1584,7 @@ impl EncodedBulkPart {
         self.schema.clone()
     }
 
-    /// Returns the estimated decoded size of all rows: the uncompressed column chunks, or the
-    /// variable-length values when dictionary encoding hides them from that size.
+    /// Dictionary encoding can hide repeated nested values in the uncompressed chunks.
     pub(crate) fn decoded_size(&self) -> u64 {
         let encoded: u64 = self
             .parquet_metadata()
@@ -1597,7 +1596,9 @@ impl EncodedBulkPart {
                     .map(|column| column.uncompressed_size() as u64)
                     .sum()
             });
-        encoded.max(self.metadata.var_len_bytes)
+        encoded
+            .max(self.metadata.var_len_bytes)
+            .max(self.metadata.decoded_bytes)
     }
 
     /// Returns the size of the encoded data in bytes
@@ -1782,6 +1783,8 @@ pub struct BulkPartMeta {
     pub max_sequence: u64,
     /// Decoded bytes of string and binary values.
     pub var_len_bytes: u64,
+    /// Decoded Arrow bytes before encoding, including nested view payloads.
+    pub decoded_bytes: u64,
 }
 
 /// Metrics for encoding a part.
@@ -1884,6 +1887,7 @@ impl BulkPartEncoder {
         sequence_bounds: RangeInclusive<SequenceNumber>,
         metrics: &mut BulkPartEncodeMetrics,
     ) -> Result<Option<EncodedBulkPart>> {
+        let initial_raw_size = metrics.raw_size;
         if self.narthex_format {
             let mut part = crate::series_index::samples::writer::SamplesWriter::memory(
                 self.metadata.clone(),
@@ -1916,6 +1920,7 @@ impl BulkPartEncoder {
                 metadata: BulkPartMeta {
                     num_rows: total_rows,
                     var_len_bytes,
+                    decoded_bytes: (metrics.raw_size - initial_raw_size) as u64,
                     min_timestamp,
                     max_timestamp,
                     region_metadata: self.metadata.clone(),
@@ -2001,6 +2006,7 @@ impl BulkPartEncoder {
                 min_sequence: *sequence_bounds.start(),
                 max_sequence: *sequence_bounds.end(),
                 var_len_bytes,
+                decoded_bytes: (metrics.raw_size - initial_raw_size) as u64,
             },
             schema: arrow_schema,
         }))
@@ -2055,6 +2061,7 @@ impl BulkPartEncoder {
                 max_sequence: part.sequence,
                 min_sequence: part.min_sequence,
                 var_len_bytes: var_len_value_bytes(&part.batch),
+                decoded_bytes: part.decoded_size() as u64,
             },
             schema: arrow_schema,
         }))
