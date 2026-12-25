@@ -300,6 +300,16 @@ impl BindingBuilder<'_> {
         {
             return None;
         }
+
+        // The proof below depends only on this identity, so a repeated access reuses its binding.
+        let key = (root_column_id, path.clone(), return_type.clone());
+        if let Some(index) = self.by_key.get(&key) {
+            let binding = self.bindings.get(*index)?;
+            return Some(Expr::Column(Column::from_name(
+                binding.synthetic_name.clone(),
+            )));
+        }
+
         let leaf_field = resolve_leaf_field(root_field, &path)?;
         let raw_leaf_type = leaf_field.data_type();
         if !JsonNativeType::try_from(raw_leaf_type)
@@ -323,34 +333,25 @@ impl BindingBuilder<'_> {
         full_path.extend(path.iter().cloned());
         let leaf_index = find_json_leaf_index(self.parquet_schema, &full_path)?;
 
-        let key = (root_column_id, path.clone(), leaf_type.clone());
-        let index = if let Some(index) = self.by_key.get(&key) {
-            *index
-        } else {
-            let synthetic_name = loop {
-                let candidate = format!("__json_leaf_{}", self.next_name);
-                self.next_name += 1;
-                if !self.synthetic_name_in_use(&candidate) {
-                    break candidate;
-                }
-            };
-            let index = self.bindings.len();
-            self.by_name.insert(synthetic_name.clone(), index);
-            self.by_key.insert(key, index);
-            self.bindings.push(JsonLeafBinding {
-                synthetic_name,
-                root_column_name: root_name,
-                root_column_id,
-                path,
-                leaf_index,
-                leaf_type,
-            });
-            index
+        let synthetic_name = loop {
+            let candidate = format!("__json_leaf_{}", self.next_name);
+            self.next_name += 1;
+            if !self.synthetic_name_in_use(&candidate) {
+                break candidate;
+            }
         };
-        let binding = self.bindings.get(index)?;
-        Some(Expr::Column(Column::from_name(
-            binding.synthetic_name.clone(),
-        )))
+        let index = self.bindings.len();
+        self.by_name.insert(synthetic_name.clone(), index);
+        self.bindings.push(JsonLeafBinding {
+            synthetic_name: synthetic_name.clone(),
+            root_column_name: root_name,
+            root_column_id,
+            path,
+            leaf_index,
+            leaf_type,
+        });
+        self.by_key.insert(key, index);
+        Some(Expr::Column(Column::from_name(synthetic_name)))
     }
 }
 
