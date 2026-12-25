@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_recursion::async_recursion;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_function::aggrs::extremum::Extremum;
@@ -3282,6 +3282,76 @@ impl PromPlanner {
         Ok(filters.pop())
     }
 
+    /// The physical table a metric logical table scans, with its source, when the backing table
+    /// carries the internal columns a rewritten scan reads. A logical table whose backing resolves
+    /// to the table it names keeps its own scan.
+    async fn metric_physical_scan(
+        &mut self,
+        table_ref: &TableReference,
+        logical_table: &table::TableRef,
+    ) -> Result<Option<(TableReference, Arc<dyn TableSource>)>> {
+        let logical_info = logical_table.table_info();
+        if logical_info.meta.engine != METRIC_ENGINE_NAME {
+            return Ok(None);
+        }
+        let Some(physical_table_name) = logical_info
+            .meta
+            .options
+            .extra_options
+            .get(LOGICAL_TABLE_METADATA_KEY)
+        else {
+            return Ok(None);
+        };
+        let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
+            TableReference::partial(schema_name.as_str(), physical_table_name.as_str())
+        } else {
+            TableReference::bare(physical_table_name.as_str())
+        };
+        let physical_provider = match self
+            .table_provider
+            .resolve_table(physical_table_ref.clone())
+            .await
+        {
+            Ok(provider) => provider,
+            Err(e) if e.status_code() == StatusCode::TableNotFound => {
+                // Fall back to scanning the logical table. It still works, but without
+                // `__tsid` optimization.
+                return Ok(None);
+            }
+            Err(e) => return Err(e).context(CatalogSnafu),
+        };
+        if self
+            .table_provider
+            .resolve_table_ref(physical_table_ref.clone())
+            .context(CatalogSnafu)?
+            == self
+                .table_provider
+                .resolve_table_ref(table_ref.clone())
+                .context(CatalogSnafu)?
+        {
+            return Ok(None);
+        }
+        let physical_table = self.table_from_source(&physical_provider)?;
+        let has_table_id = physical_table
+            .schema()
+            .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .is_some();
+        let has_tsid = physical_table
+            .schema()
+            .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+            .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
+        if !has_table_id || !has_tsid {
+            return Ok(None);
+        }
+        physical_table
+            .schema()
+            .timestamp_column()
+            .with_context(|| TimeIndexNotFoundSnafu {
+                table: physical_table_ref.to_quoted_string(),
+            })?;
+        Ok(Some((physical_table_ref, physical_provider)))
+    }
+
     /// Create a table scan plan and a filter plan with given filter.
     ///
     /// # Panic
@@ -3300,55 +3370,13 @@ impl PromPlanner {
         let mut scan_provider = provider;
         let mut table_id_filter: Option<u32> = None;
 
-        // If it's a metric engine logical table, scan its physical table directly and filter by
-        // `__table_id = logical_table_id` to get access to internal columns like `__tsid`.
-        if logical_table.table_info().meta.engine == METRIC_ENGINE_NAME
-            && let Some(physical_table_name) = logical_table
-                .table_info()
-                .meta
-                .options
-                .extra_options
-                .get(LOGICAL_TABLE_METADATA_KEY)
+        if let Some((physical_table_ref, physical_provider)) = self
+            .metric_physical_scan(&table_ref, &logical_table)
+            .await?
         {
-            let physical_table_ref = if let Some(schema_name) = &self.ctx.schema_name {
-                TableReference::partial(schema_name.as_str(), physical_table_name.as_str())
-            } else {
-                TableReference::bare(physical_table_name.as_str())
-            };
-
-            let physical_provider = match self
-                .table_provider
-                .resolve_table(physical_table_ref.clone())
-                .await
-            {
-                Ok(provider) => provider,
-                Err(e) if e.status_code() == StatusCode::TableNotFound => {
-                    // Fall back to scanning the logical table. It still works, but without
-                    // `__tsid` optimization.
-                    scan_provider.clone()
-                }
-                Err(e) => return Err(e).context(CatalogSnafu),
-            };
-
-            if !Arc::ptr_eq(&physical_provider, &scan_provider) {
-                // Only rewrite when internal columns exist in physical schema.
-                let physical_table = self.table_from_source(&physical_provider)?;
-
-                let has_table_id = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-                    .is_some();
-                let has_tsid = physical_table
-                    .schema()
-                    .column_schema_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-                    .is_some_and(|col| matches!(col.data_type, ConcreteDataType::UInt64(_)));
-
-                if has_table_id && has_tsid {
-                    scan_provider = physical_provider;
-                    maybe_phy_table_ref = physical_table_ref;
-                    table_id_filter = Some(logical_table.table_info().ident.table_id);
-                }
-            }
+            maybe_phy_table_ref = physical_table_ref;
+            scan_provider = physical_provider;
+            table_id_filter = Some(logical_table.table_info().ident.table_id);
         }
 
         let scan_table = self.table_from_source(&scan_provider)?;

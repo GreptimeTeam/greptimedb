@@ -18,6 +18,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
@@ -88,7 +89,8 @@ use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
-    ParsedPromQuery, PrometheusHandlerRef, resolve_schema_from_matchers,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandlerRef, metric_name_matches, resolve_schema_from_matchers,
 };
 
 /// For [ValueType::Vector] result type
@@ -459,10 +461,25 @@ pub async fn metadata_query(
 pub struct InstantQuery {
     query: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     experimental_narthex: Option<bool>,
+}
+
+fn resolve_lookback(
+    params_lookback: Option<String>,
+    params_lookback_delta: Option<String>,
+    form_lookback: Option<String>,
+    form_lookback_delta: Option<String>,
+) -> String {
+    lookback_or_default(
+        params_lookback
+            .or(form_lookback)
+            .or(params_lookback_delta)
+            .or(form_lookback_delta),
+    )
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -518,7 +535,12 @@ pub async fn instant_query(
         start: time.clone(),
         end: time,
         step: "1s".to_string(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
     request_native_promql(
@@ -597,6 +619,7 @@ pub struct RangeQuery {
     end: Option<String>,
     step: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
@@ -620,7 +643,12 @@ pub async fn range_query(
         start: params.start.or(form_params.start).unwrap_or_default(),
         end: params.end.or(form_params.end).unwrap_or_default(),
         step: params.step.or(form_params.step).unwrap_or_default(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
 
@@ -911,21 +939,36 @@ pub async fn labels_query(
     if queries.is_empty() {
         queries = form_params.matches.0;
     }
-    // Only `match[]` reaches the query engine here; listing every tag column of
-    // the schema reads the catalog, so it keeps the route its engine default names.
-    if !queries.is_empty() {
-        request_native_promql(
-            &mut query_ctx,
-            params
-                .experimental_narthex
-                .or(form_params.experimental_narthex),
-        );
-    }
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
         .with_label_values(&[query_ctx.get_db_string().as_str(), "labels_query"])
         .start_timer();
+
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&queries, &query_ctx));
+        let MetadataQueryResult { values, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::Labels,
+                params.start.as_deref().or(form_params.start.as_deref()),
+                params.end.as_deref().or(form_params.end.as_deref()),
+            )
+            .await
+        );
+        let mut labels = values;
+        labels.sort_unstable();
+        labels.dedup();
+        return PrometheusJsonResponse::success(PrometheusResponse::Labels(labels));
+    }
 
     let prom_queries = if queries.is_empty() {
         try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
@@ -1833,8 +1876,13 @@ fn collect_static_promql_targets(
     unresolved_selectors: &mut usize,
 ) -> Result<()> {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. })
-        | PromqlExpr::Unary(UnaryExpr { expr })
+        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            if let Some(param) = param {
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+            }
+        }
+        PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
         | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
             collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
@@ -1849,8 +1897,20 @@ fn collect_static_promql_targets(
         PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
             collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
         }
-        PromqlExpr::Call(Call { args, .. }) => {
-            for expr in &args.args {
+        PromqlExpr::Call(Call { func, args }) => {
+            let default_info =
+                func.name == "info" && sql::util::reads_default_info_metric(&args.args);
+            if default_info {
+                targets.push(PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    query_ctx.current_schema(),
+                    sql::util::DEFAULT_INFO_METRIC,
+                ));
+            }
+            for (index, expr) in args.args.iter().enumerate() {
+                if default_info && index == 1 {
+                    continue;
+                }
                 collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
             }
         }
@@ -1952,6 +2012,7 @@ pub struct LabelValueQuery {
     matches: Matches,
     db: Option<String>,
     limit: Option<usize>,
+    experimental_narthex: Option<bool>,
 }
 
 #[axum_macros::debug_handler]
@@ -1975,6 +2036,7 @@ pub async fn label_values_query(
     {
         return PrometheusJsonResponse::error(error.status_code(), error.output_msg());
     }
+    request_native_promql(&mut query_ctx, params.experimental_narthex);
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
@@ -1982,6 +2044,26 @@ pub async fn label_values_query(
         .start_timer();
 
     let matches = params.matches.0;
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&matches, &query_ctx));
+        let MetadataQueryResult { values, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::LabelValues(label_name.clone()),
+                params.start.as_deref(),
+                params.end.as_deref(),
+            )
+            .await
+        );
+        let mut label_values = values;
+        label_values.sort_unstable();
+        label_values.dedup();
+        truncate_results(&mut label_values, params.limit);
+        return PrometheusJsonResponse::success(PrometheusResponse::LabelValues(label_values));
+    }
+
     if label_name == METRIC_NAME_LABEL {
         try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
         let exact_metric_names = matches
@@ -2145,6 +2227,189 @@ fn truncate_results(label_values: &mut Vec<String>, limit: Option<usize>) {
     }
 }
 
+fn series_labels_with_metric(
+    metric: &str,
+    labels: BTreeMap<String, String>,
+) -> HashMap<Column, String> {
+    let mut series = labels
+        .into_iter()
+        .map(|(name, value)| (Column::from(name.as_str()), value))
+        .collect::<HashMap<_, _>>();
+    series.insert(Column::from(METRIC_NAME_LABEL), metric.to_string());
+    series
+}
+
+fn deduplicate_series(series: &mut Vec<HashMap<Column, String>>) {
+    let mut seen = HashSet::new();
+    series.retain(|labels| {
+        let mut key = labels
+            .iter()
+            .map(|(column, value)| (column.0.as_ref().clone(), value.clone()))
+            .collect::<Vec<_>>();
+        key.sort_unstable();
+        seen.insert(key)
+    });
+}
+
+fn parse_optional_promql_timestamp(timestamp: Option<&str>) -> Result<Option<SystemTime>> {
+    timestamp
+        .map(|timestamp| {
+            QueryLanguageParser::parse_promql_timestamp(timestamp).with_context(|_| {
+                ParseTimestampSnafu {
+                    timestamp: timestamp.to_string(),
+                }
+            })
+        })
+        .transpose()
+}
+
+#[derive(Debug, Clone, Default)]
+struct MetadataSelectorGroup {
+    name_matchers: Vec<Matcher>,
+    matchers: Vec<Matcher>,
+}
+
+fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup>> {
+    ensure!(
+        selector.offset.is_none(),
+        InvalidQuerySnafu {
+            reason: "offset modifier is not supported".to_string(),
+        }
+    );
+    ensure!(
+        selector.at.is_none(),
+        InvalidQuerySnafu {
+            reason: "@ modifier is not supported".to_string(),
+        }
+    );
+
+    let name_matcher = selector
+        .name
+        .map(|name| Matcher::new(MatchOp::Equal, METRIC_NAME, &name));
+    let Matchers {
+        matchers,
+        or_matchers,
+    } = selector.matchers;
+    ensure!(
+        or_matchers.is_empty() || matchers.is_empty(),
+        InvalidQuerySnafu {
+            reason: "unsupported selector matcher shape".to_string(),
+        }
+    );
+    let groups = if or_matchers.is_empty() {
+        vec![matchers]
+    } else {
+        or_matchers
+    };
+
+    groups
+        .into_iter()
+        .map(|mut matchers| {
+            if let Some(name_matcher) = &name_matcher {
+                matchers.push(name_matcher.clone());
+            }
+            ensure!(
+                !matchers
+                    .iter()
+                    .any(|matcher| matcher.name == FIELD_NAME_LABEL),
+                InvalidQuerySnafu {
+                    reason: "__field__ matcher is not supported".to_string(),
+                }
+            );
+            let (name_matchers, matchers) = matchers
+                .into_iter()
+                .partition(|matcher| matcher.name == METRIC_NAME);
+            Ok(MetadataSelectorGroup {
+                name_matchers,
+                matchers,
+            })
+        })
+        .collect()
+}
+
+fn exact_metric_name(name_matchers: &[Matcher]) -> Result<Option<String>> {
+    let mut exact = None;
+    for matcher in name_matchers {
+        if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = &exact
+            && existing != &matcher.value
+        {
+            return InvalidQuerySnafu {
+                reason: "conflicting metric name matchers".to_string(),
+            }
+            .fail();
+        }
+        exact = Some(matcher.value.clone());
+    }
+    Ok(exact)
+}
+
+fn normalize_match_selectors(
+    queries: &[String],
+    query_ctx: &QueryContext,
+) -> Result<Vec<MetadataSelector>> {
+    let mut selectors = Vec::new();
+    if queries.is_empty() {
+        selectors.push(MetadataSelector {
+            schema: query_ctx.current_schema(),
+            name_matchers: Vec::new(),
+            matchers: Vec::new(),
+            exact_metric: None,
+        });
+        return Ok(selectors);
+    }
+    for query in queries {
+        normalize_match_selector(query, query_ctx, &mut selectors)?;
+    }
+    Ok(selectors)
+}
+
+fn normalize_match_selector(
+    query: &str,
+    query_ctx: &QueryContext,
+    selectors: &mut Vec<MetadataSelector>,
+) -> Result<()> {
+    let expr = promql_parser::parser::parse(query)
+        .map_err(|reason| InvalidQuerySnafu { reason }.build())?;
+    let PromqlExpr::VectorSelector(selector) = expr else {
+        return InvalidQuerySnafu {
+            reason: "expected vector selector".to_string(),
+        }
+        .fail();
+    };
+    for group in selector_groups(selector)? {
+        let schema = resolve_schema_from_matchers(&group.matchers)?
+            .unwrap_or_else(|| query_ctx.current_schema());
+        let exact_metric = exact_metric_name(&group.name_matchers)?;
+        selectors.push(MetadataSelector {
+            schema,
+            name_matchers: group.name_matchers,
+            matchers: group.matchers,
+            exact_metric,
+        });
+    }
+    Ok(())
+}
+
+async fn query_metadata_batch(
+    handler: &PrometheusHandlerRef,
+    query_ctx: &QueryContextRef,
+    selectors: Vec<MetadataSelector>,
+    purpose: MetadataPurpose,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<MetadataQueryResult> {
+    let time = MetadataQueryTime {
+        start: parse_optional_promql_timestamp(start)?,
+        end: parse_optional_promql_timestamp(end)?,
+    };
+    handler
+        .query_metadata(selectors, purpose, time, query_ctx)
+        .await
+}
+
 /// Take metric name from the [VectorSelector].
 /// It takes the name in the selector or removes the name matcher.
 fn take_metric_name(selector: &mut VectorSelector) -> Option<String> {
@@ -2180,21 +2445,6 @@ fn take_metric_name_matchers(selector: &mut VectorSelector) -> Vec<Matcher> {
     taken.extend(name_matchers);
 
     taken
-}
-
-/// Whether a metric name satisfies every `__name__` matcher of one selector.
-///
-/// Negated matchers are honoured here, unlike in [`retrieve_table_names`] where
-/// they keep every table so the caller authorizes the full candidate set: the
-/// names reaching this point are already narrowed by the data, so filtering them
-/// can only remove names, never widen what a caller gets to see.
-fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
-    matchers.iter().all(|matcher| match &matcher.op {
-        MatchOp::Equal => table_name == matcher.value,
-        MatchOp::NotEqual => table_name != matcher.value,
-        MatchOp::Re(re) => re.is_match(table_name),
-        MatchOp::NotRe(re) => !re.is_match(table_name),
-    })
 }
 
 /// Whether a matcher constrains an ordinary label. The others name the metric,
@@ -2644,15 +2894,6 @@ pub async fn series_query(
             "match[] parameter is required",
         );
     }
-    let start = params
-        .start
-        .or(form_params.start)
-        .unwrap_or_else(yesterday_rfc3339);
-    let end = params
-        .end
-        .or(form_params.end)
-        .unwrap_or_else(current_time_rfc3339);
-    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -2675,6 +2916,37 @@ pub async fn series_query(
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
         .with_label_values(&[query_ctx.get_db_string().as_str(), "series_query"])
         .start_timer();
+
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&queries, &query_ctx));
+        let MetadataQueryResult { series, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::Series,
+                params.start.as_deref().or(form_params.start.as_deref()),
+                params.end.as_deref().or(form_params.end.as_deref()),
+            )
+            .await
+        );
+        let mut series = series
+            .into_iter()
+            .map(|(metric, labels)| series_labels_with_metric(&metric, labels))
+            .collect::<Vec<_>>();
+        deduplicate_series(&mut series);
+        return PrometheusJsonResponse::success(PrometheusResponse::Series(series));
+    }
+
+    let start = params
+        .start
+        .or(form_params.start)
+        .unwrap_or_else(yesterday_rfc3339);
+    let end = params
+        .end
+        .or(form_params.end)
+        .unwrap_or_else(current_time_rfc3339);
+    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     let prom_queries = queries
         .into_iter()
@@ -3049,7 +3321,6 @@ mod tests {
                 .collect()
         }
     }
-
     fn permission_denied_response() -> PrometheusJsonResponse {
         let result: auth::error::Result<()> = auth::error::PermissionDeniedSnafu.fail();
         try_call_return_response!(result);
@@ -3469,13 +3740,16 @@ mod tests {
     }
 
     /// Minimal handler for the label metadata tests: records the native PromQL
-    /// option each request hands to the permission check and to query execution.
+    /// option each request hands to the permission check and to query execution,
+    /// as well as the resolved lookback of each executed query.
     struct NarthexProbe {
         catalog_manager: CatalogManagerRef,
         /// Option seen by `check_query_permission`, once per request.
         checked: Mutex<Vec<Option<String>>>,
         /// Option seen by each executed query.
         executed: Mutex<Vec<Option<String>>>,
+        /// Lookback seen by each executed query.
+        lookbacks: Mutex<Vec<String>>,
     }
 
     impl NarthexProbe {
@@ -3484,6 +3758,7 @@ mod tests {
                 catalog_manager,
                 checked: Mutex::new(Vec::new()),
                 executed: Mutex::new(Vec::new()),
+                lookbacks: Mutex::new(Vec::new()),
             })
         }
     }
@@ -3496,7 +3771,7 @@ mod tests {
 
         async fn do_query_parsed(
             &self,
-            _: ParsedPromQuery,
+            query: ParsedPromQuery,
             query_ctx: QueryContextRef,
         ) -> Result<Output> {
             self.executed.lock().unwrap().push(
@@ -3504,6 +3779,10 @@ mod tests {
                     .extension(NATIVE_PROMQL_EXTENSION_KEY)
                     .map(str::to_string),
             );
+            self.lookbacks
+                .lock()
+                .unwrap()
+                .push(query.query().lookback.clone());
             let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
                 "value",
                 ConcreteDataType::float64_datatype(),
@@ -3678,8 +3957,7 @@ mod tests {
         let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true");
 
-        // Only `match[]` reads the option, so an explicit `false` here keeps the
-        // hint and enumerates labels without running a query.
+        // An explicit `false` overrides the hint even without `match[]`.
         let response = labels_query(
             None,
             State(handler.clone() as PrometheusHandlerRef),
@@ -3699,7 +3977,7 @@ mod tests {
         assert_eq!("success", response.status);
         assert!(handler.executed.lock().unwrap().is_empty());
         assert_eq!(
-            vec![Some("true".to_string())],
+            vec![Some("false".to_string())],
             *handler.checked.lock().unwrap()
         );
     }
@@ -3913,6 +4191,26 @@ mod tests {
             response.into_response().status()
         );
         assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn instant_query_checks_aggregate_parameter_static_targets() {
+        let mut denied = recording_handler(&["cpu_user"], false);
+        Arc::get_mut(&mut denied).unwrap().denied_table = Some("denied");
+        let query = r#"topk(scalar(topk(scalar(denied), allowed)), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(denied, query, None).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
+
+        let handler = recording_handler(&["cpu_user"], false);
+        let query = r#"topk(scalar(allowed), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(handler, query, None).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(1, queries.len(), "{query}: {queries:?}");
     }
 
     #[tokio::test]
@@ -4588,6 +4886,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_label_values_keep_the_special_aliases() {
+        let handler = metadata_test_handler(MemoryCatalogManager::with_default_setup());
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for alias in ["__schema__", "__database__", "x_greptime_database"] {
+            let response = label_values_query(
+                None,
+                State(handler.clone()),
+                Path(alias.to_string()),
+                Extension(ctx.fork()),
+                Query(LabelValueQuery::default()),
+            )
+            .await;
+            assert_eq!(None, response.status_code, "{alias}: {:?}", response.error);
+            let PrometheusResponse::LabelValues(schemas) = response.data else {
+                panic!("expected label values for {alias}");
+            };
+            assert!(
+                schemas.contains(&DEFAULT_SCHEMA_NAME.to_string()),
+                "{alias}: {schemas:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn empty_match_still_enumerates_every_metric() {
         let handler = label_values_handler(Vec::new());
         let values = query_metric_name_values(handler, Vec::new()).await;
@@ -4813,6 +5135,20 @@ mod tests {
                 name: "topk preserves metric name",
                 promql: "topk(1, cpu_usage)",
                 expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk parameter selector preserves input metric name",
+                promql: "topk(scalar(limit_metric), cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "quantile parameter selector drops metric name",
+                promql: "quantile(scalar(limit_metric), cpu_usage)",
+                expected_metric: None,
                 expected_type: ValueType::Vector,
                 should_error: false,
             },
@@ -5667,6 +6003,203 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_match_selectors_use_promql_schema_selectors() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for alias in ["__database__", "__schema__"] {
+            let query = format!(r#"{{__name__="cpu",{alias}="private"}}"#);
+            let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
+            assert_eq!(selectors.len(), 1);
+            assert_eq!(selectors[0].schema, "private");
+            assert!(selectors[0].matchers.iter().any(|matcher| {
+                matcher.name == alias && matcher.op == MatchOp::Equal && matcher.value == "private"
+            }));
+        }
+
+        let query = r#"{__name__="cpu",x_greptime_database="private"}"#.to_string();
+        let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME);
+        assert!(selectors[0].matchers.iter().any(|matcher| {
+            matcher.name == "x_greptime_database"
+                && matcher.op == MatchOp::Equal
+                && matcher.value == "private"
+        }));
+
+        for (query, expected) in [
+            (
+                r#"cpu{__database__="private",__schema__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="public",__database__="private"}"#,
+                "private",
+            ),
+            (
+                r#"cpu{x_greptime_database="private",__database__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="private",x_greptime_database="public"}"#,
+                "private",
+            ),
+        ] {
+            assert_eq!(
+                normalize_match_selectors(&[query.to_string()], &ctx).unwrap()[0].schema,
+                expected,
+                "{query}"
+            );
+        }
+
+        for (query, expected_op, expected_value) in [
+            (
+                r#"cpu{x_greptime_database!="private"}"#,
+                MatchOp::NotEqual,
+                "private",
+            ),
+            (r#"cpu{x_greptime_database=""}"#, MatchOp::Equal, ""),
+        ] {
+            let selectors = normalize_match_selectors(&[query.to_string()], &ctx).unwrap();
+            assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME, "{query}");
+            assert!(
+                selectors[0].matchers.iter().any(|matcher| {
+                    matcher.name == "x_greptime_database"
+                        && matcher.op == expected_op
+                        && matcher.value == expected_value
+                }),
+                "{query}"
+            );
+        }
+
+        for query in [
+            r#"cpu{__database__!="private"}"#,
+            r#"cpu{__database__=""}"#,
+            r#"cpu{__database__=~"private"}"#,
+            r#"cpu{__schema__=""}"#,
+        ] {
+            assert!(
+                normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_expand_named_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        let selectors =
+            normalize_match_selectors(&[r#"foo{a="1" or b="2"}"#.to_string()], &ctx).unwrap();
+
+        assert_eq!(selectors.len(), 2);
+        for (selector, (label, value)) in selectors.iter().zip([("a", "1"), ("b", "2")]) {
+            assert_eq!(selector.schema, DEFAULT_SCHEMA_NAME);
+            assert_eq!(selector.exact_metric.as_deref(), Some("foo"));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+            );
+            assert_eq!(
+                selector.matchers,
+                vec![Matcher::new(MatchOp::Equal, label, value)]
+            );
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{pod="p" or host=""}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors
+                .iter()
+                .all(|selector| selector.exact_metric.as_deref() == Some("foo"))
+        );
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "host", "")]
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_keep_branch_name_matchers() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__="a" or __name__="b"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        for (selector, metric) in selectors.iter().zip(["a", "b"]) {
+            assert_eq!(selector.exact_metric.as_deref(), Some(metric));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, metric)]
+            );
+            assert!(selector.matchers.is_empty());
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__=~"cpu.*" or job="api"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors[0].exact_metric, None);
+        assert_eq!(selectors[0].name_matchers.len(), 1);
+        assert_eq!(selectors[0].name_matchers[0].name, METRIC_NAME);
+        assert_eq!(selectors[0].name_matchers[0].value, "cpu.*");
+        assert!(matches!(selectors[0].name_matchers[0].op, MatchOp::Re(_)));
+        assert!(selectors[0].matchers.is_empty());
+        assert!(selectors[1].name_matchers.is_empty());
+        assert_eq!(selectors[1].exact_metric, None);
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "api")]
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_keep_empty_match_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{job="demo" or pod=~".*"}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors.iter().all(
+                |selector| selector.exact_metric.is_none() && selector.name_matchers.is_empty()
+            )
+        );
+        assert_eq!(
+            selectors[0].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "demo")]
+        );
+        assert_eq!(selectors[1].matchers.len(), 1);
+        assert_eq!(selectors[1].matchers[0].name, "pod");
+        assert_eq!(selectors[1].matchers[0].value, ".*");
+        assert!(matches!(selectors[1].matchers[0].op, MatchOp::Re(_)));
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{job="demo" or pod=~".*"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(selectors.iter().all(|selector| {
+            selector.exact_metric.as_deref() == Some("foo")
+                && selector.name_matchers == vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+        }));
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_reject_invalid_or_selectors() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for query in [
+            r#"foo{__field__="value" or pod="p"}"#,
+            r#"{__field__="value" or job="api"}"#,
+            r#"foo{a="1" or b="2"} offset 1m"#,
+            r#"foo{a="1" or b="2"} @ 100"#,
+        ] {
+            assert!(
+                normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn test_metric_name_discovery_ignores_or_matchers_on_named_selector() {
         let expr = promql_parser::parser::parse(
             r#"{__name__=~"cpu.*"} + allowed{job="api" or instance="host"}"#,
@@ -5778,6 +6311,106 @@ mod tests {
         assert_eq!(
             static_promql_targets(&expr, &ctx).unwrap(),
             (PermissionTableTargets::resolved(Vec::new()), 2)
+        );
+    }
+
+    #[test]
+    fn test_static_promql_targets_include_aggregate_parameters() {
+        let ctx = Arc::new(QueryContext::with("greptime", "public"));
+        for (promql, mut expected, expected_unresolved) in [
+            (
+                "topk(scalar(limit_metric), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                "quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "inner_limit"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar(private_limit{__schema__="private"}), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "private", "private_limit"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar({__name__=~"limit.*"}), requests)"#,
+                vec![PermissionTableTarget::new("greptime", "public", "requests")],
+                1,
+            ),
+            (
+                r#"quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric)), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {__name__="build_info", version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "build_info"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                ],
+                1,
+            ),
+        ] {
+            let expr = promql_parser::parser::parse(promql).unwrap();
+            let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+                static_promql_targets(&expr, &ctx).unwrap()
+            else {
+                panic!("expected resolved targets for {promql}");
+            };
+            targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            expected.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            assert_eq!(expected_unresolved, unresolved_selectors, "{promql}");
+            assert_eq!(expected, targets, "{promql}");
+        }
+    }
+
+    #[test]
+    fn test_static_promql_targets_info_default_uses_current_schema() {
+        let expr = promql_parser::parser::parse(r#"info(limit_metric, {version="v1"})"#).unwrap();
+        let ctx = Arc::new(QueryContext::with("greptime", "private"));
+        let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+            static_promql_targets(&expr, &ctx).unwrap()
+        else {
+            panic!("expected resolved targets");
+        };
+        targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+        assert_eq!(0, unresolved_selectors);
+        assert_eq!(
+            vec![
+                PermissionTableTarget::new("greptime", "private", "limit_metric"),
+                PermissionTableTarget::new("greptime", "private", "target_info"),
+            ],
+            targets
         );
     }
 
@@ -6075,6 +6708,109 @@ mod tests {
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn query_endpoints_accept_lookback_delta() {
+        let probe = NarthexProbe::new(MemoryCatalogManager::new());
+        let state: PrometheusHandlerRef = probe.clone();
+        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        // Instant query with lookback_delta in URL query string.
+        let instant_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            instant_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(InstantQuery::default()),
+        )
+        .await;
+
+        // Range query with lookback_delta in URL query string.
+        let range_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=30m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        range_query(
+            None,
+            State(state.clone()),
+            range_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(RangeQuery::default()),
+        )
+        .await;
+
+        // Explicit lookback takes precedence over lookback_delta when both are supplied.
+        let both_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback=2h&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            both_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(InstantQuery::default()),
+        )
+        .await;
+
+        // Form-encoded lookback_delta works when URL query does not specify lookback.
+        let form_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=45m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+        range_query(
+            None,
+            State(state.clone()),
+            Query(RangeQuery::default()),
+            Extension(query_ctx.clone()),
+            OptionalForm(form_params),
+        )
+        .await;
+
+        // Form-encoded lookback still takes precedence over URL lookback_delta.
+        let url_delta_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let form_lookback_params =
+            Query::<InstantQuery>::try_from_uri(&"/api/v1/query?lookback=15m".parse().unwrap())
+                .unwrap()
+                .0;
+        instant_query(
+            None,
+            State(state),
+            url_delta_params,
+            Extension(query_ctx),
+            OptionalForm(form_lookback_params),
+        )
+        .await;
+
+        assert_eq!(
+            *probe.lookbacks.lock().unwrap(),
+            vec![
+                "1h".to_string(),
+                "30m".to_string(),
+                "2h".to_string(),
+                "45m".to_string(),
+                "15m".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

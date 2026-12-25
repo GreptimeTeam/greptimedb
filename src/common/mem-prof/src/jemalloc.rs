@@ -20,11 +20,13 @@ use std::path::PathBuf;
 
 use error::{
     ActivateProfSnafu, BuildTempPathSnafu, DeactivateProfSnafu, DumpProfileDataSnafu,
-    OpenTempFileSnafu, ProfilingNotEnabledSnafu, ReadOptProfSnafu, ReadProfActiveSnafu,
+    EnableBackgroundThreadsSnafu, OpenTempFileSnafu, ProfilingNotEnabledSnafu,
+    ReadOptBackgroundThreadSnafu, ReadOptProfSnafu, ReadProfActiveSnafu,
 };
 use jemalloc_pprof_mappings::MAPPINGS;
 use jemalloc_pprof_utils::{FlamegraphOptions, StackProfile, parse_jeheap};
 use snafu::{ResultExt, ensure};
+use tikv_jemalloc_ctl::{background_thread, opt};
 use tokio::io::AsyncReadExt;
 
 use crate::error::{FlamegraphSnafu, ParseJeHeapSnafu, Result};
@@ -94,6 +96,43 @@ pub async fn dump_flamegraph() -> Result<Vec<u8>> {
     opts.count_name = "bytes".to_string();
     let flamegraph = profile.to_flamegraph(&mut opts).context(FlamegraphSnafu)?;
     Ok(flamegraph)
+}
+
+/// Enables jemalloc background threads unless `MALLOC_CONF` turns them off, and returns
+/// whether they are enabled.
+///
+/// Only a failure to create the first thread is returned as an error. That thread creates
+/// the others later, and jemalloc reports their failures on stderr.
+///
+/// Without them an arena only purges its dirty pages while threads allocate from it, so
+/// memory freed into arenas that then go idle stays resident indefinitely.
+///
+/// Call this after daemonizing: jemalloc disables background threads in a forked child.
+pub fn enable_background_threads() -> Result<bool> {
+    // jemalloc is built without background thread support on macOS.
+    if cfg!(target_os = "macos") {
+        return Ok(false);
+    }
+
+    let configured = std::env::var("MALLOC_CONF").is_ok_and(|conf| sets_background_thread(&conf));
+    if configured && !opt::background_thread::read().context(ReadOptBackgroundThreadSnafu)? {
+        return Ok(false);
+    }
+
+    let enabled = background_thread::write(true);
+    if enabled.is_err() {
+        // jemalloc keeps the flag set when it fails to create the thread, and application
+        // threads leave decay purging to background threads while the flag is set.
+        let _ = background_thread::write(false);
+    }
+    enabled.context(EnableBackgroundThreadsSnafu)?;
+    Ok(true)
+}
+
+fn sets_background_thread(malloc_conf: &str) -> bool {
+    malloc_conf
+        .split(',')
+        .any(|option| option.starts_with("background_thread:"))
 }
 
 pub fn activate_heap_profile() -> Result<()> {

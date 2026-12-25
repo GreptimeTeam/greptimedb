@@ -31,7 +31,10 @@ use tracing_appender::non_blocking::WorkerGuard;
 use crate::config::load_server_options;
 use crate::error::{self, Result, StartMetaServerSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{
+    BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile,
+    maybe_enable_jemalloc_background_threads,
+};
 
 type MetasrvOptions = GreptimeOptions<meta_srv::metasrv::MetasrvOptions>;
 
@@ -338,6 +341,7 @@ impl StartCommand {
 
         crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
+        maybe_enable_jemalloc_background_threads();
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
         init_distributed_time_constants(opts.component.heartbeat_interval);

@@ -112,6 +112,7 @@ use crate::error::{
 use crate::expr_helper;
 use crate::region_req_factory::RegionRequestFactory;
 use crate::req_convert::TablePartitioner;
+use crate::req_convert::common::partitioner::{Partitioner, PendingKeys};
 use crate::req_convert::common::preprocess_row_insert_requests;
 use crate::req_convert::insert::{
     ColumnToRow, ImpureDefaultFiller, RowToRegion, StatementToRegion, TableToRegion,
@@ -200,6 +201,7 @@ pub struct InstantAndNormalInsertRequests {
     /// Requests with ttl=instant.
     /// Discarded at the frontend: they never reach a memtable and never mark flow windows dirty.
     pub instant_requests: RegionInsertRequests,
+    pub(crate) pending_keys: PendingKeys,
 }
 
 /// Metric writes bound to the same resolved tables used by their exemplars.
@@ -319,6 +321,7 @@ impl Inserter {
                     .collect(),
             },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
         let cost = write_meter!(
             ctx.current_catalog(),
@@ -1006,6 +1009,7 @@ impl Inserter {
                     .collect(),
             },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
         let table_info = table_infos.values().next();
         let catalog = table_info.map_or(ctx.current_catalog(), |info| info.catalog_name.as_str());
@@ -1337,16 +1341,9 @@ impl Inserter {
                     sparse_envelopes.push(region_req);
                 }
             } else {
-                let partitioned = crate::req_convert::common::partitioner::Partitioner::new(
-                    &self.partition_manager,
-                )
-                .partition_insert_requests(info, rows, skip_wal)
-                .await?;
-                if is_instant {
-                    metered.instant_requests.requests.extend(partitioned);
-                } else {
-                    metered.normal_requests.requests.extend(partitioned);
-                }
+                Partitioner::new(&self.partition_manager)
+                    .append_inserts(info, rows, skip_wal, &mut metered, is_instant)
+                    .await?;
             }
         }
 
@@ -1387,6 +1384,7 @@ impl Inserter {
             )
             .await;
             let notifications = flow_notification_task.row_notifications(&dense_inserts.requests);
+            metered.pending_keys.apply(&mut dense_inserts);
             results.push(
                 self.dispatch_normal_region_requests(
                     dense_inserts,
@@ -1712,11 +1710,13 @@ fn build_exemplar_metered_requests(
         InstantAndNormalInsertRequests {
             normal_requests: RegionInsertRequests::default(),
             instant_requests: wrapped,
+            pending_keys: Default::default(),
         }
     } else {
         InstantAndNormalInsertRequests {
             normal_requests: wrapped,
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         }
     }
 }
@@ -1800,8 +1800,9 @@ impl Inserter {
         .context(WriteRejectedSnafu)?;
 
         let InstantAndNormalInsertRequests {
-            normal_requests,
+            mut normal_requests,
             instant_requests: _,
+            pending_keys,
         } = requests;
 
         // Instant rows are discarded instead of stored and are never notified.
@@ -1815,6 +1816,7 @@ impl Inserter {
         )
         .await;
         let notifications = flow_notification_task.row_notifications(&normal_requests.requests);
+        pending_keys.apply(&mut normal_requests);
 
         self.dispatch_normal_region_requests(
             normal_requests,
@@ -4199,7 +4201,7 @@ fn release_notification_pending_timestamps(
     timestamps: u64,
 ) {
     let prev = notification_pending_timestamps
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
             Some(pending.saturating_sub(timestamps))
         })
         .unwrap_or_else(|prev| prev);
@@ -4707,6 +4709,7 @@ mod tests {
                             .to_vec(),
                     },
                     instant_requests: RegionInsertRequests::default(),
+                    pending_keys: Default::default(),
                 };
                 let caller =
                     tokio::spawn(
@@ -5074,6 +5077,7 @@ mod tests {
             InstantAndNormalInsertRequests {
                 normal_requests: build(3),
                 instant_requests: build(2),
+                pending_keys: Default::default(),
             }
         };
 
@@ -6506,6 +6510,7 @@ mod tests {
             } else {
                 timestamp_inserts(1, normal)
             },
+            pending_keys: Default::default(),
             instant_requests: if instant.is_empty() {
                 RegionInsertRequests::default()
             } else {
@@ -6641,6 +6646,7 @@ mod tests {
                 InstantAndNormalInsertRequests {
                     normal_requests: timestamp_inserts(1, &[10, 70_000]),
                     instant_requests: RegionInsertRequests::default(),
+                    pending_keys: Default::default(),
                 },
                 &table_infos,
                 &ctx,
@@ -6991,6 +6997,7 @@ mod tests {
         let make_request = || InstantAndNormalInsertRequests {
             normal_requests: timestamp_inserts(1, &[-1, 3]),
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         // A persisted write marks the written timestamps dirty, without row payloads.
@@ -7128,6 +7135,7 @@ mod tests {
         let request = |entries: Vec<RegionInsertRequest>| InstantAndNormalInsertRequests {
             normal_requests: RegionInsertRequests { requests: entries },
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         // Both stored: both windows are marked, in both modes.
@@ -7355,6 +7363,7 @@ mod tests {
         let request = InstantAndNormalInsertRequests {
             normal_requests: timestamp_inserts(1, &[10]),
             instant_requests: RegionInsertRequests::default(),
+            pending_keys: Default::default(),
         };
 
         for confirmed in [false, true] {

@@ -115,18 +115,6 @@ impl TableRepartValue {
         }
         self.src_to_dst.entry(src).or_default().extend(dst);
     }
-
-    /// Remove mappings from src region to dst regions. Should be called once files from src region are cleaned up in dst regions.
-    pub fn remove_mappings(&mut self, src: RegionId, dsts: &[RegionId]) {
-        if let Some(dst_set) = self.src_to_dst.get_mut(&src) {
-            for dst in dsts {
-                dst_set.remove(dst);
-            }
-            if dst_set.is_empty() {
-                self.src_to_dst.remove(&src);
-            }
-        }
-    }
 }
 
 impl MetadataValue for TableRepartValue {
@@ -324,26 +312,6 @@ impl TableRepartManager {
         self.upsert_value(table_id, current, &new_value).await
     }
 
-    /// Removes mappings from src region to dst regions.
-    /// Should be called once files from src region are cleaned up in dst regions.
-    pub async fn remove_mappings(
-        &self,
-        table_id: TableId,
-        region_mapping: &HashMap<RegionId, Vec<RegionId>>,
-    ) -> Result<()> {
-        let current = self
-            .get_with_raw_bytes(table_id)
-            .await?
-            .context(crate::error::TableRepartNotFoundSnafu { table_id })?;
-
-        let mut new_value = current.inner.clone();
-        for (src, dsts) in region_mapping.iter() {
-            new_value.remove_mappings(*src, dsts);
-        }
-
-        self.upsert_value(table_id, Some(current), &new_value).await
-    }
-
     /// Upserts the full repartition value with CAS semantics using the caller-provided snapshot.
     /// If the value is empty and no existing repartition entry is present, it no-ops.
     pub async fn upsert_value(
@@ -390,16 +358,6 @@ impl TableRepartManager {
             table_id, current, new_value
         );
         Ok(())
-    }
-
-    /// Returns the destination regions for a given source region.
-    pub async fn get_dst_regions(
-        &self,
-        src_region: RegionId,
-    ) -> Result<Option<BTreeSet<RegionId>>> {
-        let table_id = src_region.table_id();
-        let table_repart = self.get(table_id).await?;
-        Ok(table_repart.and_then(|repart| repart.src_to_dst.get(&src_region).cloned()))
     }
 }
 
@@ -532,93 +490,6 @@ mod tests {
                 .unwrap()
                 .contains(&RegionId::new(1, 4))
         );
-    }
-
-    #[test]
-    fn test_table_repart_value_remove_mappings_existing() {
-        let mut value = TableRepartValue {
-            src_to_dst: BTreeMap::new(),
-        };
-
-        let src = RegionId::new(1, 1);
-        let dst_regions = vec![
-            RegionId::new(1, 2),
-            RegionId::new(1, 3),
-            RegionId::new(1, 4),
-        ];
-        value.update_mappings(src, &dst_regions);
-
-        // Remove some mappings
-        let to_remove = vec![RegionId::new(1, 2), RegionId::new(1, 3)];
-        value.remove_mappings(src, &to_remove);
-
-        assert_eq!(value.src_to_dst.len(), 1);
-        assert_eq!(value.src_to_dst.get(&src).unwrap().len(), 1);
-        assert!(
-            value
-                .src_to_dst
-                .get(&src)
-                .unwrap()
-                .contains(&RegionId::new(1, 4))
-        );
-    }
-
-    #[test]
-    fn test_table_repart_value_remove_mappings_all() {
-        let mut value = TableRepartValue {
-            src_to_dst: BTreeMap::new(),
-        };
-
-        let src = RegionId::new(1, 1);
-        let dst_regions = vec![RegionId::new(1, 2), RegionId::new(1, 3)];
-        value.update_mappings(src, &dst_regions);
-
-        // Remove all mappings
-        value.remove_mappings(src, &dst_regions);
-
-        assert_eq!(value.src_to_dst.len(), 0);
-    }
-
-    #[test]
-    fn test_table_repart_value_remove_mappings_nonexistent() {
-        let mut value = TableRepartValue {
-            src_to_dst: BTreeMap::new(),
-        };
-
-        let src = RegionId::new(1, 1);
-        let dst_regions = vec![RegionId::new(1, 2)];
-        value.update_mappings(src, &dst_regions);
-
-        // Try to remove non-existent mappings
-        let nonexistent_dst = vec![RegionId::new(1, 3), RegionId::new(1, 4)];
-        value.remove_mappings(src, &nonexistent_dst);
-
-        // Should remain unchanged
-        assert_eq!(value.src_to_dst.len(), 1);
-        assert_eq!(value.src_to_dst.get(&src).unwrap().len(), 1);
-        assert!(
-            value
-                .src_to_dst
-                .get(&src)
-                .unwrap()
-                .contains(&RegionId::new(1, 2))
-        );
-    }
-
-    #[test]
-    fn test_table_repart_value_remove_mappings_nonexistent_src() {
-        let mut value = TableRepartValue {
-            src_to_dst: BTreeMap::new(),
-        };
-
-        let src = RegionId::new(1, 1);
-        let dst_regions = vec![RegionId::new(1, 2)];
-
-        // Try to remove mappings for non-existent source
-        value.remove_mappings(src, &dst_regions);
-
-        // Should remain empty
-        assert_eq!(value.src_to_dst.len(), 0);
     }
 
     #[tokio::test]
@@ -778,97 +649,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_repart_manager_remove_mappings() {
-        let kv = Arc::new(MemoryKvBackend::default());
-        let manager = TableRepartManager::new(kv.clone());
-
-        // Create initial table repart with mappings
-        let mut initial_src_to_dst = BTreeMap::new();
-        let src = RegionId::new(1024, 1);
-        let dst_regions = vec![
-            RegionId::new(1024, 2),
-            RegionId::new(1024, 3),
-            RegionId::new(1024, 4),
-        ];
-        initial_src_to_dst.insert(src, dst_regions.into_iter().collect());
-
-        let initial_value = TableRepartValue {
-            src_to_dst: initial_src_to_dst,
-        };
-        let (txn, _) = manager.build_create_txn(1024, &initial_value).unwrap();
-        let result = kv.txn(txn).await.unwrap();
-        assert!(result.succeeded);
-
-        // Remove some mappings
-        let to_remove = vec![RegionId::new(1024, 2), RegionId::new(1024, 3)];
-        let region_mapping = HashMap::from([(src, to_remove)]);
-        manager
-            .remove_mappings(1024, &region_mapping)
-            .await
-            .unwrap();
-
-        // Verify removal
-        let retrieved = manager.get(1024).await.unwrap().unwrap();
-        assert_eq!(retrieved.src_to_dst.len(), 1);
-        assert_eq!(retrieved.src_to_dst.get(&src).unwrap().len(), 1);
-        assert!(
-            retrieved
-                .src_to_dst
-                .get(&src)
-                .unwrap()
-                .contains(&RegionId::new(1024, 4))
-        );
-    }
-
-    #[tokio::test]
-    async fn test_table_repart_manager_get_dst_regions() {
-        let kv = Arc::new(MemoryKvBackend::default());
-        let manager = TableRepartManager::new(kv.clone());
-
-        // Create initial table repart with mappings
-        let mut initial_src_to_dst = BTreeMap::new();
-        let src = RegionId::new(1024, 1);
-        let dst_regions = vec![RegionId::new(1024, 2), RegionId::new(1024, 3)];
-        initial_src_to_dst.insert(src, dst_regions.into_iter().collect());
-
-        let initial_value = TableRepartValue {
-            src_to_dst: initial_src_to_dst,
-        };
-        let (txn, _) = manager.build_create_txn(1024, &initial_value).unwrap();
-        let result = kv.txn(txn).await.unwrap();
-        assert!(result.succeeded);
-
-        // Get destination regions
-        let dst_regions = manager.get_dst_regions(src).await.unwrap();
-        assert!(dst_regions.is_some());
-        let dst_set = dst_regions.unwrap();
-        assert_eq!(dst_set.len(), 2);
-        assert!(dst_set.contains(&RegionId::new(1024, 2)));
-        assert!(dst_set.contains(&RegionId::new(1024, 3)));
-
-        // Test non-existent source region
-        let nonexistent_src = RegionId::new(1024, 99);
-        let result = manager.get_dst_regions(nonexistent_src).await.unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
     async fn test_table_repart_manager_operations_on_nonexistent_table() {
         let kv = Arc::new(MemoryKvBackend::default());
         let manager = TableRepartManager::new(kv);
 
         let src = RegionId::new(1024, 1);
         let dst = vec![RegionId::new(1024, 2)];
-
-        // Try to remove mappings on non-existent table
-        let region_mapping = HashMap::from([(src, dst.clone())]);
-        let result = manager.remove_mappings(1024, &region_mapping).await;
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("Failed to find table repartition metadata for table id 1024"),
-            "{err_msg}"
-        );
 
         // Try to update mappings on non-existent table
         let region_mapping = HashMap::from([(src, dst)]);

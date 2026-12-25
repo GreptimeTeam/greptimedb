@@ -278,22 +278,6 @@ impl RegionRoute {
         })
     }
 
-    /// Marks the Leader [`Region`] as [`RegionState::Downgrading`].
-    ///
-    /// We should downgrade a [`Region`] before deactivating it:
-    ///
-    /// - During the [`Region`] Failover Procedure.
-    /// - Migrating a [`Region`].
-    ///
-    /// **Notes:** Meta Server will renewing a special lease(`Downgrading`) for the downgrading [`Region`].
-    ///
-    /// A downgrading region will reject any write requests, and only allow memetable to be flushed to object storage
-    ///
-    pub fn downgrade_leader(&mut self) {
-        self.leader_down_since = Some(current_time_millis());
-        self.leader_state = Some(LeaderState::Downgrading)
-    }
-
     /// Sets the Leader [`Region`] to staging mode.
     pub fn set_leader_staging(&mut self) {
         self.leader_state = Some(LeaderState::Staging);
@@ -491,7 +475,7 @@ mod tests {
 
         assert!(!region_route.is_leader_downgrading());
 
-        region_route.downgrade_leader();
+        region_route.set_leader_state(Some(LeaderState::Downgrading));
 
         assert!(region_route.is_leader_downgrading());
     }

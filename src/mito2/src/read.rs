@@ -46,7 +46,6 @@ use std::time::Duration;
 use api::v1::OpType;
 use arrow_schema::SchemaRef;
 use common_time::Timestamp;
-use datafusion_common::arrow::array::UInt8Array;
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, ArrayRef};
 use datatypes::arrow::compute::SortOptions;
@@ -371,17 +370,6 @@ impl Batch {
         }
 
         builder.build()
-    }
-
-    /// Removes rows whose op type is delete.
-    pub fn filter_deleted(&mut self) -> Result<()> {
-        // Safety: op type column is not null.
-        let array = self.op_types.as_arrow();
-        // Find rows with non-delete op type.
-        let rhs = UInt8Array::new_scalar(OpType::Delete as u8);
-        let predicate =
-            arrow::compute::kernels::cmp::neq(array, &rhs).context(ComputeArrowSnafu)?;
-        self.filter(&BooleanVector::from(predicate))
     }
 
     // Applies the `predicate` to the batch.
@@ -1415,36 +1403,6 @@ mod tests {
             matches!(err, Error::InvalidBatch { .. }),
             "unexpected err: {err}"
         );
-    }
-
-    #[test]
-    fn test_filter_deleted_empty() {
-        let mut batch = new_batch(&[], &[], &[], &[]);
-        batch.filter_deleted().unwrap();
-        assert!(batch.is_empty());
-    }
-
-    #[test]
-    fn test_filter_deleted() {
-        let mut batch = new_batch(
-            &[1, 2, 3, 4],
-            &[11, 12, 13, 14],
-            &[OpType::Delete, OpType::Put, OpType::Delete, OpType::Put],
-            &[21, 22, 23, 24],
-        );
-        batch.filter_deleted().unwrap();
-        let expect = new_batch(&[2, 4], &[12, 14], &[OpType::Put, OpType::Put], &[22, 24]);
-        assert_eq!(expect, batch);
-
-        let mut batch = new_batch(
-            &[1, 2, 3, 4],
-            &[11, 12, 13, 14],
-            &[OpType::Put, OpType::Put, OpType::Put, OpType::Put],
-            &[21, 22, 23, 24],
-        );
-        let expect = batch.clone();
-        batch.filter_deleted().unwrap();
-        assert_eq!(expect, batch);
     }
 
     #[test]

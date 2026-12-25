@@ -905,10 +905,12 @@ fn process_labels(
     // insert labels
     for (k, v) in labels {
         if let Some(index) = column_indexer.get(&k) {
+            // The fixed columns come first; a label must not overwrite the log
+            // line or retype the timestamp / structured metadata column.
             ensure!(
                 *index >= LOKI_INIT_SCHEMAS.len(),
                 InvalidLokiLabelsSnafu {
-                    msg: format!("label '{k}' conflicts with a built-in Loki column"),
+                    msg: format!("label `{k}` conflicts with a reserved Loki column"),
                 }
             );
             row[*index] = GreptimeValue {
@@ -1049,6 +1051,30 @@ mod tests {
         assert_eq!(row_string_value(second, 3), Some("worker"));
         assert!(second.values[4].value_data.is_none());
         assert_eq!(row_string_value(second, 5), Some("worker-0"));
+    }
+
+    #[tokio::test]
+    async fn test_direct_ingest_rejects_labels_named_like_fixed_columns() {
+        for label in [
+            greptime_timestamp(),
+            LOKI_LINE_COLUMN,
+            LOKI_STRUCTURED_METADATA_COLUMN,
+        ] {
+            let payload = format!(
+                r#"{{"streams":[{{"stream":{{"{label}":"x"}},"values":[["1731748568804293888","body"]]}}]}}"#
+            );
+            let err = build_loki_raw_insert_request(
+                JSON_CONTENT_TYPE.clone(),
+                "custom_loki".to_string(),
+                Bytes::from(payload),
+                &ServerMemoryLimiter::default(),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("label `{label}` should be rejected"));
+            assert!(matches!(err, InvalidLokiLabels { .. }), "{err:?}");
+            assert!(err.to_string().contains(label), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -1289,7 +1315,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_direct_write_rejects_reserved_label_names() {
+    async fn test_direct_write_rejects_object_labels_with_reserved_names() {
         for name in [
             greptime_timestamp(),
             LOKI_LINE_COLUMN,

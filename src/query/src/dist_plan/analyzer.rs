@@ -43,17 +43,17 @@ use promql::extension_plan::{FusedSeries, SeriesDivide};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
     PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
 use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
+use crate::promql::planner::native::regional_binary_pair;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -273,7 +273,7 @@ impl DistPlannerAnalyzer {
     /// Use fallback plan rewriter to rewrite the plan and only push down table scan nodes
     fn use_fallback(&self, plan: LogicalPlan) -> DfResult<LogicalPlan> {
         let mut rewriter = fallback::FallbackPlanRewriter;
-        let result = plan.rewrite(&mut rewriter)?.data;
+        let result = plan.rewrite_with_subqueries(&mut rewriter)?.data;
         Self::assign_merge_scan_remote_dyn_filter_producer_ids(result)
     }
 
@@ -745,6 +745,32 @@ impl PlanRewriter {
 
     fn maybe_set_partitions(&mut self, plan: &LogicalPlan) -> DfResult<()> {
         if let Some(part_cols) = &mut self.partition_cols {
+            // An admitted regional pair has two inputs, so the unary alias tracer below cannot
+            // walk it. Only partition keys its match determines and its result keeps survive in
+            // its output schema; other partition keys keep no claim here.
+            if let LogicalPlan::Extension(extension) = plan
+                && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
+                && let Some(pair) = regional_binary_pair(fused)
+            {
+                for (key, alias_set) in part_cols.iter_mut() {
+                    *alias_set = if pair.preserves(key) {
+                        plan.schema()
+                            .columns()
+                            .into_iter()
+                            .filter(|column| column.name() == key.as_str())
+                            .collect::<BTreeSet<_>>()
+                    } else {
+                        BTreeSet::new()
+                    };
+                }
+                debug!(
+                    "PlanRewriter: maybe_set_partitions: updated partition columns for admitted regional pair: {:?} at plan: {}",
+                    part_cols,
+                    plan.display()
+                );
+                return Ok(());
+            }
+
             // update partition alias
             let child = plan.inputs().first().cloned().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(
@@ -1214,8 +1240,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1262,4 +1287,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }

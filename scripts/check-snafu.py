@@ -42,12 +42,36 @@ def crate_of(path):
     return directory, name.replace("-", "_")
 
 
+def error_module(error_file, crate):
+    """Returns the module path of `error_file`, e.g. `index::fulltext_index::error`."""
+    crate_root, crate_name = crate
+    relative = os.path.relpath(error_file, os.path.join(crate_root, "src"))
+    return "::".join([crate_name, *os.path.splitext(relative)[0].split(os.sep)])
+
+
 def extract_variants(file_content):
     """Yields (enum, variant) for every variant with a snafu display."""
     enums = [(m.start(), m.group(1)) for m in ENUM_PATTERN.finditer(file_content)]
     for m in VARIANT_PATTERN.finditer(file_content):
         enum = [name for start, name in enums if start < m.start()][-1]
         yield enum, m.group(1)
+
+
+def error_reexports(files):
+    """Map each source crate to the crates re-exporting its error module."""
+    exports = {}
+    for path, content in files.items():
+        if os.path.basename(path) != "lib.rs":
+            continue
+        for match in re.finditer(
+            r"^pub use (\w+)::(error|\{[^{}]*\});", content, re.MULTILINE
+        ):
+            source, items = match.groups()
+            if "error" not in (item.strip() for item in items.strip("{}").split(",")):
+                continue
+            _, name = crate_of(path)
+            exports.setdefault(source, []).append((name, os.path.dirname(path) + os.sep))
+    return exports
 
 
 def error_module_paths(crate_name, content):
@@ -113,7 +137,7 @@ def builds_variant(enum, variant, content):
     return False
 
 
-def is_used(error_file, enum, variant, crate, rust_files_content):
+def is_used(error_file, enum, variant, crate, rust_files_content, exports):
     crate_root, crate_name = crate
     # Match arms in the error file are not uses, but a helper there may build the variant, and a
     # macro may take it, e.g. `define_from_tonic_status!(Error, X)`.
@@ -123,9 +147,10 @@ def is_used(error_file, enum, variant, crate, rust_files_content):
     ) or builds_variant(enum, variant, error_file_content):
         return True
     crate_uses = re.compile(rf"\b({variant}Snafu|{enum}::{variant}|Self::{variant})\b")
-    imported_selector = re.compile(
-        rf"\b{crate_name}::error::\{{[^}}]*\b{variant}Snafu\b"
-    )
+    reexports = exports.get(crate_name, ())
+    prefixes = [crate_name, *(name for name, _ in reexports)]
+    local_prefixes = [*prefixes, "crate"]
+    roots = tuple(root for _, root in reexports)
     for path, content in rust_files_content.items():
         if path == error_file or variant not in content:
             continue
@@ -135,19 +160,26 @@ def is_used(error_file, enum, variant, crate, rust_files_content):
             continue
         # Other crates may define variants with the same names, so a use there must go through
         # this crate's error module: an imported selector, a path, or `Self::X` in a `From` impl.
-        if crate_name not in content:
-            continue
-        if imported_selector.search(content):
-            return True
-        modules = "|".join(map(re.escape, error_module_paths(crate_name, content)))
-        if re.search(
-            rf"\b(?:{modules})::(?:{variant}Snafu|{enum}::{variant})\b", content
-        ):
-            return True
-        if f"for {crate_name}::error::{enum}" in content and re.search(
-            rf"\bSelf::{variant}\b", content
-        ):
-            return True
+        # Only the re-exporting crate can refer to the module as crate::error.
+        candidates = local_prefixes if path.startswith(roots) else prefixes
+        for prefix in candidates:
+            if prefix not in content:
+                continue
+            paths = error_module_paths(prefix, content)
+            if prefix == crate_name:
+                paths.append(error_module(error_file, crate))
+            modules = "|".join(map(re.escape, paths))
+            # Allow absolute paths like ::b::error, but not crate::b::error.
+            if re.search(
+                rf"(?<![\w:])(?:::)?(?:{modules})::"
+                rf"(?:{variant}Snafu|{enum}::{variant}|\{{[^}}]*\b{variant}Snafu)\b",
+                content,
+            ):
+                return True
+            if f"for {prefix}::error::{enum}" in content and re.search(
+                rf"\bSelf::{variant}\b", content
+            ):
+                return True
     return False
 
 
@@ -158,6 +190,7 @@ def main():
         with open(rust_file, "r") as file:
             rust_files_content[rust_file] = file.read()
 
+    exports = error_reexports(rust_files_content)
     variants = []
     for path, content in rust_files_content.items():
         if os.path.basename(path) == "error.rs":
@@ -169,7 +202,7 @@ def main():
         results = pool.starmap(
             is_used,
             [
-                (error_file, enum, variant, crate, rust_files_content)
+                (error_file, enum, variant, crate, rust_files_content, exports)
                 for error_file, enum, variant, crate in variants
             ],
         )
