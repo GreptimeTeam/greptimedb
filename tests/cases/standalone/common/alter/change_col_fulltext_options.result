@@ -315,14 +315,6 @@ SHOW INDEX FROM test;
 | test  | 1          | TIME INDEX             | 1            | time        | A         |             |          |        |      | TIME       |         |               | YES     |            |
 +-------+------------+------------------------+--------------+-------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------+
 
-SELECT column_name, greptime_index_type FROM information_schema.statistics WHERE table_schema = 'public' AND table_name = 'test' AND index_name = 'FULLTEXT_INDEX_message';
-
-+-------------+---------------------+
-| column_name | greptime_index_type |
-+-------------+---------------------+
-| message     | fulltext_inverted   |
-+-------------+---------------------+
-
 -- Invalid options
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinglish', case_sensitive = 'false');
 
@@ -342,7 +334,7 @@ Error: 1004(InvalidArguments), Invalid column option, column name: message, erro
 
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(backend = 'xor');
 
-Error: 1002(Unexpected), Invalid fulltext option: xor, expected: 'bloom' | 'inverted' | 'tantivy'
+Error: 1002(Unexpected), Invalid fulltext option: xor, expected: 'bloom' | 'tantivy'
 
 ALTER TABLE test MODIFY COLUMN message SET FULLTEXT INDEX WITH(analyzer = 'Chinese', case_sensitive = 'true', backend = 'bloom', granularity = 0);
 

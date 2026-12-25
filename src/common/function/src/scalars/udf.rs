@@ -17,8 +17,7 @@ use std::hash::{Hash, Hasher};
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{ScalarFunctionArgs, ScalarUDFImpl};
-use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion_expr::{Expr, ExpressionPlacement, ScalarUDF};
+use datafusion_expr::{ExpressionPlacement, ScalarUDF};
 
 use crate::function::FunctionRef;
 
@@ -68,14 +67,6 @@ impl ScalarUDFImpl for ScalarUdf {
 
     fn aliases(&self) -> &[String] {
         self.function.aliases()
-    }
-
-    fn simplify(
-        &self,
-        args: Vec<Expr>,
-        _info: &SimplifyContext,
-    ) -> datafusion_common::Result<ExprSimplifyResult> {
-        self.function.simplify(args)
     }
 
     fn signature(&self) -> &datafusion_expr::Signature {

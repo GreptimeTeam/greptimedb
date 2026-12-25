@@ -1,8 +1,0 @@
-name = "fulltext_tantivy_rebuild"
-reason = "Verify ADMIN BUILD_INDEX rewrites tantivy-backend fulltext SSTs written by older binaries, which hold Tantivy blobs, into native-indexed SSTs and returns the same rows before and after. v1.4.0 is the earliest release line that writes the native index, so the bound excludes it; the runner ignores pre-release suffixes, so v1.4.0 pre-releases and the current build are excluded too."
-introduced_by = "feat(fulltext): remove the Tantivy fulltext index"
-topologies = ["distributed", "standalone"]
-from_range = ["<v1.4.0"]
-to_range = ["*"]
-features = ["table", "sst", "fulltext"]
-owner = "storage"

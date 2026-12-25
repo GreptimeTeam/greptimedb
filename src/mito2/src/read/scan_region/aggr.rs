@@ -20,7 +20,7 @@ pub mod overlap;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use common_telemetry::{debug, warn};
+use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
@@ -28,7 +28,6 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Operator};
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
-use datatypes::schema::FulltextBackend;
 use datatypes::value::{Value, timestamp_to_scalar_value};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -45,8 +44,7 @@ use store_api::storage::{ColumnId, ColumnStatFlags, MetadataAggrHint, ScanReques
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
-use crate::sst::file::{FileHandle, IndexType};
-use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
+use crate::sst::file::FileHandle;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -99,10 +97,6 @@ async fn prepare_with_cold_footer_budget(
         return None;
     }
     let classification = classify(input, request, allow_partial)?;
-    // Postings count rows, not the time bounds of the selected rows.
-    if classification.terms.is_some() && time_flags.is_some() {
-        return None;
-    }
     if !allow_partial && !classification.remaining.is_empty() {
         return None;
     }
@@ -112,7 +106,7 @@ async fn prepare_with_cold_footer_budget(
         return None;
     }
     if input.append_mode && request.filters.is_empty() && time_flags.is_none() {
-        return resolve(input, classification, time_flags, allow_partial, false);
+        return resolve(input, classification, time_flags, allow_partial);
     }
     let mut classification = classification;
     let check_overlap =
@@ -122,11 +116,6 @@ async fn prepare_with_cold_footer_budget(
     }
     let check_keys = classification.key_filter || check_overlap;
     let time_id = input.region_metadata().time_index_column().column_id;
-    let term_column = classification
-        .terms
-        .as_ref()
-        .and_then(|terms| input.region_metadata().column_by_name(&terms.column))
-        .map(|column| column.column_id);
     let mut proven = vec![false; classification.exact.len()];
     let mut cold_candidates = Vec::new();
     for (pos, &index) in classification.exact.iter().enumerate() {
@@ -136,15 +125,8 @@ async fn prepare_with_cold_footer_budget(
             .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await
         {
-            proven[pos] = verify_candidate_sst(
-                file,
-                &sst,
-                time_id,
-                check_keys,
-                input.append_mode,
-                term_column,
-            )
-            .ok()?;
+            proven[pos] =
+                verify_candidate_sst(file, &sst, time_id, check_keys, input.append_mode).ok()?;
         } else if cold_candidates.len() < max_cold_footer_reads {
             cold_candidates.push((pos, file.clone()));
         } else if !allow_partial || (check_overlap && !input.can_manifest_prune_file(file)) {
@@ -156,7 +138,7 @@ async fn prepare_with_cold_footer_budget(
     if !cold_candidates.is_empty() {
         let fetched: Vec<(usize, bool)> = futures::stream::iter(cold_candidates)
             .map(|(pos, file)| {
-                let future = file_evidence(input, file, check_keys, term_column);
+                let future = file_evidence(input, file, check_keys);
                 async move { future.await.map(|ok| (pos, ok)) }
             })
             .buffered(input.max_concurrent_scan_files.max(1))
@@ -168,88 +150,7 @@ async fn prepare_with_cold_footer_budget(
         }
     }
     classification.retain_exact(input, &proven);
-    let terms = classification.terms.take();
-    if let Some(terms) = &terms {
-        count_term_rows(input, &mut classification, terms).await?;
-    }
-    resolve(
-        input,
-        classification,
-        time_flags,
-        allow_partial,
-        terms.is_some(),
-    )
-}
-
-/// Replaces the manifest row counts of the exact files with the rows their
-/// native postings select. Files whose postings cannot prove the count move
-/// to the residual scan, which applies the full predicate.
-async fn count_term_rows(
-    input: &ScanInput,
-    classification: &mut Classification,
-    terms: &TermConjunction,
-) -> Option<()> {
-    let column_id = input
-        .region_metadata()
-        .column_by_name(&terms.column)?
-        .column_id;
-    let applier = input.fulltext_index_appliers.iter().flatten().next();
-    let positives: Vec<_> = terms.positives.iter().map(String::as_str).collect();
-    let negatives: Vec<_> = terms.negatives.iter().map(String::as_str).collect();
-    let counts: Vec<_> = futures::stream::iter(classification.exact.iter().copied())
-        .map(|index| {
-            let file = &input.files[index];
-            let count = match applier {
-                Some(applier) => {
-                    let file_id = file.file_id();
-                    let count = applier.exact_term_count(
-                        file.index_id(),
-                        Some(file.meta_ref().index_file_size()),
-                        file.num_rows(),
-                        column_id,
-                        &positives,
-                        &negatives,
-                    );
-                    async move {
-                        count.await.unwrap_or_else(|err| {
-                            warn!(err; "Failed to count term postings of {file_id}");
-                            None
-                        })
-                    }
-                    .boxed()
-                }
-                None => futures::future::ready(None).boxed(),
-            };
-            count.map(move |count| (index, count))
-        })
-        .buffered(input.max_concurrent_scan_files.max(1))
-        .collect()
-        .await;
-    let mut exact = Vec::with_capacity(counts.len());
-    let mut exact_rows = 0usize;
-    for (index, count) in counts {
-        match count {
-            Some(rows) => {
-                exact_rows = exact_rows.checked_add(usize::try_from(rows).ok()?)?;
-                exact.push(index);
-            }
-            None => classification.remaining.push(index),
-        }
-    }
-    classification.exact = exact;
-    classification.exact_rows = exact_rows;
-    classification.remaining.sort_unstable();
-    Some(())
-}
-
-/// Whether `request` asks for a row count that term postings can answer.
-/// Only a scanner that consumes a statistics split can merge such a count
-/// with the residual scan of the files and memtables the postings don't cover.
-pub(crate) fn counts_term_rows(metadata: &RegionMetadata, request: &ScanRequest) -> bool {
-    request.metadata_aggr_hint.as_ref().is_some_and(|hint| {
-        hint.need_exact_rows && hint.required_columns.values().all(|flags| !flags.any())
-    }) && AggrFilters::new(metadata, &request.filters)
-        .is_some_and(|filters| filters.terms.is_some())
+    resolve(input, classification, time_flags, allow_partial)
 }
 
 /// Validates that `hint` requests only statistics supported by this stage
@@ -276,18 +177,13 @@ fn validate_hint(
 }
 
 /// Applies the footer evidence of the exact candidates.
-///
-/// A count that is not the scan's own row count, such as one over a filter
-/// the scan does not fully apply, is only returned as a split; complete
-/// statistics would be published as the scan's statistics.
 fn resolve(
     input: &ScanInput,
     classification: Classification,
     time_flags: Option<ColumnStatFlags>,
     allow_partial: bool,
-    split_only: bool,
 ) -> Option<MetadataAggr> {
-    if !split_only && classification.remaining.is_empty() && input.memtables.is_empty() {
+    if classification.remaining.is_empty() && input.memtables.is_empty() {
         let stats = build_stats(
             input,
             &classification.exact,
@@ -430,30 +326,21 @@ fn verify_candidate_sst(
     time_id: ColumnId,
     check_keys: bool,
     append_mode: bool,
-    term_column: Option<ColumnId>,
 ) -> Result<bool, ()> {
     if !bounds_match(file, sst, time_id, check_keys) {
         return Err(());
     }
-    Ok(
-        footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows(), append_mode)
-            && term_column.is_none_or(|column_id| sst_has_string_column(sst, column_id)),
-    )
-}
-
-/// A rebuild indexes a column the SST predates as empty text, while the scan
-/// fills in the column's default, so such postings cannot count the rows.
-fn sst_has_string_column(sst: &CachedSstMeta, column_id: ColumnId) -> bool {
-    sst.region_metadata()
-        .column_by_id(column_id)
-        .is_some_and(|column| column.column_schema.data_type.is_string())
+    Ok(footer_proves_visible_rows(
+        &sst.parquet_metadata(),
+        file.num_rows(),
+        append_mode,
+    ))
 }
 
 fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
-    term_column: Option<ColumnId>,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
     let append_mode = input.append_mode;
@@ -468,7 +355,7 @@ fn file_evidence(
                 file.file_id()
             );
         })?;
-        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode, term_column)
+        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode)
     }
     .boxed()
 }
@@ -502,8 +389,6 @@ struct Classification {
     exact_rows: usize,
     /// Whether the filter proof depends on key bounds.
     key_filter: bool,
-    /// Term filters whose rows the exact files must count from postings.
-    terms: Option<TermConjunction>,
 }
 
 impl Classification {
@@ -522,17 +407,6 @@ impl Classification {
         self.exact = exact;
         self.remaining.sort_unstable();
     }
-}
-
-/// Only a whole-column index that records the native format version holds
-/// postings for the column. Manifests before per-column records list none.
-fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
-    file.meta_ref().indexes.iter().any(|index| {
-        index.column_id == column_id
-            && index.json_path.is_none()
-            && index.created_indexes.contains(&IndexType::FulltextIndex)
-            && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
-    })
 }
 
 /// A file is an exact candidate if all of the following hold:
@@ -554,25 +428,6 @@ fn classify(
         return None;
     }
     let filters = AggrFilters::new(input.region_metadata(), &request.filters)?;
-    // In other regions the postings also hold deleted and duplicate rows. A
-    // term count is only returned as a split, and needs an applier to read
-    // postings.
-    if filters.terms.is_some()
-        && (!input.append_mode
-            || !allow_partial
-            || input.fulltext_index_appliers.iter().all(Option::is_none))
-    {
-        return None;
-    }
-    let term_column = match &filters.terms {
-        Some(terms) => Some(
-            input
-                .region_metadata()
-                .column_by_name(&terms.column)?
-                .column_id,
-        ),
-        None => None,
-    };
     let range = input.time_range.as_ref()?;
 
     let mut intersecting = Vec::new();
@@ -591,9 +446,7 @@ fn classify(
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
             && input.file_time_bounds_fit(file)
             && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
-            && filters.covers(file)
-            // Keep footer reads for files that may hold postings of the column.
-            && term_column.is_none_or(|column_id| has_column_fulltext_index(file, column_id));
+            && filters.covers(file);
         if !candidate && !allow_partial {
             return None;
         }
@@ -611,7 +464,6 @@ fn classify(
         remaining: Vec::new(),
         exact_rows: 0,
         key_filter: filters.codec.is_some(),
-        terms: filters.terms,
     };
     for (position, (index, candidate)) in intersecting.into_iter().enumerate() {
         let file = &input.files[index];
@@ -805,89 +657,12 @@ pub(crate) struct AggrFilters {
     contradictory: bool,
     required_not_null_col_ids: BTreeSet<ColumnId>,
     required_null_col_ids: BTreeSet<ColumnId>,
-    terms: Option<TermConjunction>,
-}
-
-/// A conjunction of `matches_term(lower(column), term)` leaves on one column,
-/// at least one of them not negated.
-#[derive(Debug, PartialEq)]
-struct TermConjunction {
-    column: String,
-    positives: Vec<String>,
-    negatives: Vec<String>,
-}
-
-impl TermConjunction {
-    fn push(&mut self, leaf: TermLeaf<'_>) -> Option<()> {
-        if self.column.is_empty() {
-            self.column = leaf.column.to_string();
-        } else if self.column != leaf.column {
-            return None;
-        }
-        let terms = if leaf.negated {
-            &mut self.negatives
-        } else {
-            &mut self.positives
-        };
-        terms.push(leaf.term.to_string());
-        Some(())
-    }
-}
-
-struct TermLeaf<'a> {
-    negated: bool,
-    column: &'a str,
-    term: &'a str,
-}
-
-/// Parses `[NOT] matches_term(lower(column), 'term')` where the term is ASCII
-/// lowercase letters and digits. `matches_term` matches such a term exactly
-/// where the lowercased text has it as a whole token, so its native posting
-/// holds exactly the matching rows.
-fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
-    let (negated, expr) = match expr {
-        Expr::Not(inner) => (true, inner.as_ref()),
-        expr => (false, expr),
-    };
-    let Expr::ScalarFunction(func) = expr else {
-        return None;
-    };
-    let [
-        Expr::ScalarFunction(lower),
-        Expr::Literal(
-            ScalarValue::Utf8(Some(term))
-            | ScalarValue::LargeUtf8(Some(term))
-            | ScalarValue::Utf8View(Some(term)),
-            _,
-        ),
-    ] = func.args.as_slice()
-    else {
-        return None;
-    };
-    let [Expr::Column(column)] = lower.args.as_slice() else {
-        return None;
-    };
-    // `TermConjunction` reads an empty column name as no term leaf at all.
-    (func.name() == "matches_term"
-        && lower.name() == "lower"
-        && !column.name.is_empty()
-        && !term.is_empty()
-        && index::fulltext_index::native::is_indexed_term(term)
-        && term
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
-    .then_some(TermLeaf {
-        negated,
-        column: &column.name,
-        term,
-    })
 }
 
 impl AggrFilters {
     /// Strict mode for metadata counts: returns `None` if any conjunct is neither a
-    /// time-index comparison, an equality between the leftmost primary key column
-    /// and a literal, nor a term leaf (see [`term_leaf`]). Term leaves must share
-    /// one string column and include a positive one.
+    /// time-index comparison nor an equality between the leftmost primary key column
+    /// and a literal.
     fn new(metadata: &RegionMetadata, filters: &[Expr]) -> Option<Self> {
         let time_col = metadata.time_index_column();
         let time_unit = time_col.column_schema.data_type.as_timestamp()?.unit();
@@ -902,18 +677,9 @@ impl AggrFilters {
         let mut encoded_targets = Vec::new();
         let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
         let mut contradictory = false;
-        let mut terms = TermConjunction {
-            column: String::new(),
-            positives: Vec::new(),
-            negatives: Vec::new(),
-        };
         for expr in conjuncts {
             if time_filter(expr, &time_index.name, &time_type) {
                 let _ = time_window.apply_conjunct(expr, &time_index.name, &time_type);
-                continue;
-            }
-            if let Some(leaf) = term_leaf(expr) {
-                terms.push(leaf)?;
                 continue;
             }
             let pk0 = leftmost_primary_key(metadata)?;
@@ -930,24 +696,6 @@ impl AggrFilters {
             }
             leftmost_values.push(val);
         }
-        let terms = if terms.column.is_empty() {
-            None
-        } else {
-            // A negated leaf alone would also count the rows whose text is NULL.
-            let column = metadata.column_by_name(&terms.column)?;
-            if terms.positives.is_empty() || !column.column_schema.data_type.is_string() {
-                return None;
-            }
-            // Only lowered native postings can count.
-            let options = column.column_schema.fulltext_options().ok()??;
-            if !options.enable
-                || options.backend == FulltextBackend::Bloom
-                || options.case_sensitive
-            {
-                return None;
-            }
-            Some(terms)
-        };
         let codec = (!leftmost_values.is_empty()).then(|| build_primary_key_codec(metadata));
         Some(Self {
             time_unit,
@@ -960,7 +708,6 @@ impl AggrFilters {
             contradictory,
             required_not_null_col_ids: BTreeSet::new(),
             required_null_col_ids: BTreeSet::new(),
-            terms,
         })
     }
 
@@ -1091,7 +838,6 @@ impl AggrFilters {
             contradictory,
             required_not_null_col_ids,
             required_null_col_ids,
-            terms: None,
         })
     }
 
@@ -1413,7 +1159,7 @@ mod tests {
         let mut classification = classify(input, request, true)?;
         let no_deletes = evidence(input, &classification);
         classification.retain_exact(input, &no_deletes);
-        resolve(input, classification, time_flags, true, false)
+        resolve(input, classification, time_flags, true)
     }
 
     fn exact_count(input: &ScanInput, request: &ScanRequest) -> Option<usize> {
@@ -1651,58 +1397,6 @@ mod tests {
         input.append_mode = true;
         assert_eq!(exact_count(&input, &ScanRequest::default()), None);
     }
-    #[test]
-    fn test_term_candidates_need_column_fulltext_index() {
-        use crate::sst::file::ColumnIndexMetadata;
-        use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
-
-        let with_indexes = |indexes: Vec<ColumnIndexMetadata>| {
-            FileHandle::new(
-                FileMeta {
-                    available_indexes: [IndexType::FulltextIndex].into_iter().collect(),
-                    indexes,
-                    ..Default::default()
-                },
-                new_noop_file_purger(),
-            )
-        };
-        let index = |column_id, json_path: Option<&str>, kind| ColumnIndexMetadata {
-            column_id,
-            json_path: json_path.map(|path| vec![path.to_string()]),
-            created_indexes: [kind].into_iter().collect(),
-            fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
-        };
-        for (indexes, expected) in [
-            // Manifests before per-column records.
-            (vec![], false),
-            (vec![index(2, None, IndexType::FulltextIndex)], false),
-            (vec![index(1, Some("a"), IndexType::FulltextIndex)], false),
-            (vec![index(1, None, IndexType::InvertedIndex)], false),
-            // Bloom and legacy Tantivy indexes.
-            (
-                vec![ColumnIndexMetadata {
-                    fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
-                    ..index(1, None, IndexType::FulltextIndex)
-                }],
-                false,
-            ),
-            (
-                vec![ColumnIndexMetadata {
-                    fulltext_bloom_version: 0,
-                    ..index(1, None, IndexType::FulltextIndex)
-                }],
-                false,
-            ),
-            (vec![index(1, None, IndexType::FulltextIndex)], true),
-        ] {
-            assert_eq!(
-                has_column_fulltext_index(&with_indexes(indexes.clone()), 1),
-                expected,
-                "{indexes:?}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn test_metadata_aggr_classifies_files() {
         for (files, exact_rows, exact, remaining) in [
@@ -1842,87 +1536,6 @@ mod tests {
         );
         for append_mode in [false, true] {
             assert!(!footer_proves_visible_rows(&missing_group, 4, append_mode));
-        }
-    }
-
-    #[test]
-    fn test_aggr_filters_term_conjunction() {
-        use common_function::function::FunctionRef;
-        use common_function::function_factory::ScalarFunctionFactory;
-        use common_function::scalars::matches_term::MatchesTermFunction;
-        use datatypes::schema::{FulltextAnalyzer, FulltextOptions};
-
-        let udf =
-            ScalarFunctionFactory::from(Arc::new(MatchesTermFunction::default()) as FunctionRef)
-                .provide(Default::default());
-        let term = |column: &str, term: &str| {
-            udf.call(vec![
-                datafusion::functions::string::lower().call(vec![col(column)]),
-                lit(term),
-            ])
-        };
-        let not = |expr: Expr| Expr::Not(Box::new(expr));
-        let indexed = |case_sensitive, backend| {
-            let mut metadata = metadata_with_primary_key(vec![0, 1], false);
-            metadata.column_metadatas[0]
-                .column_schema
-                .set_fulltext_options(&FulltextOptions::new_unchecked(
-                    true,
-                    FulltextAnalyzer::English,
-                    case_sensitive,
-                    backend,
-                    1,
-                    0.01,
-                ))
-                .unwrap();
-            metadata
-        };
-        let metadata = indexed(false, FulltextBackend::Tantivy);
-        let parse =
-            |filters: Vec<Expr>| AggrFilters::new(&metadata, &filters).map(|filters| filters.terms);
-        let terms = |positives: &[&str], negatives: &[&str]| {
-            Some(Some(TermConjunction {
-                column: "k0".to_string(),
-                positives: positives.iter().map(|s| s.to_string()).collect(),
-                negatives: negatives.iter().map(|s| s.to_string()).collect(),
-            }))
-        };
-        let ts = lit(ScalarValue::TimestampMillisecond(Some(0), None));
-
-        assert_eq!(
-            parse(vec![
-                term("k0", "a"),
-                term("k0", "b2").and(not(term("k0", "c"))),
-                col("ts").gt_eq(ts),
-            ]),
-            terms(&["a", "b2"], &["c"])
-        );
-        assert_eq!(parse(vec![col("k0").eq(lit("x"))]), Some(None));
-        for filters in [
-            // The complement of a posting also holds NULL text.
-            vec![not(term("k0", "a"))],
-            vec![term("k0", "a"), term("v0", "b")],
-            vec![term("", "a")],
-            // Not a string column.
-            vec![term("v0", "a")],
-            // Not single native tokens of lowercased text.
-            vec![term("k0", "A")],
-            vec![term("k0", "a_b")],
-            vec![term("k0", "")],
-            vec![term("k0", "a"), term("k0", "a b")],
-            // Disjunctions and term calls on the raw column.
-            vec![term("k0", "a").or(term("k0", "b"))],
-            vec![udf.call(vec![col("k0"), lit("a")])],
-        ] {
-            assert_eq!(parse(filters.clone()), None, "{filters:?}");
-        }
-        // The column must have lowered native postings.
-        for metadata in [
-            metadata_with_primary_key(vec![0, 1], false),
-            indexed(true, FulltextBackend::Tantivy),
-            indexed(false, FulltextBackend::Bloom),
-        ] {
-            assert!(AggrFilters::new(&metadata, &[term("k0", "a")]).is_none());
         }
     }
 

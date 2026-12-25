@@ -12,13 +12,6 @@ SELECT ts, msg FROM t_fulltext_bloom_v2_downgrade WHERE msg @@ 'hello_world' ORD
 
 SELECT ts, msg FROM t_fulltext_bloom_v2_downgrade WHERE msg @@ '错误error日志' ORDER BY ts;
 
-SHOW CREATE TABLE t_fulltext_native_downgrade;
-
--- Older binaries find no tantivy blob and scan without pruning.
-SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(lower(msg), 'error') ORDER BY ts;
-
-SELECT ts, msg FROM t_fulltext_native_downgrade WHERE matches_term(msg, 'Error') ORDER BY ts;
-
 SELECT ts, span_id, ts_end FROM t_column_encoding_downgrade ORDER BY ts;
 
 SELECT ts, label FROM t_inverted_segment_downgrade WHERE label = 'hit' ORDER BY ts;

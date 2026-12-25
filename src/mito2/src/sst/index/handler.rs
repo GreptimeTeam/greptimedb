@@ -201,11 +201,6 @@ pub trait IndexCreator: Send {
         Vec::new()
     }
 
-    /// Targets this creator dropped for the file; the output holds no index for them.
-    fn skipped_targets(&self) -> Vec<IndexTarget> {
-        Vec::new()
-    }
-
     /// Whether this creator participates in existing dense-key predecoding.
     fn needs_dense_pk(&self) -> bool {
         false

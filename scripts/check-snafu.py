@@ -42,13 +42,6 @@ def crate_of(path):
     return directory, name.replace("-", "_")
 
 
-def error_module(error_file, crate):
-    """Returns the module path of `error_file`, e.g. `index::fulltext_index::error`."""
-    crate_root, crate_name = crate
-    relative = os.path.relpath(error_file, os.path.join(crate_root, "src"))
-    return "::".join([crate_name, *os.path.splitext(relative)[0].split(os.sep)])
-
-
 def extract_variants(file_content):
     """Yields (enum, variant) for every variant with a snafu display."""
     enums = [(m.start(), m.group(1)) for m in ENUM_PATTERN.finditer(file_content)]
@@ -165,10 +158,7 @@ def is_used(error_file, enum, variant, crate, rust_files_content, exports):
         for prefix in candidates:
             if prefix not in content:
                 continue
-            paths = error_module_paths(prefix, content)
-            if prefix == crate_name:
-                paths.append(error_module(error_file, crate))
-            modules = "|".join(map(re.escape, paths))
+            modules = "|".join(map(re.escape, error_module_paths(prefix, content)))
             # Allow absolute paths like ::b::error, but not crate::b::error.
             if re.search(
                 rf"(?<![\w:])(?:::)?(?:{modules})::"

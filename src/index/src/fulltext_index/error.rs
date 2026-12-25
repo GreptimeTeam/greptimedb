@@ -19,6 +19,7 @@ use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, Snafu};
+use tantivy::DocAddress;
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
@@ -28,6 +29,35 @@ pub enum Error {
     Io {
         #[snafu(source)]
         error: IoError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Tantivy error"))]
+    Tantivy {
+        #[snafu(source)]
+        error: tantivy::TantivyError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Tantivy parser error"))]
+    TantivyParser {
+        #[snafu(source)]
+        error: tantivy::query::QueryParserError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Tantivy doc not found"))]
+    TantivyDocNotFound {
+        #[snafu(implicit)]
+        location: Location,
+        doc_addr: DocAddress,
+    },
+
+    #[snafu(display("Operate on a finished creator"))]
+    Finished {
         #[snafu(implicit)]
         location: Location,
     },
@@ -75,46 +105,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid native fulltext index: {reason}"))]
-    InvalidNativeIndex {
-        reason: &'static str,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Native fulltext index exceeds a format limit: {reason}"))]
-    NativeIndexTooLarge {
-        reason: &'static str,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "A row needs {bytes} bytes of native index terms, over the budget of {budget}"
-    ))]
-    RowOverBudget {
-        bytes: usize,
-        budget: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to build a native fulltext index directory"))]
-    BuildNativeDirectory {
-        #[snafu(source)]
-        error: fst::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to decode a native fulltext index directory"))]
-    DecodeNativeDirectory {
-        #[snafu(source)]
-        error: fst::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to serialize to json"))]
     SerializeToJson {
         #[snafu(source)]
@@ -137,9 +127,12 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
+            Tantivy { .. } | TantivyDocNotFound { .. } => StatusCode::Internal,
+            TantivyParser { .. } => StatusCode::InvalidSyntax,
+
             BiErrors { .. } => StatusCode::Internal,
 
-            Io { .. } | Join { .. } | Aborted { .. } => StatusCode::Unexpected,
+            Io { .. } | Finished { .. } | Join { .. } | Aborted { .. } => StatusCode::Unexpected,
 
             BloomFilterFinish { source, .. } => source.status_code(),
             PuffinAddBlob { source, .. } => source.status_code(),
@@ -147,11 +140,6 @@ impl ErrorExt for Error {
             External { source, .. } => source.status_code(),
 
             SerializeToJson { .. } | DeserializeFromJson { .. } => StatusCode::Internal,
-
-            InvalidNativeIndex { .. } | DecodeNativeDirectory { .. } => StatusCode::Internal,
-            RowOverBudget { .. } | NativeIndexTooLarge { .. } | BuildNativeDirectory { .. } => {
-                StatusCode::Unexpected
-            }
         }
     }
 

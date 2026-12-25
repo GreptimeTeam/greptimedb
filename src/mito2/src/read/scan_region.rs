@@ -526,15 +526,6 @@ impl ScanRegion {
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
 
-    /// Returns true if the request is a row count that the term postings of
-    /// an append-mode region's files may answer.
-    fn may_split_term_count(&self) -> bool {
-        self.use_unordered_scan()
-            && self.experimental_metadata_aggr
-            && !self.ignore_fulltext_index
-            && aggr::counts_term_rows(&self.version.metadata, &self.request)
-    }
-
     /// Returns true if the region can use series scan for current request.
     fn use_series_scan(&self) -> bool {
         self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
@@ -605,11 +596,9 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan, and UnorderedScan for term counts, consume a split.
-        // Other scanners can still use a full count when every source is
-        // covered.
-        let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+        // Only SeqScan consumes a split. Other scanners can still use a
+        // full count when every source is covered.
+        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -2572,22 +2561,6 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
-/// Properties of the residual scanner of a statistics split: its rows are no
-/// longer the whole result, and it keeps the region identity of `parent`.
-pub(crate) fn residual_properties(
-    residual: ScannerProperties,
-    parent: &ScannerProperties,
-) -> ScannerProperties {
-    let mut properties = residual
-        .with_total_rows_is_exact(false)
-        .with_metadata_aggr_stats(None);
-    properties.set_logical_region(parent.is_logical_region());
-    if let Some(region_id) = parent.query_load_region_id() {
-        properties.set_query_load_region_id(region_id);
-    }
-    properties
-}
-
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprints].
     ///
@@ -2747,30 +2720,6 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
-    }
-
-    /// Returns a context that reads the memtables and only the files at
-    /// `remaining_file_indices`, keeping the current grouping of their ranges.
-    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
-        let input = &self.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
-            .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
-        let ranges = self
-            .ranges
-            .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
-            .collect();
-        Some(Self::with_ranges(residual, ranges, self.query_start))
     }
 
     /// Formats a region scanner for an EXPLAIN plan.

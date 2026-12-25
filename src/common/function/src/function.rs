@@ -22,8 +22,7 @@ use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs};
 use datafusion_common::DataFusionError;
 use datafusion_common::arrow::array::ArrayRef;
 use datafusion_common::config::{ConfigEntry, ConfigExtension, ExtensionOptions};
-use datafusion_expr::simplify::ExprSimplifyResult;
-use datafusion_expr::{Expr, ScalarFunctionArgs, Signature};
+use datafusion_expr::{ScalarFunctionArgs, Signature};
 use session::context::{QueryContextBuilder, QueryContextRef};
 
 use crate::state::FunctionState;
@@ -116,11 +115,6 @@ pub trait Function: fmt::Display + Sync + Send {
 
     fn aliases(&self) -> &[String] {
         &[]
-    }
-
-    /// Rewrites a call into an equivalent expression at plan time.
-    fn simplify(&self, args: Vec<Expr>) -> datafusion_common::Result<ExprSimplifyResult> {
-        Ok(ExprSimplifyResult::Original(args))
     }
 
     /// Returns the return field for this function given the input fields.
