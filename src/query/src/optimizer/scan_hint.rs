@@ -263,8 +263,8 @@ impl ScanHintRule {
         Self::with_select_term_rows(&plan, input, scan, provider)
     }
 
-    /// Returns the input of `plan` if it projects only plain columns, the
-    /// only output the physical rule maps onto the proven scan.
+    /// The physical rule maps only plain column projections onto the proven
+    /// scan.
     fn plain_projection_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
         match plan {
             LogicalPlan::Projection(projection)
@@ -279,9 +279,8 @@ impl ScanHintRule {
         }
     }
 
-    /// Returns `input` as a filter of only term filters over a scan without a
-    /// limit, with that scan and its provider, if the provider still accepts
-    /// the hint.
+    /// Matches a term-only filter over a scan without a limit whose provider
+    /// still accepts the hint.
     fn term_filtered_scan(
         input: &LogicalPlan,
     ) -> Option<(&Filter, &TableScan, &DummyTableProvider)> {
@@ -289,12 +288,15 @@ impl ScanHintRule {
             return None;
         };
         let scan = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none())?;
-        let provider = scan
-            .source
-            .downcast_ref::<DefaultTableSource>()
-            .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
-            .filter(|provider| provider.needs_select_term_rows())?;
+        let provider = Self::dummy_provider(scan).filter(|p| p.needs_select_term_rows())?;
         Some((filter, scan, provider))
+    }
+
+    fn dummy_provider(scan: &TableScan) -> Option<&DummyTableProvider> {
+        scan.source
+            .downcast_ref::<DefaultTableSource>()?
+            .table_provider
+            .downcast_ref::<DummyTableProvider>()
     }
 
     /// Returns the columns the term filters of `filter` read, including the
@@ -341,8 +343,6 @@ impl ScanHintRule {
             }))
     }
 
-    /// Rebuilds `plan` over `input` with `scan` reading a copy of `provider`
-    /// that selects the term filter rows.
     fn with_select_term_rows(
         plan: &LogicalPlan,
         input: &LogicalPlan,
@@ -377,29 +377,14 @@ impl ScanHintRule {
             return Ok(Transformed::no(plan));
         };
         // Plain columns keep their names, so the key names a scan column.
-        let input = match sort.input.as_ref() {
-            LogicalPlan::Projection(projection)
-                if projection
-                    .expr
-                    .iter()
-                    .all(|expr| matches!(expr, Expr::Column(_))) =>
-            {
-                &projection.input
-            }
-            _ => &sort.input,
-        };
-        let LogicalPlan::Filter(filter) = input.as_ref() else {
+        let input = Self::plain_projection_input(&sort.input).unwrap_or(sort.input.as_ref());
+        let LogicalPlan::Filter(filter) = input else {
             return Ok(Transformed::no(plan));
         };
         let Some(scan) = scan_under_term_filter(input).filter(|scan| scan.fetch.is_none()) else {
             return Ok(Transformed::no(plan));
         };
-        let Some(provider) = scan
-            .source
-            .downcast_ref::<DefaultTableSource>()
-            .and_then(|source| source.table_provider.downcast_ref::<DummyTableProvider>())
-            .filter(|provider| provider.needs_time_topk())
-        else {
+        let Some(provider) = Self::dummy_provider(scan).filter(|p| p.needs_time_topk()) else {
             return Ok(Transformed::no(plan));
         };
         if key.name

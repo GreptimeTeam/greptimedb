@@ -762,7 +762,6 @@ impl RegionScanExec {
         let Some(ScanSplit::TermRows(selection)) = self.take_split(ScanSplitKind::TermRows) else {
             return Ok(None);
         };
-        // Neither part keeps this scan's series layout or ordering.
         let part = |scanner| {
             let mut part = Self::new(
                 scanner,

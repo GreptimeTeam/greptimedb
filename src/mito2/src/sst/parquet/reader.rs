@@ -281,12 +281,14 @@ fn selected_proven_offsets(
     rows: &RoaringBitmap,
     start: u64,
     len: usize,
+    proven: usize,
 ) -> Vec<usize> {
     let is_proven = |offset: usize| rows.contains((start + offset as u64) as u32);
+    let mut offsets = Vec::with_capacity(proven);
     let Some(row_selection) = row_selection else {
-        return (0..len).filter(|&offset| is_proven(offset)).collect();
+        offsets.extend((0..len).filter(|&offset| is_proven(offset)));
+        return offsets;
     };
-    let mut offsets = Vec::new();
     let mut position = 0;
     for selector in row_selection.iter() {
         if !selector.skip {
@@ -810,21 +812,23 @@ impl ParquetReaderBuilder {
             .collect::<Result<HashMap<_, _>>>()?;
 
         let time_topk = match &self.proven_rows {
-            Some(ProvenRows::TimeTopK(selection)) => Some(selection.clone()),
+            Some(ProvenRows::TimeTopK(selection)) => {
+                let name = &read_format
+                    .metadata()
+                    .time_index_column()
+                    .column_schema
+                    .name;
+                arrow_metadata
+                    .schema()
+                    .index_of(name)
+                    .ok()
+                    .map(|time_index| TimeTopKRead {
+                        selection: selection.clone(),
+                        time_index,
+                    })
+            }
             _ => None,
         };
-        let time_topk = time_topk.and_then(|selection| {
-            let name = &read_format
-                .metadata()
-                .time_index_column()
-                .column_schema
-                .name;
-            let time_index = arrow_metadata.schema().index_of(name).ok()?;
-            Some(TimeTopKRead {
-                selection,
-                time_index,
-            })
-        });
         let reader_builder = RowGroupReaderBuilder {
             // A compaction reads its L0 inputs once; sharing them would evict the
             // outputs later merges and queries reuse.
@@ -2192,10 +2196,6 @@ impl RowGroupReaderBuilder {
         if len == 0 || start + len > u64::from(u32::MAX) + 1 {
             return Ok(build_ctx.row_selection.clone());
         }
-        // At its peak the scratch space holds, per proven row of the row
-        // group, its offset, time and sorted time, and the range and up to two
-        // selectors of the row selection being built. The Top-K only saves
-        // reads, so without the memory the row group is read in full.
         let proven = selection
             .rows
             .range_cardinality(start as u32..=(start + len - 1) as u32)
@@ -2203,11 +2203,14 @@ impl RowGroupReaderBuilder {
         if proven <= selection.fetch {
             return Ok(build_ctx.row_selection.clone());
         }
-        let scratch = proven
-            * (size_of::<usize>()
-                + 2 * size_of::<i64>()
-                + size_of::<Range<usize>>()
-                + 2 * size_of::<RowSelector>());
+        // At its peak the scratch space holds, per proven row of the row
+        // group, its offset, time and sorted time, and the selectors of the
+        // row selection being built. A fragmented selection has a skip and a
+        // select per row plus a trailing skip, and `from_consecutive_ranges`
+        // grows its buffer to up to twice that. The Top-K only saves reads,
+        // so without the memory the row group is read in full.
+        let scratch = proven * (size_of::<usize>() + 2 * size_of::<i64>())
+            + (4 * proven + 2) * size_of::<RowSelector>();
         let _reservation = match &self.memory_tracker {
             Some(tracker) => match tracker.try_reserve_optional(scratch) {
                 Some(reservation) => Some(reservation),
@@ -2220,20 +2223,23 @@ impl RowGroupReaderBuilder {
             &selection.rows,
             start,
             len as usize,
+            proven,
         );
         let count = offsets.len();
         if count <= selection.fetch {
             return Ok(build_ctx.row_selection.clone());
         }
         let select = |offsets: &mut dyn Iterator<Item = usize>| {
-            let mut ranges: Vec<Range<usize>> = Vec::new();
-            for offset in offsets {
-                match ranges.last_mut() {
-                    Some(range) if range.end == offset => range.end += 1,
-                    _ => ranges.push(offset..offset + 1),
+            let mut offsets = offsets.peekable();
+            let ranges = std::iter::from_fn(|| {
+                let start = offsets.next()?;
+                let mut end = start + 1;
+                while offsets.next_if_eq(&end).is_some() {
+                    end += 1;
                 }
-            }
-            RowSelection::from_consecutive_ranges(ranges.into_iter(), len as usize)
+                Some(start..end)
+            });
+            RowSelection::from_consecutive_ranges(ranges, len as usize)
         };
         let candidates = select(&mut offsets.iter().copied());
         let mask = ProjectionMask::roots(
@@ -5310,11 +5316,11 @@ mod tests {
         ]);
         assert_eq!(
             vec![0, 1, 5],
-            selected_proven_offsets(Some(&selection), &rows, 10, 8)
+            selected_proven_offsets(Some(&selection), &rows, 10, 8, 5)
         );
         assert_eq!(
             vec![0, 1, 3, 5, 7],
-            selected_proven_offsets(None, &rows, 10, 8)
+            selected_proven_offsets(None, &rows, 10, 8, 5)
         );
     }
 

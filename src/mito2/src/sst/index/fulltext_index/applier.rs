@@ -1079,26 +1079,26 @@ mod tests {
             writer.finish().unwrap()
         };
         let lowered = blob(false);
-        let count = async |positives: &[&str], negatives: &[&str]| {
+        let term_rows = async |positives: &[&str], negatives: &[&str]| {
             FulltextIndexApplier::native_term_rows(&lowered, rows.len(), positives, negatives)
                 .await
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
         };
-        assert_eq!(count(&["error"], &[]).await, Some(vec![0, 1, 2, 5]));
-        assert_eq!(count(&["error", "disk"], &[]).await, Some(vec![0, 5]));
-        assert_eq!(count(&["error"], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(term_rows(&["error"], &[]).await, Some(vec![0, 1, 2, 5]));
+        assert_eq!(term_rows(&["error", "disk"], &[]).await, Some(vec![0, 5]));
+        assert_eq!(term_rows(&["error"], &["disk"]).await, Some(vec![1, 2]));
         assert_eq!(
-            count(&["error"], &["retry", "full"]).await,
+            term_rows(&["error"], &["retry", "full"]).await,
             Some(vec![1, 2])
         );
-        assert_eq!(count(&["error", "warn"], &[]).await, Some(vec![]));
-        assert_eq!(count(&["missing"], &["error"]).await, Some(vec![]));
+        assert_eq!(term_rows(&["error", "warn"], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&["missing"], &["error"]).await, Some(vec![]));
         // The complement of a posting would also hold rows without text.
-        assert_eq!(count(&[], &["error"]).await, None);
+        assert_eq!(term_rows(&[], &["error"]).await, None);
         let long = "x".repeat(MAX_TERM_BYTES + 1);
-        assert_eq!(count(&[&long], &[]).await, None);
-        assert_eq!(count(&["error"], &[&long]).await, None);
+        assert_eq!(term_rows(&[&long], &[]).await, None);
+        assert_eq!(term_rows(&["error"], &[&long]).await, None);
 
         let sensitive = blob(true);
         assert_eq!(

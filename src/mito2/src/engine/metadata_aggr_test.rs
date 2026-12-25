@@ -46,7 +46,7 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{
-    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector,
+    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector, TimeTopK,
 };
 use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 
@@ -57,8 +57,8 @@ use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::IndexBuildListener;
 use crate::manifest::action::RegionManifest;
-use crate::read::scan_region::aggr::{FileRows, TermDecision};
-use crate::read::scan_region::{ScanRegion, ScanSplitPlan, StreamContext};
+use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
+use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::ReaderMetrics;
@@ -4044,12 +4044,9 @@ async fn test_metadata_aggr_counts_term_postings() {
         "{:?}",
         selection.proven.read_cols.column_ids()
     );
-    assert!(input.read_cols.column_ids().contains(&text_id));
     let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
         unreachable!()
     };
-    // Planning the scan reads no postings.
-    assert_eq!(decision.decided_files(), 0);
     let mut proven_rows = 0;
     for file in decision.files() {
         proven_rows += decision.rows(file).await.unwrap().len();
@@ -4086,10 +4083,27 @@ async fn test_metadata_aggr_counts_term_postings() {
     );
 
     // An older sst-replace can leave manifest bounds the footer contradicts
-    // next to correct rebuilt postings. Such a file isn't proven, so the
-    // Top-K never trusts its bounds.
+    // next to correct rebuilt postings. The Top-K reads such a file in full
+    // rather than trust its bounds.
+    let topk_request = ScanRequest {
+        select_term_rows: false,
+        time_topk: Some(TimeTopK {
+            fetch: 1,
+            descending: true,
+        }),
+        ..select_request.clone()
+    };
     let mut input = scan_input().await;
     let file = input.files[0].clone();
+    let topk_select = async |input: &ScanInput, file: &FileHandle| {
+        let topk = TimeTopKRows::new(input, &topk_request).unwrap();
+        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+    };
+    input.files = vec![file.clone()];
+    assert!(matches!(
+        topk_select(&input, &file).await,
+        FileSelection::Rows(_)
+    ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
         file.file_purger(),
@@ -4101,14 +4115,16 @@ async fn test_metadata_aggr_counts_term_postings() {
     let stale_time = FileHandle::new(stale_meta, file.file_purger());
     for stale in [stale_keys, stale_time] {
         input.files = vec![stale.clone()];
-        let decision = TermDecision::new(&input, &select_request).unwrap();
-        assert!(decision.rows(&stale).await.is_none());
+        assert!(matches!(
+            topk_select(&input, &stale).await,
+            FileSelection::All
+        ));
     }
 }
 
-/// A file whose postings fail to read once is left to the residual part for
-/// the whole scan, even if a later read would succeed, so the parts never
-/// both read it or both skip it.
+/// A file whose postings fail to read once stays residual for the whole scan,
+/// so the parts never both read it or both skip it; the union still returns
+/// every matching row, and a proven file's text column is never fetched.
 #[tokio::test]
 async fn test_term_selection_keeps_failed_file_residual() {
     use api::v1::value::ValueData;

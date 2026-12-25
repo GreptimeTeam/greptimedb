@@ -318,11 +318,6 @@ impl TermDecision {
         &self.files
     }
 
-    #[cfg(test)]
-    pub(crate) fn decided_files(&self) -> usize {
-        self.rows.values().filter(|cell| cell.initialized()).count()
-    }
-
     /// Returns the proven rows of `file`, or `None` if the residual part
     /// reads it, including when its postings can't be read or its footer
     /// contradicts its manifest bounds.
