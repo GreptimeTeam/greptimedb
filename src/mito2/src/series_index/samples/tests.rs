@@ -1053,26 +1053,39 @@ async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
     };
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+    let cached = super::CachedPage::new(Page::Leaf(blocks));
+    assert!(matches!(cached, super::CachedPage::Packed(_)));
 
-    let reader = format.reader(store, handle).await.unwrap();
-    let full = reader
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut request = full_request();
-    request.start = Some(1);
-    request.end = Some(4);
-    let clipped = reader
-        .read(request)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let full = collect_rows(&full);
-    assert_eq!(full, rows);
-    assert_eq!(collect_rows(&clipped), full[1..4]);
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    // Plain pages without a cache, then packed ones from a cold and a warm cache.
+    for cache in [None, strategy.narthex_cache(), strategy.narthex_cache()] {
+        let reader =
+            reader::SamplesReader::open_cached(store.clone(), handle.clone(), REGION_DIR, cache)
+                .await
+                .unwrap();
+        let full = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut request = full_request();
+        request.start = Some(1);
+        request.end = Some(4);
+        let clipped = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full = collect_rows(&full);
+        assert_eq!(full, rows);
+        assert_eq!(collect_rows(&clipped), full[1..4]);
+    }
 }
 
 #[tokio::test]
@@ -1324,35 +1337,48 @@ async fn last_row_tail_reduces_strict_shuffled_blocks() {
         blocks[0].columns[3].payload.encoding,
         SHUFFLED_FLOAT64_ENCODING
     );
-    let reader = format.reader(store, handle).await.unwrap();
-    let mut request = full_request();
-    request.selection = select_ids(1, [7]);
-    let mut narrowed_request = request.clone();
-    narrowed_request.last_row_block_tail = true;
-    let narrowed = reader
-        .read(narrowed_request)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let narrowed_rows = collect_rows(&narrowed);
-    assert!(
-        !narrowed_rows.is_empty() && narrowed_rows.len() <= 2,
-        "only the final tail may remain: {narrowed_rows:?}"
-    );
-    let tail = &rows[rows.len() - 2..];
-    assert_eq!(narrowed_rows.last(), tail.last());
-    assert!(
-        narrowed_rows.iter().all(|row| tail.contains(row)),
-        "{narrowed_rows:?}"
-    );
-    let all = reader
-        .read(request)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(collect_rows(&all), rows);
+    let cached = super::CachedPage::new(Page::Leaf(blocks));
+    assert!(matches!(cached, super::CachedPage::Packed(_)));
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    // A plain page without a cache, then a packed one.
+    for cache in [None, strategy.narthex_cache()] {
+        let reader =
+            reader::SamplesReader::open_cached(store.clone(), handle.clone(), REGION_DIR, cache)
+                .await
+                .unwrap();
+        let mut request = full_request();
+        request.selection = select_ids(1, [7]);
+        let mut narrowed_request = request.clone();
+        narrowed_request.last_row_block_tail = true;
+        let narrowed = reader
+            .read(narrowed_request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let narrowed_rows = collect_rows(&narrowed);
+        assert!(
+            !narrowed_rows.is_empty() && narrowed_rows.len() <= 2,
+            "only the final tail may remain: {narrowed_rows:?}"
+        );
+        let tail = &rows[rows.len() - 2..];
+        assert_eq!(narrowed_rows.last(), tail.last());
+        assert!(
+            narrowed_rows.iter().all(|row| tail.contains(row)),
+            "{narrowed_rows:?}"
+        );
+        let all = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(collect_rows(&all), rows);
+    }
 }
 
 #[tokio::test]
