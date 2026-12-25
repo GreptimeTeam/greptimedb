@@ -251,6 +251,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after TimeRangeJoinChunk_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|
@@ -480,6 +481,7 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after SliceAggCache_| SAME TEXT AS ABOVE_|
 | physical_plan after RemoveDuplicateRule_| SAME TEXT AS ABOVE_|
 | physical_plan after SeriesFrameOutput_| SAME TEXT AS ABOVE_|
+| physical_plan after TimeRangeJoinChunk_| SAME TEXT AS ABOVE_|
 | physical_plan after SanityCheckPlan_| SAME TEXT AS ABOVE_|
 | physical_plan_| FusedSeriesExec_|
 |_| native_tree=[_|

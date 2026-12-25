@@ -333,6 +333,22 @@ async fn test_time_range_join_chunk_select_e2e() {
                 "enabled={enabled}: {metrics}"
             );
         }
+
+        for prefix in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+            let sql = format!("{prefix} {query}");
+            let output = execute_sql_with_time_range_join_chunk(&frontend, &sql, enabled).await;
+            let explain = output_to_pretty_string(output).await;
+            assert_eq!(
+                explain.contains("TimeRangeJoinChunkExec: join_segments=4"),
+                enabled,
+                "{prefix} enabled={enabled}: {explain}"
+            );
+            assert_eq!(
+                explain.contains("ThrottleExec"),
+                enabled,
+                "{prefix} enabled={enabled}: {explain}"
+            );
+        }
     }
 }
 

@@ -87,7 +87,7 @@ use crate::optimizer::sst_manifest_aggregate::{
     SstManifestAggregatePlanner, SstManifestAggregateRule,
 };
 use crate::optimizer::string_normalization::StringNormalizationRule;
-use crate::optimizer::time_range_chunk;
+use crate::optimizer::time_range_chunk::TimeRangeJoinChunk;
 use crate::optimizer::topk_filter_batch::TopKFilterBatchSize;
 use crate::optimizer::transcribe_atat::TranscribeAtatRule;
 use crate::optimizer::type_conversion::TypeConversionRule;
@@ -344,6 +344,8 @@ impl QueryEngineState {
             SanityCheckPlan {}.name(),
         );
         physical_optimizer.rules.push(Arc::new(SeriesFrameOutput));
+        // Chunk joins after partition and sort requirements settle, before the final sanity check.
+        physical_optimizer.rules.push(Arc::new(TimeRangeJoinChunk));
         physical_optimizer.rules.push(Arc::new(SanityCheckPlan {}));
 
         let session_state = SessionStateBuilder::new()
@@ -769,13 +771,7 @@ impl QueryPlanner for DfQueryPlanner {
             .physical_planner
             .create_physical_plan(logical_plan, effective_session)
             .await?;
-        time_range_chunk::maybe_wrap_physical_plan(
-            logical_plan,
-            physical_plan,
-            effective_session,
-            &self.physical_planner,
-        )
-        .await
+        Ok(physical_plan)
     }
 }
 

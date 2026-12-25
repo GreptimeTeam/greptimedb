@@ -33,15 +33,15 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, SchemaRef};
 use common_telemetry::{debug, info};
 use common_time::timestamp::TimeUnit;
-use datafusion::catalog::Session;
+use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     Partitioning, PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
-use datafusion::physical_planner::DefaultPhysicalPlanner;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Column, Result as DfResult, ScalarValue, internal_err};
 use datafusion_expr::{Expr, Filter, LogicalPlan, Operator, TableScan, binary_expr};
@@ -66,32 +66,42 @@ fn reject_none<T>(site: &str, step: &str, line: u32) -> DfResult<Option<T>> {
     Ok(None)
 }
 
-/// Wraps `physical_plan` when the experimental time-range join chunk rule and
-/// its safety checks succeed; otherwise returns the original plan unchanged.
-///
-/// `logical_plan` and `planner` are kept for the planner hook's call shape; the
-/// join rule works from the physical plan and the session alone.
-pub(crate) async fn maybe_wrap_physical_plan(
-    _logical_plan: &LogicalPlan,
-    physical_plan: Arc<dyn ExecutionPlan>,
-    session: &dyn Session,
-    _planner: &DefaultPhysicalPlanner,
-) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let options = session
-        .config_options()
-        .extensions
-        .get::<TimeRangeChunkOptions>();
-    if options.is_some_and(|options| options.join) {
-        match join::try_wrap_join(&physical_plan, session).await {
-            Ok(Some(wrapped)) => return Ok(wrapped),
-            Ok(None) => {}
+/// Wraps the physical join subtree when the experimental time-range join chunk
+/// rule and its safety checks succeed; otherwise returns the plan unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct TimeRangeJoinChunk;
+
+impl PhysicalOptimizerRule for TimeRangeJoinChunk {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let enabled = config
+            .extensions
+            .get::<TimeRangeChunkOptions>()
+            .is_some_and(|options| options.join);
+        if !enabled {
+            return Ok(plan);
+        }
+        match join::try_wrap_join(&plan, config) {
+            Ok(Some(wrapped)) => Ok(wrapped),
+            Ok(None) => Ok(plan),
             Err(err) => {
                 debug!("{JOIN_EXEC_NAME} FE join wrap failed: {err}");
                 log_reject("fe", "try_wrap_join_error", line!());
+                Ok(plan)
             }
         }
     }
-    Ok(physical_plan)
+
+    fn name(&self) -> &str {
+        "TimeRangeJoinChunk"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
 }
 
 fn same_partitioning(left: &Partitioning, right: &Partitioning) -> bool {

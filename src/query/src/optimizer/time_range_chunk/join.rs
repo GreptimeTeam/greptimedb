@@ -37,7 +37,7 @@ use arrow::datatypes::{DataType, SchemaRef};
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_telemetry::info;
 use common_time::timestamp::TimeUnit;
-use datafusion::catalog::Session;
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, UnKnownColumn};
@@ -112,9 +112,9 @@ macro_rules! reject_template {
     }};
 }
 
-pub(crate) async fn try_wrap_join(
+pub(crate) fn try_wrap_join(
     physical_plan: &Arc<dyn ExecutionPlan>,
-    session: &dyn Session,
+    config: &ConfigOptions,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some(candidate) = find_join_candidate(physical_plan)? else {
         return Ok(None);
@@ -260,7 +260,7 @@ pub(crate) async fn try_wrap_join(
     if transformed.output_ordering() != physical_plan.output_ordering() {
         reject!("transformed_ordering");
     }
-    match SanityCheckPlan::new().optimize(transformed.clone(), session.config_options()) {
+    match SanityCheckPlan::new().optimize(transformed.clone(), config) {
         Ok(checked) => Ok(Some(checked)),
         Err(_) => reject!("sanity_check_plan"),
     }
