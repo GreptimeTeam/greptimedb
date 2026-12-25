@@ -1925,6 +1925,45 @@ fn long_in_list_drops_only_the_mask_cache_identity() {
     assert!(!request.table_ids.contains(8));
 }
 
+#[test]
+fn nested_long_in_list_drops_only_the_mask_cache_identity() {
+    let schema = series_schema();
+    let nullable = |count: usize| {
+        col("tag")
+            .in_list(
+                (0..count).map(|i| lit(format!("v{i}"))).collect::<Vec<_>>(),
+                false,
+            )
+            .or(col("tag").is_null())
+    };
+
+    // A list at the limit keeps the identity even below the filter's top level.
+    let at_limit = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS);
+    let (request, accepted) = series_read_request(&schema, &[&at_limit]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(vec![at_limit], request.filter_exprs.to_vec());
+
+    // One more literal drops it: the mask-cache key and weight walk the whole tree, so a nested
+    // list is hashed and weighed again for every stored block. The filter itself stays accepted.
+    let over = nullable(PREFILTER_CACHE_MAX_LIST_LITERALS + 1);
+    let (request, accepted) = series_read_request(&schema, &[&over]);
+    assert_eq!(vec![true], accepted);
+    assert_eq!(1, request.filters.len());
+    assert_eq!("tag", request.filters[0].column_name());
+    assert!(request.filter_exprs.is_empty());
+
+    // Any depth counts, and a dropped identity keeps every filter and the table restriction.
+    let deeper = over.and(col("tag").not_eq(lit("v0")));
+    let table_ids =
+        col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(vec![lit(7u32), lit(9u32)], false);
+    let (request, accepted) = series_read_request(&schema, &[&table_ids, &deeper]);
+    assert_eq!(vec![true, true], accepted);
+    assert_eq!(2, request.filters.len());
+    assert!(request.filter_exprs.is_empty());
+    assert!(request.table_ids.contains(9));
+    assert!(!request.table_ids.contains(8));
+}
+
 #[tokio::test]
 async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
     use common_time::{Timestamp, range::TimestampRange};

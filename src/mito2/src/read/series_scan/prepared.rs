@@ -30,6 +30,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
 };
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
@@ -223,12 +224,17 @@ fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> 
     Some(TableIdSelection::only(table_ids))
 }
 
-/// A literal `IN` list with more literals than this keeps no mask-cache identity.
-///
-/// One mask cache entry is keyed, weighed and stored per stored block, and both the key hash
-/// and the weight walk the whole predicate tree, so a longer list would pay its literals
-/// again for every block of a request. The filter itself is unaffected.
+/// Hashing and weighing a mask-cache key walks the predicate tree for every block.
+/// Skip mask caching for large `IN` lists while retaining the filter.
 const PREFILTER_CACHE_MAX_LIST_LITERALS: usize = 1024;
+
+/// Whether `expr` holds, at any depth, an `IN` list past [`PREFILTER_CACHE_MAX_LIST_LITERALS`].
+fn contains_long_in_list(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(matches!(node, Expr::InList(list) if list.list.len() > PREFILTER_CACHE_MAX_LIST_LITERALS))
+    })
+    .unwrap_or(true)
+}
 
 /// Pushes the supported conjuncts into the request.
 ///
@@ -279,13 +285,14 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
                 request.table_ids = selection;
             }
         }
-        // A request keeps the mask-cache identity only while none of its filters is a long list.
-        if matches!(expr, Expr::InList(list) if list.list.len() > PREFILTER_CACHE_MAX_LIST_LITERALS)
-        {
-            cache_identity = false;
-            predicates.clear();
-        } else if cache_identity {
-            predicates.push((*expr).clone());
+        // The identity is dropped once; the remaining filters are then neither inspected nor cloned.
+        if cache_identity {
+            if contains_long_in_list(expr) {
+                cache_identity = false;
+                predicates.clear();
+            } else {
+                predicates.push((*expr).clone());
+            }
         }
         request.filters.push(filter);
         accepted.push(true);
