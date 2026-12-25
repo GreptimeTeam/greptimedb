@@ -619,13 +619,11 @@ mod tests {
         )
     }
 
-    /// Returns a JSON2 layout v2 root column holding the given raw Variant parts.
-    fn raw_variant_column(
-        column: &str,
-        parts: &[(Option<&[u8]>, Option<&[u8]>)],
-    ) -> (Field, ArrayRef) {
-        let metadata: ArrayRef = Arc::new(BinaryViewArray::from_iter(parts.iter().map(|x| x.0)));
-        let value: ArrayRef = Arc::new(BinaryViewArray::from_iter(parts.iter().map(|x| x.1)));
+    /// Returns a JSON2 layout v2 root column with two rows: an empty value and `value`.
+    fn raw_variant_column(column: &str, metadata: &[u8], value: &[u8]) -> (Field, ArrayRef) {
+        let empty: &[u8] = b"";
+        let metadata: ArrayRef = Arc::new(BinaryViewArray::from_iter([Some(metadata); 2]));
+        let value: ArrayRef = Arc::new(BinaryViewArray::from_iter([Some(empty), Some(value)]));
         let children = Fields::from(vec![
             Arc::new(Field::new(
                 VARIANT_METADATA_FIELD,
@@ -867,11 +865,7 @@ mod tests {
     #[test]
     fn test_empty_variant_bytes_mark_root_opaque_per_group() {
         let (metadata, value) = variant_parts(r#"{"a": 1}"#);
-        let parts: &[(Option<&[u8]>, Option<&[u8]>)] = &[
-            (Some(metadata.as_slice()), Some(b"")),
-            (Some(metadata.as_slice()), Some(value.as_slice())),
-        ];
-        let (field, array) = raw_variant_column("data", parts);
+        let (field, array) = raw_variant_column("data", &metadata, &value);
         let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
         assert_footer_stats(
             &[batch],
