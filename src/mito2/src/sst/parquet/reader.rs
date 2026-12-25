@@ -86,7 +86,7 @@ use crate::sst::parquet::file_range::{
     FileRangeContext, FileRangeContextRef, PartitionFilterContext, PreFilterMode, RangeBase,
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
-use crate::sst::parquet::float_nan::FloatNans;
+use crate::sst::parquet::float_nan::{FloatNans, expr_cache_key};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
@@ -1360,7 +1360,7 @@ impl ParquetReaderBuilder {
                 let mut exprs = predicate
                     .exprs()
                     .iter()
-                    .map(|expr| format!("{expr:?}"))
+                    .map(|expr| expr_cache_key(expr, format!("{expr:?}")))
                     .collect::<Vec<_>>();
                 exprs.sort();
                 let schema_version = self
@@ -2100,7 +2100,7 @@ impl SimpleFilterContext {
                 .column_by_name(name)
                 .map(|column| column.column_schema.data_type.as_arrow_type())
         })?;
-        let expr_str = format!("{expr:?}");
+        let expr_str = expr_cache_key(expr, format!("{expr:?}"));
         let (column_metadata, maybe_filter) = match expected_meta {
             Some(meta) => {
                 // Gets the column metadata from the expected metadata.
@@ -2242,7 +2242,7 @@ impl PhysicalFilterContext {
         if !Self::is_prefilter_candidate(expr) {
             return None;
         }
-        let expr_str = format!("{expr:?}");
+        let expr_str = expr_cache_key(expr, format!("{expr:?}"));
         let column_name = Self::single_column_name(expr)?;
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 

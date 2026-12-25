@@ -126,6 +126,12 @@ $GREPTIME datanode parquet-meta \
 The dumped properties are inferred primarily from the first row group. Review
 them when the source uses different properties across row groups.
 
+Rewrite SSTs with this version or a later one. The list of row groups with NaN
+values depends on the row group boundaries. A rewrite tool from a version before
+the list existed copies it unchanged, so if the rewrite changes the row group
+boundaries and keeps the number of row groups, the copied list can point to the
+wrong row groups, and readers can skip NaN rows again.
+
 ## Benchmark an SST
 
 `parquetbench` expects GreptimeDB region metadata embedded in the SST. It can

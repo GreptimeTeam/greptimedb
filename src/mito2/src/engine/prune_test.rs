@@ -976,3 +976,43 @@ async fn test_prune_bulk_part_float_field_with_nan() {
     )
     .await;
 }
+
+/// Cached pruning results must tell filters apart when they differ only in the
+/// sign of a NaN literal, in both query orders (#10452).
+#[tokio::test]
+async fn test_prune_float_nan_literal_sign_with_cached_results() {
+    let pos_eq = col("field_0").eq(lit(f64::NAN));
+    let neg_eq = col("field_0").eq(lit(NEG_NAN));
+    for (first, second, first_expected, second_expected) in [
+        (neg_eq.clone(), pos_eq.clone(), NO_ROWS, NAN_ROW_2000),
+        (pos_eq.clone(), neg_eq.clone(), NAN_ROW_2000, NO_ROWS),
+    ] {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            nan_rows(schema, FloatType::F64, POS_NAN_VALUES),
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+
+        assert_eq!(
+            first_expected,
+            scan_filtered_sorted(&engine, region_id, first.clone()).await,
+            "first query {first}"
+        );
+        assert_eq!(
+            second_expected,
+            scan_filtered_sorted(&engine, region_id, second.clone()).await,
+            "second query {second} after {first}"
+        );
+    }
+}

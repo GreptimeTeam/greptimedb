@@ -26,6 +26,9 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use common_telemetry::warn;
+use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, AsArray, BooleanArray, PrimitiveArray};
 use datatypes::arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Schema};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -34,6 +37,48 @@ use serde::{Deserialize, Serialize};
 use serde_with::rust::maps_duplicate_key_is_error;
 use store_api::metadata::RegionMetadata;
 use store_api::storage::ColumnId;
+
+/// Returns a string that identifies `expr` in a cache key.
+///
+/// `text` is the expression printed with `Debug` or `Display`. Both print every NaN
+/// literal as `NaN`, so filters that differ only in the sign or payload of a NaN
+/// literal get the same text. The bits of every float literal are appended to tell
+/// them apart, including float values inside dictionary and run-end encoded literals.
+pub(crate) fn expr_cache_key(expr: &Expr, text: String) -> String {
+    let mut bits = String::new();
+    let _ = expr.apply(|expr| {
+        if let Expr::Literal(value, _) = expr {
+            append_scalar_float_bits(value, &mut bits);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if bits.is_empty() {
+        text
+    } else {
+        format!("{text} [float bits:{bits}]")
+    }
+}
+
+/// Appends the bits of the float value in `value` to `bits`, if it holds one.
+fn append_scalar_float_bits(value: &ScalarValue, bits: &mut String) {
+    use std::fmt::Write;
+
+    match value {
+        ScalarValue::Float16(Some(v)) => {
+            let _ = write!(bits, " {:04x}", v.to_bits());
+        }
+        ScalarValue::Float32(Some(v)) => {
+            let _ = write!(bits, " {:08x}", v.to_bits());
+        }
+        ScalarValue::Float64(Some(v)) => {
+            let _ = write!(bits, " {:016x}", v.to_bits());
+        }
+        ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
+            append_scalar_float_bits(inner, bits);
+        }
+        _ => {}
+    }
+}
 
 /// Footer key listing the row groups that hold NaN values in float columns.
 ///
@@ -254,9 +299,20 @@ impl NanRowGroups {
                 nans.row_groups
             ));
         }
-        for (first, last) in nans.pos.values().chain(nans.neg.values()).flatten() {
-            if first > last || *last >= num_row_groups {
-                return Err(format!("invalid row group range [{first},{last}]"));
+        for runs in nans.pos.values().chain(nans.neg.values()) {
+            let mut prev_last: Option<usize> = None;
+            for (first, last) in runs {
+                if first > last || *last >= num_row_groups {
+                    return Err(format!("invalid row group range [{first},{last}]"));
+                }
+                // Writers merge neighboring row groups into one run, so runs are sorted
+                // and separated by at least one row group.
+                if prev_last.is_some_and(|prev| *first <= prev + 1) {
+                    return Err(format!(
+                        "unsorted or overlapping row group range [{first},{last}]"
+                    ));
+                }
+                prev_last = Some(*last);
             }
         }
         Ok(nans)
@@ -340,7 +396,12 @@ fn mask_row_groups(
 ) -> Option<BooleanArray> {
     let mut mask = vec![false; len];
     let mut has_match = false;
-    for (first, last) in runs {
+    // Runs are sorted and don't overlap, so skip the runs that end before the range.
+    let first_run = runs.partition_point(|(_, last)| *last < first_row_group);
+    for (first, last) in &runs[first_run..] {
+        if *first >= first_row_group + len {
+            break;
+        }
         let start = (*first).max(first_row_group);
         let end = (*last + 1).min(first_row_group + len);
         if start < end {
@@ -754,6 +815,10 @@ mod tests {
             r#"{"v":1,"row_groups":3,"pos":{"12":[[0,3]]},"neg":{}}"#,
             r#"{"v":1,"row_groups":3,"pos":{},"neg":{"12":[[3,3]]}}"#,
             r#"{"v":1,"row_groups":3,"pos":{"12":[[2,1]]},"neg":{}}"#,
+            // Unsorted, overlapping or neighboring runs.
+            r#"{"v":1,"row_groups":3,"pos":{"12":[[2,2],[0,0]]},"neg":{}}"#,
+            r#"{"v":1,"row_groups":3,"pos":{"12":[[0,1],[1,2]]},"neg":{}}"#,
+            r#"{"v":1,"row_groups":3,"pos":{},"neg":{"12":[[0,0],[1,1]]}}"#,
             // Duplicate columns.
             r#"{"v":1,"row_groups":3,"pos":{"12":[[0,0]],"12":[[1,1]]},"neg":{}}"#,
         ] {
@@ -786,6 +851,33 @@ mod tests {
         assert_eq!(
             Some(FloatNans::Unknown),
             FloatNans::from_metadata(&parquet_meta(3, &[value, value]))
+        );
+    }
+
+    #[test]
+    fn test_expr_cache_key_keeps_nan_sign_in_dictionary_literals() {
+        use datafusion_expr::lit;
+
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let dict = |v: f64| {
+            lit(ScalarValue::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(ScalarValue::Float64(Some(v))),
+            ))
+        };
+        let pos = dict(f64::NAN);
+        let neg = dict(neg_nan);
+        assert_eq!(format!("{pos:?}"), format!("{neg:?}"));
+        assert_ne!(
+            expr_cache_key(&pos, format!("{pos:?}")),
+            expr_cache_key(&neg, format!("{neg:?}"))
+        );
+
+        // Literals without floats keep their text.
+        let plain = lit(1_i64);
+        assert_eq!(
+            format!("{plain:?}"),
+            expr_cache_key(&plain, format!("{plain:?}"))
         );
     }
 }
