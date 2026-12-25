@@ -59,6 +59,17 @@ use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
 use crate::region::options::MergeMode;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
 
+/// Selects how flat merged sources are deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlatDedupMode {
+    /// Deduplicate non-append scans by the configured merge mode.
+    Default,
+    /// Skip deduplication because every source is already resolved.
+    Skip,
+    /// Deduplicate append raw series rows by highest sequence, dropping deletes.
+    AppendLastRow,
+}
+
 /// Describes where flat source batches will be merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlatReadMode {
@@ -282,11 +293,16 @@ impl SeqScan {
             }
         }
 
+        let dedup = if skip_dedup {
+            FlatDedupMode::Skip
+        } else {
+            FlatDedupMode::Default
+        };
         Self::merge_flat_sources(
             stream_ctx,
             sources,
             part_metrics,
-            skip_dedup,
+            dedup,
             stream_ctx
                 .input
                 .mapper
@@ -301,7 +317,7 @@ impl SeqScan {
         stream_ctx: &StreamContext,
         mut sources: Vec<BoxedRecordBatchStream>,
         part_metrics: Option<&PartitionMetrics>,
-        skip_dedup: bool,
+        dedup: FlatDedupMode,
         schema: datatypes::arrow::datatypes::SchemaRef,
         field_column_start: usize,
     ) -> Result<BoxedRecordBatchStream> {
@@ -321,10 +337,15 @@ impl SeqScan {
             Box::pin(reader.into_stream())
         };
 
-        let dedup = !skip_dedup && !stream_ctx.input.append_mode;
+        let merge_mode = match dedup {
+            FlatDedupMode::Skip => None,
+            FlatDedupMode::Default if stream_ctx.input.append_mode => None,
+            FlatDedupMode::Default => Some(stream_ctx.input.merge_mode),
+            FlatDedupMode::AppendLastRow => Some(MergeMode::LastRow),
+        };
         let dedup_metrics_reporter = part_metrics.map(|m| m.dedup_metrics_reporter());
-        let reader = if dedup {
-            match stream_ctx.input.merge_mode {
+        let reader = if let Some(merge_mode) = merge_mode {
+            match merge_mode {
                 MergeMode::LastRow => Box::pin(
                     FlatDedupReader::new(
                         reader,

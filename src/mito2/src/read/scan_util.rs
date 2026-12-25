@@ -1596,6 +1596,9 @@ const NUM_SERIES_THRESHOLD: u64 = 10240;
 /// Minimum batch size after splitting. The batch size is less than 60 because a series may only have
 /// 60 samples per hour.
 pub(crate) const BATCH_SIZE_THRESHOLD: u64 = 50;
+/// Minimum average rows per series for memtables to cause a split when no file does.
+/// Merging the tiny batches of shorter series costs more than merging their rows.
+const MIN_MEM_SPLIT_ROWS: usize = 8;
 /// Minimum estimated rows per series for compaction to split batches. Shorter series
 /// would make compaction write one small batch per series.
 pub(crate) const MIN_COMPACTION_SPLIT_ROWS: usize = DEFAULT_READ_BATCH_SIZE / 2;
@@ -1671,7 +1674,7 @@ pub(crate) fn should_split_flat_batches_for_merge(
         // We mainly consider file ranges because they have enough data for sampling.
         true
     } else if num_mem_series > 0
-        && num_mem_rows > 0
+        && num_mem_rows / num_mem_series >= MIN_MEM_SPLIT_ROWS
         && can_split_series(num_mem_rows as u64, num_mem_series as u64)
     {
         total_rows += num_mem_rows as u64;
@@ -2561,6 +2564,41 @@ mod tests {
             Some(50),
             should_split_flat_batches_for_merge(&stream_ctx, &range_meta)
         );
+    }
+
+    #[tokio::test]
+    async fn test_should_split_flat_batches_for_merge_checks_memtable_rows_per_series() {
+        let file = new_test_file(SPLIT_ROW_THRESHOLD * 100, SPLIT_ROW_THRESHOLD);
+        for (memtables, files, expected) in [
+            // The average is over all rows and series: 2,399 and 2,400 rows in 300 series.
+            (vec![(1_000, 100), (1_399, 200)], vec![], None),
+            (vec![(1_000, 100), (1_400, 200)], vec![], Some(8)),
+            // Too many series.
+            (vec![(81_920, 10_240)], vec![], None),
+            // A file causes the split.
+            (vec![(1_000, 1_000)], vec![file], Some(100)),
+        ] {
+            let row_group_indices = (0..memtables.len() + files.len())
+                .map(|index| RowGroupIndex {
+                    index,
+                    row_group_index: 0,
+                })
+                .collect();
+            let mem_ranges = memtables
+                .iter()
+                .map(|(num_rows, num_series)| new_test_memtable(*num_rows, *num_series))
+                .collect();
+            let stream_ctx = new_test_stream_ctx(files, mem_ranges).await;
+
+            assert_eq!(
+                expected,
+                should_split_flat_batches_for_merge(
+                    &stream_ctx,
+                    &new_test_range_meta(row_group_indices)
+                ),
+                "memtables: {memtables:?}",
+            );
+        }
     }
 
     #[tokio::test]
