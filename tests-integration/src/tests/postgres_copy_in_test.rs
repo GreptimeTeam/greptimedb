@@ -1015,12 +1015,29 @@ async fn test_postgres_copy_out_arrow_round_trip() {
     )
     .await;
     let reader = StreamReader::try_new(nested.as_slice(), None).expect("valid Arrow IPC stream");
+    let schema = reader.schema();
+    let DataType::List(inner) = schema.field(0).data_type() else {
+        panic!("expected a list, got {schema}");
+    };
     assert!(
-        matches!(reader.schema().field(0).data_type(), DataType::List(_)),
-        "{:?}",
-        reader.schema()
+        matches!(inner.data_type(), DataType::List(_)),
+        "expected a nested list, got {schema}"
     );
-    assert_eq!(reader.count(), 1);
+    let batches: Vec<_> = reader.map(|rb| rb.unwrap()).collect();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    // The single row is `[[1, 2]]`: one outer element holding a list of 1 and 2.
+    let outer = batch.column(0).as_list::<i32>();
+    let inner = outer.value(0);
+    let inner = inner.as_list::<i32>();
+    assert_eq!(inner.len(), 1);
+    let values: Vec<i64> = inner
+        .values()
+        .as_primitive::<arrow::datatypes::Int64Type>()
+        .values()
+        .to_vec();
+    assert_eq!(values, vec![1, 2]);
 
     // An unsupported format is an error, not a silent text export.
     let err = match client
@@ -1094,6 +1111,91 @@ async fn test_postgres_copy_out_rejected_format_fails_whole_batch() {
         .unwrap();
     assert_eq!(count, "0");
     // The session stays usable.
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
+/// A query the PostgreSQL compatibility parser cannot read falls through to
+/// GreptimeDB's own parser, which turns `COPY ... TO STDOUT` into its inner
+/// query. Such a query is rejected instead: answering a COPY with rows, or
+/// skipping the format check, is the silent fallback this PR removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_in_unparsable_query_is_rejected() {
+    use arrow::ipc::reader::StreamReader;
+    use futures::StreamExt;
+
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_unparsable").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    // `TIME INDEX` is not PostgreSQL syntax, so the whole batch fails to
+    // parse and no COPY OUT format can be resolved for it.
+    for copy in [
+        "COPY (SELECT 1) TO STDOUT",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv)",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT arrow)",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)",
+    ] {
+        let sql = format!(
+            "CREATE TABLE unparse_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX); {copy}; INSERT INTO unparse_dst VALUES ('a', '2024-01-01 00:00:00')"
+        );
+        let err = match client.simple_query(&sql).await {
+            Ok(_) => panic!("the batch must be rejected: {copy}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED), "{copy}");
+        let message = err.as_db_error().map(|e| e.message().to_string());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("COPY ... TO STDOUT cannot be served")),
+            "{message:?}"
+        );
+    }
+    // Nothing in the rejected batches ran: creating the table afresh works.
+    client
+        .simple_query("CREATE TABLE unparse_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+
+    // The same COPY on its own parses and is served.
+    let mut out = Box::pin(
+        client
+            .copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT arrow)")
+            .await
+            .unwrap(),
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = out.as_mut().next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        StreamReader::try_new(bytes.as_slice(), None)
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // GreptimeDB-only syntax inside the COPY's query is rejected the same
+    // way over the extended protocol, where each statement is parsed alone.
+    let err = match client
+        .copy_out(
+            "COPY (SELECT host, ts FROM unparse_dst ALIGN BY '1h') TO STDOUT WITH (FORMAT arrow)",
+        )
+        .await
+    {
+        Ok(_) => panic!("a COPY whose query is not PostgreSQL syntax must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    assert!(
+        err.as_db_error().is_some_and(|e| e
+            .message()
+            .starts_with("COPY ... TO STDOUT cannot be served")),
+        "{err:?}"
+    );
     assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
 
     server.shutdown().await.unwrap();

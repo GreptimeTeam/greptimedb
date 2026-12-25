@@ -30,6 +30,8 @@ use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use bytes::Bytes;
 use common_recordbatch::RecordBatch;
 use common_recordbatch::error::Result as RecordBatchResult;
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datatypes::schema::SchemaRef;
 use futures::{Stream, stream};
 use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, FieldInfo};
@@ -135,6 +137,55 @@ where
     let mut response = CopyResponse::new(1, num_columns, stream::empty());
     response.data_stream = Box::pin(copy_stream);
     response
+}
+
+/// Rejects a query that mentions `COPY ... TO STDOUT` but could not be
+/// parsed as PostgreSQL, so that no COPY OUT format can be resolved for
+/// it. Handing it to GreptimeDB's own parser instead would turn the COPY
+/// into its inner query and answer with rows where the client expects a
+/// copy-out (and skip the format check altogether).
+pub(crate) fn reject_unparsable_copy_to_stdout(sql: &str) -> PgWireResult<()> {
+    if contains_copy_to_stdout(sql) {
+        return Err(PgWireError::UserError(Box::new(
+            PgErrorCode::Ec0A000.to_err_info(
+                "COPY ... TO STDOUT cannot be served: the statement, or another statement in \
+                 the same simple query, is not valid PostgreSQL syntax, so its COPY format \
+                 cannot be resolved; send the COPY as its own query, using PostgreSQL \
+                 syntax"
+                    .to_string(),
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Whether any statement in `sql` is a `COPY ... TO STDOUT`. The scan
+/// works on tokens, so strings and comments never match. A query that
+/// cannot even be tokenized is not inspected.
+fn contains_copy_to_stdout(sql: &str) -> bool {
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    tokens
+        .split(|token| matches!(token, Token::SemiColon))
+        .any(is_copy_to_stdout)
+}
+
+fn is_copy_to_stdout(statement: &[Token]) -> bool {
+    fn keyword(token: &Token, expected: &str) -> bool {
+        matches!(token, Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected))
+    }
+    statement
+        .first()
+        .is_some_and(|token| keyword(token, "copy"))
+        && statement
+            .windows(2)
+            .any(|pair| keyword(&pair[0], "to") && keyword(&pair[1], "stdout"))
 }
 
 /// An Arrow IPC stream of a record batch stream, as COPY OUT chunks: the
@@ -443,5 +494,48 @@ mod tests {
         }
         // Exactly the stream: pgwire's chained PGCOPY trailer is not sent.
         assert_eq!(sent, bare);
+    }
+
+    #[test]
+    fn test_contains_copy_to_stdout() {
+        for sql in [
+            "COPY (SELECT 1) TO STDOUT",
+            "copy (select 1) to stdout with (format csv)",
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX); COPY (SELECT 1) TO STDOUT; INSERT INTO t VALUES (1)",
+            "-- leading comment\nCOPY (SELECT 1) TO STDOUT",
+            "COPY (SELECT 'a; b') TO STDOUT (FORMAT arrow)",
+            "COPY t TO STDOUT",
+        ] {
+            assert!(contains_copy_to_stdout(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1",
+            "COPY t TO '/tmp/x.csv' WITH (FORMAT csv)",
+            "COPY t FROM STDIN WITH (FORMAT csv)",
+            "INSERT INTO t VALUES ('COPY (SELECT 1) TO STDOUT')",
+            "SELECT 'to stdout' AS note FROM t",
+            "-- COPY (SELECT 1) TO STDOUT\nSELECT 1",
+            "/* COPY (SELECT 1) TO STDOUT */ SELECT 1",
+            "COPY t TO stdout_file",
+        ] {
+            assert!(!contains_copy_to_stdout(sql), "{sql}");
+        }
+        // Not even tokenizable: left to the regular SQL path.
+        assert!(!contains_copy_to_stdout("SELECT 'unterminated"));
+    }
+
+    #[test]
+    fn test_reject_unparsable_copy_to_stdout() {
+        assert!(reject_unparsable_copy_to_stdout("SELECT 1; COPY t FROM STDIN").is_ok());
+        let err = reject_unparsable_copy_to_stdout(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX); COPY (SELECT 1) TO STDOUT",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "0A000");
+        assert!(
+            err.to_string()
+                .contains("COPY ... TO STDOUT cannot be served"),
+            "{err}"
+        );
     }
 }

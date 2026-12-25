@@ -60,6 +60,7 @@ use sql::statements::statement::Statement;
 use crate::SqlPlan;
 use crate::postgres::copy_out::{
     ArrowCopyOutStream, CopyOutFormat, RowCopyFormat, arrow_copy_response,
+    reject_unparsable_copy_to_stdout,
 };
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
@@ -134,7 +135,13 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
                 }
                 queries
             }
-            Err(_) => vec![(query.to_string(), None)],
+            Err(_) => {
+                // GreptimeDB's own parser may still run this batch, but it
+                // turns COPY ... TO STDOUT into its inner query: no COPY
+                // format can be resolved and no copy-out can be served.
+                reject_unparsable_copy_to_stdout(query)?;
+                vec![(query.to_string(), None)]
+            }
         };
 
         // Fixture statements are answered one by one; the statements between
@@ -498,6 +505,7 @@ impl QueryParser for DefaultQueryParser {
         } else {
             // bypass the error: it can run into error because of different
             // versions of sqlparser
+            reject_unparsable_copy_to_stdout(sql)?;
             (sql.to_string(), None)
         };
 
@@ -719,9 +727,10 @@ fn describe_fields(
     format: &Format,
     session: &Arc<Session>,
 ) -> PgWireResult<Vec<FieldInfo>> {
-    // Like PostgreSQL, COPY describes no result columns. An Arrow COPY OUT
-    // in particular may export types the PostgreSQL wire cannot carry, so
-    // mapping its schema here would fail the prepare instead of the export.
+    // Only Arrow skips the field description: its payload is
+    // self-describing and may hold types the PostgreSQL wire cannot carry,
+    // so mapping its schema here would fail the prepare instead of the
+    // export. The row formats keep describing their fields.
     if pg_sql_plan.copy_to_stdout_format == Some(CopyOutFormat::Arrow) {
         return Ok(vec![]);
     }
