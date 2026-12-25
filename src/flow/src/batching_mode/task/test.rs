@@ -5127,6 +5127,87 @@ async fn test_execute_once_records_and_overwrites_last_execution_error() {
     assert_eq!(None, task.last_execution_error());
 }
 
+#[tokio::test]
+async fn test_execute_once_preserves_last_execution_error_on_skipped_incremental_round() {
+    // Non-aggregate SQL is rejected by `prepare_plan_for_incremental` and skipped with `Ok(None)`.
+    let query =
+        "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window FROM numbers_with_ts";
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_time_window_test_task_with_query(query).await;
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend_client = Arc::new(frontend_client);
+
+    // Put the task into incremental mode so the next round generates an incremental delta plan.
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+    assert_eq!(
+        task.state.read().unwrap().checkpoint_mode(),
+        CheckpointMode::Incremental
+    );
+    assert!(!task.state.read().unwrap().is_incremental_disabled());
+
+    // 1. Failed round: plan generation fails on missing sink and records the error.
+    let sink_err = task
+        .execute_once_serialized(&query_engine, &frontend_client, None)
+        .await
+        .expect_err("missing sink should fail execute_once_serialized")
+        .output_msg();
+    assert!(sink_err.contains("missing_sink"), "{sink_err}");
+    let recorded_err = task
+        .last_execution_error()
+        .expect("missing sink error should be recorded");
+    assert_eq!(recorded_err.message, sink_err);
+
+    // 2. Skipped round: register the sink table and mark windows dirty so plan generation
+    // produces an `IncrementalDelta` plan, then `prepare_plan_for_incremental` returns `Ok(None)`
+    // and skips execution without dispatching a query. The unresolved error must remain in place.
+    register_twe_sink(&query_engine, "missing_sink", 9202);
+    task.mark_all_windows_as_dirty().unwrap();
+    assert_eq!(
+        task.execute_once_serialized(&query_engine, &frontend_client, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        task.state.read().unwrap().is_incremental_disabled(),
+        "skipped incremental round should have run prepare_plan_for_incremental"
+    );
+    assert_eq!(Some(recorded_err), task.last_execution_error());
+
+    // 3. Recovery round: once a subsequent round actually executes and succeeds (`Ok(Some(_))`),
+    // the error is cleared.
+    struct SucceedingHandler;
+
+    #[async_trait::async_trait]
+    impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for SucceedingHandler {
+        async fn do_query(
+            &self,
+            _query: api::v1::greptime_request::Request,
+            _ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            Ok(Output::new_with_affected_rows(1))
+        }
+    }
+
+    let ok_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        Arc::new(SucceedingHandler);
+    let ok_frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&ok_handler),
+        QueryOptions::default(),
+    ));
+    let res = task
+        .execute_once_serialized(&query_engine, &ok_frontend, None)
+        .await
+        .unwrap();
+    assert!(matches!(res, Some((1, _))));
+    assert_eq!(None, task.last_execution_error());
+}
+
 #[test]
 fn test_limit_error_size() {
     // 1. Message shorter than MAX_LAST_EXECUTION_ERROR_BYTES is preserved as-is.

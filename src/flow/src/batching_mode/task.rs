@@ -1120,6 +1120,9 @@ impl BatchingTask {
 
     pub fn set_last_execution_error(&self, out: &ExecuteOnceOutcome) {
         let res = &out.result;
+        if let Ok(None) = res {
+            return;
+        }
         let err_msg = if let Err(error) = res {
             Some(limit_error_size(error))
         } else {
@@ -1162,10 +1165,10 @@ impl BatchingTask {
             if res.is_err() {
                 self.handle_executed_query_failure(Some(&new_query));
             }
-            // Note: `execute_logical_plan_unlocked` may return `Ok(None)` (e.g. when an
-            // unsafe incremental delta is skipped) and currently still clears the error here;
-            // distinguishing actual execution success (`Ok(Some(_))`) from skipped rounds
-            // and refining full error state-machine semantics is deferred to a follow-up.
+            // `execute_logical_plan_unlocked` may return `Ok(None)` when a round is
+            // skipped (e.g. an unsafe incremental delta fallback); `set_last_execution_error`
+            // preserves any previously recorded error on `Ok(None)` and only clears it on
+            // `Ok(Some(_))`.
             let out = ExecuteOnceOutcome {
                 new_query: Some(new_query),
                 result: res,
