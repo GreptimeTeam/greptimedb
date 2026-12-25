@@ -5505,7 +5505,7 @@ mod tests {
 
         for (op, expected) in [
             (Operator::RegexMatch, vec![0, 4]),
-            (Operator::RegexNotMatch, vec![1, 2, 5, 6]),
+            (Operator::RegexNotMatch, vec![1, 2, 5, 6, 7]),
         ] {
             let expr = json_str_cmp("j", "region", op, "^us-[a-z]+$");
 
