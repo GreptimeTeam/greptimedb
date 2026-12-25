@@ -47,6 +47,9 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+A log store may ask for a size of an append (`LogStore::max_append_bytes`). The worker then splits
+the row writes of a round that exceed it into several batches, in request order.
+
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
 its WAL append completes. A round applies the completed writes at the front of the queue: it answers
 the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including

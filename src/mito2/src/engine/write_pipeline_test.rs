@@ -23,11 +23,14 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_time::util::current_time_millis;
+use common_wal::config::object_store::{FIXED_DIRECTORY_GENERATION, ObjectStoreWalConfig};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
 use log_store::error::{IllegalStateSnafu, Result as LogStoreResult};
 use log_store::noop::log_store::NoopLogStore;
+use object_store::ObjectStore;
+use object_store::services::Memory;
 use store_api::logstore::{AppendBatchResponse, LogStore};
 use store_api::metadata::ColumnMetadata;
 use store_api::region_engine::{
@@ -47,7 +50,9 @@ use crate::engine::MitoEngine;
 use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::flush_test::set_write_buffer_size_to_current_usage;
 use crate::engine::lease_test::promote_to_await_leader_lease;
-use crate::engine::listener::{EventListener, FlushCancellationListener, FlushListener};
+use crate::engine::listener::{
+    EventListener, EventListenerRef, FlushCancellationListener, FlushListener,
+};
 use crate::engine::object_store_wal_test::{
     count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
     wal_config, wal_options,
@@ -79,6 +84,76 @@ async fn new_engine(
     };
     env.create_engine_with_object_store_wal(config, &wal_config())
         .await
+}
+
+/// Creates an engine with one worker on a durable object store WAL, which seals on
+/// `max_batch_bytes` or on request. The worker splits a round into appends of about that size.
+async fn new_splitting_engine(
+    env: &mut TestEnv,
+    config: MitoConfig,
+    max_batch_bytes: u64,
+    listener: Option<EventListenerRef>,
+) -> (MitoEngine, Arc<ObjectStoreLogStore>) {
+    let config = MitoConfig {
+        num_workers: 1,
+        ..config
+    };
+    let wal_config = ObjectStoreWalConfig {
+        max_batch_bytes: ReadableSize(max_batch_bytes),
+        flush_interval: Duration::from_secs(3600),
+        ..wal_config()
+    };
+    let log_store = ObjectStoreLogStore::try_new(
+        ObjectStore::new(Memory::default()).unwrap(),
+        &wal_config,
+        0,
+        FIXED_DIRECTORY_GENERATION,
+    )
+    .await
+    .unwrap();
+    let engine = env
+        .create_engine_with_log_store_and_time(
+            config,
+            log_store.clone(),
+            Arc::new(StdTimeProvider),
+            listener,
+        )
+        .await;
+    (engine, log_store)
+}
+
+/// Creates a mock log store that asks for an append for each request.
+fn new_splitting_mock() -> Arc<MockLogStore> {
+    let mut log_store = MockLogStore::default();
+    log_store.max_append_bytes = Some(1);
+    Arc::new(log_store)
+}
+
+/// Pauses the worker of `region_id` and queues the requests to the region, in order. Returns the
+/// receivers of their results and the sender that lets the worker take them in one round.
+async fn queue_round(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    requests: Vec<RegionRequest>,
+) -> (
+    Vec<oneshot::Receiver<crate::error::Result<AffectedRows>>>,
+    oneshot::Sender<()>,
+) {
+    let region = engine.get_region(region_id).unwrap();
+    let worker = engine.inner.workers.worker(region_id);
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    // A write without rows starts a round and leaves nothing behind.
+    let schema = rows_schema(&CreateRequestBuilder::new().build());
+    let empty = put_request(rows_of(&schema, Vec::new()), false);
+    let empty = send_to_worker(engine, &region, empty).await;
+    wait_paused(paused).await;
+    assert_eq!(0, wait_answered(empty).await);
+    let mut results = Vec::new();
+    for request in requests {
+        results.push(send_to_worker(engine, &region, request).await);
+    }
+    assert_eq!(results.len(), worker.queued_requests());
+    (results, resume)
 }
 
 /// Sends a request on its own task, which returns the affected rows.
@@ -291,6 +366,210 @@ async fn test_inflight_write_is_invisible_until_durable() {
     assert_eq!(3, write.await.unwrap().unwrap());
     assert_eq!(3, count_rows(&engine, region_id).await);
     assert_eq!(3, region.version_control.committed_sequence());
+}
+
+/// The writes of a round go into several appends, in request order, and a bulk insert goes with
+/// the last of them.
+#[tokio::test]
+async fn test_round_splits_into_appends() {
+    let mut env = TestEnv::with_prefix("pipeline-splits").await;
+    let row = |key, value| build_rows_for_key(key, 0, 1, value);
+    let two_rows = 2 * estimated_size(row("a", 1));
+    let (engine, log_store) =
+        new_splitting_engine(&mut env, MitoConfig::default(), two_rows, None).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    log_store.hold_creates();
+    let mut requests = vec![RegionRequest::BulkInserts(build_bulk_insert_request(
+        region_id, 3,
+    ))];
+    // The appends take two writes, the large one, two writes, and the last with the bulk insert.
+    for rows in [
+        row("a", 1),
+        row("c", 1),
+        build_rows_for_key("b", 0, 5, 0),
+        row("c", 2),
+        row("a", 2),
+        row("a", 3),
+    ] {
+        requests.push(put_request(rows_of(&schema, rows), false));
+    }
+    let (mut writes, start) = queue_round(&engine, region_id, requests).await;
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    start.send(()).unwrap();
+    assert_eq!(4, wait_paused(paused).await);
+    for write in &mut writes {
+        assert_eq!(TryRecvError::Empty, write.try_recv().unwrap_err());
+    }
+    assert_eq!(0, count_rows(&engine, region_id).await);
+    resume.send(()).unwrap();
+
+    log_store.release_creates();
+    log_store.seal_open_batch().await.unwrap();
+    for (write, rows) in writes.into_iter().zip([3, 1, 1, 5, 1, 1, 1]) {
+        assert_eq!(rows, wait_answered(write).await);
+    }
+    assert_eq!(13, region.version_control.committed_sequence());
+    let expected = scan_rows(&engine, region_id).await;
+    // The later write of a key wins.
+    assert!(expected.contains("| a     | 3.0     |"), "{expected}");
+    assert!(expected.contains("| c     | 2.0     |"), "{expected}");
+    // An append has one entry of the region.
+    let entry_ids = stored_entry_ids(&log_store, region_id).await;
+    assert_eq!(4, entry_ids.len());
+    assert_eq!(entry_ids.last().copied(), Some(last_entry_id(&region)));
+    reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
+    assert_eq!(expected, scan_rows(&engine, region_id).await);
+}
+
+/// A part of a round stays below the batch size of the WAL, so it waits in the open batch until the
+/// next part joins and fills it. The last part waits there for a later seal.
+#[tokio::test]
+async fn test_two_parts_of_a_round_share_an_object() {
+    let mut env = TestEnv::with_prefix("pipeline-shared-object").await;
+    // Every row has the same size.
+    let rows = |i: usize| build_rows_for_key("a", 1000 + i * 100, 1100 + i * 100, 1);
+    let max_batch_bytes = estimated_size(rows(0)) * 5 / 2;
+    let (engine, log_store) =
+        new_splitting_engine(&mut env, MitoConfig::default(), max_batch_bytes, None).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    log_store.hold_creates();
+    let requests = (0..9)
+        .map(|i| put_request(rows_of(&schema, rows(i)), false))
+        .collect();
+    let (mut writes, start) = queue_round(&engine, region_id, requests).await;
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    start.send(()).unwrap();
+    // Four appends of two writes and one of a single write.
+    assert_eq!(5, wait_paused(paused).await);
+    resume.send(()).unwrap();
+    // The two objects upload at the same time.
+    wait_parked(&log_store, 2).await;
+
+    log_store.release_creates();
+    let mut last = writes.pop().unwrap();
+    for write in writes {
+        assert_eq!(100, wait_answered(write).await);
+    }
+    // An append has one entry of the region, whose id starts with the sequence of its object.
+    let entry_ids = stored_entry_ids(&log_store, region_id).await;
+    let objects = entry_ids.iter().map(|id| id >> 20).collect::<Vec<_>>();
+    let first = objects[0];
+    assert_eq!(vec![first, first, first + 1, first + 1], objects);
+    assert_eq!(TryRecvError::Empty, last.try_recv().unwrap_err());
+    log_store.seal_open_batch().await.unwrap();
+    assert_eq!(100, wait_answered(last).await);
+    assert_eq!(5, stored_entry_ids(&log_store, region_id).await.len());
+    assert_eq!(900, count_rows(&engine, region_id).await);
+}
+
+/// Stalled writes of a region are split into appends too.
+#[tokio::test]
+async fn test_stalled_writes_split_into_appends() {
+    let mut env = TestEnv::with_prefix("pipeline-splits-stalled").await;
+    let listener = Arc::new(FlushCancellationListener::default());
+    let config = MitoConfig {
+        global_write_buffer_size: ReadableSize::mb(1),
+        global_write_buffer_reject_size: ReadableSize::gb(1),
+        ..Default::default()
+    };
+    let (engine, log_store) =
+        new_splitting_engine(&mut env, config, 1, Some(listener.clone())).await;
+    let (region_id, filler) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    let (_, schema) = create_region(&engine, region_id).await;
+    create_region(&engine, filler).await;
+    let rows = rows_of(&schema, build_rows(0, 40_000));
+    put(&engine, filler, rows, true).await.unwrap().unwrap();
+    // The first write that stalls also starts a flush of the filler, which waits until all of
+    // them have stalled.
+    let mut writes = Vec::new();
+    for i in 0..3 {
+        writes.push(put_range(&engine, region_id, &schema, i, i + 1));
+        wait_until(|| engine.stalling_count(region_id) == i as i64 + 1).await;
+    }
+    listener.wait_flush_started().await;
+    listener.resume_flush();
+
+    for write in writes {
+        assert_eq!(1, wait_written(write).await);
+    }
+    assert_eq!(3, count_rows(&engine, region_id).await);
+    assert_eq!(3, stored_entry_ids(&log_store, region_id).await.len());
+}
+
+/// The writes of a failed append fail, and a later append of the round that succeeds still
+/// applies.
+#[tokio::test]
+async fn test_failed_append_of_a_split_round() {
+    let mut env = TestEnv::with_prefix("pipeline-split-fails").await;
+    let log_store = new_splitting_mock();
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    let requests = (0..2)
+        .map(|i| put_request(rows_of(&schema, build_rows(i, i + 1)), false))
+        .collect();
+    let (mut writes, start) = queue_round(&engine, region_id, requests).await;
+    // The first ticket completes before the second is issued.
+    let ticket = hold_next_ticket(&log_store);
+    ticket.send(IllegalStateSnafu {}.fail()).unwrap();
+    start.send(()).unwrap();
+    assert_eq!(1, wait_answered(writes.pop().unwrap()).await);
+    writes.pop().unwrap().await.unwrap().unwrap_err();
+    let rows = scan_rows(&engine, region_id).await;
+    assert_eq!(1, count_rows(&engine, region_id).await, "{rows}");
+    assert!(rows.contains("| 1     |"), "{rows}");
+    assert_eq!(2, region.version_control.committed_sequence());
+    assert_eq!(2, last_entry_id(&region));
+}
+
+/// An ALTER that arrives between two writes of a round waits for all appends of the round, so
+/// they all apply to the schema they were prepared for.
+#[tokio::test]
+async fn test_alter_waits_for_all_appends_of_its_round() {
+    let mut env = TestEnv::with_prefix("pipeline-split-alter").await;
+    let (engine, log_store) = new_splitting_engine(&mut env, MitoConfig::default(), 1, None).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+
+    log_store.hold_creates();
+    let put = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
+    let requests = vec![put(0), add_tag_request(), put(1)];
+    let (mut results, start) = queue_round(&engine, region_id, requests).await;
+    let drain = test_hooks::drain_started(&region);
+    start.send(()).unwrap();
+    wait_drain(drain).await;
+    // Both appends are submitted, and the schema is still the old one.
+    wait_parked(&log_store, 2).await;
+    assert_eq!(3, region.metadata().column_metadatas.len());
+    for result in &mut results {
+        assert_eq!(TryRecvError::Empty, result.try_recv().unwrap_err());
+    }
+
+    log_store.release_creates();
+    for (result, rows) in results.into_iter().zip([1, 0, 1]) {
+        assert_eq!(rows, wait_answered(result).await);
+    }
+    let expected = "\
++-------+-------+---------+---------------------+
+| tag_1 | tag_0 | field_0 | ts                  |
++-------+-------+---------+---------------------+
+|       | 0     | 0.0     | 1970-01-01T00:00:00 |
+|       | 1     | 1.0     | 1970-01-01T00:00:01 |
++-------+-------+---------+---------------------+";
+    assert_eq!(expected, scan_rows(&engine, region_id).await);
+    reopen_region(&engine, region_id, table_dir, true, wal_options()).await;
+    assert_eq!(expected, scan_rows(&engine, region_id).await);
 }
 
 #[tokio::test]
@@ -894,6 +1173,26 @@ async fn test_downgrade_waits_for_inflight_write() {
     wait_refused(refused, StatusCode::RegionNotReady).await;
 }
 
+/// Returns a request that adds the tag `tag_1`.
+fn add_tag_request() -> RegionRequest {
+    RegionRequest::Alter(RegionAlterRequest {
+        kind: AlterKind::AddColumns {
+            columns: vec![AddColumn {
+                column_metadata: ColumnMetadata {
+                    column_schema: DtColumnSchema::new(
+                        "tag_1",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 3,
+                },
+                location: Some(AddColumnLocation::First),
+            }],
+        },
+    })
+}
+
 #[tokio::test]
 async fn test_alter_waits_for_inflight_write() {
     let mut env = TestEnv::with_prefix("pipeline-alter").await;
@@ -902,23 +1201,7 @@ async fn test_alter_waits_for_inflight_write() {
     let (_, schema) = create_region(&engine, region_id).await;
 
     let (write, alter) = write_then_send(&engine, &log_store, region_id, &schema, 1, || {
-        let request = RegionAlterRequest {
-            kind: AlterKind::AddColumns {
-                columns: vec![AddColumn {
-                    column_metadata: ColumnMetadata {
-                        column_schema: DtColumnSchema::new(
-                            "tag_1",
-                            ConcreteDataType::string_datatype(),
-                            true,
-                        ),
-                        semantic_type: SemanticType::Tag,
-                        column_id: 3,
-                    },
-                    location: Some(AddColumnLocation::First),
-                }],
-            },
-        };
-        send_request(&engine, region_id, RegionRequest::Alter(request))
+        send_request(&engine, region_id, add_tag_request())
     })
     .await;
     assert!(!alter.is_finished());
@@ -1342,6 +1625,53 @@ async fn test_write_counts_while_its_submission_waits() {
     assert_eq!(size, stats.inflight_write_bytes());
     release.send(()).unwrap();
     assert_eq!(3, write.await.unwrap().unwrap());
+    wait_until(|| stats.inflight_write_bytes() == 0).await;
+}
+
+/// The writes of a round count from the start, though they go into several appends.
+#[tokio::test]
+async fn test_split_round_counts_while_its_first_submission_waits() {
+    let mut env = TestEnv::with_prefix("pipeline-split-counts").await;
+    let log_store = new_splitting_mock();
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let stats = &engine.get_region(region_id).unwrap().region_stats;
+    let bulk = || RegionRequest::BulkInserts(build_bulk_insert_request(region_id, 3));
+
+    // The size of the bulk insert on its own.
+    let (release, held) = oneshot::channel();
+    *log_store.held_submit.lock().unwrap() = Some(held);
+    let write = send_request(&engine, region_id, bulk());
+    wait_until(|| log_store.held_submit.lock().unwrap().is_none()).await;
+    let bulk_size = stats.inflight_write_bytes();
+    release.send(()).unwrap();
+    wait_written(write).await;
+
+    let put = |i| put_request(rows_of(&schema, build_rows(i, i + 1)), false);
+    let requests = vec![put(1), put(2), put(3), bulk()];
+    let (writes, start) = queue_round(&engine, region_id, requests).await;
+    let (release, held) = oneshot::channel();
+    *log_store.held_submit.lock().unwrap() = Some(held);
+    let submissions = log_store.submissions.load(Ordering::Relaxed);
+    start.send(()).unwrap();
+    wait_until(|| log_store.held_submit.lock().unwrap().is_none()).await;
+    let size = (1..4).map(|i| estimated_size(build_rows(i, i + 1)) as usize);
+    assert_eq!(
+        size.sum::<usize>() + bulk_size,
+        stats.inflight_write_bytes()
+    );
+
+    release.send(()).unwrap();
+    for (write, rows) in writes.into_iter().zip([1, 1, 1, 3]) {
+        assert_eq!(rows, wait_answered(write).await);
+    }
+    assert_eq!(
+        submissions + 3,
+        log_store.submissions.load(Ordering::Relaxed)
+    );
     wait_until(|| stats.inflight_write_bytes() == 0).await;
 }
 

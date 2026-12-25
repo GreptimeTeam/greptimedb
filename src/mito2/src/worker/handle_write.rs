@@ -149,8 +149,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.apply_writes(writes).await;
     }
 
-    /// Prepares the write requests and submits their WAL entries. The writes wait in flight
-    /// until they are applied.
+    /// Prepares the write requests and submits their WAL entries, in several appends if the log
+    /// store asks for a size and the requests exceed it. The writes wait in flight until they are
+    /// applied.
     pub(crate) async fn submit_write_requests(
         &mut self,
         write_requests: &mut Vec<SenderWriteRequest>,
@@ -209,6 +210,53 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             }
         }
 
+        let parts = match self.wal.store().max_append_bytes() {
+            Some(max_bytes) => split_off_parts(write_requests, max_bytes),
+            None => Vec::new(),
+        };
+        // All requests count from now on, as the submission of an earlier part may wait.
+        let last_charge =
+            (!parts.is_empty()).then(|| self.charge_requests(write_requests, bulk_requests));
+        let charges = parts
+            .iter()
+            .map(|part| self.charge_requests(part, &[]))
+            .collect::<Vec<_>>();
+        for (mut part, charge) in parts.into_iter().zip(charges) {
+            self.submit_part(&mut part, &mut Vec::new(), Some(charge))
+                .await;
+        }
+        self.submit_part(write_requests, bulk_requests, last_charge)
+            .await;
+    }
+
+    /// Counts requests toward the write buffer limits before their part is submitted.
+    fn charge_requests(
+        &self,
+        write_requests: &[SenderWriteRequest],
+        bulk_requests: &[SenderBulkRequest],
+    ) -> Charge {
+        let writes = write_requests.iter().map(|sender_req| {
+            let request = &sender_req.request;
+            (request.region_id, request.estimated_size())
+        });
+        let bulk = bulk_requests
+            .iter()
+            .map(|bulk_req| (bulk_req.region_id, bulk_req.request.estimated_size()));
+        let regions = writes
+            .chain(bulk)
+            .filter_map(|(region_id, size)| Some((self.regions.get_region(region_id)?, size)))
+            .collect();
+        Charge::new(regions, self.inflight_writes.engine_bytes.clone())
+    }
+
+    /// Submits the WAL entries of one part of a round in one append. `waiting_charge` counted
+    /// the requests of the part until now.
+    async fn submit_part(
+        &mut self,
+        write_requests: &mut Vec<SenderWriteRequest>,
+        bulk_requests: &mut Vec<SenderBulkRequest>,
+        waiting_charge: Option<Charge>,
+    ) {
         // Prepare write context.
         let (mut region_ctxs, region_bytes) = {
             let _timer = WRITE_STAGE_ELAPSED
@@ -222,6 +270,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
+        // Dropped first, so that no other worker sees the requests counted twice.
+        drop(waiting_charge);
         // The rows count from now on, as the submission may wait.
         let charge = Charge::new(
             region_bytes.into_values().collect(),
@@ -1033,6 +1083,30 @@ impl InFlightWrites {
     }
 }
 
+/// Splits the requests, in order, into parts. A part takes the requests whose estimated sizes sum
+/// to at most `max_bytes`, and at least one request. Returns the parts before the last, which stays
+/// in `requests`.
+fn split_off_parts(
+    requests: &mut Vec<SenderWriteRequest>,
+    max_bytes: usize,
+) -> Vec<Vec<SenderWriteRequest>> {
+    let mut lens = Vec::new();
+    let (mut len, mut bytes) = (0, 0);
+    for sender_req in requests.iter() {
+        let size = sender_req.request.estimated_size();
+        if len > 0 && bytes + size > max_bytes {
+            lens.push(len);
+            (len, bytes) = (0, 0);
+        }
+        len += 1;
+        bytes += size;
+    }
+    let mut split_off = requests.drain(..lens.iter().sum::<usize>());
+    lens.into_iter()
+        .map(|len| split_off.by_ref().take(len).collect())
+        .collect()
+}
+
 /// Observes the time from the WAL submission of a batch with WAL entries until the worker applies
 /// it or the submission fails.
 fn observe_write_wal(submitted_at: Instant) {
@@ -1322,6 +1396,8 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::AtomicU64;
+
     use api::v1::helper::{tag_column_schema, time_index_column_schema};
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row, Rows};
@@ -1379,6 +1455,10 @@ pub(crate) mod tests {
     #[derive(Debug, Default)]
     pub(crate) struct MockLogStore {
         pub(crate) failing_region: Option<RegionId>,
+        /// If set, the store also assigns entry ids, the number of the submission.
+        pub(crate) max_append_bytes: Option<usize>,
+        /// Number of submissions so far.
+        pub(crate) submissions: AtomicU64,
         fail_append: bool,
         refuse_submit: bool,
         /// The next submission waits on this receiver first.
@@ -1399,6 +1479,10 @@ pub(crate) mod tests {
     impl LogStore for MockLogStore {
         type Error = LogStoreError;
 
+        fn max_append_bytes(&self) -> Option<usize> {
+            self.max_append_bytes
+        }
+
         async fn stop(&self) -> LogStoreResult<()> {
             Ok(())
         }
@@ -1417,9 +1501,15 @@ pub(crate) mod tests {
 
         async fn submit_batch(
             &self,
-            entries: Vec<Entry>,
+            mut entries: Vec<Entry>,
         ) -> LogStoreResult<AppendTicket<Self::Error>> {
             assert!(!entries.is_empty(), "submitted an empty batch");
+            let submission = self.submissions.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.max_append_bytes.is_some() {
+                for entry in &mut entries {
+                    entry.set_entry_id(submission);
+                }
+            }
             let held = self.held_submit.lock().unwrap().take();
             if let Some(held) = held {
                 held.await.unwrap();
