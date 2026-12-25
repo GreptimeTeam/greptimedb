@@ -22,6 +22,7 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
+use common_query::json_get::{self, JsonPathSegment};
 use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
 use common_telemetry::{debug, error, tracing, warn};
@@ -29,8 +30,9 @@ use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_expr::utils::expr_to_columns;
-use datafusion_expr::{Expr, Volatility};
+use datafusion_expr::expr::ScalarFunction;
+use datafusion_expr::utils::{expr_to_columns, split_conjunction};
+use datafusion_expr::{Expr, Operator, Volatility};
 use datatypes::arrow::array::ArrayRef;
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -88,6 +90,7 @@ use crate::sst::parquet::file_range::{
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
+use crate::sst::parquet::json_path_stats::PathStats;
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
@@ -97,7 +100,9 @@ use crate::sst::parquet::push_decoder::{
     PrefetchedRanges, SstParquetRangeFetcher, build_sst_parquet_record_batch_stream,
     first_fetch_ranges,
 };
-use crate::sst::parquet::read_columns::{ProjectionMaskPlan, build_projection_plan};
+use crate::sst::parquet::read_columns::{
+    ProjectionMaskPlan, build_projection_plan, json_path_in_remainder_only,
+};
 use crate::sst::parquet::row_group::ParquetFetchMetrics;
 use crate::sst::parquet::row_selection::RowGroupSelection;
 use crate::sst::parquet::stats::RowGroupPruningStats;
@@ -1018,6 +1023,16 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        self.prune_row_groups_by_json_path_stats(
+            read_format,
+            parquet_meta,
+            &mut output,
+            skip_fields,
+        );
+        if output.is_empty() {
+            return output;
+        }
+
         self.prune_row_groups_by_inverted_index(
             read_format.metadata(),
             row_group_size,
@@ -1054,6 +1069,57 @@ impl ParquetReaderBuilder {
         )
         .await;
         output
+    }
+
+    /// Prunes row groups whose JSON2 remainder cannot hold the values a predicate requires.
+    ///
+    /// The statistics of the file describe its remainder only, so a path is decided only when
+    /// the file materializes none of its keys and [`PathStats::may_contain`] rules the row group
+    /// out. Every other row group stays selected.
+    fn prune_row_groups_by_json_path_stats(
+        &self,
+        read_format: &FlatReadFormat,
+        parquet_meta: &ParquetMetaData,
+        output: &mut RowGroupSelection,
+        skip_fields: bool,
+    ) {
+        // A tag-only read cannot evaluate a field predicate, and a rewrite changes the layout
+        // of the very rows it reads.
+        if skip_fields || self.compaction {
+            return;
+        }
+        let Some(predicate) = self.predicate.as_ref() else {
+            return;
+        };
+        let schema_desc = parquet_meta.file_metadata().schema_descr();
+        let source_metadata = read_format.metadata();
+        let expected_metadata = self.expected_metadata.as_deref();
+        let targets = collect_json2_non_null_paths(predicate.exprs(), source_metadata)
+            .into_iter()
+            .filter(|(column, _)| {
+                json2_source_column_matches_expected(expected_metadata, source_metadata, column)
+            })
+            .filter(|(column, path)| json_path_in_remainder_only(schema_desc, column, path))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            return;
+        }
+        let Some(stats) = PathStats::from_metadata(parquet_meta) else {
+            return;
+        };
+
+        for row_group in 0..parquet_meta.num_row_groups() {
+            if !output.contains_row_group(row_group) {
+                continue;
+            }
+            // Any conjunct that cannot hold in the row group rules the row group out.
+            let cannot_match = targets
+                .iter()
+                .any(|(column, path)| !stats.may_contain(column, row_group, path));
+            if cannot_match {
+                output.remove_row_group(row_group);
+            }
+        }
     }
 
     /// Applies index to prune row groups.
@@ -1457,6 +1523,178 @@ impl ParquetReaderBuilder {
                 .put(predicate_key.clone(), file_id, Arc::new(result))
                 .await;
         }
+    }
+}
+
+/// Collects the exact JSON2 remainder paths a predicate requires to hold a value.
+///
+/// Top-level conjunctions of a direct `json_get` call compared with a non-null literal (on
+/// either side), `IS NOT NULL`, or a non-negated literal `IN`/`BETWEEN` count. A supported call
+/// is `json_get` with two arguments or a typed NULL third argument, or one of the two-argument
+/// typed `json_get` functions. Object keys and single fixed numeric indices are bounded; other
+/// selectors, disjunctions, `IS NULL`, negated and wrapped forms are not.
+///
+/// Returns an empty list instead when a conjunction that bounds no path holds a supported call
+/// whose constant path does not parse. Such a call fails the query wherever it is evaluated, so
+/// no row group may be pruned before it runs.
+fn collect_json2_non_null_paths(
+    exprs: &[Expr],
+    metadata: &RegionMetadataRef,
+) -> Vec<(String, Vec<JsonPathSegment>)> {
+    let mut targets = Vec::new();
+    let mut unbounded = Vec::new();
+    for expr in exprs.iter().flat_map(split_conjunction) {
+        let target = match expr {
+            Expr::BinaryExpr(binary)
+                if matches!(
+                    binary.op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                ) =>
+            {
+                match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::ScalarFunction(_), Expr::Literal(literal, _)) if !literal.is_null() => {
+                        json_get_non_null_path(binary.left.as_ref(), metadata)
+                    }
+                    (Expr::Literal(literal, _), Expr::ScalarFunction(_)) if !literal.is_null() => {
+                        json_get_non_null_path(binary.right.as_ref(), metadata)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::IsNotNull(inner) => json_get_non_null_path(inner.as_ref(), metadata),
+            Expr::InList(in_list) if !in_list.negated && !in_list.list.is_empty() => {
+                let literals = in_list
+                    .list
+                    .iter()
+                    .all(|item| matches!(item, Expr::Literal(value, _) if !value.is_null()));
+                if literals {
+                    json_get_non_null_path(in_list.expr.as_ref(), metadata)
+                } else {
+                    None
+                }
+            }
+            Expr::Between(between) if !between.negated => {
+                let literal =
+                    |bound: &Expr| matches!(bound, Expr::Literal(value, _) if !value.is_null());
+                if literal(between.low.as_ref()) && literal(between.high.as_ref()) {
+                    json_get_non_null_path(between.expr.as_ref(), metadata)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match target {
+            Some(target) => targets.push(target),
+            None => unbounded.push(expr),
+        }
+    }
+    // Without a bounded path, or with every conjunction bounding one, there is nothing to check.
+    if targets.is_empty() || unbounded.is_empty() {
+        return targets;
+    }
+    if unbounded.iter().any(|expr| has_invalid_json_get_path(expr)) {
+        return Vec::new();
+    }
+    targets
+}
+
+/// Returns whether `expr` holds a supported `json_get` call with a constant path that fails to
+/// parse.
+fn has_invalid_json_get_path(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        let Expr::ScalarFunction(func) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        found = json_get_supported_path(func)
+            .is_some_and(|path| json_get::json_path_segments(path).is_err());
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// Returns the constant path text of a supported `json_get`-family call in `func`.
+fn json_get_supported_path(func: &ScalarFunction) -> Option<&str> {
+    if func.func.name() == json_get::NAME {
+        if !(2..=3).contains(&func.args.len()) {
+            return None;
+        }
+        // `json_get`'s optional third argument is a typed NULL type hint.
+        match func.args.get(2) {
+            None => {}
+            Some(Expr::Literal(value, _)) if value.is_null() => {}
+            Some(_) => return None,
+        }
+    } else if matches!(
+        func.func.name(),
+        "json_get_int" | "json_get_float" | "json_get_string" | "json_get_bool"
+    ) {
+        if func.args.len() != 2 {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    func.args[1].as_literal()?.try_as_str().flatten()
+}
+
+/// Returns the non-null path of a direct supported `json_get` call in `metadata`.
+fn json_get_non_null_path(
+    expr: &Expr,
+    metadata: &RegionMetadataRef,
+) -> Option<(String, Vec<JsonPathSegment>)> {
+    let Expr::ScalarFunction(func) = expr else {
+        return None;
+    };
+    let path = json_get_supported_path(func)?;
+
+    let Expr::Column(column) = &func.args[0] else {
+        return None;
+    };
+    let column_meta = metadata.column_by_name(&column.name)?;
+    if !column_meta.column_schema.data_type.is_json2() {
+        return None;
+    }
+    let path = json_get::json_path_segments(path).ok()??;
+    if path.is_empty() {
+        return None;
+    }
+    Some((column.name.clone(), path))
+}
+
+/// Returns whether `source` column of a file may be decided for `name` under `expected`.
+///
+/// A column of another ID or type with the same name is a different column, so its file
+/// stays unknown and no file-level or row-group pruning may use it.
+fn json2_source_column_matches_expected(
+    expected: Option<&RegionMetadata>,
+    source: &RegionMetadata,
+    name: &str,
+) -> bool {
+    let Some(source_column) = source.column_by_name(name) else {
+        return false;
+    };
+    if !source_column.column_schema.data_type.is_json2() {
+        return false;
+    }
+    match expected {
+        Some(expected) => expected.column_by_name(name).is_some_and(|expected| {
+            expected.column_id == source_column.column_id
+                && expected.column_schema.name == source_column.column_schema.name
+                && expected.column_schema.data_type == source_column.column_schema.data_type
+        }),
+        None => true,
     }
 }
 
@@ -2700,7 +2938,10 @@ mod tests {
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
-    use common_function::scalars::json::json_get::JsonGetWithType;
+    use common_function::scalars::json::json_get::{
+        JsonGetBool, JsonGetFloat, JsonGetInt, JsonGetString, JsonGetWithType,
+    };
+    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
@@ -2715,19 +2956,22 @@ mod tests {
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{
         ColumnarValue, Expr, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-        Volatility, col, lit,
+        Volatility, binary_expr, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        ArrayRef, AsArray, BinaryArray, BinaryDictionaryBuilder, Int64Array, StringArray,
+        StructArray, TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
     use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
-    use datatypes::extension::json::Json2ExtensionType;
-    use datatypes::json::JsonSettings;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::JsonNativeType;
+    use datatypes::types::parse_string_to_jsonb;
+    use datatypes::vectors::json::array::JsonArray;
     use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
@@ -2744,12 +2988,15 @@ mod tests {
     use super::*;
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
+    use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+    use crate::sst::parquet::json_path_stats::PathStatsBuilder;
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
     };
     use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
+    use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::sst_util::{
         new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
         sst_file_handle, sst_region_metadata,
@@ -5054,5 +5301,832 @@ mod tests {
         let hits =
             read_data_ranges(&second.cache, &second.object, std::slice::from_ref(&(0..6))).await;
         assert_eq!(hits[0].as_deref(), Some(&b"shared"[..]));
+    }
+
+    /// Returns the metadata of an SST whose JSON2 column `j` materializes `a.x` and `net.present`.
+    fn json2_test_metadata() -> (RegionMetadataRef, JsonSettings) {
+        json2_test_metadata_with_column_id(0)
+    }
+
+    fn json2_test_metadata_with_column_id(
+        column_id: ColumnId,
+    ) -> (RegionMetadataRef, JsonSettings) {
+        let hints = [
+            vec!["a".to_string(), "x".to_string()],
+            vec!["net".to_string(), "present".to_string()],
+        ]
+        .into_iter()
+        .map(|path| JsonTypeHint {
+            path,
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        })
+        .collect();
+        let settings = JsonSettings::try_new(hints, Some(0)).unwrap();
+        let mut column_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        let mut metadata = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        metadata
+            .push_column_metadata(ColumnMetadata {
+                column_schema,
+                semantic_type: SemanticType::Field,
+                column_id,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 1,
+            });
+        (Arc::new(metadata.build().unwrap()), settings)
+    }
+
+    fn json_get_expr(base: Expr, path: &str) -> Expr {
+        json_get_expr_with(JsonGetWithType::udf(), base, path)
+    }
+
+    fn json_get_expr_with(udf: Arc<ScalarUDF>, base: Expr, path: &str) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![base, lit(path)]))
+    }
+
+    #[test]
+    fn test_collect_json2_non_null_paths_of_predicate() {
+        let (metadata, _) = json2_test_metadata();
+        let paths = |exprs: Vec<Expr>| collect_json2_non_null_paths(&exprs, &metadata);
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let call = |path: &str| json_get_expr(col("j"), path);
+        let null_lit = || Expr::Literal(ScalarValue::Int64(None), None);
+        let ax: Vec<(String, Vec<JsonPathSegment>)> =
+            vec![("j".to_string(), vec![key("a"), key("x")])];
+        let typed_udfs = [
+            create_udf(Arc::new(JsonGetInt::default())),
+            create_udf(Arc::new(JsonGetFloat::default())),
+            create_udf(Arc::new(JsonGetString::default())),
+            create_udf(Arc::new(JsonGetBool::default())),
+        ]
+        .map(Arc::new);
+
+        let mut supported = Vec::new();
+        for op in [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ] {
+            supported.push((binary_expr(call("a.x"), op, lit(5_i64)), ax.clone()));
+            supported.push((binary_expr(lit(5_i64), op, call("a.x")), ax.clone()));
+        }
+        supported.push((call("a.x").is_not_null(), ax.clone()));
+        supported.push((
+            call("a.x").in_list(vec![lit(5_i64), lit("value")], false),
+            ax.clone(),
+        ));
+        supported.push((call("a.x").between(lit(1_i64), lit(5_i64)), ax.clone()));
+        supported.push((
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j"), lit("a.x"), null_lit()],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            ax.clone(),
+        ));
+        for udf in &typed_udfs {
+            supported.push((
+                binary_expr(
+                    json_get_expr_with(Arc::clone(udf), col("j"), "a.x"),
+                    Operator::Eq,
+                    lit(5_i64),
+                ),
+                ax.clone(),
+            ));
+        }
+        // Fixed indices select the same shared array element marker.
+        let indexed = vec![(
+            "j".to_string(),
+            vec![key("a"), JsonPathSegment::Array, key("x")],
+        )];
+        for path in ["a[0].x", "a[1].x"] {
+            supported.push((
+                binary_expr(call(path), Operator::Eq, lit(5_i64)),
+                indexed.clone(),
+            ));
+        }
+        supported.push((
+            binary_expr(call("a[0].b[1].x"), Operator::Eq, lit(5_i64)),
+            vec![(
+                "j".to_string(),
+                vec![
+                    key("a"),
+                    JsonPathSegment::Array,
+                    key("b"),
+                    JsonPathSegment::Array,
+                    key("x"),
+                ],
+            )],
+        ));
+        // Literal keys that look like selectors stay object keys.
+        for (path, name) in [
+            (r#"$["a[0]"]"#, "a[0]"),
+            (r#"$["0"]"#, "0"),
+            (r#"$["[*]"]"#, "[*]"),
+        ] {
+            supported.push((
+                binary_expr(call(path), Operator::Eq, lit(5_i64)),
+                vec![("j".to_string(), vec![key(name)])],
+            ));
+        }
+        for (expr, expected) in supported {
+            assert_eq!(expected, paths(vec![expr.clone()]), "{expr:?}");
+        }
+
+        // Conjuncts of a conjunction each bound one path.
+        assert_eq!(
+            vec![
+                ("j".to_string(), vec![key("a"), key("x")]),
+                ("j".to_string(), vec![key("b"), key("c")]),
+            ],
+            paths(vec![
+                binary_expr(call("a.x"), Operator::Eq, lit(5_i64)),
+                binary_expr(call("$.b.c"), Operator::Eq, lit("value")),
+            ])
+        );
+
+        let unsupported = vec![
+            // Other selectors, invalid paths and the root path are not bounded.
+            binary_expr(call("a[*].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[0 to 1].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[last].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[0,1].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a.*"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("$"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a["), Operator::Eq, lit(5_i64)),
+            // A null literal matches no row.
+            binary_expr(call("a.x"), Operator::Eq, null_lit()),
+            binary_expr(call("a.x"), Operator::Gt, null_lit()),
+            // Disjunctions, IS NULL, negations and wrapped calls fall back.
+            binary_expr(call("a.x"), Operator::Eq, lit(5_i64)).or(binary_expr(
+                call("a.x"),
+                Operator::Eq,
+                lit(6_i64),
+            )),
+            call("a.x").is_null(),
+            call("a.x").in_list(vec![lit(5_i64)], true),
+            call("a.x").not_between(lit(1_i64), lit(5_i64)),
+            Expr::Not(Box::new(call("a.x").is_not_null())),
+            // IN and BETWEEN only count with non-null literal bounds.
+            call("a.x").in_list(vec![], false),
+            call("a.x").in_list(vec![lit(5_i64), null_lit()], false),
+            call("a.x").in_list(vec![lit(5_i64), col("ts")], false),
+            call("a.x").between(null_lit(), lit(5_i64)),
+            call("a.x").between(lit(1_i64), col("ts")),
+            // The optional third argument of `json_get` must be a typed NULL.
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j"), lit("a.x"), lit(5_i64)],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            // Other argument counts and typed functions with a third argument fall back.
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j")],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    Arc::clone(&typed_udfs[0]),
+                    vec![col("j"), lit("a.x"), null_lit()],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            // A non-JSON2 column or a dynamic path cannot be resolved.
+            binary_expr(json_get_expr(col("ts"), "a.x"), Operator::Eq, lit(5_i64)),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j"), col("ts")],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+        ];
+        for expr in unsupported {
+            assert!(paths(vec![expr.clone()]).is_empty(), "{expr:?}");
+        }
+    }
+
+    /// A filter whose constant JSON path does not parse keeps the batch from pruning on its
+    /// valid siblings, so the call still fails the query instead of matching nothing.
+    #[test]
+    fn test_collect_json2_non_null_paths_rejects_invalid_path() {
+        use datafusion_expr::expr::Cast;
+
+        let (metadata, _) = json2_test_metadata();
+        let paths = |exprs: Vec<Expr>| collect_json2_non_null_paths(&exprs, &metadata);
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let missing = vec![("j".to_string(), vec![key("missing")])];
+        // The file stores `missing` only in the remainder of `j`, so it bounds a path.
+        let bounded = || binary_expr(json_get_expr(col("j"), "missing"), Operator::Eq, lit(1_i64));
+
+        let calls = [
+            json_get_expr(col("j"), "bad["),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetFloat::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetString::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetBool::default()))),
+                col("j"),
+                "bad[",
+            ),
+        ];
+        // The bounded sibling alone bounds `j.missing`; every case below must cancel it.
+        assert_eq!(missing.clone(), paths(vec![bounded()]));
+
+        for call in calls {
+            let invalid = || binary_expr(call.clone(), Operator::Gt, lit(0_i64));
+            // Two filters in either order, and both conjuncts of one filter.
+            assert!(paths(vec![invalid(), bounded()]).is_empty(), "{call:?}");
+            assert!(paths(vec![bounded(), invalid()]).is_empty(), "{call:?}");
+            assert!(paths(vec![invalid().and(bounded())]).is_empty(), "{call:?}");
+
+            // Nested in a shape that bounds no path on its own.
+            let nested = [
+                Expr::Not(Box::new(invalid())),
+                binary_expr(invalid(), Operator::Or, bounded()),
+                invalid().alias("v"),
+                Expr::Cast(Cast {
+                    expr: Box::new(invalid()),
+                    field: Arc::new(Field::new("v", DataType::Int64, true)),
+                }),
+            ];
+            for expr in nested {
+                assert!(paths(vec![expr.clone(), bounded()]).is_empty(), "{expr:?}");
+                assert!(paths(vec![bounded(), expr.clone()]).is_empty(), "{expr:?}");
+            }
+        }
+
+        // A path the statistics cannot describe is not an error: the valid sibling still counts.
+        for path in ["a[*].x", "a.*", "a[last].x", "a[0,1].x", "$", ""] {
+            let call = binary_expr(json_get_expr(col("j"), path), Operator::Gt, lit(0_i64));
+            assert_eq!(
+                missing.clone(),
+                paths(vec![call.clone(), bounded()]),
+                "{path}"
+            );
+            assert_eq!(missing.clone(), paths(vec![bounded(), call]), "{path}");
+        }
+        // A path that is not a literal is not a constant path.
+        let dynamic = binary_expr(
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), col("ts")],
+            )),
+            Operator::Gt,
+            lit(0_i64),
+        );
+        assert_eq!(missing, paths(vec![dynamic, bounded()]));
+
+        // A lone invalid path bounds nothing, so there is nothing to prune.
+        assert!(
+            paths(vec![binary_expr(
+                json_get_expr(col("j"), "bad["),
+                Operator::Gt,
+                lit(0_i64)
+            )])
+            .is_empty()
+        );
+    }
+
+    /// Builds a flat JSON2 SST batch holding `values` (JSON text) in its `j` column.
+    fn json2_flat_batch(
+        values: &[&str],
+    ) -> std::result::Result<(RegionMetadataRef, RecordBatch), Box<dyn std::error::Error>> {
+        let (metadata, settings) = json2_test_metadata();
+        let jsonb = values
+            .iter()
+            .map(|value| parse_string_to_jsonb(value))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let legacy: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            jsonb.iter().map(|value| value.as_slice()),
+        ));
+        let field = Field::new("j", legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let physical = JsonArray::from(&legacy).rewrite_to_v2(&field, &settings, &settings)?;
+
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in values {
+            keys.append(b"series")?;
+        }
+        let rows = values.len();
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &options),
+            vec![
+                physical,
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    (0..rows as i64).map(|row| row + 1),
+                )),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
+            ],
+        )?;
+        Ok((metadata, batch))
+    }
+
+    /// A JSON2 predicate on a path the file stores only in its remainder prunes the row
+    /// groups whose remainder cannot hold it.
+    #[tokio::test]
+    async fn test_prunes_row_groups_by_json2_remainder_stats()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Only the remainder of the first row group holds `b.c`; the other row groups have
+        // nothing in their remainder, and the file materializes `net.present` everywhere.
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[
+                r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}, "events": [{"other": 1}, {"name": 7}]}"#,
+                r#"{"a": {"x": 2}, "events": [{"other": 1}]}"#,
+                r#"{"events": []}"#,
+                r#"{"events": {"name": 7}}"#,
+            ],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+
+        let build = |path: &'static str| {
+            let store = store.clone();
+            let handle = handle.clone();
+            let metadata = metadata.clone();
+            async move {
+                let predicate = Predicate::new(vec![binary_expr(
+                    json_get_expr(col("j"), path),
+                    Operator::Eq,
+                    lit(7_i64),
+                )]);
+                build_json2_selection(&store, &handle, metadata, predicate, None, false).await
+            }
+        };
+
+        // The row group whose remainder holds `b.c` stays selected, the others do not.
+        let selected = build("b.c")
+            .await?
+            .ok_or("the first row group must stay selected")?;
+        assert!(selected.contains_row_group(0));
+        for group in 1..4 {
+            assert!(!selected.contains_row_group(group));
+        }
+
+        // A missing path below an object the remainder holds is decided on its own, so the
+        // row group that holds `b.c` is pruned for `b.absent` too.
+        assert!(build("b.absent").await?.is_none());
+
+        // The same holds when the file materializes the object: it holds `net.present` but no
+        // `net.absent`, so no row group can match.
+        assert!(build("net.absent").await?.is_none());
+
+        // A path the file materializes is not described by the remainder statistics, so its
+        // row groups stay selected.
+        let materialized = build("net.present")
+            .await?
+            .ok_or("materialized target keeps row groups")?;
+        assert_eq!(4, materialized.row_group_count());
+
+        // Fixed indices map to the same array element path: an element with `name` keeps the
+        // group, an element without it or an empty array prunes it, and an object is not an array.
+        let fixed = build("events[0].name")
+            .await?
+            .ok_or("the array element row group must stay selected")?;
+        let second_index = build("events[1].name")
+            .await?
+            .ok_or("both indices share the array element path")?;
+        for group in 0..4 {
+            assert_eq!(
+                fixed.contains_row_group(group),
+                second_index.contains_row_group(group),
+                "group {group}"
+            );
+        }
+        assert!(fixed.contains_row_group(0));
+        assert!(!fixed.contains_row_group(1));
+        assert!(!fixed.contains_row_group(2));
+        assert!(!fixed.contains_row_group(3));
+        assert!(build("events[0].missing").await?.is_none());
+
+        // An object path does not descend through an array marker; the object row group stays.
+        let object = build("events.name")
+            .await?
+            .ok_or("the object row group must stay selected")?;
+        assert!(!object.contains_row_group(0));
+        assert!(!object.contains_row_group(1));
+        assert!(!object.contains_row_group(2));
+        assert!(object.contains_row_group(3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_existing_values_for_non_equality()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 7}}"#, r#"{"x": 1}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let call = || json_get_expr(col("j"), "b.c");
+        let top_level_and = binary_expr(call(), Operator::Gt, lit(1_i64)).and(binary_expr(
+            call(),
+            Operator::Lt,
+            lit(10_i64),
+        ));
+        let predicates = [
+            // A path whose existing value does not match still keeps its row group.
+            binary_expr(call(), Operator::NotEq, lit(7_i64)),
+            binary_expr(call(), Operator::Gt, lit(7_i64)),
+            call().is_not_null(),
+            call().in_list(vec![lit(7_i64), lit(8_i64)], false),
+            call().between(lit(1_i64), lit(10_i64)),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![
+                        col("j"),
+                        lit("b.c"),
+                        Expr::Literal(ScalarValue::Int64(None), None),
+                    ],
+                )),
+                Operator::Eq,
+                lit(7_i64),
+            ),
+            binary_expr(
+                json_get_expr_with(
+                    Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                    col("j"),
+                    "b.c",
+                ),
+                Operator::Eq,
+                lit(7_i64),
+            ),
+            top_level_and,
+        ];
+        for predicate in predicates {
+            let selection = build_json2_selection(
+                &store,
+                &handle,
+                metadata.clone(),
+                Predicate::new(vec![predicate.clone()]),
+                None,
+                false,
+            )
+            .await?
+            .ok_or("existing path group must stay selected")?;
+            assert!(selection.contains_row_group(0), "{predicate:?}");
+            assert!(!selection.contains_row_group(1), "{predicate:?}");
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum Json2PathStatsMode {
+        Valid,
+        Missing,
+        Bad,
+    }
+
+    async fn write_json2_stats_file(
+        store: &ObjectStore,
+        handle: &FileHandle,
+        values: &[&str],
+        row_group_rows: usize,
+        stats_mode: Json2PathStatsMode,
+    ) -> std::result::Result<RegionMetadataRef, Box<dyn std::error::Error>> {
+        let (metadata, batch) = json2_flat_batch(values)?;
+        let path_stats = match stats_mode {
+            Json2PathStatsMode::Valid => {
+                let mut builder = PathStatsBuilder::new(row_group_rows);
+                builder.update(&batch);
+                builder.finish()
+            }
+            Json2PathStatsMode::Missing => None,
+            Json2PathStatsMode::Bad => Some(KeyValue::new(
+                JSON2_REMAINDER_PATHS_KEY.to_string(),
+                "00000000{}".to_string(),
+            )),
+        };
+        let mut key_values = vec![KeyValue::new(
+            PARQUET_METADATA_KEY.to_string(),
+            metadata.to_json()?,
+        )];
+        if let Some(path_stats) = path_stats {
+            key_values.push(path_stats);
+        }
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(row_group_rows))
+            .set_key_value_metadata(Some(key_values))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let path = handle.file_path("json2", PathType::Bare);
+        store.write(&path, bytes).await?;
+        Ok(metadata)
+    }
+
+    async fn build_json2_selection(
+        store: &ObjectStore,
+        handle: &FileHandle,
+        metadata: RegionMetadataRef,
+        predicate: Predicate,
+        pre_filter_mode: Option<PreFilterMode>,
+        compaction: bool,
+    ) -> std::result::Result<Option<RowGroupSelection>, Box<dyn std::error::Error>> {
+        let mut builder = ParquetReaderBuilder::new(
+            "json2".into(),
+            PathType::Bare,
+            handle.clone(),
+            store.clone(),
+        )
+        .predicate(Some(predicate))
+        .expected_metadata(Some(metadata))
+        .compaction(compaction);
+        if let Some(mode) = pre_filter_mode {
+            builder = builder.pre_filter_mode(mode);
+        }
+        let mut metrics = ReaderMetrics::default();
+        Ok(builder
+            .build_reader_input(&mut metrics)
+            .await?
+            .map(|(_, selection)| selection))
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_missing_or_bad_stats()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        for (mode, expected_groups) in [
+            (Json2PathStatsMode::Valid, None),
+            (Json2PathStatsMode::Missing, Some(2)),
+            (Json2PathStatsMode::Bad, Some(2)),
+        ] {
+            let store = ObjectStore::new(Memory::default())?;
+            let handle = sst_file_handle(1, 2);
+            let metadata = write_json2_stats_file(
+                &store,
+                &handle,
+                &[r#"{"a": {"x": 1}}"#, r#"{"a": {"x": 2}}"#],
+                1,
+                mode,
+            )
+            .await?;
+            let predicate = Predicate::new(vec![binary_expr(
+                json_get_expr(col("j"), "missing"),
+                Operator::Eq,
+                lit(1_i64),
+            )]);
+            let selection =
+                build_json2_selection(&store, &handle, metadata, predicate, None, false).await?;
+            match expected_groups {
+                Some(groups) => {
+                    let selection = selection.ok_or("statistics must not prune")?;
+                    assert_eq!(groups, selection.row_group_count());
+                }
+                None => assert!(selection.is_none(), "valid statistics prune"),
+            }
+        }
+        Ok(())
+    }
+
+    /// A filter whose constant JSON path does not parse keeps the row groups its valid sibling
+    /// would prune, so the call still fails the query instead of matching nothing.
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_row_groups_for_invalid_path()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"a": {"x": 1}}"#, r#"{"a": {"x": 2}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let bounded = || binary_expr(json_get_expr(col("j"), "missing"), Operator::Eq, lit(1_i64));
+        let invalid = || {
+            binary_expr(
+                json_get_expr_with(
+                    Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                    col("j"),
+                    "bad[",
+                ),
+                Operator::Gt,
+                lit(0_i64),
+            )
+        };
+
+        // The valid filter alone prunes every row group.
+        let selection = build_json2_selection(
+            &store,
+            &handle,
+            metadata.clone(),
+            Predicate::new(vec![bounded()]),
+            None,
+            false,
+        )
+        .await?;
+        assert!(selection.is_none());
+
+        // The invalid path keeps them in either order and behind `NOT`.
+        for exprs in [
+            vec![invalid(), bounded()],
+            vec![bounded(), invalid()],
+            vec![Expr::Not(Box::new(invalid())), bounded()],
+        ] {
+            let selection = build_json2_selection(
+                &store,
+                &handle,
+                metadata.clone(),
+                Predicate::new(exprs),
+                None,
+                false,
+            )
+            .await?
+            .ok_or("an invalid JSON path keeps every row group")?;
+            assert_eq!(2, selection.row_group_count());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_materialized_paths()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"a": {"x": 1}}"#, r#"{"b": {"c": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+
+        // `a.x` is materialized by the file, so the remainder statistics decide nothing about it.
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "a.x"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        let selection =
+            build_json2_selection(&store, &handle, metadata, predicate, None, false).await?;
+        let selection = selection.ok_or("materialized path keeps row groups")?;
+        assert_eq!(2, selection.row_group_count());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_other_column_id()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"a": {"x": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let (expected_metadata, _) = json2_test_metadata_with_column_id(5);
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "missing"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        let mut metrics = ReaderMetrics::default();
+        let selection = ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
+            .predicate(Some(predicate))
+            .projection(Some(ReadColumns::new([0, 1])))
+            .expected_metadata(Some(expected_metadata))
+            .build_reader_input(&mut metrics)
+            .await?
+            .expect("same-name other-ID column must not prune the row group")
+            .1;
+        assert!(selection.contains_row_group(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_requires_every_conjunct_in_row_group()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 1}}"#, r#"{"d": {"e": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let predicate = Predicate::new(vec![
+            binary_expr(json_get_expr(col("j"), "b.c"), Operator::Eq, lit(1_i64)),
+            binary_expr(json_get_expr(col("j"), "d.e"), Operator::Eq, lit(1_i64)),
+        ]);
+        let selection =
+            build_json2_selection(&store, &handle, metadata, predicate, None, false).await?;
+        assert!(selection.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_guards()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 1}}"#, r#"{"b": {"c": 2}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let yes = || {
+            Predicate::new(vec![binary_expr(
+                json_get_expr(col("j"), "missing"),
+                Operator::Eq,
+                lit(1_i64),
+            )])
+        };
+
+        assert!(
+            build_json2_selection(&store, &handle, metadata.clone(), yes(), None, false)
+                .await?
+                .is_none()
+        );
+        // A tag-only read and a rewrite keep every row group.
+        for (mode, compaction) in [(Some(PreFilterMode::SkipFields), false), (None, true)] {
+            let selection =
+                build_json2_selection(&store, &handle, metadata.clone(), yes(), mode, compaction)
+                    .await?
+                    .ok_or("guarded read must keep row groups")?;
+            assert_eq!(2, selection.row_group_count());
+        }
+        // A predicate satisfied by a missing path and a disjunction keep every row group.
+        let is_null = Predicate::new(vec![json_get_expr(col("j"), "missing").is_null()]);
+        let disjunction = Predicate::new(vec![binary_expr(
+            binary_expr(json_get_expr(col("j"), "missing"), Operator::Eq, lit(1_i64)),
+            Operator::Or,
+            binary_expr(json_get_expr(col("j"), "b.c"), Operator::Eq, lit(1_i64)),
+        )]);
+        for predicate in [is_null, disjunction] {
+            let selection =
+                build_json2_selection(&store, &handle, metadata.clone(), predicate, None, false)
+                    .await?
+                    .ok_or("predicate must keep row groups")?;
+            assert_eq!(2, selection.row_group_count());
+        }
+        Ok(())
     }
 }
