@@ -25,10 +25,11 @@ use datafusion_expr::expr::NullTreatment;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use promql::extension_plan::{
     EmptyMetric, FusedOutputFormat, FusedSeries, InstantManipulate, RangeManipulate,
-    RawSeriesSource, SeriesDivide, SeriesNormalize,
+    RawSeriesSource, SeriesDivide, SeriesNormalize, keys_survive_metadata_drop,
 };
 use promql::native::plan::{
-    AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
+    AggregateStage, NativeExpr, evaluated_window_chain_min_grid, paired_candidate_ranking,
+    reads_across_series,
 };
 use promql::native::segment::{independent_scan_pair, region_local_segment};
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
@@ -280,11 +281,18 @@ impl Categorizer {
                     NativeExpr::Aggregate { input, op }
                         if op.stage == AggregateStage::Partial && !reads_across_series(input)
                 );
+                // One chain of evaluated windows over this bare scan answers per label set: the
+                // binding names the one metric the scan reads, so the name a window on the chain
+                // drops is constant, and no stored metadata label can collide with the tags the
+                // chain keeps. This asks for the shape alone; where to cut it is the planner's.
+                let window_chain =
+                    keys_survive_metadata_drop(binding.tags.iter().map(String::as_str))
+                        && evaluated_window_chain_min_grid(root).is_some();
                 // A gather of one raw scan does not establish region-global ownership. Cross-series
                 // consumers need their existing split or frontend placement. An isolated candidate
                 // ranking is not provable from its tree alone: the analyzer checks its pairing with
                 // a global ranking before admitting it.
-                if !region_local_segment(root) && !partial {
+                if !region_local_segment(root) && !partial && !window_chain {
                     return Commutativity::NonCommutative;
                 }
 
@@ -1023,6 +1031,94 @@ pub(crate) mod tests {
             Categorizer::check_plan(&plan, None).unwrap(),
             Commutativity::NonCommutative
         ));
+    }
+
+    /// A `FusedSeries` over `input` whose tree is `query` compiled without the canonicalizing pass,
+    /// bound to `metric_name` and `tags`.
+    fn window_chain_plan(
+        input: LogicalPlan,
+        query: &str,
+        tags: &[&str],
+        metric_name: Option<&str>,
+    ) -> LogicalPlan {
+        let mut stmt = native_statement();
+        stmt.expr = parser::parse(query).unwrap();
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let tree = compile(&stmt, series_schema, SeriesOrdering::KeyThenTime).unwrap();
+        let binding = FusedSeriesBinding {
+            grid: statement_grid(&stmt).unwrap(),
+            time_index: "ts".to_string(),
+            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            metric_name: metric_name.map(Arc::from),
+        };
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![(
+                    None,
+                    Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
+                )],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(Arc::from(query), tree, binding, vec![input], output_schema)
+                    .unwrap(),
+            ),
+        })
+    }
+
+    /// The regions run a `FusedSeries` whose tree is one evaluated-window chain over its own bare
+    /// scan, and only with the labels that make the chain's own name drop injective: one bound
+    /// metric whose ordinary tags hold no `__type__`/`__unit__`. These trees are compiled without
+    /// the canonicalizing pass, so the classifier is asked about exactly what it is handed.
+    #[test]
+    fn evaluated_window_chain_over_a_bare_scan_needs_one_metric_and_plain_tags() {
+        let chain = "last_over_time(max_over_time(some_metric[5m:1s])[10m:1s])";
+        let folded = format!("sum({chain})");
+        for (label, query, tags, metric_name, commutative) in [
+            (
+                "one bound metric over plain tags",
+                chain,
+                vec!["tag_0"],
+                Some("some_metric"),
+                true,
+            ),
+            (
+                "a stored `__type__`",
+                chain,
+                vec!["tag_0", "__type__"],
+                Some("some_metric"),
+                false,
+            ),
+            (
+                "a stored `__unit__`",
+                chain,
+                vec!["tag_0", "__unit__"],
+                Some("some_metric"),
+                false,
+            ),
+            ("no bound metric", chain, vec!["tag_0"], None, false),
+            (
+                "a fold over the chain",
+                folded.as_str(),
+                vec!["tag_0"],
+                Some("some_metric"),
+                false,
+            ),
+        ] {
+            let plan = window_chain_plan(table_scan_plan(), query, &tags, metric_name);
+            let commutativity = Categorizer::check_plan(&plan, None).unwrap();
+            assert_eq!(
+                commutative,
+                matches!(commutativity, Commutativity::Commutative),
+                "{label}: {plan}"
+            );
+        }
     }
 
     /// A canonical producer never runs in a region, whatever its children look like: its router

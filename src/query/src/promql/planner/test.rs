@@ -23802,3 +23802,286 @@ async fn native_subquery_window_sum_keeps_the_complete_fold_when_the_split_decli
         );
     }
 }
+
+/// Whether the outermost stage keeps a window above the frames the stages below it publish: the
+/// outer window stayed on the frontend instead of joining the region's producer.
+fn outer_window_above_frames(plan: &LogicalPlan) -> bool {
+    fused_stages(plan).first().is_some_and(|stage| {
+        matches!(
+            &stage.tree().root().expr,
+            NativeExpr::Window { input, .. } if matches!(input.expr, NativeExpr::Input(_))
+        )
+    })
+}
+
+/// The tree of the stage that reads the plan's bare scan, if it binds one.
+fn region_stage(plan: &LogicalPlan) -> Option<&FusedSeries> {
+    fused_stages(plan)
+        .into_iter()
+        .find(|stage| matches!(stage.children(), [LogicalPlan::TableScan(_)]))
+}
+
+/// Where a nested window chain's regional boundary landed.
+#[derive(Debug, PartialEq, Eq)]
+enum ChainCut {
+    /// Both windows run in the stage that reads the bare scan, over its instant samples.
+    OneSegment,
+    /// Only the instant selection runs there, on this many grid points, with both windows above it.
+    InstantOverFrames(u64),
+    /// Some other stage over the scan.
+    Other,
+}
+
+/// Whether `node` is the instant sample of the bare scan's own samples.
+fn instant_over_raw_scan(node: &NativeNode) -> bool {
+    matches!(&node.expr, NativeExpr::Instant { input, op }
+        if op.value == InstantValue::Sample
+            && matches!(&input.expr, NativeExpr::Input(bound)
+                if bound.output.samples().is_some_and(|schema| schema.eval_grid.is_none())))
+}
+
+/// How many windows the stage's tree holds.
+fn windows_in(stage: &FusedSeries) -> usize {
+    fn visit(node: &NativeNode) -> usize {
+        usize::from(matches!(&node.expr, NativeExpr::Window { .. }))
+            + node.expr.children().into_iter().map(visit).sum::<usize>()
+    }
+
+    visit(stage.tree().root())
+}
+
+/// Where `plan` actually cuts a nested window chain, read off the stage bound to its bare scan.
+fn chain_cut(plan: &LogicalPlan) -> ChainCut {
+    let Some(stage) = region_stage(plan) else {
+        return ChainCut::Other;
+    };
+    let root = stage.tree().root();
+    if let NativeExpr::Window { input: outer, .. } = &root.expr
+        && let NativeExpr::Window { input: inner, .. } = &outer.expr
+        && instant_over_raw_scan(inner)
+    {
+        return ChainCut::OneSegment;
+    }
+    let NativeExpr::Instant { op, .. } = &root.expr else {
+        return ChainCut::Other;
+    };
+    // The root is the whole of the scan-bound stage here, so every window the plan holds is above
+    // it.
+    let above = fused_stages(plan)
+        .into_iter()
+        .map(windows_in)
+        .sum::<usize>();
+    if instant_over_raw_scan(root) && above == 2 {
+        ChainCut::InstantOverFrames(op.output_grid.spec().len)
+    } else {
+        ChainCut::Other
+    }
+}
+
+/// Both subquery windows of `last_over_time(last_over_time(some_metric[30s:5s])[30s:5s])` run in
+/// the region's one segment: the outer window publishes the statement's three points, the inner one
+/// folds the subquery's ten-point grid over the fifteen instant samples its own subquery names. The
+/// same chain with a name-dropping inner window (`max_over_time`) answers the same numbers.
+#[tokio::test]
+async fn native_nested_subquery_windows_run_in_one_region_segment() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for (query, inner_function) in [
+        (
+            "last_over_time(last_over_time(some_metric[30s:5s])[30s:5s])",
+            RangeFunction::LastOverTime,
+        ),
+        (
+            "last_over_time(max_over_time(some_metric[30s:5s])[30s:5s])",
+            RangeFunction::MaxOverTime,
+        ),
+    ] {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        let stage = region_stage(&plan)
+            .unwrap_or_else(|| panic!("`{query}` binds one stage to its bare scan: {plan}"));
+        assert_eq!(
+            Some("some_metric"),
+            stage.binding().metric_name.as_deref(),
+            "`{query}` names the metric its region reads: {plan}"
+        );
+        let NativeExpr::Window { input, op: outer } = &stage.tree().root().expr else {
+            panic!("`{query}` starts the region's segment at the outer window: {plan}");
+        };
+        assert!(
+            outer.function == RangeFunction::LastOverTime
+                && outer.output_grid.spec().len == 3
+                && outer
+                    .input_grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.spec().len == 10),
+            "`{query}` runs the outer window in the region, on the statement's three points over \
+             the subquery's ten: {plan}"
+        );
+        let NativeExpr::Window {
+            input: inner_input,
+            op: inner,
+        } = &input.expr
+        else {
+            panic!("`{query}` runs the inner window in that same region segment: {plan}");
+        };
+        assert!(
+            inner.function == inner_function
+                && inner.output_grid.spec().len == 10
+                && inner
+                    .input_grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.spec().len == 15),
+            "`{query}` folds the inner window's fifteen instant samples onto its ten points: {plan}"
+        );
+        assert!(
+            matches!(&inner_input.expr, NativeExpr::Instant { input, op }
+                if op.value == InstantValue::Sample
+                    && matches!(&input.expr, NativeExpr::Input(bound)
+                        if bound.output.samples().is_some_and(|schema| schema.eval_grid.is_none()))),
+            "`{query}` selects an instant sample of the bare scan: {plan}"
+        );
+        assert!(
+            !outer_window_above_frames(&plan),
+            "`{query}` keeps every window below the region's boundary: {plan}"
+        );
+    }
+}
+
+/// The chain's cut follows the fewest grid points any lower cut publishes, not the shape of each
+/// layer: an inner window wider than the grid it reads still loses to an outer window that is
+/// cheaper than every cut below it. The inner subquery's step sets that grid, so eight or three
+/// points under three statement points keeps both windows in one region segment, while two points
+/// beat the root and leave only the instant selection there. One comparison reports all three.
+#[tokio::test]
+async fn native_nested_subquery_window_chain_roots_a_non_monotonic_grid() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let expected = [
+        (
+            "last_over_time(max_over_time(some_metric[30s:10s])[30s:5s])",
+            ChainCut::OneSegment,
+        ),
+        (
+            "last_over_time(max_over_time(some_metric[30s:30s])[30s:5s])",
+            ChainCut::OneSegment,
+        ),
+        (
+            "last_over_time(max_over_time(some_metric[30s:40s])[30s:5s])",
+            ChainCut::InstantOverFrames(2),
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut displays = String::new();
+    for &(query, _) in expected.iter() {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        displays.push_str(&format!("{query}:\n{}\n", plan.display_indent()));
+        actual.push((query, chain_cut(&plan)));
+    }
+    assert_eq!(
+        expected.as_slice(),
+        actual.as_slice(),
+        "the inner subquery's step decides the chain's cut on its own:\n{displays}"
+    );
+}
+
+/// The regions take the nested chain only for a route that proves one complete named scan whose own
+/// labels keep the chain's series apart: a real metadata label, a route that proves nothing and a
+/// route that may split a series all keep the outer window above the region's frames.
+#[tokio::test]
+async fn native_nested_subquery_window_chain_needs_proven_series_identities() {
+    let proven = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let metadata_specs = vec![(
+        (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
+        2,
+        1,
+    )];
+    let metadata_tags = vec![vec!["tag_0".to_string(), "__type__".to_string()]];
+    let metadata =
+        build_test_table_provider_with_tsid_tag_names(&metadata_specs, &metadata_tags, None).await;
+    let (without_proof, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+    let (split_series, catalog_manager, physical_table) =
+        subquery_window_fixture(&["tag_0"], 1, false, vec![3]).await;
+    let mid = 1_704_067_260_000;
+    let partitioned = dist_query_engine_state_with_partitioned_regions(
+        catalog_manager,
+        physical_table,
+        vec![
+            partition_col("timestamp").lt(Value::Timestamp(Timestamp::new_millisecond(mid))),
+            partition_col("timestamp").gt_eq(Value::Timestamp(Timestamp::new_millisecond(mid))),
+        ],
+    )
+    .await;
+    for (label, query, provider, state, reads_raw_source) in [
+        (
+            "a metadata label",
+            "last_over_time(max_over_time(m_meta[30s:5s])[30s:5s])",
+            metadata,
+            proven,
+            false,
+        ),
+        (
+            "without a route proof",
+            "last_over_time(max_over_time(some_metric[30s:5s])[30s:5s])",
+            without_proof,
+            build_dist_query_engine_state(),
+            true,
+        ),
+        (
+            "over a split-series route",
+            "last_over_time(max_over_time(some_metric[30s:5s])[30s:5s])",
+            split_series,
+            partitioned,
+            true,
+        ),
+    ] {
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        assert!(
+            outer_window_above_frames(&plan),
+            "`{query}` {label} keeps the outer window above the region's frames: {plan}"
+        );
+        if reads_raw_source {
+            assert!(
+                fused_stages(&plan).iter().any(|stage| matches!(
+                    stage.children(),
+                    [LogicalPlan::Extension(extension)]
+                        if extension.node.as_any().is::<RawSeriesSource>()
+                )),
+                "`{query}` {label} reads through its own raw series source: {plan}"
+            );
+        }
+    }
+}
+
+/// A wider outer grid or a raw range window below the outer one is not a chain the regions take as
+/// one segment: the boundary the fold picks on its own stays where it was, at the single window that
+/// reads the scan, and the outer window stays above the region's frames.
+#[tokio::test]
+async fn native_nested_subquery_window_chain_keeps_its_boundary_for_wider_or_raw_windows() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for (label, query) in [
+        (
+            // Three statement points over the two the inner subquery publishes.
+            "a wider outer grid",
+            "last_over_time(max_over_time(some_metric[30s:5s])[30s:30s])",
+        ),
+        (
+            // A range selector below the outer window is a raw window, not a subquery.
+            "a raw range window",
+            "last_over_time(max_over_time(some_metric[30s])[30s:5s])",
+        ),
+    ] {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        assert!(
+            outer_window_above_frames(&plan),
+            "`{query}` ({label}) keeps the outer window above the region's frames: {plan}"
+        );
+        let stage = region_stage(&plan)
+            .unwrap_or_else(|| panic!("`{query}` ({label}) reads its scan in one stage: {plan}"));
+        assert!(
+            matches!(&stage.tree().root().expr, NativeExpr::Window { input, .. }
+                if !matches!(input.expr, NativeExpr::Window { .. })),
+            "`{query}` ({label}) cuts at the single window over the scan: {plan}"
+        );
+    }
+}

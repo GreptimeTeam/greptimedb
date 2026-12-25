@@ -58,8 +58,8 @@ use promql::extension_plan::{
 };
 use promql::native::plan::{
     BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
-    binary_output_field_kind, fused_output_tags, native_tree_failure, native_tree_supported,
-    pointwise_input, uniform_field_kind,
+    binary_output_field_kind, evaluated_window_chain_min_grid, fused_output_tags,
+    native_tree_failure, native_tree_supported, pointwise_input, uniform_field_kind,
 };
 use promql::native::segment::{
     self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
@@ -2696,7 +2696,7 @@ impl PromPlanner {
         };
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement = if spans_regions
+        let (placement, window_chain_at_root) = if spans_regions
             && !partial_candidate
             && statement_kind == Some(FieldKind::Float)
         {
@@ -2744,15 +2744,43 @@ impl PromPlanner {
                 }
             }
             let candidates = single_bare_scan && subquery_root.is_none();
-            if routes.iter().any(|route| route.whole_series) {
+            // One chain of evaluated windows over the statement's own named bare scan answers per
+            // series, and the region holding a series can run the whole chain for it: the route
+            // proves the series whole, and the one metric keeps the name a window drops constant
+            // over the keys that route keeps. It runs the whole chain there only when the root
+            // publishes no more grid points than every cut below it, ties to the root; a wider
+            // root leaves the cheapest cut to the fold.
+            let window_chain_min = if single_bare_scan
+                && metric.is_some()
+                && routes
+                    .first()
+                    .is_some_and(|route| route.whole_series && route.keys_survive_metadata_drop)
+            {
+                evaluated_window_chain_min_grid(root)
+            } else {
+                None
+            };
+            let window_chain_at_root = window_chain_min.is_some_and(|min| {
+                root.output
+                    .grid()
+                    .is_some_and(|grid| grid.spec().len <= min)
+            });
+            let placement = if window_chain_at_root {
+                None
+            } else if routes.iter().any(|route| route.whole_series) {
                 regional_placement(&tree, &routes, &runtime_source_tags, candidates)
                     .context(DataFusionPlanningSnafu)?
             } else {
                 None
-            }
+            };
+            (placement, window_chain_at_root)
         } else {
-            None
+            (None, false)
         };
+        // A chain the root keeps whole needs no raw source per input above it, so it is the one
+        // at-root placement that overrides `required_placement`. A cut below the root still leaves
+        // the windows over the boundary to the frontend.
+        let required_placement = required_placement && !window_chain_at_root;
         // A whole-series single named table already has its subquery window run on the regions.
         // The fold above that window can export `Partial` state from there instead of shipping the
         // window's evaluated frames to one complete fold on the frontend. Only a placement that cut
@@ -2833,8 +2861,9 @@ impl PromPlanner {
         let regional_pair_placed = placement
             .as_ref()
             .is_some_and(RegionalPlacement::is_regional_pair);
-        let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
-            && (regional_pair_placed || !required_placement);
+        let placed_root = window_chain_at_root
+            || (placement.as_ref().is_some_and(RegionalPlacement::at_root)
+                && (regional_pair_placed || !required_placement));
         let window_on_regions = single_bare_scan && placed_root;
         // A regional pair is a root placement too: the regions evaluate the match, so its scans
         // stay bare.

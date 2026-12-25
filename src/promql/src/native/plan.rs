@@ -2509,6 +2509,49 @@ pub fn unifies_its_own_contributions(
     }
 }
 
+/// The fewest grid points any cut below `node` publishes, when `node` is one chain of at least two
+/// evaluated windows over the instant sample of one raw scan: the instant sample's own grid and
+/// every window below the root.
+///
+/// Such a chain answers one series at a time, so a region holding whole series of the scan can run
+/// the whole chain. Whether it should is a cost question, answered by comparing what the root
+/// publishes with this minimum; this says nothing about it. Any other node answers `None`: a merge,
+/// an evaluated frame, a raw range window, a label rewrite or a second source hands over a label
+/// set this shape does not describe.
+pub fn evaluated_window_chain_min_grid(node: &NativeNode) -> Option<u64> {
+    let NativeExpr::Window { input, op } = &node.expr else {
+        return None;
+    };
+    op.input_grid.as_ref()?;
+    let mut min = u64::MAX;
+    let mut windows = 1usize;
+    let mut cursor = input.as_ref();
+    loop {
+        match &cursor.expr {
+            NativeExpr::Window { input, op } if op.input_grid.is_some() => {
+                windows += 1;
+                min = min.min(op.output_grid.spec().len);
+                cursor = input.as_ref();
+            }
+            NativeExpr::Instant { input, op } if op.value == InstantValue::Sample => {
+                let NativeExpr::Input(bound) = &input.expr else {
+                    return None;
+                };
+                if bound.source_index != 0
+                    || !bound
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none())
+                {
+                    return None;
+                }
+                return (windows >= 2).then_some(min.min(op.output_grid.spec().len));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// The schema and grid of an evaluated vector, or `None` for raw samples, a scalar or state.
 fn evaluated_vector(ty: &NativeType) -> Option<(&Arc<SeriesSchema>, &Arc<EvalGrid>)> {
     let schema = ty.samples().filter(|schema| schema.eval_grid.is_some())?;
