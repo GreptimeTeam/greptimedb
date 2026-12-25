@@ -38,11 +38,14 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use store_api::metadata::RegionMetadataRef;
 
+use crate::cache::columnar::{DecodedValue, MetadataIdentity};
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
     RemoteObjectInfo, WriteFrame,
 };
+use crate::cache::{CacheManager, MetaValue, SstDecodedMetaKey};
+use crate::sst::file::RegionFileId;
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::test_util::sst_util::sst_region_metadata;
 
@@ -520,4 +523,21 @@ pub(crate) fn test_remote_object(path: &str, file_size: u64) -> RemoteObjectInfo
         logical_region_id: Some(store_api::storage::RegionId::new(1024, 2)),
         object_kind: ObjectKind::Parquet,
     }
+}
+
+fn samples_tails_key(file_id: RegionFileId) -> SstDecodedMetaKey {
+    SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesTails(file_id))
+}
+
+/// Caches a decoded metadata entry of a Narthex file.
+pub(crate) async fn put_narthex_meta(manager: &CacheManager, file_id: RegionFileId) {
+    let value = MetaValue::Narthex(DecodedValue::empty_directory(10));
+    let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
+    cache.insert(samples_tails_key(file_id), value).await;
+}
+
+/// Returns whether the entry of [`put_narthex_meta`] is still cached.
+pub(crate) async fn has_narthex_meta(manager: &CacheManager, file_id: RegionFileId) -> bool {
+    let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
+    cache.get(&samples_tails_key(file_id)).await.is_some()
 }

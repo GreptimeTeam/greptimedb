@@ -34,8 +34,10 @@ pub(crate) mod test_util;
 pub(crate) mod window;
 pub(crate) mod write_cache;
 
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::{io, mem};
 
 use bytes::Bytes;
@@ -81,7 +83,10 @@ use crate::error::{
     JoinSnafu, ReadParquetSnafu, Result, UnexpectedSnafu, WriteParquetSnafu,
 };
 use crate::memtable::record_batch_estimated_size;
-use crate::metrics::{CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS};
+use crate::metrics::{
+    CACHE_BYTES, CACHE_EVICTION, CACHE_HIT, CACHE_MISS, SST_META_DECODED_BYTES,
+    SST_META_DECODED_ENTRIES,
+};
 use crate::read::Batch;
 use crate::read::range_cache::RangeScanCacheKey;
 use crate::read::read_columns::JsonTargetTypes;
@@ -1286,6 +1291,10 @@ pub struct CacheManager {
     disable_sst_meta_cache_on_write: bool,
     /// Cache for decoded SST metadata, used only as an acceleration tier.
     sst_decoded_meta_cache: Option<Arc<SstDecodedMetaCache>>,
+    /// Tracks the entries of `sst_decoded_meta_cache`.
+    decoded_meta_usage: Arc<DecodedMetaUsage>,
+    /// Unregisters the per-kind decoded metadata usage when this manager is dropped.
+    _decoded_meta_usage_registrations: Vec<CacheSizeRegistration>,
     /// Drives decoded metadata and page misses independently of query readers.
     narthex_load_pool: OnceLock<common_cache::LoadPool>,
     /// Physical loads elected for decoded Narthex metadata.
@@ -1622,6 +1631,24 @@ impl CacheManager {
         }
     }
 
+    /// Removes the decoded metadata of a deleted Narthex file. Call it after the last reader
+    /// releases the file, or the reader may load the metadata again. A load still in flight can
+    /// insert its entry afterwards, which then stays until the cache evicts it.
+    pub(crate) fn remove_narthex_meta_data(
+        &self,
+        file_id: FileId,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let keys = self.decoded_meta_usage.take_file(file_id);
+        let cache = self.sst_decoded_meta_cache.clone();
+        async move {
+            if let Some(cache) = cache {
+                for key in keys {
+                    cache.invalidate(&SstDecodedMetaKey::Narthex(key)).await;
+                }
+            }
+        }
+    }
+
     /// Returns whether the authoritative SST metadata tier has reached its reservation.
     pub(crate) fn sst_meta_cache_is_full(&self) -> bool {
         let Some(cache) = &self.sst_meta_cache else {
@@ -1954,11 +1981,13 @@ impl CacheManagerBuilder {
         self,
         sst_meta_size_metric: CacheSizeMetric,
     ) -> CacheManager {
-        // Reserve half the configured capacity for the compact authoritative tier. This prevents
-        // decoded acceleration entries from evicting metadata that would require storage I/O to
-        // recover. Both reservations together equal the configured limit.
-        let compact_meta_capacity = self.sst_meta_cache_size.div_ceil(2);
-        let decoded_meta_capacity = self.sst_meta_cache_size / 2;
+        // Reserve a quarter of the configured capacity for the compact authoritative tier. This
+        // prevents decoded acceleration entries from evicting metadata that would require storage
+        // I/O to recover. A decoded Parquet footer takes several times the memory of its compact
+        // form, and Narthex metadata only uses the decoded tier. Both reservations together equal
+        // the configured limit.
+        let compact_meta_capacity = self.sst_meta_cache_size.div_ceil(4);
+        let decoded_meta_capacity = self.sst_meta_cache_size - compact_meta_capacity;
         let sst_meta_cache = (compact_meta_capacity != 0).then(|| {
             Cache::builder()
                 .max_capacity(compact_meta_capacity)
@@ -1973,23 +2002,14 @@ impl CacheManagerBuilder {
         let sst_meta_size_registration = sst_meta_cache
             .clone()
             .map(|cache| sst_meta_size_metric.register(move || cache.weighted_size()));
-        let sst_decoded_meta_cache = (decoded_meta_capacity != 0).then(|| {
-            common_cache::Cache::new(
-                "sst_decoded_metadata",
-                decoded_meta_capacity,
-                |key, value| match value {
-                    MetaValue::Parquet(v) => decoded_meta_cache_weight(key, v),
-                    MetaValue::Narthex(v) => v.weight,
-                },
-                |_k, _v, cause| {
-                    CACHE_EVICTION
-                        .with_label_values(&[SST_META_DECODED_TYPE, cause.as_str()])
-                        .inc();
-                },
-            )
-            .with_size_metric(CACHE_BYTES.bind(&[SST_META_DECODED_TYPE]))
-            .with_metrics(crate::metrics::cache_loading_metrics(SST_META_DECODED_TYPE))
-        });
+        let decoded_meta_usage = Arc::new(DecodedMetaUsage::default());
+        let sst_decoded_meta_cache = (decoded_meta_capacity != 0)
+            .then(|| new_decoded_meta_cache(decoded_meta_capacity, &decoded_meta_usage));
+        let decoded_meta_usage_registrations = if sst_decoded_meta_cache.is_some() {
+            decoded_meta_usage.register()
+        } else {
+            Vec::new()
+        };
         let columnar_load_metrics = (decoded_meta_capacity > 0)
             .then(|| crate::metrics::cache_loading_metrics(COLUMNAR_META));
         let vector_cache = (self.vector_cache_size != 0).then(|| {
@@ -2049,6 +2069,8 @@ impl CacheManagerBuilder {
             _sst_meta_size_registration: sst_meta_size_registration,
             disable_sst_meta_cache_on_write: self.disable_sst_meta_cache_on_write,
             sst_decoded_meta_cache: sst_decoded_meta_cache.map(Arc::new),
+            decoded_meta_usage,
+            _decoded_meta_usage_registrations: decoded_meta_usage_registrations,
             narthex_load_pool: OnceLock::new(),
             columnar_load_metrics,
             vector_cache,
@@ -2067,6 +2089,30 @@ impl CacheManagerBuilder {
             prefilter_result_cache,
         }
     }
+}
+
+fn new_decoded_meta_cache(capacity: u64, usage: &Arc<DecodedMetaUsage>) -> SstDecodedMetaCache {
+    let (inserted, removed) = (usage.clone(), usage.clone());
+    common_cache::Cache::new(
+        "sst_decoded_metadata",
+        capacity,
+        // The backend weighs every inserted entry once and reports every removal, including
+        // entries that admission rejects. An insertion cancelled while it waits for another one
+        // of the same key is weighed but never removed, which only skews the metrics.
+        move |key, value: &MetaValue| {
+            let weight = value.weight(key);
+            inserted.add(key, weight);
+            weight
+        },
+        move |key, value, cause| {
+            removed.remove(&key, value.weight(&key), cause);
+            CACHE_EVICTION
+                .with_label_values(&[SST_META_DECODED_TYPE, cause.as_str()])
+                .inc();
+        },
+    )
+    .with_size_metric(CACHE_BYTES.bind(&[SST_META_DECODED_TYPE]))
+    .with_metrics(crate::metrics::cache_loading_metrics(SST_META_DECODED_TYPE))
 }
 
 fn meta_cache_weight(k: &SstMetaKey, v: &Arc<CompactSstMeta>) -> u32 {
@@ -2280,6 +2326,125 @@ type SstDecodedMetaCache = common_cache::Cache<SstDecodedMetaKey, MetaValue>;
 enum MetaValue {
     Parquet(Arc<SstMetaLoadResult>),
     Narthex(DecodedValue),
+}
+
+impl MetaValue {
+    fn weight(&self, key: &SstDecodedMetaKey) -> u32 {
+        match self {
+            Self::Parquet(value) => decoded_meta_cache_weight(key, value),
+            Self::Narthex(value) => value.weight,
+        }
+    }
+}
+
+/// Entries of one decoded metadata cache by kind and by file.
+#[derive(Default)]
+struct DecodedMetaUsage {
+    kinds: [KindUsage; DECODED_META_KINDS.len()],
+    /// Narthex entries of each file, to drop them when the file is deleted. Invalidating by
+    /// predicate instead makes every cache hit evaluate it until the whole cache is scanned.
+    ///
+    /// An insertion racing with the eviction of the same key can leave the key out. That entry
+    /// then stays until the cache evicts it.
+    files: Mutex<HashMap<FileId, HashSet<MetadataIdentity>>>,
+}
+
+#[derive(Default)]
+struct KindUsage {
+    entries: AtomicU64,
+    bytes: AtomicU64,
+}
+
+const DECODED_META_KINDS: [&str; 8] = [
+    "parquet",
+    "series_catalog",
+    "samples_tails",
+    "series_trailer",
+    "samples_directory",
+    "samples_key_frame",
+    "series_page",
+    "samples_page",
+];
+
+impl DecodedMetaUsage {
+    fn kind(&self, key: &SstDecodedMetaKey) -> &KindUsage {
+        // Indexes `DECODED_META_KINDS`.
+        let index = match key {
+            SstDecodedMetaKey::Parquet { .. } => 0,
+            SstDecodedMetaKey::Narthex(identity) => match identity {
+                MetadataIdentity::SeriesCatalog(_) => 1,
+                MetadataIdentity::SamplesTails(_) => 2,
+                MetadataIdentity::SeriesTrailer(_) => 3,
+                MetadataIdentity::SamplesDirectory(_) => 4,
+                MetadataIdentity::SamplesKeyFrame { .. } => 5,
+                MetadataIdentity::SeriesPage { .. } => 6,
+                MetadataIdentity::SamplesPage { .. } => 7,
+            },
+        };
+        &self.kinds[index]
+    }
+
+    fn add(&self, key: &SstDecodedMetaKey, weight: u32) {
+        let usage = self.kind(key);
+        usage.entries.fetch_add(1, Ordering::Relaxed);
+        usage.bytes.fetch_add(weight.into(), Ordering::Relaxed);
+        if let SstDecodedMetaKey::Narthex(identity) = key {
+            self.files
+                .lock()
+                .unwrap()
+                .entry(identity.file_id())
+                .or_default()
+                .insert(identity.clone());
+        }
+    }
+
+    fn remove(&self, key: &SstDecodedMetaKey, weight: u32, cause: common_cache::RemovalCause) {
+        let usage = self.kind(key);
+        usage.entries.fetch_sub(1, Ordering::Relaxed);
+        usage.bytes.fetch_sub(weight.into(), Ordering::Relaxed);
+        // The new value of a replaced entry keeps the key.
+        if let SstDecodedMetaKey::Narthex(identity) = key
+            && cause != common_cache::RemovalCause::Replaced
+        {
+            let mut files = self.files.lock().unwrap();
+            let file_id = identity.file_id();
+            if let Some(keys) = files.get_mut(&file_id) {
+                keys.remove(identity);
+                if keys.is_empty() {
+                    files.remove(&file_id);
+                } else if keys.len() < keys.capacity() / 4 {
+                    // Entry weights only cover live keys, and a set never shrinks by itself.
+                    keys.shrink_to(keys.len() * 2);
+                }
+            }
+        }
+    }
+
+    fn take_file(&self, file_id: FileId) -> HashSet<MetadataIdentity> {
+        self.files
+            .lock()
+            .unwrap()
+            .remove(&file_id)
+            .unwrap_or_default()
+    }
+
+    fn register(self: &Arc<Self>) -> Vec<CacheSizeRegistration> {
+        DECODED_META_KINDS
+            .iter()
+            .enumerate()
+            .flat_map(|(index, kind)| {
+                let (entries, bytes) = (self.clone(), self.clone());
+                [
+                    SST_META_DECODED_ENTRIES
+                        .bind(&[kind])
+                        .register(move || entries.kinds[index].entries.load(Ordering::Relaxed)),
+                    SST_META_DECODED_BYTES
+                        .bind(&[kind])
+                        .register(move || bytes.kinds[index].bytes.load(Ordering::Relaxed)),
+                ]
+            })
+            .collect()
+    }
 }
 
 /// Maps [Value] to a vector that holds this value repeatedly.
@@ -2794,11 +2959,119 @@ mod tests {
         assert_eq!(0.0, sample());
     }
 
+    #[tokio::test]
+    async fn test_decoded_meta_usage_by_kind() {
+        let usage = Arc::new(DecodedMetaUsage::default());
+        let cache = new_decoded_meta_cache(100, &usage);
+        let key = |id: u64| {
+            SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesTails(RegionFileId::new(
+                RegionId::from_u64(id),
+                FileId::random(),
+            )))
+        };
+        let value = |weight| MetaValue::Narthex(DecodedValue::empty_directory(weight));
+        let totals = || {
+            usage.kinds.iter().fold((0, 0), |(entries, bytes), kind| {
+                (
+                    entries + kind.entries.load(Ordering::Relaxed),
+                    bytes + kind.bytes.load(Ordering::Relaxed),
+                )
+            })
+        };
+
+        let first = key(1);
+        cache.insert(first.clone(), value(30)).await;
+        cache.insert(first.clone(), value(40)).await;
+        cache.run_pending_tasks().await;
+        assert_eq!(totals(), (1, 40), "a replaced value is not counted");
+        assert_eq!(usage.kinds[2].entries.load(Ordering::Relaxed), 1);
+
+        // Fill the cache past its capacity, so some entries are evicted or rejected.
+        for id in 2..50 {
+            cache.insert(key(id), value(30)).await;
+        }
+        cache.run_pending_tasks().await;
+        assert_eq!(totals(), (cache.entry_count(), cache.weighted_size()));
+        assert_eq!(
+            usage.files.lock().unwrap().len() as u64,
+            cache.entry_count()
+        );
+
+        cache.invalidate_if(|_, _| true).unwrap();
+        cache.run_pending_tasks().await;
+        assert_eq!(totals(), (0, 0));
+        assert!(usage.files.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_decoded_meta_usage_releases_evicted_keys() {
+        let usage = DecodedMetaUsage::default();
+        let part = crate::cache::columnar::NarthexPartKey {
+            samples_location: None,
+            generation: FileId::random(),
+            part_id: 0,
+        };
+        let key = |start| {
+            SstDecodedMetaKey::Narthex(MetadataIdentity::SamplesKeyFrame {
+                part: part.clone(),
+                range: start..start + 1,
+                decoded: 1,
+            })
+        };
+        for start in 0..1000 {
+            usage.add(&key(start), 1);
+        }
+        for start in 1..1000 {
+            usage.remove(&key(start), 1, common_cache::RemovalCause::Size);
+        }
+        let keys = usage.take_file(part.generation);
+        assert_eq!(keys.len(), 1);
+        assert!(keys.capacity() < 16, "{}", keys.capacity());
+    }
+
+    #[tokio::test]
+    async fn test_remove_narthex_meta_data_of_one_file() {
+        let manager = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build();
+        let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
+        let [deleted, live] = [FileId::random(), FileId::random()];
+        let keys = |file_id| {
+            let part = crate::cache::columnar::NarthexPartKey {
+                samples_location: None,
+                generation: file_id,
+                part_id: 0,
+            };
+            [
+                MetadataIdentity::SamplesTails(RegionFileId::new(RegionId::new(1, 1), file_id)),
+                MetadataIdentity::SamplesDirectory(part),
+            ]
+            .map(SstDecodedMetaKey::Narthex)
+        };
+        for key in [keys(deleted), keys(live)].into_iter().flatten() {
+            // A replaced value must not make the tracker forget the key.
+            for weight in [30, 40] {
+                let value = MetaValue::Narthex(DecodedValue::empty_directory(weight));
+                cache.insert(key.clone(), value).await;
+            }
+        }
+
+        manager.remove_narthex_meta_data(deleted).await;
+        cache.run_pending_tasks().await;
+        for key in keys(deleted) {
+            assert!(cache.get(&key).await.is_none());
+        }
+        for key in keys(live) {
+            assert!(cache.get(&key).await.is_some());
+        }
+        assert_eq!(cache.weighted_size(), 80);
+    }
+
     #[test]
     fn test_sst_meta_cache_splits_capacity() {
         let cache = CacheManager::builder().sst_meta_cache_size(101).build();
         assert_eq!(
-            Some(51),
+            Some(26),
             cache
                 .sst_meta_cache
                 .as_ref()
@@ -2807,7 +3080,7 @@ mod tests {
                 .max_capacity()
         );
         assert_eq!(
-            50,
+            75,
             cache.sst_decoded_meta_cache.as_ref().unwrap().capacity()
         );
         assert!(cache.columnar_load_metrics.is_some());

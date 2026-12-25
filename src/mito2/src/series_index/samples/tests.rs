@@ -1027,6 +1027,8 @@ async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
     };
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].columns[3].payload.encoding, FLOAT64_ENCODING);
+    let cached = super::CachedPage::new(Page::Leaf(blocks));
+    assert!(matches!(cached, super::CachedPage::Packed(_)));
 
     let reader = format.reader(store, handle).await.unwrap();
     let full = reader

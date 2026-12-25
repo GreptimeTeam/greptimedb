@@ -48,13 +48,15 @@ use crate::series_index::format::{
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::series_index::samples::cached_page::Leaf;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
+    CachedPage, FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor,
+    SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec, histogram,
+    invalid, require, unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -704,6 +706,7 @@ impl SamplesFormatReader for SamplesReader {
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
+            let mut current = Block::empty();
             // Only the consumer identity is hoisted: a reservation still belongs to one block's
             // batch, so it is registered per block and released with that batch.
             let buffers_consumer = request.memory_pool.as_ref()
@@ -765,7 +768,7 @@ impl SamplesFormatReader for SamplesReader {
                     let group = &groups[index];
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
-                    let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
+                    let (mut active, children) = match root.children() { None => (Some(root.clone()), Vec::new()), Some(children) => (None, children.to_vec()) };
                     let leaves = futures::stream::iter(
                         (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
                     ).map(|i| {
@@ -797,11 +800,13 @@ impl SamplesFormatReader for SamplesReader {
                             next_leaf = leaf_index + 1;
                             page
                         };
-                        let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
+                        let leaf = page.leaf()?;
                         let table_span = request.table_id.filter(|_| ids.is_none())
-                            .map(|table_id| leaf_table_span(blocks, table_id));
+                            .map(|table_id| leaf.table_span(table_id));
                         let mut prefetched = PrefetchedBlocks::default();
-                        for (block_index, block) in blocks.iter().enumerate() {
+                        for block_index in 0..leaf.len() {
+                            leaf.read(block_index, &mut current);
+                            let block = &current;
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
                             block_count += 1;
                             let order = block.order(group_id);
@@ -888,7 +893,7 @@ impl SamplesFormatReader for SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, metrics).await?;
                                 }
                                 metrics.blocks += 1;
                                 metrics.decoded_rows += u64::from(block.rows);
@@ -1156,13 +1161,6 @@ impl GroupKeyReader {
     }
 }
 
-/// Leaf decoding validates ordering by table and series ID.
-fn leaf_table_span(blocks: &[Block], table_id: u32) -> Range<usize> {
-    let start = blocks.partition_point(|block| block.id.table_id < table_id);
-    let end = start + blocks[start..].partition_point(|block| block.id.table_id == table_id);
-    start..end
-}
-
 fn overlaps_time(min: i64, max: i64, request: &SamplesReadRequest) -> bool {
     !request.start.is_some_and(|start| max < start) && !request.end.is_some_and(|end| min >= end)
 }
@@ -1202,7 +1200,7 @@ async fn load_metadata_page(
     depth: u32,
     areas: Areas,
     manifest: &Arc<Manifest>,
-) -> Result<Arc<Page>> {
+) -> Result<Arc<CachedPage>> {
     let reader = reader.clone();
     let reference = *reference;
     let manifest = manifest.clone();
@@ -1213,7 +1211,7 @@ async fn load_metadata_page(
             reference,
             depth,
         },
-        Page::retained_size,
+        CachedPage::retained_size,
         move || async move {
             if reference.payload.encoding != 1 {
                 return Err(unsupported("sample metadata codec"));
@@ -1229,6 +1227,7 @@ async fn load_metadata_page(
                 areas,
                 &manifest,
             )
+            .map(CachedPage::new)
         },
     )
     .await
@@ -2088,7 +2087,7 @@ fn window_expects_samples(block: &Block, request: &SamplesReadRequest) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
-    blocks: &[Block],
+    leaf: Leaf<'_>,
     start: usize,
     payload_projection: &PayloadProjection<'_>,
     request: &SamplesReadRequest,
@@ -2103,11 +2102,14 @@ async fn prefetch_blocks(
     let mut size = CoalescedReadSize::default();
 
     let mut end = start;
-    for block in blocks.iter().skip(start).take(MAX_BLOCKS) {
-        if !matches(block.bounds(), request, ids) {
+    let mut current = Block::empty();
+    for index in start..leaf.len().min(start + MAX_BLOCKS) {
+        if !matches(leaf.bounds(index), request, ids) {
             end += 1;
             continue;
         }
+        leaf.read(index, &mut current);
+        let block = &current;
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
         // A block the window may well miss reads its timestamps first, so its other columns
@@ -2224,28 +2226,6 @@ mod tests {
         assert_eq!(prefetched.end, 11);
         assert!(prefetched.buffers.is_empty());
         assert_eq!(current[&3], b"full".as_slice());
-    }
-
-    #[test]
-    fn leaf_table_span_contains_only_requested_table_blocks() {
-        let blocks = [1, 1, 3, 3, 4].map(|table_id| Block {
-            id: MetricSeriesId { table_id, tsid: 0 },
-            key: metadata::KeyRef {
-                offset: 0,
-                length: 1,
-            },
-            min: 0,
-            max: 0,
-            ordinal: 0,
-            rows: 1,
-            columns: vec![],
-        });
-        assert_eq!(leaf_table_span(&blocks, 0), 0..0);
-        assert_eq!(leaf_table_span(&blocks, 1), 0..2);
-        assert_eq!(leaf_table_span(&blocks, 2), 2..2);
-        assert_eq!(leaf_table_span(&blocks, 3), 2..4);
-        assert_eq!(leaf_table_span(&blocks, 4), 4..5);
-        assert_eq!(leaf_table_span(&blocks, 5), 5..5);
     }
 
     #[test]

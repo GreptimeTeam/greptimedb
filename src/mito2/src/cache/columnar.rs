@@ -70,6 +70,21 @@ pub(crate) enum MetadataIdentity {
     },
 }
 
+impl MetadataIdentity {
+    /// Returns the file that holds the metadata.
+    pub(crate) fn file_id(&self) -> FileId {
+        match self {
+            Self::SeriesCatalog(file_id) => *file_id,
+            Self::SamplesTails(file_id) => file_id.file_id(),
+            Self::SeriesTrailer(part)
+            | Self::SamplesDirectory(part)
+            | Self::SamplesKeyFrame { part, .. }
+            | Self::SeriesPage { part, .. }
+            | Self::SamplesPage { part, .. } => part.generation,
+        }
+    }
+}
+
 pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 
@@ -81,7 +96,7 @@ pub(crate) enum NarthexMetadata {
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SamplesKeyFrame(bytes::Bytes),
     SeriesPage(Arc<series::Page>),
-    SamplesPage(Arc<samples::Page>),
+    SamplesPage(Arc<samples::CachedPage>),
 }
 
 pub(crate) trait MetadataValue: Sized {
@@ -109,12 +124,22 @@ metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
-metadata_value!(samples::Page, SamplesPage);
+metadata_value!(samples::CachedPage, SamplesPage);
 
 #[derive(Clone)]
 pub(crate) struct DecodedValue {
     value: NarthexMetadata,
     pub(crate) weight: u32,
+}
+
+#[cfg(test)]
+impl DecodedValue {
+    pub(crate) fn empty_directory(weight: u32) -> Self {
+        Self {
+            value: NarthexMetadata::SamplesDirectory(Arc::default()),
+            weight,
+        }
+    }
 }
 
 /// Selects the caches a Narthex reader may access for a given operation.
@@ -715,7 +740,9 @@ async fn lookup<T: MetadataValue>(
 }
 
 fn decoded_metadata_weight(cache: &SstDecodedMetaCache, bytes: usize) -> Option<u32> {
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    // The usage tracker holds another copy of the key.
+    let overhead =
+        2 * size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
     u32::try_from(bytes.saturating_add(overhead))
         .ok()
         .filter(|&weight| u64::from(weight) <= cache.capacity())
