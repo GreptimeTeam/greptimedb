@@ -28,7 +28,8 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
-use crate::sst::parquet::format::StatValues;
+use crate::sst::parquet::format::{StatValues, leaf_null_counts, leaf_values_by_type};
+use crate::sst::parquet::json_leaf::{JsonLeafBinding, JsonLeafBindings};
 
 /// Statistics for pruning row groups.
 pub(crate) struct RowGroupPruningStats<'a, T> {
@@ -43,6 +44,8 @@ pub(crate) struct RowGroupPruningStats<'a, T> {
     expected_metadata: Option<RegionMetadataRef>,
     /// If true, skip columns with Field semantic type during pruning.
     skip_fields: bool,
+    /// Optional file-local JSON2 leaf bindings to read leaf statistics.
+    bindings: Option<&'a JsonLeafBindings>,
 }
 
 impl<'a, T> RowGroupPruningStats<'a, T> {
@@ -58,7 +61,33 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
             read_format,
             expected_metadata,
             skip_fields,
+            bindings: None,
         }
+    }
+
+    /// Attaches the file-local JSON2 leaf bindings of the pruning predicate.
+    pub(crate) fn with_bindings(mut self, bindings: &'a JsonLeafBindings) -> Self {
+        self.bindings = Some(bindings);
+        self
+    }
+
+    /// Returns the binding for a rewritten internal column name.
+    fn binding(&self, name: &str) -> Option<&JsonLeafBinding> {
+        self.bindings?.by_name(name)
+    }
+
+    /// Gates a bound leaf through its root column's metadata identity and skip_fields rule.
+    fn validated_binding(&self, binding: &JsonLeafBinding) -> Option<()> {
+        let root_id = self.column_id_to_prune(binding.root_column_name())?;
+        if root_id != binding.root_column_id() {
+            return None;
+        }
+        binding
+            .validate_root(
+                self.read_format.metadata(),
+                self.expected_metadata.as_deref(),
+            )
+            .then_some(())
     }
 
     /// Returns the column id of specific column name if we need to read it.
@@ -174,6 +203,15 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
 
 impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_, T> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+        if let Some(binding) = self.binding(&column.name) {
+            self.validated_binding(binding)?;
+            return leaf_values_by_type(
+                self.row_groups,
+                binding.leaf_type(),
+                binding.leaf_index(),
+                true,
+            );
+        }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.min_values(self.row_groups, column_id) {
             StatValues::Values(values) => self.cast_stats_to_expected(column_id, values),
@@ -183,6 +221,15 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
     }
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+        if let Some(binding) = self.binding(&column.name) {
+            self.validated_binding(binding)?;
+            return leaf_values_by_type(
+                self.row_groups,
+                binding.leaf_type(),
+                binding.leaf_index(),
+                false,
+            );
+        }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.max_values(self.row_groups, column_id) {
             StatValues::Values(values) => self.cast_stats_to_expected(column_id, values),
@@ -196,6 +243,10 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
     }
 
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
+        if let Some(binding) = self.binding(&column.name) {
+            self.validated_binding(binding)?;
+            return leaf_null_counts(self.row_groups, binding.leaf_index());
+        }
         let column_id = self.column_id_to_prune(&column.name)?;
         match self.read_format.null_counts(self.row_groups, column_id) {
             // File null counts describe the file's values, not the values after
