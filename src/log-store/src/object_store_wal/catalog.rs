@@ -321,11 +321,43 @@ impl ObjectCatalog {
         let mut seen = HashSet::new();
         self.live_segments
             .range(..=last)
-            .flat_map(|(seq, _)| self.objects[seq].iter())
-            .filter(|entry| self.is_live(entry))
-            .map(|entry| entry.region_id)
+            .flat_map(|(seq, _)| self.live_regions_in(*seq))
             .filter(|region_id| seen.insert(*region_id))
             .collect()
+    }
+
+    /// Returns how many of the newest objects, `limit` at most, hold no more
+    /// than `descriptors` [descriptors](Self::descriptors_from) together.
+    pub(crate) fn newest_objects(&self, limit: usize, descriptors: usize) -> usize {
+        let mut held = 0;
+        self.objects
+            .values()
+            .rev()
+            .take(limit)
+            .take_while(|footer| {
+                held += 1 + footer.len();
+                held <= descriptors
+            })
+            .count()
+    }
+
+    /// Returns the descriptors the index keeps in memory for the objects from
+    /// `object_seq` on: one per object and one per segment.
+    pub(crate) fn descriptors_from(&self, object_seq: u64) -> usize {
+        self.objects
+            .range(object_seq..)
+            .map(|(_, footer)| 1 + footer.len())
+            .sum()
+    }
+
+    /// Returns the regions with a live segment in the object `object_seq`.
+    pub(crate) fn live_regions_in(&self, object_seq: u64) -> impl Iterator<Item = RegionId> + '_ {
+        self.objects
+            .get(&object_seq)
+            .into_iter()
+            .flatten()
+            .filter(|entry| self.is_live(entry))
+            .map(|entry| entry.region_id)
     }
 
     /// Returns the regions with a live segment in any indexed object, see
@@ -396,6 +428,62 @@ mod tests {
             .insert_object(20_000, vec![footer_entry(RELEASE_REGION_ID, 5, 5)])
             .unwrap();
         assert!(catalog.flush_candidates(0).is_empty());
+    }
+
+    #[test]
+    fn test_flush_candidates_follow_descriptors_of_wide_objects() {
+        let pinning = RegionId::new(1, 100);
+        let wide = (1..=9).map(|n| RegionId::new(1, n)).collect::<Vec<_>>();
+        let mut catalog = ObjectCatalog::default();
+        let candidates =
+            |catalog: &ObjectCatalog| catalog.flush_candidates(catalog.newest_objects(1_200, 30));
+        catalog
+            .insert_object(1, vec![footer_entry(pinning, 1, 1)])
+            .unwrap();
+        for seq in 2..=5 {
+            // Two objects of ten descriptors and the first one stay below the
+            // threshold.
+            if seq == 4 {
+                assert_eq!(22, catalog.descriptors_from(0));
+                assert!(candidates(&catalog).is_empty());
+            }
+            let footer = wide
+                .iter()
+                .map(|region_id| footer_entry(*region_id, seq, seq))
+                .collect();
+            catalog.insert_object(seq, footer).unwrap();
+        }
+        // The newest three objects hold exactly the threshold.
+        let expected = std::iter::once(pinning)
+            .chain(wide.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(expected, candidates(&catalog));
+        for region_id in &wide {
+            catalog.obsolete(*region_id, 2);
+        }
+        assert_eq!(vec![pinning], candidates(&catalog));
+
+        // The limit on objects still applies, and an object is a descriptor
+        // of its own.
+        assert_eq!(2, catalog.newest_objects(2, 30));
+        assert_eq!(2, catalog.newest_objects(1_200, 29));
+        assert_eq!(42, catalog.descriptors_from(0));
+        assert_eq!(30, catalog.descriptors_from(3));
+    }
+
+    #[test]
+    fn test_live_regions_in_lists_only_live_segments_of_the_object() {
+        let [a, b, c] = [1, 2, 3].map(|n| RegionId::new(1, n));
+        let mut catalog = ObjectCatalog::default();
+        let releases = footer_entry(RELEASE_REGION_ID, 1, 1);
+        let footer = vec![footer_entry(a, 1, 1), footer_entry(b, 1, 1), releases];
+        catalog.insert_object(1, footer).unwrap();
+        catalog
+            .insert_object(2, vec![footer_entry(c, 1, 1)])
+            .unwrap();
+        catalog.obsolete(a, 1);
+        assert_eq!(vec![b], catalog.live_regions_in(1).collect::<Vec<_>>());
+        assert_eq!(0, catalog.live_regions_in(3).count());
     }
 
     #[test]

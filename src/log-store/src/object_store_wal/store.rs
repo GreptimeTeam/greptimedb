@@ -95,8 +95,19 @@ const CREATE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// rollback retaining releases. Both double from [`CREATE_RETRY_DELAY`].
 /// The cap bounds recovery delay after storage becomes available.
 const MAX_FAILING_RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Minimum interval between repeated warnings about upload failures or retained releases.
+/// Minimum interval between repeated warnings about upload failures, retained
+/// releases or a long history.
 const FAILING_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Descriptors, see [`ObjectCatalog::descriptors_from`], that the newest
+/// objects may hold before the regions of older objects become flush
+/// candidates. The catalog keeps every descriptor in memory, so objects of
+/// many regions ask for flushes earlier.
+const FLUSH_DESCRIPTOR_THRESHOLD: usize = 1 << 20;
+/// Time without a move of the reclaim boundary after which the store warns
+/// about a history above [`FLUSH_DESCRIPTOR_THRESHOLD`].
+const LONG_HISTORY_STALL: Duration = Duration::from_secs(300);
+/// Regions that the warning about a long history lists at most.
+const MAX_LOGGED_REGIONS: usize = 10;
 /// Number of sealed batches that may wait to be created or indexed. One
 /// admission can seal two batches, the open batch before an append that would
 /// exhaust its positions and the append's own batch, so the actor admits an
@@ -472,6 +483,7 @@ impl ObjectStoreLogStore {
             epoch,
             last_indexed: start,
             reclaim_boundary: writer_reclaim_boundary,
+            reclaim_boundary_moved_at: Instant::now(),
             durable_reclaim_boundary: reclaim_boundary,
             unindexed: unindexed.into_iter().chain(moved_past).collect(),
             pending_releases: BTreeMap::new(),
@@ -479,6 +491,7 @@ impl ObjectStoreLogStore {
             deferred_handoffs: HashMap::new(),
             release_retry: RetryBackoff::default(),
             release_retry_logged_at: None,
+            long_history_checked_at: None,
             creating: HashSet::new(),
             deleting: deleting.clone(),
             deletes: FuturesUnordered::new(),
@@ -1087,16 +1100,15 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     fn flush_candidates(&self) -> Vec<RegionId> {
-        // A soft threshold: closed regions and recovery retention can still
+        // Soft thresholds: closed regions and recovery retention can still
         // pin objects. The engine decides which candidates it can flush.
         const FLUSH_OBJECT_THRESHOLD: usize = 1_200;
         if self.stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.catalog
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .flush_candidates(FLUSH_OBJECT_THRESHOLD)
+        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        let retained = catalog.newest_objects(FLUSH_OBJECT_THRESHOLD, FLUSH_DESCRIPTOR_THRESHOLD);
+        catalog.flush_candidates(retained)
     }
 
     /// Stops the store. While the I/O permit remains valid, creates in flight
@@ -1825,6 +1837,8 @@ struct Actor {
     last_indexed: ChainLink,
     /// The reclaim boundary the next sealed batch carries.
     reclaim_boundary: u64,
+    /// When the reclaim boundary last moved, or the store opened.
+    reclaim_boundary_moved_at: Instant,
     /// The reclaim boundary of the last indexed object.
     durable_reclaim_boundary: u64,
     /// Sequences of objects that may be present but are not indexed: the
@@ -1847,6 +1861,9 @@ struct Actor {
     release_retry: RetryBackoff,
     /// Last warning about retained release records after a durable rollback.
     release_retry_logged_at: Option<Instant>,
+    /// Last check for a long history behind a reclaim boundary that does not
+    /// move.
+    long_history_checked_at: Option<Instant>,
     /// Sequences whose create is in flight.
     creating: HashSet<u64>,
     deleting: Arc<DeletingObjects>,
@@ -2554,6 +2571,7 @@ impl Actor {
             self.durable_reclaim_boundary = batch.reclaim_boundary;
             self.collect();
         }
+        self.warn_long_history();
         for waiter in batch.waiters {
             waiter.response.acknowledge(AppendBatchResponse {
                 last_entry_ids: waiter.last_entry_ids,
@@ -2572,6 +2590,43 @@ impl Actor {
         }
         self.resolve_durable_waiters();
         true
+    }
+
+    /// Warns about a [long history](Self::long_history) above
+    /// [`FLUSH_DESCRIPTOR_THRESHOLD`] once the reclaim boundary has not moved
+    /// for [`LONG_HISTORY_STALL`]. Looks at the history at a limited rate.
+    fn warn_long_history(&mut self) {
+        let stalled = self.reclaim_boundary_moved_at.elapsed();
+        if stalled < LONG_HISTORY_STALL
+            || self
+                .long_history_checked_at
+                .is_some_and(|at| at.elapsed() < FAILING_LOG_INTERVAL)
+        {
+            return;
+        }
+        self.long_history_checked_at = Some(Instant::now());
+        if let Some((descriptors, region_ids)) = self.long_history(FLUSH_DESCRIPTOR_THRESHOLD) {
+            warn!(
+                "Object store WAL needs a long history of {} objects and segments. Its reclaim boundary has been {} for {:?}. Regions with a live segment in that object: {:?} (at most {} are listed)",
+                descriptors, self.reclaim_boundary, stalled, region_ids, MAX_LOGGED_REGIONS
+            );
+        }
+    }
+
+    /// Returns the descriptors of the objects from the reclaim boundary on,
+    /// and regions with a live segment in the object at the boundary, if
+    /// those descriptors exceed `threshold`. Objects below the boundary do
+    /// not count: they only wait for their deletion.
+    fn long_history(&self, threshold: usize) -> Option<(usize, Vec<RegionId>)> {
+        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        let descriptors = catalog.descriptors_from(self.reclaim_boundary);
+        (descriptors > threshold).then(|| {
+            let region_ids = catalog
+                .live_regions_in(self.reclaim_boundary)
+                .take(MAX_LOGGED_REGIONS)
+                .collect();
+            (descriptors, region_ids)
+        })
     }
 
     fn resolve_durable_waiters(&mut self) {
@@ -3029,11 +3084,15 @@ impl Actor {
     /// Raises the reclaim boundary to what the catalog and the obsolete
     /// watermarks allow.
     fn update_reclaim_boundary(&mut self) {
-        self.reclaim_boundary = self
+        let reclaim_boundary = self
             .catalog
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .reclaim_boundary(self.reclaim_boundary);
+        if reclaim_boundary != self.reclaim_boundary {
+            self.reclaim_boundary = reclaim_boundary;
+            self.reclaim_boundary_moved_at = Instant::now();
+        }
     }
 
     /// Starts a collection, which also attempts the deletes that failed since
@@ -10604,6 +10663,46 @@ mod tests {
             expected_entries(two, &[(id(5, 1), "b2")]),
             read_entries(&store, two, 0).await
         );
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_long_history_counts_objects_from_the_reclaim_boundary() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &eager()).await;
+        let (one, two) = (region(1), region(2));
+        let moved_at = || inspect_actor(&store, |actor| actor.reclaim_boundary_moved_at);
+        let long_history =
+            |threshold| inspect_actor(&store, move |actor| actor.long_history(threshold));
+
+        // Objects 1 to 3 hold two descriptors each, and region one holds the
+        // boundary at object 1.
+        append(&store, one, "a1").await.unwrap();
+        append(&store, two, "b1").await.unwrap();
+        append(&store, two, "b2").await.unwrap();
+        assert_eq!(Some((6, vec![one])), long_history(5).await);
+        assert_eq!(None, long_history(6).await);
+        let opened = moved_at().await;
+
+        // A watermark moves the boundary to object 2. Object 1 stays indexed
+        // until the next object makes the boundary durable, and no longer
+        // counts.
+        store.obsolete(&provider(one), one, id(1, 1)).await.unwrap();
+        assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
+        assert_eq!(Some((4, vec![two])), long_history(3).await);
+        assert!(moved_at().await > opened);
+
+        // Nothing is needed any more, although three objects are indexed.
+        store.obsolete(&provider(two), two, id(3, 1)).await.unwrap();
+        assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
+        assert_eq!(None, long_history(0).await);
+        let moved = moved_at().await;
+
+        // The next object takes the sequence of the boundary, which does not
+        // move.
+        append(&store, two, "b3").await.unwrap();
+        assert_eq!(Some((2, vec![two])), long_history(1).await);
+        assert_eq!(moved, moved_at().await);
         store.stop().await.unwrap();
     }
 
