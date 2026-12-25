@@ -1116,9 +1116,9 @@ async fn test_skip_wal_write_that_installs_nothing_leaves_no_skip_wal_rows() {
         .handle_request(region_id, RegionRequest::Create(request))
         .await
         .unwrap();
-    // No time partition can start at this timestamp, so the write fails before it installs a row.
+    // No time partition can hold this timestamp, so the write fails before it installs a row.
     let mut rows = build_rows(0, 1);
-    rows[0].values[2].value_data = Some(ValueData::TimestampMillisecondValue(i64::MIN));
+    rows[0].values[2].value_data = Some(ValueData::TimestampMillisecondValue(i64::MAX));
     let put = RegionPutRequest {
         skip_wal: true,
         rows: Rows { schema, rows },

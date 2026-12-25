@@ -733,7 +733,7 @@ impl MitoEngine {
     /// containing only visible files leaves the manifest and write-load counter unchanged.
     ///
     /// A stale routing version returns `PartitionExprVersionMismatch` with status
-    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    /// `RequestOutdated` and the `RetryAfterRouteRefresh` hint.
     pub async fn ingest_ssts(
         &self,
         region_id: RegionId,
