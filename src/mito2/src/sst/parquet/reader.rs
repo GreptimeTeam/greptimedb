@@ -5592,7 +5592,7 @@ mod tests {
             ];
             for expr in nested {
                 assert!(paths(vec![expr.clone(), bounded()]).is_empty(), "{expr:?}");
-                assert!(paths(vec![bounded(), expr]).is_empty(), "{expr:?}");
+                assert!(paths(vec![bounded(), expr.clone()]).is_empty(), "{expr:?}");
             }
         }
 
