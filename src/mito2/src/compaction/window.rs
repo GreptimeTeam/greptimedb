@@ -268,11 +268,13 @@ fn build_output(
             Timestamp::new_second(lower_bound),
             Timestamp::new_second(upper_bound),
         );
-        // An output only holds rows of its window, so it does not need the other ranges.
+        // An output only holds rows of its window, so it does not need the other ranges. The
+        // ranges are sorted and disjoint.
         let unselected_ranges = unselected_ranges.as_ref().map(|ranges| {
-            ranges
+            let skipped = ranges.partition_point(|(_, last)| *last < start);
+            ranges[skipped..]
                 .iter()
-                .filter(|(first, last)| *first < end && *last >= start)
+                .take_while(|(first, _)| *first < end)
                 .copied()
                 .collect()
         });
@@ -621,7 +623,8 @@ mod tests {
         let files = [
             (a, -3 * HOUR / 2, 2 * HOUR - 1, 0),
             (b, HOUR, 2 * HOUR - 1, 0),
-            (busy, 10, 20, 1),
+            // At the bound that the last two windows share.
+            (busy, HOUR, HOUR, 1),
             (expired, -2 * HOUR, -2 * HOUR, 0),
             (out_of_range, 5 * HOUR, 6 * HOUR - 1, 0),
         ];
@@ -657,8 +660,8 @@ mod tests {
             for (output, ranges) in outputs.into_iter().zip([
                 vec![range(-2 * HOUR, -2 * HOUR)],
                 vec![],
-                vec![range(10, 20)],
                 vec![],
+                vec![range(HOUR, HOUR)],
             ]) {
                 assert_eq!(7, output.flushed_sequence);
                 assert_eq!(
