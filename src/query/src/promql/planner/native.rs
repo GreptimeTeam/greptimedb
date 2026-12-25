@@ -2753,6 +2753,31 @@ impl PromPlanner {
         } else {
             None
         };
+        // A whole-series single named table already has its subquery window run on the regions.
+        // The fold above that window can export `Partial` state from there instead of shipping the
+        // window's evaluated frames to one complete fold on the frontend. Only a placement that cut
+        // that window out of the root aggregate joins it; every other shape keeps its plan. A
+        // discovered selector reads through its own raw source, so it is not one of these scans.
+        let window_split = if matches!(&split, Ok(None))
+            && required_placement
+            && single_bare_scan
+            && format == FusedOutputFormat::PlainRows
+            && subquery_root.is_none()
+            && prepared.len() == 1
+            && metric.is_some()
+            && matches!(&prepared[0].0, LogicalPlan::TableScan(_))
+            && let Some(placement) = &placement
+        {
+            placement
+                .subquery_window_split()
+                .context(DataFusionPlanningSnafu)?
+        } else {
+            None
+        };
+        let (split, partial_on_regions) = match window_split {
+            Some(trees) => (Ok(Some(trees)), true),
+            None => (split, partial_on_regions),
+        };
         let narrow_partial_projection = partial_on_regions
             && single_bare_scan
             && statement_kind == Some(FieldKind::Float)

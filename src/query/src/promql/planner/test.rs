@@ -23522,3 +23522,260 @@ async fn native_discovered_selector_aggregate_keeps_the_original_route_without_o
         );
     }
 }
+
+use promql::native::plan::InstantValue;
+use promql::range_eval::RangeFunction;
+
+/// Plans `query` on the twenty-second, ten-second-step window the split is specified against.
+async fn build_subquery_window_plan(
+    query: &str,
+    provider: DfTableSourceProvider,
+    state: &QueryEngineState,
+) -> LogicalPlan {
+    let stmt = EvalStmt {
+        expr: parser::parse(query).unwrap(),
+        start: UNIX_EPOCH
+            .checked_add(Duration::from_secs(1_704_067_250))
+            .unwrap(),
+        end: UNIX_EPOCH
+            .checked_add(Duration::from_secs(1_704_067_270))
+            .unwrap(),
+        interval: Duration::from_secs(10),
+        lookback_delta: Duration::from_secs(300),
+    };
+    PromPlanner::stmt_to_plan_with_annotations(provider, &stmt, state, None, true)
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"))
+}
+
+/// The `some_metric` fixture: `fields` value fields, `tags` in source order, and `partition_keys`
+/// of its physical table.
+async fn subquery_window_fixture(
+    tags: &[&str],
+    fields: usize,
+    narthex: bool,
+    partition_keys: Vec<usize>,
+) -> (DfTableSourceProvider, CatalogManagerRef, TableInfo) {
+    build_test_table_provider_with_tsid_tag_fields_and_ctx(
+        &[(
+            (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+            tags.len(),
+            fields,
+        )],
+        &[tags.iter().map(|tag| (*tag).to_string()).collect()],
+        None,
+        &["timestamp".to_string()],
+        partition_keys,
+        QueryContext::arc(),
+        narthex,
+    )
+    .await
+}
+
+/// A `sum` over a subquery window the regions already run exports `Partial` state from there and
+/// keeps only the `Final` merge on the frontend: the split reuses the placement's own cut, so the
+/// regions keep their scan width and the producer keeps the complete label projection the old data
+/// node reads, which a subquery-window prefix may not trim. An equal-width subquery joins it.
+#[tokio::test]
+async fn native_subquery_window_sum_splits_on_the_regions() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for narthex in [false, true] {
+        for (query, inner_points) in [
+            ("sum(last_over_time(some_metric[30s:5s]))", 10u64),
+            // The equal-width subquery: three inner points for three outer ones.
+            ("sum(last_over_time(some_metric[10s:10s]))", 3u64),
+        ] {
+            let (provider, ..) =
+                subquery_window_fixture(&["tag_0", "tag_1"], 1, narthex, vec![]).await;
+            let plan = build_subquery_window_plan(query, provider, &state).await;
+            let display = plan.display_indent().to_string();
+            let partial = find_final_split(&plan)
+                .and_then(partial_below)
+                .unwrap_or_else(|| {
+                    panic!("`{query}` must split into Partial and Final: {display}")
+                });
+            let NativeExpr::Aggregate { input, op } = &partial.tree().root().expr else {
+                panic!("`{query}`: the producer is not an aggregate: {display}");
+            };
+            assert_eq!(AggregateStage::Partial, op.stage, "`{query}`: {display}");
+            let NativeExpr::Window { input, op: window } = &input.expr else {
+                panic!("`{query}`: the region runs the subquery window: {display}");
+            };
+            assert!(
+                window.function == RangeFunction::LastOverTime
+                    && window.input_grid.as_ref().map(|grid| grid.spec().len) == Some(inner_points)
+                    && window.output_grid.spec().len == 3,
+                "`{query}`: the region runs the window on the subquery's grid: {display}"
+            );
+            let NativeExpr::Instant { input, op } = &input.expr else {
+                panic!("`{query}`: the window reads an instant selection: {display}");
+            };
+            assert!(
+                op.value == InstantValue::Sample
+                    && matches!(&input.expr, NativeExpr::Input(bound)
+                        if bound.output.samples().is_some_and(|schema| schema.eval_grid.is_none())),
+                "`{query}`: the window reads an instant sample of the bare scan: {display}"
+            );
+            let [LogicalPlan::TableScan(scan)] = partial.children() else {
+                panic!("`{query}`: the Partial reads the planned scan: {display}");
+            };
+            assert_eq!(
+                Some("some_metric"),
+                partial.binding().metric_name.as_deref(),
+                "`{query}`: {display}"
+            );
+            assert_eq!(
+                ["tag_0", "tag_1"],
+                partial.binding().tags.as_slice(),
+                "`{query}` keeps every bound label: {display}"
+            );
+            assert!(
+                ["tag_0", "tag_1"].iter().all(|tag| scan
+                    .projected_schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == *tag)),
+                "`{query}` keeps every label column of the scan: {display}"
+            );
+        }
+    }
+}
+
+/// The subquery-window split refuses every shape its placement cut does not carry, and the plan
+/// keeps the complete fold above the regions' evaluated frames.
+#[tokio::test]
+async fn native_subquery_window_sum_keeps_the_complete_fold_when_the_split_declines() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    // A different function, fold or grouping keeps the complete fold above the regional window.
+    for (query, window_function) in [
+        (
+            "sum(first_over_time(some_metric[30s:5s]))",
+            RangeFunction::FirstOverTime,
+        ),
+        (
+            "sum by (tag_0) (last_over_time(some_metric[30s:5s]))",
+            RangeFunction::LastOverTime,
+        ),
+        (
+            "avg(last_over_time(some_metric[30s:5s]))",
+            RangeFunction::LastOverTime,
+        ),
+    ] {
+        let (provider, ..) = subquery_window_fixture(&["tag_0", "tag_1"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_final_split(&plan).is_none(),
+            "`{query}` keeps its complete fold: {display}"
+        );
+        let stages = fused_stages(&plan);
+        let [coarse, producer] = stages.as_slice() else {
+            panic!("`{query}` folds the region's frames: {display}");
+        };
+        assert!(
+            matches!(&coarse.tree().root().expr, NativeExpr::Aggregate { input, op }
+                if op.stage == AggregateStage::Complete && matches!(input.expr, NativeExpr::Input(_))),
+            "`{query}` folds the evaluated frames completely: {display}"
+        );
+        assert!(
+            matches!(&producer.tree().root().expr, NativeExpr::Window { op, .. }
+                if op.function == window_function && op.input_grid.is_some()),
+            "`{query}` keeps the window in its regional producer: {display}"
+        );
+    }
+    // The fold is not the root, so the placement's cut is not a whole prefix of it.
+    let (provider, ..) = subquery_window_fixture(&["tag_0", "tag_1"], 1, false, vec![]).await;
+    let query = "sum(last_over_time(some_metric[30s:5s])) * 2";
+    let plan = build_subquery_window_plan(query, provider, &state).await;
+    let display = plan.display_indent().to_string();
+    assert!(
+        find_final_split(&plan).is_none()
+            && matches!(
+                fused_stages(&plan)
+                    .first()
+                    .map(|stage| &stage.tree().root().expr),
+                Some(NativeExpr::Binary { .. })
+            ),
+        "`{query}` broadcasts over its complete fold: {display}"
+    );
+    // A narrower inner grid keeps the window above the placement's cut: `[30s:30s]` names two inner
+    // points for three outer ones, so the regions run the instant selection and the frontend folds
+    // its own window over their frames.
+    let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+    let coarse = "sum(last_over_time(some_metric[30s:30s]))";
+    let plan = build_subquery_window_plan(coarse, provider, &state).await;
+    let display = plan.display_indent().to_string();
+    assert!(find_final_split(&plan).is_none(), "`{coarse}`: {display}");
+    let stages = fused_stages(&plan);
+    let [coarse_sum, window, instant] = stages.as_slice() else {
+        panic!("`{coarse}` folds its own wide window over the instant producer: {display}");
+    };
+    assert!(
+        matches!(&coarse_sum.tree().root().expr, NativeExpr::Aggregate { input, op }
+            if op.stage == AggregateStage::Complete && matches!(input.expr, NativeExpr::Input(_))),
+        "`{coarse}` folds the frames completely: {display}"
+    );
+    assert!(
+        matches!(&window.tree().root().expr, NativeExpr::Window { input, op }
+            if op.function == RangeFunction::LastOverTime
+                && op.input_grid.as_ref().is_some_and(|grid| grid.spec().len == 2)
+                && matches!(input.expr, NativeExpr::Input(_))),
+        "`{coarse}` keeps the wide subquery window above its frames: {display}"
+    );
+    assert!(
+        matches!(&instant.tree().root().expr, NativeExpr::Instant { op, .. }
+            if op.value == InstantValue::Sample),
+        "`{coarse}` keeps the instant cut: {display}"
+    );
+    // Two fields are two accumulators this split does not build; a route that proves nothing, or
+    // one a time partition may split, has no placement to reuse. All three keep the admitted
+    // subquery, so only their own refusal decides the plan.
+    let query = "sum(last_over_time(some_metric[30s:5s]))";
+    // One label still splits; the three cases below differ only in their own refusal.
+    let (one_label, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+    let plan = build_subquery_window_plan(query, one_label, &state).await;
+    let display = plan.display_indent().to_string();
+    let partial = find_final_split(&plan)
+        .and_then(partial_below)
+        .unwrap_or_else(|| panic!("`{query}` splits with one label: {display}"));
+    assert!(
+        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. }
+            if op.stage == AggregateStage::Partial),
+        "`{query}` exports Partial state with one label: {display}"
+    );
+    let (two_fields, ..) = subquery_window_fixture(&["tag_0"], 2, false, vec![]).await;
+    let no_route = build_dist_query_engine_state();
+    let (without_proof, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+    let (split_series, catalog_manager, physical_table) =
+        subquery_window_fixture(&["tag_0"], 1, false, vec![3]).await;
+    // The boundary sits inside the statement's points, so a series really spans two regions.
+    let mid = 1_704_067_260_000;
+    let partitioned = dist_query_engine_state_with_partitioned_regions(
+        catalog_manager,
+        physical_table,
+        vec![
+            partition_col("timestamp").lt(Value::Timestamp(Timestamp::new_millisecond(mid))),
+            partition_col("timestamp").gt_eq(Value::Timestamp(Timestamp::new_millisecond(mid))),
+        ],
+    )
+    .await;
+    for (label, provider, state) in [
+        ("two fields", two_fields, state.clone()),
+        ("without a route proof", without_proof, no_route),
+        ("over a split-series route", split_series, partitioned),
+    ] {
+        let plan = build_subquery_window_plan(query, provider, &state).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            find_final_split(&plan).is_none(),
+            "`{query}` {label} keeps its complete fold: {display}"
+        );
+        assert!(
+            fused_stages(&plan).iter().any(|stage| matches!(
+                &stage.tree().root().expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Complete
+            )),
+            "`{query}` {label} folds completely: {display}"
+        );
+    }
+}

@@ -30,11 +30,14 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
 use datatypes::series::samples::SeriesSchema;
 
+use crate::extension_plan::FieldKind;
 use crate::map::MathOp;
 use crate::native::plan::{
-    AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp, Grouping,
-    MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
+    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp,
+    Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    aggregate_state_binding,
 };
+use crate::range_eval::RangeFunction;
 
 pub(crate) struct Split {
     /// The per-series tree below the cut aggregate.
@@ -102,42 +105,13 @@ pub(crate) fn split(node: &NativeNode) -> DfResult<Option<Split>> {
             Ok(Some(inner))
         }
         NativeExpr::Aggregate { input, op } => {
-            let (kind, components) = check_cut(op)?;
+            let state = check_cut(op)?;
             match split(input)? {
                 Some(_) => Err(declined("an aggregate above a split aggregate")),
                 None => {
                     admit_prefix(input)?;
-                    let NativeType::Samples(schema) = &node.output else {
-                        return Err(declined("an aggregate that produces no values"));
-                    };
-                    let Some(grid) = &schema.eval_grid else {
-                        return Err(declined("an aggregate that produces no values"));
-                    };
-                    let state = Arc::new(AggregateStateSchema {
-                        group: op.group.clone(),
-                        kind,
-                        components: components.into(),
-                        accumulators: schema.fields.clone(),
-                        grid: Arc::clone(grid),
-                    });
-                    Ok(Some(Split {
-                        prefix: (**input).clone(),
-                        // Source indices are local to one execution; the suffix has one input.
-                        suffix: NativeNode {
-                            expr: NativeExpr::Input(BoundInput {
-                                source_index: 0,
-                                output: node.output.clone(),
-                                ordering: SeriesOrdering::Contiguous,
-                                time_unit: Default::default(),
-                            }),
-                            output: node.output.clone(),
-                        },
-                        op: op.clone(),
-                        schema: Arc::clone(schema),
-                        state,
-                        histogram: false,
-                        label_rewrite: false,
-                    }))
+                    let split = Split::over((**input).clone(), op, &node.output, state)?;
+                    Ok(Some(split))
                 }
             }
         }
@@ -335,6 +309,60 @@ pub(crate) fn split(node: &NativeNode) -> DfResult<Option<Split>> {
     }
 }
 
+/// Splits `cut` out of the `Complete` aggregate `op` over it, when `cut` is the subquery window a
+/// regional placement already runs on the regions.
+///
+/// `last_over_time(subquery)` answers one value per series per grid point, so summing it per region
+/// and merging the groups above answers the same total, and the regions keep the scan width they
+/// already had. Only that shape enters: another window function, a grouping, or more than one field
+/// keeps the fold above the regions. The grid width is the placement's own condition, which only
+/// cuts a window no wider than the grid it reads.
+pub(crate) fn split_regional_window(
+    cut: &NativeNode,
+    op: &BoundAggregate,
+    output: &NativeType,
+) -> DfResult<Option<Split>> {
+    if !ungrouped_float_sum(op, output) || !subquery_last_over_time(cut) {
+        return Ok(None);
+    }
+    let state = check_cut(op)?;
+    let split = Split::over(cut.clone(), op, output, state)?;
+    Ok(Some(split))
+}
+
+/// Whether `op` folds every series into one float value per grid point, over one field.
+fn ungrouped_float_sum(op: &BoundAggregate, output: &NativeType) -> bool {
+    op.stage == AggregateStage::Complete
+        && op.kind == AggregateKind::Sum
+        && op.field_kind == FieldKind::Float
+        && matches!(&op.group, Grouping::By(labels) if labels.is_empty())
+        && output
+            .samples()
+            .is_some_and(|schema| schema.fields.len() == 1 && schema.eval_grid.is_some())
+}
+
+/// Whether `node` is a `last_over_time` over an instant sample of a raw input, on two non-empty
+/// grids.
+fn subquery_last_over_time(node: &NativeNode) -> bool {
+    let NativeExpr::Window { input, op } = &node.expr else {
+        return false;
+    };
+    let Some(input_grid) = &op.input_grid else {
+        return false;
+    };
+    if op.function != RangeFunction::LastOverTime
+        || op.window.modifier.is_some()
+        || input_grid.spec().len == 0
+        || op.output_grid.spec().len == 0
+    {
+        return false;
+    }
+    let NativeExpr::Instant { input, op } = &input.expr else {
+        return false;
+    };
+    op.value == InstantValue::Sample && matches!(&input.expr, NativeExpr::Input(_))
+}
+
 /// The state `op` exports when it is cut. Refuses a non-`Complete` aggregate, a `quantile` (no
 /// fixed-width state).
 pub(crate) fn check_cut(
@@ -445,6 +473,47 @@ pub struct SplitTrees {
 }
 
 impl Split {
+    /// The split of `op` over `prefix`, whose output is the aggregate's `output`, from the state
+    /// binding `op` exports.
+    fn over(
+        prefix: NativeNode,
+        op: &BoundAggregate,
+        output: &NativeType,
+        (kind, components): (AggregateStateKind, Vec<StateComponent>),
+    ) -> DfResult<Self> {
+        let NativeType::Samples(schema) = output else {
+            return Err(declined("an aggregate that produces no values"));
+        };
+        let Some(grid) = &schema.eval_grid else {
+            return Err(declined("an aggregate that produces no values"));
+        };
+        let state = Arc::new(AggregateStateSchema {
+            group: op.group.clone(),
+            kind,
+            components: components.into(),
+            accumulators: schema.fields.clone(),
+            grid: Arc::clone(grid),
+        });
+        Ok(Self {
+            prefix,
+            // Source indices are local to one execution; the suffix has one input.
+            suffix: NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    source_index: 0,
+                    output: output.clone(),
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: output.clone(),
+            },
+            op: op.clone(),
+            schema: Arc::clone(schema),
+            state,
+            histogram: false,
+            label_rewrite: false,
+        })
+    }
+
     pub fn into_trees(self) -> DfResult<SplitTrees> {
         let Self {
             prefix,

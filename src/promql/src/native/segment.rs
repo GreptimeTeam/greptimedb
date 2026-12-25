@@ -1471,6 +1471,38 @@ impl RegionalPlacement {
         self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
     }
 
+    /// The two trees a `sum` over the subquery window this placement cut runs as: the same
+    /// per-series window under a `Partial` sum on the regions and the `Final` merge on the
+    /// frontend.
+    ///
+    /// The regions already run that window, so splitting it keeps their scan width instead of
+    /// shipping the window's evaluated frames to one complete fold. `None` when the placement cut
+    /// anything other than one subquery window out of a proven whole-series scan.
+    pub fn subquery_window_split(
+        &self,
+    ) -> datafusion::common::Result<Option<(NativeTree, NativeTree)>> {
+        let (Some(frontend), [(source, cut)]) = (&self.frontend, self.cuts.as_slice()) else {
+            return Ok(None);
+        };
+        let NativeExpr::Aggregate { input, op } = &frontend.root().expr else {
+            return Ok(None);
+        };
+        let NativeExpr::Input(frame) = &input.expr else {
+            return Ok(None);
+        };
+        // The frontend root folds the cut's frames, so those frames are the aggregate's input.
+        if frame.source_index != *source {
+            return Ok(None);
+        }
+        let Some(split) =
+            crate::native::split::split_regional_window(cut, op, &frontend.root().output)?
+        else {
+            return Ok(None);
+        };
+        let trees = split.into_trees()?;
+        Ok(Some((trees.partial, trees.final_tree)))
+    }
+
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
     /// is not a bare-scan source, so the caller keeps the unmodified tree and its unmarked raw
     /// inputs; construction failures are errors.
