@@ -1077,7 +1077,7 @@ impl Inserter {
         validate_column_count_match(&requests)?;
 
         let targets = self
-            .metric_targets(
+            .resolve_metric_targets(
                 &requests,
                 &ctx,
                 &physical_table,
@@ -2175,7 +2175,9 @@ impl Inserter {
                     if table_info.is_ttl_instant_table() {
                         instant_table_ids.insert(table_info.table_id());
                     }
-                    let rows = req.rows.as_mut().unwrap();
+                    let rows = req.rows.as_mut().context(InvalidInsertRequestSnafu {
+                        reason: "missing insert rows",
+                    })?;
                     // Metric path: an existing destination table keeps its
                     // own time index unit (it may be bound to another
                     // physical table than the one selected by this request).
@@ -2238,7 +2240,13 @@ impl Inserter {
                         let semantic_index = per_table_semantics
                             .get_or_insert_with(|| parse_per_table_semantic_index(ctx))
                             .as_ref();
-                        let schema = &req.rows.as_ref().unwrap().schema;
+                        let schema = &req
+                            .rows
+                            .as_ref()
+                            .context(InvalidInsertRequestSnafu {
+                                reason: "missing insert rows",
+                            })?
+                            .schema;
                         let logical;
                         let (create_type, unit) = if let Some(targets) = targets {
                             let target =
@@ -2458,7 +2466,9 @@ impl Inserter {
                 .context(TableNotFoundSnafu {
                     table_name: &req.table_name,
                 })?;
-            let rows = req.rows.as_mut().unwrap();
+            let rows = req.rows.as_mut().context(InvalidInsertRequestSnafu {
+                reason: "missing insert rows",
+            })?;
             if targets.is_some() {
                 ensure_logical_destination(!table.table_info().is_physical_table())?;
             }
@@ -2594,7 +2604,9 @@ impl Inserter {
         Ok(table)
     }
 
-    /// Validate all destinations before PRW dispatches any batch.
+    /// Validates Narthex physical and companion target routing for [RowInsertRequests]
+    /// before Prometheus remote write dispatches any batch, short-circuiting non-Narthex
+    /// selections and Auto-mode scalar-only writes to an existing float Narthex table.
     pub async fn ensure_narthex_metric_targets(
         &self,
         requests: &RowInsertRequests,
@@ -2616,7 +2628,7 @@ impl Inserter {
             {
                 return Ok(());
             }
-            let (has_histogram, _) = table_field_kinds(&info);
+            let (has_histogram, _) = classify_table_field_kinds(&info);
             if !has_histogram {
                 let mut scalar_only = true;
                 for req in &requests.inserts {
@@ -2635,13 +2647,15 @@ impl Inserter {
             }
             Some(table)
         };
-        self.metric_targets(requests, ctx, physical_table, base, None)
+        self.resolve_metric_targets(requests, ctx, physical_table, base, None)
             .await?;
         Ok(())
     }
 
-    // Without an executor this is a read-only protocol preflight.
-    async fn metric_targets(
+    /// Resolves physical target tables for logical metric writes, creating missing
+    /// physical tables when `executor` is [`Some`] or running as a read-only
+    /// protocol preflight when `executor` is [`None`].
+    async fn resolve_metric_targets(
         &self,
         requests: &RowInsertRequests,
         ctx: &QueryContextRef,
@@ -3187,6 +3201,8 @@ fn single_request_field_column(request_schema: &[ColumnSchema]) -> Option<&Colum
     fields.next().is_none().then_some(first)
 }
 
+/// Returns whether `col` carries the native histogram struct schema,
+/// short-circuiting non-struct columns before cloning `datatype_extension`.
 fn is_native_histogram_request_column(col: &ColumnSchema) -> bool {
     col.datatype == ColumnDataType::Struct as i32
         && api::helper::is_column_type_value_eq(
@@ -3296,7 +3312,9 @@ fn single_table_field_column(table: &TableRef) -> Option<datatypes::schema::Colu
 
 fn validate_column_count_match(requests: &RowInsertRequests) -> Result<()> {
     for request in &requests.inserts {
-        let rows = request.rows.as_ref().unwrap();
+        let rows = request.rows.as_ref().context(InvalidInsertRequestSnafu {
+            reason: "missing insert rows",
+        })?;
         let column_count = rows.schema.len();
         rows.rows.iter().try_for_each(|r| {
             ensure!(
@@ -3651,44 +3669,31 @@ pub fn apply_per_table_semantic_options(
     }
 }
 
+/// Suffix appended to a scalar Narthex physical table name to derive its companion
+/// native-histogram physical table name.
 pub const NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX: &str = "_histograms";
 
-/// Returns the lazy histogram backing name for a scalar Narthex table.
+/// Physical metric table schema layout determined by the underlying storage format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricPhysicalSchemaKind {
+    /// Parquet physical table carrying both float (`greptime_value`) and native
+    /// histogram (`greptime_native_histogram`) sample fields.
+    ParquetBoth,
+    /// Single-field Narthex physical table carrying float (`greptime_value`) samples.
+    NarthexFloat,
+    /// Single-field Narthex physical table (either a `<phy>_histograms` companion or
+    /// an explicitly selected histogram physical table) carrying native histogram
+    /// (`greptime_native_histogram`) samples.
+    NarthexHistogram,
+}
+
+/// Returns the lazy histogram backing table name for `physical_table` using
+/// [NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX].
 pub fn narthex_histogram_companion_table(physical_table: &str) -> String {
     format!("{physical_table}{NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MetricSampleKind {
-    Float,
-    NativeHistogram,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetricPhysicalSchemaKind {
-    ParquetBoth,
-    NarthexFloat,
-    NarthexHistogram,
-}
-
-fn classify_metric_sample_kind(schema: &[ColumnSchema]) -> Result<MetricSampleKind> {
-    let mut fields = schema
-        .iter()
-        .filter(|col| col.semantic_type == SemanticType::Field as i32);
-    if fields.any(is_native_histogram_request_column) {
-        ensure!(
-            single_request_field_column(schema).is_some(),
-            InvalidInsertRequestSnafu {
-                reason: "cannot mix native histogram and float sample fields"
-            }
-        );
-        Ok(MetricSampleKind::NativeHistogram)
-    } else {
-        Ok(MetricSampleKind::Float)
-    }
-}
-
-/// Whether a normalized request carries a single native histogram field.
+/// Returns whether a normalized [RowInsertRequest] carries a single native histogram field.
 pub fn is_native_histogram_row_insert_request(req: &RowInsertRequest) -> bool {
     req.rows
         .as_ref()
@@ -3696,51 +3701,77 @@ pub fn is_native_histogram_row_insert_request(req: &RowInsertRequest) -> bool {
         .is_some_and(is_native_histogram_request_column)
 }
 
-fn table_field_kinds(info: &TableInfo) -> (bool, bool) {
-    let cols = info.meta.schema.column_schemas();
-    let mut is_pk = vec![false; cols.len()];
-    for &idx in &info.meta.primary_key_indices {
-        if let Some(slot) = is_pk.get_mut(idx) {
-            *slot = true;
-        }
-    }
-    let (mut has_histogram, mut has_non_histogram) = (false, false);
-    for (idx, col) in cols.iter().enumerate() {
-        if is_pk[idx] || col.is_time_index() {
-            continue;
-        }
-        let histogram = is_native_histogram_value_type(&col.data_type);
-        has_histogram |= histogram;
-        has_non_histogram |= !histogram;
-    }
-    (has_histogram, has_non_histogram)
+/// Builds a [CreateTableExpr] for an auto-created physical metric table with
+/// the given [TimeUnit] and the float (`greptime_value`) sample field.
+/// A Parquet table also gets the native histogram (`greptime_native_histogram`)
+/// field; Narthex storage accepts only one value field.
+pub fn build_metric_physical_create_table_expr(
+    table: &TableReference<'_>,
+    unit: TimeUnit,
+    narthex: bool,
+) -> Result<CreateTableExpr> {
+    build_metric_physical_create_table_expr_with_kind(
+        table,
+        unit,
+        if narthex {
+            MetricPhysicalSchemaKind::NarthexFloat
+        } else {
+            MetricPhysicalSchemaKind::ParquetBoth
+        },
+    )
 }
 
-fn validate_narthex_histogram_physical_table(info: &TableInfo) -> Result<()> {
-    validate_histogram_fields(info, table_field_kinds(info))
+/// Builds a metric physical [CreateTableExpr] with the sample fields supported by `kind`
+/// ([MetricPhysicalSchemaKind]).
+pub fn build_metric_physical_create_table_expr_with_kind(
+    table: &TableReference<'_>,
+    unit: TimeUnit,
+    kind: MetricPhysicalSchemaKind,
+) -> Result<CreateTableExpr> {
+    let mut default_schema = vec![ColumnSchema {
+        column_name: greptime_timestamp().to_string(),
+        datatype: api::helper::timestamp_datatype(unit) as _,
+        semantic_type: SemanticType::Timestamp as _,
+        datatype_extension: None,
+        options: None,
+    }];
+    if kind != MetricPhysicalSchemaKind::NarthexHistogram {
+        default_schema.push(ColumnSchema {
+            column_name: greptime_value().to_string(),
+            datatype: ColumnDataType::Float64 as _,
+            semantic_type: SemanticType::Field as _,
+            datatype_extension: None,
+            options: None,
+        });
+    }
+    if kind != MetricPhysicalSchemaKind::NarthexFloat {
+        default_schema.push(native_histogram_column_schema().map_err(|err| {
+            InvalidInsertRequestSnafu {
+                reason: err.to_string(),
+            }
+            .build()
+        })?);
+    }
+    let mut create_table_expr =
+        build_create_table_expr(table, &default_schema, METRIC_ENGINE_NAME)?;
+    create_table_expr
+        .table_options
+        .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+    if kind != MetricPhysicalSchemaKind::ParquetBoth {
+        create_table_expr
+            .table_options
+            .insert(SST_FORMAT_KEY.to_string(), NARTHEX_SST_FORMAT.to_string());
+    }
+    Ok(create_table_expr)
 }
 
-fn validate_histogram_fields(
-    info: &TableInfo,
-    (has_histogram, has_non_histogram): (bool, bool),
-) -> Result<()> {
-    let conflict = if info.meta.engine != METRIC_ENGINE_NAME || !info.is_physical_table() {
-        "is not a physical metric table"
-    } else if !info.meta.options.is_narthex_physical_table() {
-        "does not use Narthex storage"
-    } else if !has_histogram {
-        "has no native histogram field"
-    } else if has_non_histogram {
-        "contains a non-histogram field"
-    } else {
-        return Ok(());
-    };
-    InvalidInsertRequestSnafu {
-        reason:format!(
-            "Physical table `{}` {conflict}; select another table with an explicit physical_table override",
-            info.name
-        ),
-    }.fail()
+/// Sample value family carried by a single-value metric write request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MetricSampleKind {
+    /// Scalar `Float64` sample (`greptime_value`).
+    Float,
+    /// Prometheus/OTLP native histogram struct sample (`greptime_native_histogram`).
+    NativeHistogram,
 }
 
 struct PhysicalCreateTarget {
@@ -3768,26 +3799,18 @@ impl LogicalCreateTargets {
     }
 }
 
-fn ensure_logical_destination(valid: bool) -> Result<()> {
-    ensure!(
-        valid,
-        InvalidInsertRequestSnafu {
-            reason: "direct writes to a physical metric table are forbidden"
-        }
-    );
-    Ok(())
-}
-
-// The selected table determines whether we need to consult the companion at all.
+/// Resolves the target physical metric table name and [MetricPhysicalSchemaKind] for
+/// `sample`, deriving the `<name>_histograms` companion name when Narthex histograms
+/// cannot live on `name` (either `base` is absent with `requested = true`, or `base`
+/// is a scalar Narthex table). The caller performs any catalog lookup for the companion.
 fn resolve_metric_physical_target(
     name: &str,
     base: Option<&TableRef>,
     requested: bool,
     sample: MetricSampleKind,
 ) -> Result<PhysicalCreateTarget> {
-    use MetricPhysicalSchemaKind::{NarthexFloat, NarthexHistogram, ParquetBoth};
     let mut physical_table = name.to_string();
-    let mut kind = ParquetBoth;
+    let mut kind = MetricPhysicalSchemaKind::ParquetBoth;
     let mut narthex = requested;
     let mut stores_histogram = false;
     if let Some(table) = base {
@@ -3802,7 +3825,7 @@ fn resolve_metric_physical_target(
             ensure_narthex_physical_table(&info)?;
         }
         narthex = info.meta.options.is_narthex_physical_table();
-        if narthex && let fields @ (true, _) = table_field_kinds(&info) {
+        if narthex && let fields @ (true, _) = classify_table_field_kinds(&info) {
             stores_histogram = true;
             ensure!(
                 sample == MetricSampleKind::NativeHistogram,
@@ -3817,12 +3840,12 @@ fn resolve_metric_physical_target(
     }
     if narthex {
         kind = match sample {
-            MetricSampleKind::Float => NarthexFloat,
+            MetricSampleKind::Float => MetricPhysicalSchemaKind::NarthexFloat,
             MetricSampleKind::NativeHistogram => {
                 if !stores_histogram {
                     physical_table = narthex_histogram_companion_table(name);
                 }
-                NarthexHistogram
+                MetricPhysicalSchemaKind::NarthexHistogram
             }
         };
     }
@@ -3873,67 +3896,86 @@ fn build_companion_histogram_create_table_expr(
     Ok(expr)
 }
 
-/// Builds a `CreateTableExpr` for an auto-created physical metric table with
-/// the given time index unit and the float (`greptime_value`) sample field.
-/// A Parquet table also gets the native histogram (`greptime_native_histogram`)
-/// field; Narthex storage accepts only one value field.
-pub fn build_metric_physical_create_table_expr(
-    table: &TableReference<'_>,
-    unit: TimeUnit,
-    narthex: bool,
-) -> Result<CreateTableExpr> {
-    build_metric_physical_create_table_expr_with_kind(
-        table,
-        unit,
-        if narthex {
-            MetricPhysicalSchemaKind::NarthexFloat
-        } else {
-            MetricPhysicalSchemaKind::ParquetBoth
-        },
-    )
+fn classify_metric_sample_kind(schema: &[ColumnSchema]) -> Result<MetricSampleKind> {
+    let mut fields = schema
+        .iter()
+        .filter(|col| col.semantic_type == SemanticType::Field as i32);
+    if fields.any(is_native_histogram_request_column) {
+        ensure!(
+            single_request_field_column(schema).is_some(),
+            InvalidInsertRequestSnafu {
+                reason: "cannot mix native histogram and float sample fields"
+            }
+        );
+        Ok(MetricSampleKind::NativeHistogram)
+    } else {
+        Ok(MetricSampleKind::Float)
+    }
 }
 
-/// Builds a metric physical schema with the sample fields supported by its storage format.
-pub fn build_metric_physical_create_table_expr_with_kind(
-    table: &TableReference<'_>,
-    unit: TimeUnit,
-    kind: MetricPhysicalSchemaKind,
-) -> Result<CreateTableExpr> {
-    let mut default_schema = vec![ColumnSchema {
-        column_name: greptime_timestamp().to_string(),
-        datatype: api::helper::timestamp_datatype(unit) as _,
-        semantic_type: SemanticType::Timestamp as _,
-        datatype_extension: None,
-        options: None,
-    }];
-    if kind != MetricPhysicalSchemaKind::NarthexHistogram {
-        default_schema.push(ColumnSchema {
-            column_name: greptime_value().to_string(),
-            datatype: ColumnDataType::Float64 as _,
-            semantic_type: SemanticType::Field as _,
-            datatype_extension: None,
-            options: None,
-        });
+fn classify_table_field_kinds(info: &TableInfo) -> (bool, bool) {
+    let cols = info.meta.schema.column_schemas();
+    let mut is_pk = vec![false; cols.len()];
+    for &idx in &info.meta.primary_key_indices {
+        if let Some(slot) = is_pk.get_mut(idx) {
+            *slot = true;
+        }
     }
-    if kind != MetricPhysicalSchemaKind::NarthexFloat {
-        default_schema.push(native_histogram_column_schema().map_err(|err| {
-            InvalidInsertRequestSnafu {
-                reason: err.to_string(),
-            }
-            .build()
-        })?);
+    let (mut has_histogram, mut has_non_histogram) = (false, false);
+    for (idx, col) in cols.iter().enumerate() {
+        if is_pk[idx] || col.is_time_index() {
+            continue;
+        }
+        let histogram = is_native_histogram_value_type(&col.data_type);
+        has_histogram |= histogram;
+        has_non_histogram |= !histogram;
     }
-    let mut create_table_expr =
-        build_create_table_expr(table, &default_schema, METRIC_ENGINE_NAME)?;
-    create_table_expr
-        .table_options
-        .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
-    if kind != MetricPhysicalSchemaKind::ParquetBoth {
-        create_table_expr
-            .table_options
-            .insert(SST_FORMAT_KEY.to_string(), NARTHEX_SST_FORMAT.to_string());
+    (has_histogram, has_non_histogram)
+}
+
+fn validate_narthex_histogram_physical_table(info: &TableInfo) -> Result<()> {
+    validate_histogram_fields(info, classify_table_field_kinds(info))
+}
+
+fn validate_histogram_fields(
+    info: &TableInfo,
+    (has_histogram, has_non_histogram): (bool, bool),
+) -> Result<()> {
+    let conflict = if info.meta.engine != METRIC_ENGINE_NAME || !info.is_physical_table() {
+        "is not a physical metric table"
+    } else if !info.meta.options.is_narthex_physical_table() {
+        "does not use Narthex storage"
+    } else if !has_histogram {
+        "has no native histogram field"
+    } else if has_non_histogram {
+        "contains a non-histogram field"
+    } else if info
+        .meta
+        .schema
+        .column_schema_by_name(greptime_native_histogram())
+        .is_none_or(|col| !is_native_histogram_value_type(&col.data_type))
+    {
+        "does not expose `greptime_native_histogram`"
+    } else {
+        return Ok(());
+    };
+    InvalidInsertRequestSnafu {
+        reason: format!(
+            "Physical table `{}` {conflict}; select another table with an explicit physical_table override",
+            info.name
+        ),
     }
-    Ok(create_table_expr)
+    .fail()
+}
+
+fn ensure_logical_destination(valid: bool) -> Result<()> {
+    ensure!(
+        valid,
+        InvalidInsertRequestSnafu {
+            reason: "direct writes to a physical metric table are forbidden"
+        }
+    );
+    Ok(())
 }
 
 const NARTHEX_SST_FORMAT: &str = "narthex";
@@ -8650,7 +8692,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    pub(super) struct RecordingDdlProcedureExecutor {
+    pub(crate) struct RecordingDdlProcedureExecutor {
         on_create: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         logical_winners: std::sync::Mutex<HashMap<String, TableRef>>,
         catalog: Option<Arc<catalog::memory::MemoryCatalogManager>>,
@@ -8739,7 +8781,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn make_ddl_test_harness(
+    pub(crate) async fn make_ddl_test_harness(
         tables: &[&TableRef],
         auto_create_table: bool,
     ) -> (
@@ -8967,11 +9009,11 @@ mod tests {
         schema.iter().map(|c| c.column_name.as_str()).collect()
     }
 
-    pub(super) fn prom_float_request(table_name: &str, tags: &[(&str, &str)]) -> RowInsertRequest {
+    pub(crate) fn prom_float_request(table_name: &str, tags: &[(&str, &str)]) -> RowInsertRequest {
         float_request(table_name, greptime_value(), tags)
     }
 
-    pub(super) fn prom_histogram_request(table_name: &str) -> RowInsertRequest {
+    pub(crate) fn prom_histogram_request(table_name: &str) -> RowInsertRequest {
         let (datatype, datatype_extension) =
             ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
                 .unwrap()
@@ -9004,7 +9046,7 @@ mod tests {
         }
     }
 
-    pub(super) fn metric_physical(name: &str, format: &str, histogram: bool) -> TableRef {
+    pub(crate) fn metric_physical(name: &str, format: &str, histogram: bool) -> TableRef {
         let field = if histogram {
             (
                 greptime_native_histogram(),
@@ -9060,11 +9102,11 @@ mod tests {
             let mut info = (*table.table_info()).clone();
             info.meta.primary_key_indices.swap(0, 3);
             info.meta.primary_key_indices.push(usize::MAX);
-            assert_eq!(expected, table_field_kinds(&info));
+            assert_eq!(expected, classify_table_field_kinds(&info));
         }
     }
 
-    pub(super) fn logical_float(id: TableId, name: &str, backing: &str) -> TableRef {
+    pub(crate) fn logical_float(id: TableId, name: &str, backing: &str) -> TableRef {
         make_custom_table_ref_with_options(
             id,
             DEFAULT_SCHEMA_NAME,
@@ -9332,7 +9374,7 @@ mod tests {
         };
         let ctx = narthex_ctx();
         let targets = inserter
-            .metric_targets(&requests, &ctx, "phy", None, Some(&executor))
+            .resolve_metric_targets(&requests, &ctx, "phy", None, Some(&executor))
             .await
             .unwrap();
         assert!(targets.observations.is_empty());
@@ -9367,7 +9409,7 @@ mod tests {
         };
         let ctx = default_ctx();
         let targets = inserter
-            .metric_targets(&requests, &ctx, "phy", None, Some(&executor))
+            .resolve_metric_targets(&requests, &ctx, "phy", None, Some(&executor))
             .await
             .unwrap();
         assert!(targets.observations["cpu"].is_none());
@@ -9402,42 +9444,94 @@ mod tests {
 
     #[test]
     fn metric_target_matrix() {
-        use MetricPhysicalSchemaKind::{NarthexFloat, NarthexHistogram, ParquetBoth};
-        use MetricSampleKind::{Float, NativeHistogram};
         let float = metric_physical("phy", "narthex", false);
         let hist = metric_physical("phy", "narthex", true);
+        let renamed_hist = make_custom_table_ref_with_options(
+            50,
+            DEFAULT_SCHEMA_NAME,
+            "phy",
+            METRIC_ENGINE_NAME,
+            greptime_timestamp(),
+            TimeUnit::Microsecond,
+            &[("my_hist", native_histogram_value_type().clone())],
+            &["job"],
+            &[
+                (PHYSICAL_TABLE_METADATA_KEY, "true"),
+                (SST_FORMAT_KEY, "narthex"),
+            ],
+        );
+        let upper_narthex = metric_physical("phy", "Narthex", true);
         let parquet = metric_physical("phy", "parquet", false);
         let ordinary = make_cpu_table();
         for (base, requested, sample, expected) in [
-            (None, false, NativeHistogram, Some(("phy", ParquetBoth))),
-            (None, true, Float, Some(("phy", NarthexFloat))),
+            (
+                None,
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
+            ),
             (
                 None,
                 true,
-                NativeHistogram,
-                Some(("phy_histograms", NarthexHistogram)),
+                MetricSampleKind::Float,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexFloat)),
             ),
-            (Some(&ordinary), false, Float, None),
-            (Some(&parquet), true, NativeHistogram, None),
+            (
+                None,
+                true,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy_histograms", MetricPhysicalSchemaKind::NarthexHistogram)),
+            ),
+            (Some(&ordinary), false, MetricSampleKind::Float, None),
+            (
+                Some(&parquet),
+                true,
+                MetricSampleKind::NativeHistogram,
+                None,
+            ),
             (
                 Some(&parquet),
                 false,
-                NativeHistogram,
-                Some(("phy", ParquetBoth)),
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
+            ),
+            (
+                Some(&upper_narthex),
+                true,
+                MetricSampleKind::NativeHistogram,
+                None,
+            ),
+            (
+                Some(&upper_narthex),
+                false,
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::ParquetBoth)),
             ),
             (
                 Some(&float),
                 false,
-                NativeHistogram,
-                Some(("phy_histograms", NarthexHistogram)),
+                MetricSampleKind::NativeHistogram,
+                Some(("phy_histograms", MetricPhysicalSchemaKind::NarthexHistogram)),
             ),
-            (Some(&float), true, Float, Some(("phy", NarthexFloat))),
-            (Some(&hist), true, Float, None),
+            (
+                Some(&float),
+                true,
+                MetricSampleKind::Float,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexFloat)),
+            ),
+            (Some(&hist), true, MetricSampleKind::Float, None),
             (
                 Some(&hist),
                 false,
-                NativeHistogram,
-                Some(("phy", NarthexHistogram)),
+                MetricSampleKind::NativeHistogram,
+                Some(("phy", MetricPhysicalSchemaKind::NarthexHistogram)),
+            ),
+            (Some(&renamed_hist), false, MetricSampleKind::Float, None),
+            (
+                Some(&renamed_hist),
+                false,
+                MetricSampleKind::NativeHistogram,
+                None,
             ),
         ] {
             let result = resolve_metric_physical_target("phy", base, requested, sample);
@@ -9449,12 +9543,7 @@ mod tests {
                     .map(|t| (t.physical_table.as_str(), t.kind))
             );
         }
-        for table in [
-            ordinary,
-            parquet,
-            float,
-            metric_physical("phy", "Narthex", true),
-        ] {
+        for table in [ordinary, parquet, float, upper_narthex, renamed_hist] {
             let err = validate_narthex_histogram_physical_table(&table.table_info()).unwrap_err();
             assert!(err.to_string().contains("physical_table override"));
         }
@@ -9547,7 +9636,7 @@ mod tests {
             let req = RowInsertRequests { inserts };
             assert!(
                 inserter
-                    .metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
+                    .resolve_metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
                     .await
                     .is_err()
             );
@@ -9567,7 +9656,7 @@ mod tests {
         };
         assert!(
             inserter
-                .metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
+                .resolve_metric_targets(&req, &narthex_ctx(), "phy", None, Some(&executor))
                 .await
                 .is_err()
         );
@@ -9640,7 +9729,7 @@ mod tests {
                 narthex_ctx()
             };
             let result = inserter
-                .metric_targets(&req, &ctx, "phy", None, Some(&executor))
+                .resolve_metric_targets(&req, &ctx, "phy", None, Some(&executor))
                 .await;
             assert_eq!(
                 expected,
@@ -9696,7 +9785,7 @@ mod tests {
             };
             let ctx = default_ctx();
             let targets = inserter
-                .metric_targets(&req, &ctx, "phy", None, Some(&executor))
+                .resolve_metric_targets(&req, &ctx, "phy", None, Some(&executor))
                 .await
                 .unwrap();
             let result = inserter
@@ -9769,7 +9858,7 @@ mod tests {
         }
     }
 
-    pub(super) fn default_ctx() -> QueryContextRef {
+    pub(crate) fn default_ctx() -> QueryContextRef {
         Arc::new(QueryContext::with(
             DEFAULT_CATALOG_NAME,
             DEFAULT_SCHEMA_NAME,

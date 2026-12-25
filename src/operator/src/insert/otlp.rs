@@ -37,11 +37,8 @@ use table::TableRef;
 
 use crate::error::{self, InvalidInsertRequestSnafu, Result};
 use crate::insert::{
-    AutoCreateTableType, Inserter, MetricPhysicalSchemaKind, MetricSampleKind,
-    PhysicalCreateTarget, accommodate_existing_table_schema, classify_metric_sample_kind,
-    convert_rows_time_unit, convert_timestamp_value_data, ensure_logical_destination,
-    ensure_narthex_physical_table, narthex_requested, resolve_metric_physical_target,
-    table_time_index_unit, validate_narthex_histogram_physical_table,
+    self, AutoCreateTableType, Inserter, MetricPhysicalSchemaKind, MetricSampleKind,
+    PhysicalCreateTarget,
 };
 use crate::req_convert::insert::{ImpureDefaultFiller, value_matches_type};
 
@@ -78,8 +75,10 @@ impl PhysicalColumns {
 }
 
 impl Inserter {
-    /// Validate each row independently, sharing schema planning within each batch.
-    /// Fresh cross-point conflicts are resolved by the converter after this pass.
+    /// Validates and normalizes each [RowInsertRequest] row independently while sharing
+    /// schema planning within each batch and rejecting surviving mixed float/histogram
+    /// physical-backing conflicts across batches in [MetricInsertPreflight]. Remaining
+    /// cross-point schema conflicts are resolved by the converter after this pass.
     pub async fn validate_and_normalize_otlp_metrics(
         &self,
         batches: &mut [RowInsertRequest],
@@ -89,7 +88,7 @@ impl Inserter {
     ) -> Result<MetricInsertPreflight> {
         let disabled = self.auto_create_disabled_reason(ctx)?;
         let mut tables = AHashMap::new();
-        let requested = narthex_requested(ctx);
+        let requested = insert::narthex_requested(ctx);
         let mut float_target = None;
         let mut histogram_target = None;
         let mut common_physical_checks = AHashMap::new();
@@ -130,7 +129,7 @@ impl Inserter {
                         .context(InvalidInsertRequestSnafu {
                             reason: "missing metric rows",
                         })
-                        .and_then(|rows| classify_metric_sample_kind(&rows.schema))
+                        .and_then(|rows| insert::classify_metric_sample_kind(&rows.schema))
                         .and_then(|sample| {
                             let slot: &mut Option<CachedResult<PhysicalCreateTarget>> = match sample
                             {
@@ -139,12 +138,14 @@ impl Inserter {
                             };
                             let target = match slot {
                                 Some(target) => target,
-                                None => slot.insert(cacheable(resolve_metric_physical_target(
-                                    physical_table,
-                                    tables[physical_table].as_ref(),
-                                    requested,
-                                    sample,
-                                ))?),
+                                None => slot.insert(extract_cacheable_result(
+                                    insert::resolve_metric_physical_target(
+                                        physical_table,
+                                        tables[physical_table].as_ref(),
+                                        requested,
+                                        sample,
+                                    ),
+                                )?),
                             };
                             target.as_ref().map_err(|reason| invalid(reason.clone()))
                         });
@@ -167,7 +168,9 @@ impl Inserter {
                     tables.insert(name.clone(), self.get_table(catalog, &schema, name).await?);
                 }
                 let physical = tables[name].as_ref();
-                unit = physical.and_then(table_time_index_unit).unwrap_or(unit);
+                unit = physical
+                    .and_then(insert::table_time_index_unit)
+                    .unwrap_or(unit);
                 physical_columns.entry(name.clone()).or_insert_with(|| {
                     let mut columns = PhysicalColumns::new(
                         physical
@@ -206,20 +209,20 @@ impl Inserter {
                 );
             let target = tables[&source.table_name].as_ref();
             if let Some(name) = backing {
-                ensure_logical_destination(name != &source.table_name)?;
+                insert::ensure_logical_destination(name != &source.table_name)?;
             }
             let physical = backing.and_then(|name| tables[name].as_ref());
             if let (Some(name), Some(physical)) = (backing, physical) {
                 // An existing logical table can use a float backing named like a companion.
                 if companion {
                     cached_check(&mut companion_physical_checks, name, || {
-                        validate_narthex_histogram_physical_table(&physical.table_info())
+                        insert::validate_narthex_histogram_physical_table(&physical.table_info())
                     })?;
                 }
                 cached_check(&mut common_physical_checks, name, || {
                     let info = physical.table_info();
                     if requested {
-                        ensure_narthex_physical_table(&info)?;
+                        insert::ensure_narthex_physical_table(&info)?;
                     }
                     ensure!(
                         info.meta
@@ -243,8 +246,10 @@ impl Inserter {
                         ),
                     }
                 );
-                let unit = target.and_then(table_time_index_unit).unwrap_or(unit);
-                convert_rows_time_unit(&mut planning_rows, unit)?;
+                let unit = target
+                    .and_then(insert::table_time_index_unit)
+                    .unwrap_or(unit);
+                insert::convert_rows_time_unit(&mut planning_rows, unit)?;
             }
             let mut columns = if let Some(table) = target {
                 ensure!(
@@ -259,7 +264,7 @@ impl Inserter {
                     }
                 );
                 // Ordinary OTLP insertion does not rename columns.
-                accommodate_existing_table_schema(
+                insert::accommodate_existing_table_schema(
                     &mut planning_rows.schema,
                     table,
                     metric_engine,
@@ -425,7 +430,7 @@ impl Inserter {
 
 type CachedResult<T> = std::result::Result<T, String>;
 
-fn cacheable<T>(result: Result<T>) -> Result<CachedResult<T>> {
+fn extract_cacheable_result<T>(result: Result<T>) -> Result<CachedResult<T>> {
     match result {
         Ok(value) => Ok(Ok(value)),
         Err(error::Error::InvalidInsertRequest { reason, .. }) => Ok(Err(reason)),
@@ -441,7 +446,7 @@ fn cached_check(
     if let Some(result) = checks.get(name) {
         return result.clone().map_err(invalid);
     }
-    let result = cacheable(check())?;
+    let result = extract_cacheable_result(check())?;
     checks.insert(name.to_string(), result.clone());
     result.map_err(invalid)
 }
@@ -708,7 +713,7 @@ impl RowValidationPlan {
             && let Some(value) = row.values[index].value_data.take()
         {
             row.values[index].value_data =
-                convert_timestamp_value_data(value, source, target, index)?;
+                insert::convert_timestamp_value_data(value, source, target, index)?;
         }
         for ((source, nullable), value) in self.schema.iter().zip(&self.nullable).zip(&row.values) {
             validate_value(value, source, *nullable)?;
@@ -885,7 +890,7 @@ mod tests {
             schema: schema.clone(),
             rows: Vec::new(),
         };
-        convert_rows_time_unit(&mut template, TimeUnit::Nanosecond).unwrap();
+        insert::convert_rows_time_unit(&mut template, TimeUnit::Nanosecond).unwrap();
         let columns = vec![(
             DataColumn::new(
                 greptime_timestamp(),

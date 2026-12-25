@@ -64,6 +64,16 @@ including caches owned by pipeline and protocol handlers.
   all tags. Responses include the stored `__table_id` and `__tsid` as string labels.
   The process ticket retains the configured slow-query timer through collection;
   its query text includes the expression and inclusive nanosecond scan bounds.
+- **Prometheus remote-write & metadata scans** (`instance/prom_store.rs`,
+  `instance/promql.rs`, `instance/promql/discovery.rs`): `PromStoreProtocolHandler::pre_write`
+  runs interceptors and `PROM_STORE_WRITE` authorization in both write modes, and
+  gates Narthex physical/companion target preflight (`Inserter::ensure_narthex_metric_targets`)
+  on `PromStoreCtx::with_metric_engine`. Metadata scans (`handle_query_metric_names_by_labels`
+  across physical metric tables, plus native Narthex `handle_query_metadata` and
+  `filtered_metric_tables` grouping logical tables per Narthex physical table—including
+  `<phy>_histograms` companions—with logical-scan fallback) execute candidate plans
+  with bounded ordered concurrency (`MAX_CONCURRENT_METADATA_SCANS = 8`) to preserve
+  series order and error precedence.
 - **Logical-table batch DDL** (`instance.rs`): dedicated SQL handler → bounded
   parse/interception → all-member permissions → operator CREATE preparation →
   one logical-table batch procedure. Keep pre-submission validation side-effect free.
@@ -113,8 +123,12 @@ including caches owned by pipeline and protocol handlers.
 - **Logical-table batching** (`instance/logical_batcher.rs`): `FrontendServerBuilder` initializes
   one shared batcher for opted-in Prom remote-write (HTTP and PostgreSQL COPY)
   and OTLP metric-engine writes. Downstream routers can initialize it when enabling replacement endpoints.
-  `Instance::handle_otlp_metric_row_inserts` shares OTLP eligibility and dispatch
-  between converters and falls back for incompatible tables.
+  `Instance::handle_otlp_metric_row_inserts` (`instance/otlp.rs`) shares OTLP eligibility
+  and dispatch between converters, partitioning mixed scalar and native-histogram
+  metric-engine requests so eligible scalars use the batcher while histograms use direct
+  metric insertion (synthesizing a ready completion for synchronous sibling rows and
+  draining the accepted sibling on partial dispatch failure), and falls back for
+  incompatible tables.
   The schema adapter holds a weak instance reference to avoid an ownership cycle.
 
 - **Table batching** (`instance/builder.rs`): protocol entry points opt in through

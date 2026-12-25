@@ -32,6 +32,7 @@ impl ProtocolCtx {
         }
     }
 
+    /// Returns the [PromStoreCtx] when this context belongs to Prometheus remote write.
     pub fn get_prom_store_ctx(&self) -> Option<&PromStoreCtx> {
         match self {
             ProtocolCtx::PromStore(opt) => Some(opt),
