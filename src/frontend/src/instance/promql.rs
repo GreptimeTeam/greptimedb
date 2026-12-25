@@ -89,8 +89,9 @@ fn metadata_label_query_context(ctx: &QueryContextRef) -> QueryContextRef {
 
 const MAX_CONCURRENT_METADATA_SCANS: usize = 8;
 
-// Keep candidate order so concurrent scans preserve series ordering and error precedence.
-fn metadata_scans<T, F: Future>(
+/// Runs candidate metadata scans with bounded concurrency while preserving
+/// input order for series output and error precedence.
+fn run_metadata_scans<T, F: Future>(
     candidates: Vec<T>,
     scan: impl FnMut(T) -> F + Unpin,
 ) -> impl futures::Stream<Item = F::Output> + Unpin {
@@ -167,7 +168,7 @@ impl Instance {
 
         let catalog = ctx.current_catalog();
         let physical = self.physical_metric_tables(catalog, schema, ctx).await?;
-        let mut scans = metadata_scans(physical, |table| {
+        let mut scans = run_metadata_scans(physical, |table| {
             self.scan_matching_table_ids(table, &matchers, start, end, ctx)
         });
         let mut table_ids = HashSet::new();
@@ -225,7 +226,7 @@ impl Instance {
 
             let purpose = &purpose;
             let matchers = &matchers;
-            let mut scans = metadata_scans(candidates, |candidate| async move {
+            let mut scans = run_metadata_scans(candidates, |candidate| async move {
                 let mut result = MetadataQueryResult::default();
                 match purpose {
                     MetadataPurpose::Labels => {
@@ -475,7 +476,7 @@ impl Instance {
             )
             .await?;
         let mut tables = Vec::new();
-        let mut scans = metadata_scans(candidates, |candidate| {
+        let mut scans = run_metadata_scans(candidates, |candidate| {
             self.collect_series_tables(candidate, ordinary_matchers, start, end, ctx)
         });
         while let Some(batch) = scans.try_next().await? {
@@ -1498,7 +1499,7 @@ mod tests {
         let gate = tokio::sync::Semaphore::new(0);
         let started = std::cell::Cell::new(0);
         let candidates = (0..=MAX_CONCURRENT_METADATA_SCANS).collect::<Vec<_>>();
-        let mut scans = metadata_scans(candidates.clone(), |index| {
+        let mut scans = run_metadata_scans(candidates.clone(), |index| {
             let gate = &gate;
             let started = &started;
             async move {

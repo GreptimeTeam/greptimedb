@@ -34,9 +34,7 @@ use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
 use common_telemetry::{tracing, warn};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use operator::insert::{
-    Inserter, admit_row_insert_batches, admit_write, is_native_histogram_row_insert_request,
-};
+use operator::insert::{self, Inserter, admit_row_insert_batches, admit_write};
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::{GreptimePipelineParams, PipelineWay};
 use servers_api::error::{self, AuthSnafu, Result as ServerResult};
@@ -508,7 +506,8 @@ impl OpenTelemetryProtocolHandler for Instance {
 }
 
 impl Instance {
-    /// Inserts converted OTLP metrics through the eligible batching or ordinary write path.
+    /// Inserts converted OTLP metrics through the eligible batching or ordinary
+    /// write path according to [OtlpMetricCtx], returning the combined [Output].
     /// The caller must check table permissions and admit the complete request first.
     pub async fn handle_otlp_metric_row_inserts(
         &self,
@@ -565,21 +564,21 @@ impl Instance {
         if !requests
             .inserts
             .iter()
-            .any(is_native_histogram_row_insert_request)
+            .any(insert::is_native_histogram_row_insert_request)
         {
             return scalars(requests).await;
         }
         if requests
             .inserts
             .iter()
-            .all(is_native_histogram_row_insert_request)
+            .all(insert::is_native_histogram_row_insert_request)
         {
             return direct(requests).await;
         }
         let (histogram, float) = requests
             .inserts
             .into_iter()
-            .partition(is_native_histogram_row_insert_request);
+            .partition(insert::is_native_histogram_row_insert_request);
         let (left, right) = tokio::join!(
             scalars(RowInsertRequests { inserts: float }),
             direct(RowInsertRequests { inserts: histogram })
