@@ -37,7 +37,7 @@ use chrono::Utc;
 use cmd::options::GreptimeOptions;
 use common_base::Plugins;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_NATIVE_HISTOGRAM_TABLE, TRACE_TABLE_NAME,
+    DEFAULT_PRIVATE_SCHEMA_NAME, TRACE_TABLE_NAME, metrics_native_histogram_table_name,
     trace_operations_table_name, trace_services_table_name,
 };
 use common_config::Configurable;
@@ -9898,7 +9898,7 @@ pub async fn test_narthex_histogram_companion_manual_ddl(store_type: StorageType
     assert!(!failed.status().is_success());
     let reason = failed.text().await;
     assert!(reason.contains("auto-create table is disabled"), "{reason}");
-    let companion = METRICS_NATIVE_HISTOGRAM_TABLE;
+    let companion: &str = &metrics_native_histogram_table_name("manual_phy");
     assert!(
         frontend
             .catalog_manager()
@@ -10126,13 +10126,12 @@ pub async fn test_narthex_companion_ignored_without_metric_engine(store_type: St
     .build()
     .await;
     let frontend = instance.fe_instance().clone();
+    let companion: &str = &metrics_native_histogram_table_name("greptime_physical_table");
     for sql in [
         "CREATE TABLE greptime_physical_table \
          (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
          ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
-        &format!(
-            "CREATE TABLE {METRICS_NATIVE_HISTOGRAM_TABLE} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE)"
-        ),
+        &format!("CREATE TABLE {companion} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE)"),
     ] {
         execute_sql(&frontend, sql).await;
     }
@@ -10189,7 +10188,7 @@ pub async fn test_narthex_companion_ignored_without_metric_engine(store_type: St
     validate_data(
         "colliding ordinary table untouched",
         &client,
-        &format!("SELECT COUNT(*) FROM {METRICS_NATIVE_HISTOGRAM_TABLE}"),
+        &format!("SELECT COUNT(*) FROM {companion}"),
         "[[0]]",
     )
     .await;
@@ -10236,10 +10235,11 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
     use tests_integration::test_util::execute_sql;
 
     let frontend = instance.fe_instance();
+    let companion: &str = &metrics_native_histogram_table_name("first");
     let first = "/v1/prometheus/write?physical_table=first&experimental_narthex=true";
     write_companion(&client, first, "first_latency", None, true).await;
     assert_companion_table_count(&client, "public", "first", "[[0]]").await;
-    assert_companion_table_count(&client, "public", METRICS_NATIVE_HISTOGRAM_TABLE, "[[1]]").await;
+    assert_companion_table_count(&client, "public", companion, "[[1]]").await;
     let (status, fields) = get(
         &client,
         "/v1/prometheus/api/v1/label/__field__/values?experimental_narthex=true",
@@ -10264,7 +10264,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
     }
     write_companion(
         &client,
-        &format!("/v1/prometheus/write?physical_table={METRICS_NATIVE_HISTOGRAM_TABLE}"),
+        &format!("/v1/prometheus/write?physical_table={companion}"),
         "explicit_latency",
         None,
         true,
@@ -10279,10 +10279,10 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
     .await;
     assert_companion_table_count(&client, "public", "first", "[[1]]").await;
 
-    write_companion(&client, first, METRICS_NATIVE_HISTOGRAM_TABLE, None, false).await;
+    write_companion(&client, first, companion, None, false).await;
     write_companion(
         &client,
-        &format!("/v1/prometheus/write?physical_table={METRICS_NATIVE_HISTOGRAM_TABLE}"),
+        &format!("/v1/prometheus/write?physical_table={companion}"),
         "explicit_latency",
         Some("invalid_float"),
         false,
@@ -10290,6 +10290,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
     .await;
     assert_companion_table_count(&client, "public", "invalid_float", "[[0]]").await;
 
+    let companion: &str = &metrics_native_histogram_table_name("auto_phy");
     execute_sql(frontend, "CREATE DATABASE auto_db").await;
     prom_write(
         &client,
@@ -10297,7 +10298,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
         vec![prom_series("auto_float", &[], 2.0, 3000)],
     )
     .await;
-    assert_companion_table_count(&client, "auto_db", METRICS_NATIVE_HISTOGRAM_TABLE, "[[0]]").await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[0]]").await;
     write_companion(
         &client,
         "/v1/prometheus/write?db=auto_db&physical_table=auto_phy",
@@ -10306,7 +10307,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
         true,
     )
     .await;
-    assert_companion_table_count(&client, "auto_db", METRICS_NATIVE_HISTOGRAM_TABLE, "[[1]]").await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[1]]").await;
     prom_write(
         &client,
         "/v1/prometheus/write?db=auto_db&physical_table=auto_phy_2&experimental_narthex=true",
@@ -10321,7 +10322,10 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
         true,
     )
     .await;
-    for metric in ["auto_latency", "auto_latency_2"] {
+    for (metric, phy) in [
+        ("auto_latency", "auto_phy"),
+        ("auto_latency_2", "auto_phy_2"),
+    ] {
         let table = frontend
             .catalog_manager()
             .table("greptime", "auto_db", metric, None)
@@ -10330,7 +10334,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
             .unwrap();
         assert_eq!(
             table.table_info().meta.options.extra_options["on_physical_table"],
-            METRICS_NATIVE_HISTOGRAM_TABLE
+            metrics_native_histogram_table_name(phy)
         );
     }
     let res = client
@@ -10378,7 +10382,7 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
     assert_companion_table_count(
         &client,
         "parquet_db",
-        METRICS_NATIVE_HISTOGRAM_TABLE,
+        &metrics_native_histogram_table_name("parquet_phy"),
         "[[0]]",
     )
     .await;
@@ -10408,7 +10412,10 @@ pub async fn test_narthex_histogram_companion(store_type: StorageType) {
         execute_sql(frontend, &format!("CREATE DATABASE {db}")).await;
         execute_sql(
             frontend,
-            &format!("CREATE TABLE {db}.{METRICS_NATIVE_HISTOGRAM_TABLE} {definition}"),
+            &format!(
+                "CREATE TABLE {db}.{} {definition}",
+                metrics_native_histogram_table_name(physical)
+            ),
         )
         .await;
         write_companion(
@@ -10450,6 +10457,7 @@ pub async fn test_narthex_histogram_companion_discovery(store_type: StorageType)
         true,
     )
     .await;
+    let companion: &str = &metrics_native_histogram_table_name("nx");
     let path = "/v1/prometheus/write?physical_table=nx&experimental_narthex=true";
     let before = servers::metrics::FLUSH_TOTAL.get();
     write_companion(&client, path, "nx_latency", Some("nx_cpu"), true).await;
@@ -10458,7 +10466,7 @@ pub async fn test_narthex_histogram_companion_discovery(store_type: StorageType)
     // SQL SHOW CREATE cannot render a histogram-only Struct column.
     for (table, field) in [
         ("nx", "greptime_value"),
-        (METRICS_NATIVE_HISTOGRAM_TABLE, "greptime_native_histogram"),
+        (companion, "greptime_native_histogram"),
     ] {
         let info = instance
             .fe_instance()
@@ -10482,8 +10490,7 @@ pub async fn test_narthex_histogram_companion_discovery(store_type: StorageType)
             parts.extend(narthex_parts(&root, "samples"));
             parts
         };
-        let check_pruning =
-            store_type == StorageType::File && table == METRICS_NATIVE_HISTOGRAM_TABLE;
+        let check_pruning = store_type == StorageType::File && table == companion;
         let previous = check_pruning.then(parts);
         for action in ["FLUSH_TABLE", "COMPACT_TABLE"] {
             tests_integration::test_util::execute_sql(
@@ -10695,10 +10702,8 @@ pub async fn test_narthex_histogram_companion_exemplars(store_type: StorageType)
             if kind == "exemplars" { "2" } else { "1" }
         );
     }
-    for (metric, physical) in [
-        ("unpinned_load", "nx"),
-        ("pinned_latency", METRICS_NATIVE_HISTOGRAM_TABLE),
-    ] {
+    let companion: &str = &metrics_native_histogram_table_name("nx");
+    for (metric, physical) in [("unpinned_load", "nx"), ("pinned_latency", companion)] {
         let table = instance
             .fe_instance()
             .catalog_manager()
@@ -10714,7 +10719,7 @@ pub async fn test_narthex_histogram_companion_exemplars(store_type: StorageType)
     validate_data(
         "pinned histogram",
         &client,
-        "select count(*) from greptime_metrics_exemplars where greptime_metric='pinned_latency'",
+        "select count(*) from nx_metrics_exemplar where greptime_metric='pinned_latency'",
         "[[1]]",
     )
     .await;
@@ -10857,11 +10862,17 @@ pub async fn test_narthex_histogram_companion_otlp(store_type: StorageType) {
         "[[1]]",
     )
     .await;
-    assert_companion_table_count(&client, "public", METRICS_NATIVE_HISTOGRAM_TABLE, "[[1]]").await;
+    assert_companion_table_count(
+        &client,
+        "public",
+        &metrics_native_histogram_table_name("greptime_physical_table"),
+        "[[1]]",
+    )
+    .await;
     validate_data(
         "OTLP pinned histogram",
         &client,
-        "select count(distinct greptime_metric),count(*) from greptime_metrics_exemplars where greptime_metric in ('otlp_pinned','otlp_pinned_cpu')",
+        "select count(distinct greptime_metric),count(*) from greptime_physical_table_metrics_exemplar where greptime_metric in ('otlp_pinned','otlp_pinned_cpu')",
         "[[2,4]]",
     )
     .await;
@@ -10920,7 +10931,7 @@ pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType
     assert_companion_table_count(
         &client,
         "concurrent_db",
-        METRICS_NATIVE_HISTOGRAM_TABLE,
+        &metrics_native_histogram_table_name("concurrent"),
         "[[1]]",
     )
     .await;
@@ -10988,7 +10999,10 @@ pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType
     );
     for (metric, owner) in [
         ("fresh_cpu", "fresh"),
-        ("fresh_latency", METRICS_NATIVE_HISTOGRAM_TABLE),
+        (
+            "fresh_latency",
+            &metrics_native_histogram_table_name("fresh"),
+        ),
     ] {
         assert_eq!(
             info("fresh_db", metric).await.meta.options.extra_options["on_physical_table"],
@@ -11011,19 +11025,20 @@ pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType
         assert!(explicit.0.is_client_error(), "{explicit:?}");
         assert_companion_table_count(&client, "formats_db", "explicit_cpu", "[[0]]").await;
     }
+    let companion: &str = &metrics_native_histogram_table_name("contest");
     let (sql, ingest) = tokio::join!(
         async {
             start.wait().await;
             tests_integration::test_util::try_execute_sql(
                 frontend,
-                &format!("CREATE TABLE contest_db.{METRICS_NATIVE_HISTOGRAM_TABLE}(ts TIMESTAMP TIME INDEX,v DOUBLE)"),
+                &format!("CREATE TABLE contest_db.{companion}(ts TIMESTAMP TIME INDEX,v DOUBLE)"),
             )
             .await
         },
         race("contest", "contest_latency", true, true)
     );
     assert_eq!(
-        info("contest_db", METRICS_NATIVE_HISTOGRAM_TABLE)
+        info("contest_db", companion)
             .await
             .meta
             .options
@@ -11041,10 +11056,11 @@ pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType
         race("kinds", "same_metric", false, true),
         race("kinds", "same_metric", true, true)
     );
+    let companion: &str = &metrics_native_histogram_table_name("kinds");
     let (winner, loser, owner, unused) = if float.0 == StatusCode::NO_CONTENT {
-        (float, hist, "kinds", METRICS_NATIVE_HISTOGRAM_TABLE)
+        (float, hist, "kinds", companion)
     } else {
-        (hist, float, METRICS_NATIVE_HISTOGRAM_TABLE, "kinds")
+        (hist, float, companion, "kinds")
     };
     assert_eq!(winner.0, StatusCode::NO_CONTENT, "{winner:?}");
     assert!(loser.0.is_client_error(), "{loser:?}");
@@ -11112,7 +11128,7 @@ pub async fn test_narthex_histogram_companion_admin(store_type: StorageType) {
     };
     assert!(info("instant_latency").await.is_ttl_instant_table());
     let base = info("retained").await;
-    let companion = info(METRICS_NATIVE_HISTOGRAM_TABLE).await;
+    let companion = info(&metrics_native_histogram_table_name("retained")).await;
     assert_eq!(base.meta.options.ttl, companion.meta.options.ttl);
     assert!(companion.meta.options.skip_wal);
     assert_eq!(
@@ -11175,17 +11191,18 @@ pub async fn test_narthex_histogram_companion_admin(store_type: StorageType) {
             .options
             .ttl
     };
-    for table in ["metrics", METRICS_NATIVE_HISTOGRAM_TABLE] {
+    let companion: &str = &metrics_native_histogram_table_name("metrics");
+    for table in ["metrics", companion] {
         assert_eq!(None, ttl(table).await);
     }
     execute_sql(frontend, "ALTER TABLE nx_admin.metrics SET 'ttl' = '2h'").await;
-    assert_eq!(None, ttl(METRICS_NATIVE_HISTOGRAM_TABLE).await);
+    assert_eq!(None, ttl(companion).await);
     execute_sql(
         frontend,
-        &format!("ALTER TABLE nx_admin.{METRICS_NATIVE_HISTOGRAM_TABLE} SET 'ttl' = '4h'"),
+        &format!("ALTER TABLE nx_admin.{companion} SET 'ttl' = '4h'"),
     )
     .await;
-    for (table, expected) in [("metrics", "2h"), (METRICS_NATIVE_HISTOGRAM_TABLE, "4h")] {
+    for (table, expected) in [("metrics", "2h"), (companion, "4h")] {
         assert_eq!(expected, ttl(table).await.unwrap().to_string());
         let error = try_execute_sql(frontend, &format!("DROP TABLE nx_admin.{table}"))
             .await
@@ -11193,11 +11210,7 @@ pub async fn test_narthex_histogram_companion_admin(store_type: StorageType) {
         assert!(format!("{error:?}").contains("logical"), "{error:?}");
     }
     execute_sql(frontend, "DROP TABLE nx_admin.admin_latency").await;
-    execute_sql(
-        frontend,
-        &format!("DROP TABLE nx_admin.{METRICS_NATIVE_HISTOGRAM_TABLE}"),
-    )
-    .await;
+    execute_sql(frontend, &format!("DROP TABLE nx_admin.{companion}")).await;
     assert_eq!(ttl("metrics").await.unwrap().to_string(), "2h");
     execute_sql(frontend, "DROP DATABASE nx_admin").await;
     assert!(
@@ -18374,7 +18387,7 @@ async fn test_otlp_cumulative_histogram_validation(
             client,
             &format!(
                 "select count(*) from information_schema.tables where table_name in \
-                 ('{name}_bucket', '{name}_sum', '{name}_count', 'greptime_metrics_exemplars');"
+                 ('{name}_bucket', '{name}_sum', '{name}_count', 'greptime_physical_table_metrics_exemplar');"
             ),
             "[[0]]",
         )
@@ -18455,7 +18468,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!("{name}_exemplar_count"),
             client,
             &format!(
-                "select count(*) from greptime_metrics_exemplars where greptime_metric = '{name}_bucket';"
+                "select count(*) from greptime_physical_table_metrics_exemplar where greptime_metric = '{name}_bucket';"
             ),
             "[[1]]",
         )
@@ -18464,7 +18477,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!("{name}_exemplar_join"),
             client,
             &format!(
-                "select count(*) from greptime_metrics_exemplars e \
+                "select count(*) from greptime_physical_table_metrics_exemplar e \
                  join greptime_physical_table m \
                  on e.__table_id = m.__table_id \
                  and e.le = m.le and e.series = m.series \

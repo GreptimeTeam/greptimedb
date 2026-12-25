@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use catalog::information_schema::TABLES;
-use common_catalog::consts::{INFORMATION_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE};
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, is_metrics_exemplar_table_name};
 use common_error::ext::BoxedError;
 use common_meta::key::table_route::TableRouteValue;
 use futures::StreamExt;
@@ -104,7 +104,7 @@ impl Instance {
         while let Some(table) = stream.next().await {
             let table = super::map_server_query_result(table.context(CatalogSnafu))?;
             if is_logical_metric_table(&table)
-                && table.table_info().name != METRICS_EXEMPLARS_TABLE
+                && !is_metrics_exemplar_table_name(&table.table_info().name)
                 && metric_name_matches(&table.table_info().name, name_matchers)
             {
                 candidates.push(table);

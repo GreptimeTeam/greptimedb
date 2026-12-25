@@ -3013,7 +3013,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         use api::v1::{ColumnDataType as ProtoColType, ColumnSchema as ProtoColSchema, Row, Rows};
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use common_query::prelude::{
             EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
         };
@@ -3287,7 +3286,7 @@ mod tests {
             JsonSettings::new_v2(),
         ))));
         let mut ex_table =
-            test_util::new_test_table_info(2, METRICS_EXEMPLARS_TABLE, [1, 2].into_iter());
+            test_util::new_test_table_info(2, "phy_metrics_exemplar", [1, 2].into_iter());
         ex_table.meta.engine = MITO_ENGINE.to_string();
         ex_table.meta.schema = Arc::new(schema::Schema::new(vec![
             schema::ColumnSchema::new(

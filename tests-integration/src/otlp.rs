@@ -21,7 +21,6 @@ mod test {
     use api::region::RegionResponse;
     use api::v1::region::{RegionRequest, region_request};
     use client::{DEFAULT_CATALOG_NAME, OutputData};
-    use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
     use common_meta::cache::LayeredCacheRegistryBuilder;
     use common_meta::node_manager::{
         Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef, NodeManagerRef,
@@ -63,6 +62,8 @@ mod test {
 
     use crate::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
     use crate::tests;
+
+    const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_trace_aux_cache() {
@@ -1805,14 +1806,14 @@ WITH(
                 assert_eq!(dropped.get() - before, count as u64);
                 assert_eq!(limiter.used_bytes(), 0);
                 if round == 0 {
-                    assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"), ctx.clone()).await.unwrap();
+                    assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{DEFAULT_EXEMPLAR}'"), ctx.clone()).await.unwrap();
                 }
             }
             for sql in [
                 "SELECT COUNT(*)=4 FROM exemplar_memory_0",
                 "SELECT COUNT(*)=2 FROM logical_sibling",
                 &format!(
-                    "SELECT COUNT(*)=2 AND MIN(greptime_metric)='logical_sibling' FROM {METRICS_EXEMPLARS_TABLE}"
+                    "SELECT COUNT(*)=2 AND MIN(greptime_metric)='logical_sibling' FROM {DEFAULT_EXEMPLAR}"
                 ),
             ] {
                 assert_trace_v2_query(instance, sql, ctx.clone())
@@ -1918,7 +1919,7 @@ WITH(
         .unwrap();
         assert_trace_v2_query(
             instance,
-            &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"),
+            &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{DEFAULT_EXEMPLAR}'"),
             ctx,
         )
         .await
@@ -2051,7 +2052,7 @@ WITH(
         connection.await.unwrap().unwrap();
         server.shutdown().await.unwrap();
 
-        for table in ["exemplar_memory_0", METRICS_EXEMPLARS_TABLE] {
+        for table in ["exemplar_memory_0", DEFAULT_EXEMPLAR] {
             assert!(
                 instance
                     .catalog_manager()
@@ -2218,7 +2219,7 @@ WITH(
                 if gate_source {
                     "exemplar_memory_0"
                 } else {
-                    METRICS_EXEMPLARS_TABLE
+                    DEFAULT_EXEMPLAR
                 },
                 None,
             )
@@ -2275,7 +2276,7 @@ WITH(
             if gate_source {
                 for sql in [
                     format!(
-                        "SELECT COUNT(*)=0 FROM {METRICS_EXEMPLARS_TABLE} WHERE CAST(greptime_timestamp AS BIGINT)=120000000000"
+                        "SELECT COUNT(*)=0 FROM {DEFAULT_EXEMPLAR} WHERE CAST(greptime_timestamp AS BIGINT)=120000000000"
                     ),
                     "SELECT COUNT(*)=1 FROM exemplar_memory_1".into(),
                 ] {
@@ -2375,7 +2376,9 @@ WITH(
         }
         assert_trace_v2_query(
             instance,
-            &format!("SELECT COUNT(*)=1 AND MIN(greptime_metric)='retained' FROM {METRICS_EXEMPLARS_TABLE}"),
+            &format!(
+                "SELECT COUNT(*)=1 AND MIN(greptime_metric)='retained' FROM {DEFAULT_EXEMPLAR}"
+            ),
             ctx,
         )
         .await
@@ -2472,10 +2475,14 @@ WITH(
             )
             .await
             .unwrap();
-            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=6 FROM {METRICS_EXEMPLARS_TABLE} e JOIN defaults_physical m ON e.__table_id=m.__table_id AND e.greptime_timestamp=m.greptime_timestamp AND e.host=m.host AND (e.le = m.le OR (e.le IS NULL AND m.le IS NULL))"), ctx.clone()).await.unwrap();
+            let destination =
+                common_catalog::consts::metrics_exemplar_table_name("defaults_physical");
+            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=6 FROM {destination} e JOIN defaults_physical m ON e.__table_id=m.__table_id AND e.greptime_timestamp=m.greptime_timestamp AND e.host=m.host AND (e.le = m.le OR (e.le IS NULL AND m.le IS NULL))"), ctx.clone()).await.unwrap();
             assert_trace_v2_query(
                 instance,
-                &format!("SELECT COUNT(*)=6 FROM {METRICS_EXEMPLARS_TABLE} WHERE empty_tag='' AND host IS NOT NULL"),
+                &format!(
+                    "SELECT COUNT(*)=6 FROM {destination} WHERE empty_tag='' AND host IS NOT NULL"
+                ),
                 ctx,
             )
             .await
@@ -2541,17 +2548,17 @@ WITH(
                 )
                 .await
                 .unwrap();
-                assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"), ctx).await.unwrap();
+                assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{DEFAULT_EXEMPLAR}'"), ctx).await.unwrap();
                 continue;
             }
             assert_trace_v2_query(
                 instance,
-                &format!("SELECT COUNT(*)=2 FROM {METRICS_EXEMPLARS_TABLE}"),
+                &format!("SELECT COUNT(*)=2 FROM {DEFAULT_EXEMPLAR}"),
                 ctx.clone(),
             )
             .await
             .unwrap();
-            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=2 FROM {METRICS_EXEMPLARS_TABLE} e JOIN greptime_physical_table m ON e.__table_id=m.__table_id AND e.le=m.le AND e.job=m.job AND e.zone=m.zone WHERE e.greptime_metric='latency_bucket'"), ctx).await.unwrap();
+            assert_trace_v2_query(instance, &format!("SELECT COUNT(*)=2 FROM {DEFAULT_EXEMPLAR} e JOIN greptime_physical_table m ON e.__table_id=m.__table_id AND e.le=m.le AND e.job=m.job AND e.zone=m.zone WHERE e.greptime_metric='latency_bucket'"), ctx).await.unwrap();
         }
     }
 
@@ -2572,9 +2579,9 @@ WITH(
             }));
             let ctx = Arc::new(ctx);
             let (failed, retained) = if metric_fails {
-                ("exemplar_partial_total", METRICS_EXEMPLARS_TABLE)
+                ("exemplar_partial_total", DEFAULT_EXEMPLAR)
             } else {
-                (METRICS_EXEMPLARS_TABLE, "exemplar_partial_total")
+                (DEFAULT_EXEMPLAR, "exemplar_partial_total")
             };
             instance
                 .do_query(
@@ -2610,7 +2617,7 @@ WITH(
                     instance,
                     &format!(
                         "SELECT COUNT(*)=0 FROM information_schema.tables \
-                     WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"
+                     WHERE table_name='{DEFAULT_EXEMPLAR}'"
                     ),
                     ctx,
                 )
@@ -3589,12 +3596,9 @@ WITH(
                 let auth::PermissionTableTargets::Resolved(targets) = targets else {
                     panic!("metric destinations must be resolved");
                 };
-                let denied = targets.iter().any(|t| {
-                    matches!(
-                        t.table.as_str(),
-                        "restricted_metric" | METRICS_EXEMPLARS_TABLE
-                    )
-                });
+                let denied = targets
+                    .iter()
+                    .any(|t| matches!(t.table.as_str(), "restricted_metric" | DEFAULT_EXEMPLAR));
                 self.calls
                     .lock()
                     .unwrap()
@@ -3688,7 +3692,7 @@ WITH(
         assert_eq!(err.status_code(), StatusCode::PermissionDenied);
         assert_eq!(
             std::mem::take(&mut *checker.calls.lock().unwrap()),
-            vec![vec!["allowed_metric"], vec![METRICS_EXEMPLARS_TABLE]]
+            vec![vec!["allowed_metric"], vec![DEFAULT_EXEMPLAR]]
         );
         assert_trace_v2_query(
             instance,
@@ -3922,7 +3926,7 @@ WITH(
             "SELECT COUNT(*)=1 FROM default_off_hist_count",
             "SELECT COUNT(*)=1 FROM default_off_exp_hist",
             &format!(
-                "SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{METRICS_EXEMPLARS_TABLE}'"
+                "SELECT COUNT(*)=0 FROM information_schema.tables WHERE table_name='{DEFAULT_EXEMPLAR}'"
             ),
         ] {
             assert_trace_v2_query(default_off_instance, sql, public_ctx.clone())

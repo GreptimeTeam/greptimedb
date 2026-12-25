@@ -59,7 +59,8 @@ including caches owned by pipeline and protocol handlers.
   `continue_on_error`.
 - **Exemplar query** (`instance/exemplar.rs`): authorize all selector branches
   before resolving logical schemas or calling
-  `PromQueryInterceptor::pre_execute_exemplars`. Exact metric selectors project
+  `PromQueryInterceptor::pre_execute_exemplars`. Authorize every resolved
+  `<phy>_metrics_exemplar` table before scanning. Exact metric selectors project
   the union of current logical-table tags; broad or unresolved selectors retain
   all tags. Responses include the stored `__table_id` and `__tsid` as string labels.
   The process ticket retains the configured slow-query timer through collection;
@@ -71,7 +72,7 @@ including caches owned by pipeline and protocol handlers.
   on `PromStoreCtx::with_metric_engine`. Metadata scans (`handle_query_metric_names_by_labels`
   across physical metric tables, plus native Narthex `handle_query_metadata` and
   `filtered_metric_tables` grouping logical tables per Narthex physical table—including
-  the shared `greptime_metrics_native_histogram` table—with logical-scan fallback) execute candidate plans
+  each `<phy>_metrics_native_histogram` companion—with logical-scan fallback) execute candidate plans
   with bounded ordered concurrency (`MAX_CONCURRENT_METADATA_SCANS = 8`) to preserve
   series order and error precedence.
 - **Logical-table batch DDL** (`instance.rs`): dedicated SQL handler → bounded

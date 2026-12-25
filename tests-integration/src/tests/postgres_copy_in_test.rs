@@ -3029,7 +3029,7 @@ transform:
             assert_eq!(rows[0].get::<_, String>(0), "api");
             let exemplar_tables = client
                 .query(
-                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_metrics_exemplars'",
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_physical_table_metrics_exemplar'",
                     &[],
                 )
                 .await
@@ -3295,7 +3295,7 @@ async fn test_postgres_copy_in_otlp_held_body_quota() {
     server.shutdown().await.unwrap();
 
     // With default-off exemplar storage under the same tight quota, the payload succeeds,
-    // drops the exemplar, writes the metric row, and skips creating `greptime_metrics_exemplars`.
+    // drops the exemplar, writes the metric row, and skips creating `greptime_physical_table_metrics_exemplar`.
     let default_off_server = quota_test_server(
         "pg_copy_in_otlp_held_body_default_off",
         common_memory_manager::OnExhaustedPolicy::Wait {
@@ -3322,7 +3322,7 @@ async fn test_postgres_copy_in_otlp_held_body_quota() {
     assert_eq!(metric_rows[0].get::<_, i64>(0), 1);
     let exemplar_tables = default_off_client
         .query(
-            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_metrics_exemplars'",
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='greptime_physical_table_metrics_exemplar'",
             &[],
         )
         .await

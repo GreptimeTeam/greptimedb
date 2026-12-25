@@ -233,11 +233,31 @@ pub const SPAN_KIND_SERVER: &str = "SPAN_KIND_SERVER";
 pub const SPAN_STATUS_ERROR: &str = "STATUS_CODE_ERROR";
 pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
-/// Shared exemplar destination within each source metric's schema.
-pub const METRICS_EXEMPLARS_TABLE: &str = concatcp!(DEFAULT_CATALOG_NAME, "_metrics_exemplars");
-/// Shared Narthex physical table for native histogram logical metrics within each schema.
-pub const METRICS_NATIVE_HISTOGRAM_TABLE: &str =
-    concatcp!(DEFAULT_CATALOG_NAME, "_metrics_native_histogram");
+pub const METRICS_EXEMPLAR_TABLE_SUFFIX: &str = "_metrics_exemplar";
+pub const METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX: &str = "_metrics_native_histogram";
+
+/// Returns the Narthex histogram companion of a scalar physical table.
+pub fn metrics_native_histogram_table_name(physical_table: &str) -> String {
+    format!("{physical_table}{METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX}")
+}
+
+/// Scalar metrics and their native histogram companion share an exemplar table.
+pub fn metrics_exemplar_table_name(physical_table: &str) -> String {
+    let mut base = physical_table;
+    while let Some(prefix) = base.strip_suffix(METRICS_NATIVE_HISTOGRAM_TABLE_SUFFIX)
+        && !prefix.is_empty()
+    {
+        base = prefix;
+    }
+    format!("{base}{METRICS_EXEMPLAR_TABLE_SUFFIX}")
+}
+
+/// Returns whether the table name is reserved for exemplars.
+pub fn is_metrics_exemplar_table_name(table_name: &str) -> bool {
+    table_name
+        .strip_suffix(METRICS_EXEMPLAR_TABLE_SUFFIX)
+        .is_some_and(|prefix| !prefix.is_empty())
+}
 // ---- End of special table and fields ----
 
 /// Generate the trace services table name from the trace table name by adding `_services` suffix.
@@ -301,3 +321,42 @@ pub const VALID_FROM_COLUMN: &str = "valid_from";
 pub const VALID_UNTIL_COLUMN: &str = "valid_until";
 pub const GENERATION_ID_COLUMN: &str = "generation_id";
 // ---- End of entity relationship graph tables ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_routing_preserves_exemplar_destination() {
+        for physical in [
+            "foo",
+            "_metrics_native_histogram",
+            "foo_metrics_native_histogram",
+            "foo_metrics_native_histogram_metrics_native_histogram",
+        ] {
+            let companion = metrics_native_histogram_table_name(physical);
+            assert_eq!(
+                metrics_exemplar_table_name(&companion),
+                metrics_exemplar_table_name(physical)
+            );
+        }
+    }
+
+    #[test]
+    fn metric_companion_names() {
+        for base in ["greptime_physical_table", "phy", "custom_hist"] {
+            let hist = metrics_native_histogram_table_name(base);
+            assert_eq!(hist, format!("{base}_metrics_native_histogram"));
+            let dest = metrics_exemplar_table_name(base);
+            assert_eq!(dest, format!("{base}_metrics_exemplar"));
+            assert_eq!(metrics_exemplar_table_name(&hist), dest);
+            assert!(is_metrics_exemplar_table_name(&dest));
+            assert!(!is_metrics_exemplar_table_name(&hist));
+        }
+        assert!(!is_metrics_exemplar_table_name("_metrics_exemplar"));
+        assert_eq!(
+            metrics_exemplar_table_name("_metrics_native_histogram"),
+            "_metrics_native_histogram_metrics_exemplar"
+        );
+    }
+}
