@@ -202,8 +202,9 @@ impl RegionEngine for FileRegionEngine {
 struct EngineInner {
     /// All regions opened by the engine.
     ///
-    /// Multi-lock operations acquire `lifecycle`, then `region_locks`, then the
-    /// per-region mutex, and finally this map's lock.
+    /// Writing to `regions` requires the region's lock from `lock_region`, or
+    /// `lifecycle` held exclusively. `region_locks` is never held while waiting
+    /// for a per-region mutex.
     regions: RwLock<HashMap<RegionId, FileRegionRef>>,
 
     /// Only held while registering or removing a per-region lock.
@@ -581,10 +582,15 @@ mod tests {
         let mut waiter = Box::pin(engine.lock_region(id));
         assert!(futures::poll!(&mut waiter).is_pending());
         drop(holder);
+
+        // The queued waiter keeps the entry, so a new caller must queue behind it.
+        let mut next = Box::pin(engine.lock_region(id));
+        assert!(futures::poll!(&mut next).is_pending());
         drop(waiter);
+        drop(next.await);
         assert!(engine.region_locks.lock().unwrap().is_empty());
 
-        // A subsequent operation creates a fresh lock entry and can complete normally.
+        // A subsequent operation creates a fresh lock entry and removes it when done.
         timeout(
             Duration::from_secs(5),
             engine.handle_close(id, RegionCloseRequest::default()),
@@ -592,6 +598,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(engine.region_locks.lock().unwrap().is_empty());
     }
 
     fn build_fs_object_store() -> ObjectStore {
