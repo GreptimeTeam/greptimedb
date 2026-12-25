@@ -295,9 +295,10 @@ pub async fn test_metric_table_region_migration_by_sql(
             .unwrap()
             .table_info()
     };
+    let phy = find_table("phy").await;
     let (rule, _) = instance
         .partition_manager()
-        .find_table_partition_rule(&find_table("phy").await)
+        .find_table_partition_rule(&phy)
         .await
         .unwrap();
     let t1_id = find_table("t1").await.table_id();
