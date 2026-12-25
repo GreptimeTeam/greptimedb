@@ -1371,8 +1371,8 @@ mod tests {
         (wall, cpu)
     }
 
-    /// Writes `repetitions` files of `case` from the one encoded column of `values` and finishes
-    /// each of them.
+    /// Writes `repetitions` files of `case`, encoding every batch of a file from the pre-generated
+    /// `values` and finishing the file once.
     fn run_shape_arm(
         case: TimingCase,
         values: &[Option<&str>],
@@ -1381,11 +1381,11 @@ mod tests {
         row_group_rows: usize,
     ) {
         for _ in 0..repetitions {
-            let column =
-                json2_array_with_remainder_shape(values, settings).expect("encoded column");
-            let batch = shaped_batch(column.array(), settings);
             let mut builder = PathStatsBuilder::new(row_group_rows);
             for _ in 0..case.batches_per_file() {
+                let column =
+                    json2_array_with_remainder_shape(values, settings).expect("encoded column");
+                let batch = shaped_batch(column.array(), settings);
                 builder.update_with_shapes(&batch, &[(0, &column)]);
             }
             assert!(
@@ -1395,8 +1395,8 @@ mod tests {
         }
     }
 
-    /// Writes `repetitions` files of `case` from the one encoded column of `values` and describes
-    /// them by reading the encoded remainder.
+    /// Writes `repetitions` files of `case`, encoding every batch of a file from the pre-generated
+    /// `values` and describing it by reading the encoded remainder.
     fn run_variant_arm(
         case: TimingCase,
         values: &[Option<&str>],
@@ -1405,10 +1405,10 @@ mod tests {
         row_group_rows: usize,
     ) {
         for _ in 0..repetitions {
-            let array = json2_array(values, settings).expect("encoded column");
-            let batch = shaped_batch(&array, settings);
             let mut builder = PathStatsBuilder::new(row_group_rows);
             for _ in 0..case.batches_per_file() {
+                let array = json2_array(values, settings).expect("encoded column");
+                let batch = shaped_batch(&array, settings);
                 builder.update(&batch);
             }
             assert!(
@@ -1418,37 +1418,45 @@ mod tests {
         }
     }
 
-    /// One described file of a timing case, with the memory the two arms hold for it.
+    /// One described file of a timing case, with the space one batch of it holds.
     struct TimingFile {
         described: StatsView,
         rescanned: StatsView,
-        /// Retained structure bytes of the shaped arm.
+        /// Retained structure bytes of one batch of the shaped arm.
         structure: u64,
-        /// Bytes of the encoded column both arms build.
+        /// Bytes of one encoded batch, which both arms build.
         column: u64,
     }
 
     /// Returns the file both arms describe for `case`, for checking them outside the timing.
+    ///
+    /// Both arms encode every batch of the file from the same `values` as the timed arms do, and
+    /// the space is taken from the first batch, so it is the footprint of one batch.
     fn verify_timing_case(
         case: TimingCase,
         values: &[Option<&str>],
         settings: &JsonSettings,
         row_group_rows: usize,
     ) -> TimingFile {
-        let column = json2_array_with_remainder_shape(values, settings).expect("encoded column");
-        let batch = shaped_batch(column.array(), settings);
         let mut shaped_builder = PathStatsBuilder::new(row_group_rows);
-        for _ in 0..case.batches_per_file() {
+        let mut structure = 0;
+        let mut column_bytes = 0;
+        for batch_index in 0..case.batches_per_file() {
+            let column =
+                json2_array_with_remainder_shape(values, settings).expect("encoded column");
+            let batch = shaped_batch(column.array(), settings);
             shaped_builder.update_with_shapes(&batch, &[(0, &column)]);
+            if batch_index == 0 {
+                structure = column.remainder_shape().aux_bytes() as u64;
+                column_bytes = column.array().get_array_memory_size() as u64;
+            }
         }
         let described = stats_view(&shaped_builder.finish());
-        let structure = column.remainder_shape().aux_bytes() as u64;
-        let column_bytes = column.array().get_array_memory_size() as u64;
 
-        let array = json2_array(values, settings).expect("encoded column");
-        let batch = shaped_batch(&array, settings);
         let mut variant_builder = PathStatsBuilder::new(row_group_rows);
         for _ in 0..case.batches_per_file() {
+            let array = json2_array(values, settings).expect("encoded column");
+            let batch = shaped_batch(&array, settings);
             variant_builder.update(&batch);
         }
         let rescanned = stats_view(&variant_builder.finish());
@@ -1467,12 +1475,13 @@ mod tests {
     /// the footer entry.
     ///
     /// The row texts, their borrowed form, the settings and both memory estimates are prepared
-    /// before any measurement and the same batch is reused by every repetition; encoding it parses
-    /// the texts, so parsing is part of what each arm measures. The plain case writes one file of
-    /// eight batches through one builder, so its repetitions cover the batches and row groups of a
-    /// real write; the other cases encode one batch per file. Both arms are warmed up first, then
-    /// measured over six rounds that alternate which arm runs first, so neither always runs after
-    /// the other. The printed structure size is what a structure retains
+    /// before any measurement, and every batch of a file is encoded from those texts inside the
+    /// measured loop, so a file of several batches pays one encode per batch; encoding parses the
+    /// texts, so parsing is part of what each arm measures. The plain case writes one file of eight
+    /// batches through one builder and finishes it once, so its repetitions cover the batches and
+    /// row groups of a real write; the other cases encode one batch per file. Both arms are warmed
+    /// up first, then measured over six rounds that alternate which arm runs first, so neither
+    /// always runs after the other. The printed structure size is what a structure retains
     /// (`RemainderShape::aux_bytes`, shared dictionaries counted once), not the peak of a recording.
     ///
     /// Run it explicitly with `cargo nextest run -p mito2 --run-ignored ignored -E
