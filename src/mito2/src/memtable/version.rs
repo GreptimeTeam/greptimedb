@@ -262,6 +262,11 @@ impl MutableMemtables {
         self.partitions.write(kvs)
     }
 
+    /// Returns the mutable time partitions.
+    pub(crate) fn partitions(&self) -> &TimePartitions {
+        &self.partitions
+    }
+
     /// Writes a bulk part to the mutable time partitions.
     pub(crate) fn write_bulk(&self, part: BulkPart) -> Result<()> {
         self.partitions.write_bulk(part)

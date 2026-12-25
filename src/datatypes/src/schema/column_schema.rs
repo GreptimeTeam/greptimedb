@@ -1004,6 +1004,9 @@ impl fmt::Display for FulltextOptions {
 pub enum FulltextBackend {
     #[default]
     Bloom,
+    /// The native inverted index. Tantivy is no longer used.
+    // TODO: rename to `Native` with `#[serde(rename = "tantivy")]`, so stored
+    // schemas keep the same name.
     Tantivy,
 }
 
