@@ -1720,15 +1720,22 @@ fn unsupported_shapes_and_mutated_schema_fail_without_partial_output() {
         ),
         Err(DataFusionError::Execution(_))
     ));
-    assert!(matches!(
-        aggregate_float(
-            &schema,
-            std::slice::from_ref(&source),
-            AggregateOp::Sum,
-            Grouping::By(&["a"])
-        ),
-        Err(DataFusionError::NotImplemented(_))
-    ));
+    // `a` is a field, not a label, so `by (a)` keys every series the same way: one group holding
+    // both fields.
+    let by_field = aggregate_float(
+        &schema,
+        std::slice::from_ref(&source),
+        AggregateOp::Sum,
+        Grouping::By(&["a"]),
+    )
+    .unwrap();
+    assert_eq!(by_field.len(), 1);
+    assert_eq!(
+        by_field[0].metric,
+        SeriesLabels::try_new(None, Vec::new()).unwrap()
+    );
+    assert_eq!(values(&by_field[0], 0), (11, vec![Some(1.0)]));
+    assert_eq!(values(&by_field[0], 1), (11, vec![Some(2.0)]));
     let mut histogram = source.clone();
     let batch = HistogramBatchBuilder::new().finish().unwrap();
     histogram.fields = SeriesFields::try_from_vec(vec![
@@ -1881,8 +1888,9 @@ fn quantile_without_q_at_a_point_has_no_result() {
     assert_eq!((start, values), (10, vec![Some(2.0), None, Some(2.0)]));
 }
 
-/// Listing the value label in `by` repeats what `count_values` adds to the grouping, also when an
-/// input field has that name; listing another field name is still unsupported.
+/// Listing the value label in `by` repeats what `count_values` adds to the grouping. A name that
+/// only an input field carries adds nothing, so `count_values`' own label alone separates the
+/// counts.
 #[test]
 fn count_values_accepts_its_own_label_in_by() {
     let schema = schema(&["value"]);
@@ -1902,10 +1910,32 @@ fn count_values_accepts_its_own_label_in_by() {
     let implicit = rendered(Grouping::By(&[]));
     assert_eq!(implicit.len(), 2);
     assert_eq!(implicit, rendered(Grouping::By(&["value"])));
-    assert!(matches!(
-        count_values(&schema, &series, "c", Grouping::By(&["value"])),
-        Err(DataFusionError::NotImplemented(_))
-    ));
+    let mut by_c: Vec<_> = count_values(&schema, &series, "c", Grouping::By(&["value"]))
+        .unwrap()
+        .into_iter()
+        .map(|series| {
+            let at = values(&series, 0);
+            (series.metric, at)
+        })
+        .collect();
+    by_c.sort_by(|a, b| a.0.tags()[0].value.cmp(&b.0.tags()[0].value));
+    let counted = |value: &str| {
+        SeriesLabels::try_new(
+            None,
+            vec![Label {
+                name: "c".into(),
+                value: value.into(),
+            }],
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        by_c,
+        vec![
+            (counted("1"), (10, vec![Some(1.0)])),
+            (counted("2"), (10, vec![Some(1.0)])),
+        ]
+    );
 }
 
 /// A series the aggregator rejects is not folded in part: the series after it aggregate as if it
