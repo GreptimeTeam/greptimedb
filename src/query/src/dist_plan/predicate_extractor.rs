@@ -149,18 +149,15 @@ impl PredicateExtractor {
         partition_columns: &[String],
     ) -> Vec<PartitionExpr> {
         let (filters, pushed_filters) = Self::scan_filters(plan);
+        let partition_set: HashSet<String> = partition_columns.iter().cloned().collect();
         filters
             .into_iter()
             .chain(pushed_filters)
             .flat_map(split_conjunction)
-            .filter_map(|predicate| {
-                let expr = DataFusionExprConverter::convert(predicate).ok()?;
-                let (column, _) = equality_alternatives(&expr)?;
-                partition_columns
-                    .iter()
-                    .any(|name| name == column)
-                    .then_some(expr)
-            })
+            // Converting a long IN list is expensive, so check its column first.
+            .filter(|predicate| Self::references_partition_column(predicate, &partition_set))
+            .filter_map(|predicate| DataFusionExprConverter::convert(predicate).ok())
+            .filter(|expr| equality_alternatives(expr).is_some())
             .collect()
     }
 
