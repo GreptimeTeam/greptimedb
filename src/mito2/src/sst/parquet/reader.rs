@@ -5216,6 +5216,12 @@ mod tests {
 
     /// Returns the metadata of an SST whose JSON2 column `j` materializes `a.x` and `net.present`.
     fn json2_test_metadata() -> (RegionMetadataRef, JsonSettings) {
+        json2_test_metadata_with_column_id(0)
+    }
+
+    fn json2_test_metadata_with_column_id(
+        column_id: ColumnId,
+    ) -> (RegionMetadataRef, JsonSettings) {
         let hints = [
             vec!["a".to_string(), "x".to_string()],
             vec!["net".to_string(), "present".to_string()],
@@ -5240,7 +5246,7 @@ mod tests {
             .push_column_metadata(ColumnMetadata {
                 column_schema,
                 semantic_type: SemanticType::Field,
-                column_id: 0,
+                column_id,
             })
             .push_column_metadata(ColumnMetadata {
                 column_schema: ColumnSchema::new(
@@ -5432,47 +5438,33 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         // Only the remainder of the first row group holds `b.c`; the other row groups have
         // nothing in their remainder, and the file materializes `net.present` everywhere.
-        let (metadata, batch) = json2_flat_batch(&[
-            r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}, "events": [{"other": 1}, {"name": 7}]}"#,
-            r#"{"a": {"x": 2}, "events": [{"other": 1}]}"#,
-            r#"{"events": []}"#,
-            r#"{"events": {"name": 7}}"#,
-        ])?;
-        let mut path_stats = PathStatsBuilder::new(1);
-        path_stats.update(&batch);
-        let path_stats = path_stats.finish().ok_or("missing JSON2 path statistics")?;
-
-        let props = WriterProperties::builder()
-            .set_max_row_group_row_count(Some(1))
-            .set_key_value_metadata(Some(vec![
-                KeyValue::new(PARQUET_METADATA_KEY.to_string(), metadata.to_json()?),
-                path_stats,
-            ]))
-            .build();
-        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
-        writer.write(&batch)?;
-        let bytes = writer.into_inner()?;
-
         let store = ObjectStore::new(Memory::default())?;
         let handle = sst_file_handle(1, 2);
-        let file_path = handle.file_path("json2", PathType::Bare);
-        store.write(&file_path, bytes).await?;
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[
+                r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}, "events": [{"other": 1}, {"name": 7}]}"#,
+                r#"{"a": {"x": 2}, "events": [{"other": 1}]}"#,
+                r#"{"events": []}"#,
+                r#"{"events": {"name": 7}}"#,
+            ],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
 
         let build = |path: &'static str| {
             let store = store.clone();
             let handle = handle.clone();
+            let metadata = metadata.clone();
             async move {
                 let predicate = Predicate::new(vec![binary_expr(
                     json_get_expr(col("j"), path),
                     Operator::Eq,
                     lit(7_i64),
                 )]);
-                let mut metrics = ReaderMetrics::default();
-                ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
-                    .predicate(Some(predicate))
-                    .build_reader_input(&mut metrics)
-                    .await
-                    .map(|input| input.map(|(_, selection)| selection))
+                build_json2_selection(&store, &handle, metadata, predicate, None, false).await
             }
         };
 
@@ -5681,27 +5673,7 @@ mod tests {
             Json2PathStatsMode::Valid,
         )
         .await?;
-        let mut builder = RegionMetadataBuilder::new(metadata.region_id);
-        builder
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "j".to_string(),
-                    ConcreteDataType::json2(JsonNativeType::object()),
-                    true,
-                ),
-                semantic_type: SemanticType::Field,
-                column_id: 5,
-            })
-            .push_column_metadata(ColumnMetadata {
-                column_schema: ColumnSchema::new(
-                    "ts".to_string(),
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                ),
-                semantic_type: SemanticType::Timestamp,
-                column_id: 1,
-            });
-        let expected_metadata = Arc::new(builder.build().unwrap());
+        let (expected_metadata, _) = json2_test_metadata_with_column_id(5);
         let predicate = Predicate::new(vec![binary_expr(
             json_get_expr(col("j"), "missing"),
             Operator::Eq,
