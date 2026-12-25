@@ -219,6 +219,12 @@ impl NarthexCache {
         })
     }
 
+    /// Whether decoded metadata is retained after a read.
+    pub(crate) fn retains_metadata(&self) -> bool {
+        self.metadata_manager()
+            .is_some_and(|manager| manager.sst_decoded_meta_cache.is_some())
+    }
+
     fn metadata_manager(&self) -> Option<&CacheManagerRef> {
         match &self.memory {
             MemoryCache::All(manager) | MemoryCache::MetadataOnly(manager) => Some(manager),

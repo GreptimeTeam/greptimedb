@@ -30,7 +30,8 @@ const NULLS_BITS: u32 = 14;
 #[derive(Debug)]
 pub(crate) enum CachedPage {
     Packed(PackedLeaf),
-    /// An internal page, or a leaf with a value that [`PackedLeaf`] cannot represent.
+    /// An internal page, a leaf that is not retained, or a leaf with a value that
+    /// [`PackedLeaf`] cannot represent.
     Plain(Page),
 }
 
@@ -63,7 +64,6 @@ impl CachedPage {
         }
     }
 
-    /// Returns the blocks of a leaf.
     pub(super) fn leaf(&self) -> Result<Leaf<'_>> {
         match self {
             Self::Packed(leaf) => Ok(Leaf::Packed(leaf)),
@@ -75,11 +75,11 @@ impl CachedPage {
     }
 
     pub(super) fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            + match self {
-                Self::Packed(leaf) => leaf.heap_size(),
-                Self::Plain(page) => page.retained_size(),
-            }
+        let heap = match self {
+            Self::Packed(leaf) => leaf.heap_size(),
+            Self::Plain(page) => page.retained_size() - size_of::<Page>(),
+        };
+        size_of::<Self>() + heap
     }
 }
 
@@ -389,6 +389,11 @@ mod tests {
     #[test]
     fn retained_size_counts_every_allocation() {
         let blocks: Vec<_> = (0..100).map(|i| block(i, &[(1, 1, 0); 4])).collect();
+        let plain = CachedPage::Plain(Page::Leaf(blocks.clone())).retained_size();
+        assert_eq!(
+            plain,
+            size_of::<CachedPage>() + 100 * size_of::<Block>() + 400 * size_of::<Column>()
+        );
         let packed = CachedPage::new(Page::Leaf(blocks)).retained_size();
         // 56 bytes per block, 8 per column, and 12 for each of the 8 column kinds.
         assert_eq!(

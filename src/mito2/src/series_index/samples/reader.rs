@@ -1204,6 +1204,8 @@ async fn load_metadata_page(
     let reader = reader.clone();
     let reference = *reference;
     let manifest = manifest.clone();
+    // Packing only pays off for a page that stays in the cache.
+    let retained = cache.is_some_and(NarthexCache::retains_metadata);
     metadata_cache::load(
         cache,
         MetadataIdentity::SamplesPage {
@@ -1220,14 +1222,18 @@ async fn load_metadata_page(
                 .read(reference.payload.offset..reference.payload.end()?)
                 .await
                 .context(OpenDalSnafu)?;
-            Page::decode(
+            let page = Page::decode(
                 &reference.payload.unpack(&bytes)?,
                 &reference,
                 depth,
                 areas,
                 &manifest,
-            )
-            .map(CachedPage::new)
+            )?;
+            Ok(if retained {
+                CachedPage::new(page)
+            } else {
+                CachedPage::Plain(page)
+            })
         },
     )
     .await
