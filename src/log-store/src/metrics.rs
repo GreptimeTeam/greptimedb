@@ -234,8 +234,9 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// How large the objects of the object store logstore are, which says
-    /// whether batches seal on size or on the flush interval.
+    /// How large the objects of the object store logstore are as stored, which
+    /// says whether batches seal on size or on the flush interval while segments
+    /// are not compressed. A compressed object is smaller than its batch.
     ///
     /// The buckets are powers of two from 1KiB, the size of a timer-sealed
     /// batch of one small entry, to 16MiB, twice the 8MiB default batch size,

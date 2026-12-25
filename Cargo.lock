@@ -8118,6 +8118,7 @@ dependencies = [
  "futures",
  "futures-util",
  "lazy_static",
+ "lz4_flex 0.14.0",
  "object-store",
  "pin-project",
  "prometheus",
