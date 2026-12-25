@@ -51,6 +51,7 @@ use crate::error::{
 };
 use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::flight::PutRecordBatchRequestStream;
+use crate::grpc::memory_limit::RequestCharge;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
 use crate::query_handler::grpc::ServerGrpcQueryHandlerRef;
@@ -89,6 +90,7 @@ impl GreptimeRequestHandler {
         request: GreptimeRequest,
         hints: Vec<(String, String)>,
         channel: Channel,
+        charge: Option<RequestCharge>,
     ) -> Result<Output> {
         let header = request.header.as_ref();
         let hints = crate::hint_headers::validate_public_hints(hints)?;
@@ -98,7 +100,7 @@ impl GreptimeRequestHandler {
         })?;
         self.auth_and_bind_schema(request.header.as_ref(), &query, &query_ctx)
             .await?;
-        self.handle_request_with_query_ctx(query, query_ctx).await
+        self.execute_request(query, query_ctx, charge).await
     }
 
     pub(crate) async fn auth_and_bind_schema(
@@ -168,6 +170,15 @@ impl GreptimeRequestHandler {
         query: QueryRequest,
         query_ctx: QueryContextRef,
     ) -> impl Future<Output = Result<Output>> + Send + 'static {
+        self.execute_request(query, query_ctx, None)
+    }
+
+    fn execute_request(
+        &self,
+        query: QueryRequest,
+        query_ctx: QueryContextRef,
+        charge: Option<RequestCharge>,
+    ) -> impl Future<Output = Result<Output>> + Send + 'static {
         let handler = self.handler.clone();
         let runtime = self.runtime.clone();
         // SQL can contain writes or DDL; only explicit read-query variants are cancellable.
@@ -183,6 +194,8 @@ impl GreptimeRequestHandler {
 
         async move {
             let result_future = async move {
+                // The write can outlive a cancelled RPC. Its quota follows the task.
+                let _charge = charge;
                 handler
                 .do_query(query, query_ctx)
                 .trace(tracing_context.attach(tracing::info_span!(
@@ -569,6 +582,99 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    async fn check_detached_charge(
+        method: &str,
+        compressed: bool,
+    ) -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        use api::v1::greptime_database_server::GreptimeDatabaseServer;
+        use axum::body::Body;
+        use common_memory_manager::OnExhaustedPolicy;
+        use prost::Message;
+        use tonic::codec::CompressionEncoding;
+        use tower::{Layer, ServiceExt};
+
+        use crate::grpc::database::DatabaseService;
+        use crate::grpc::memory_limit::MemoryLimiterExtensionLayer;
+        use crate::request_memory_limiter::ServerMemoryLimiter;
+
+        let limiter = ServerMemoryLimiter::new(2048, OnExhaustedPolicy::Fail);
+        let work = Arc::new(BlockingQueryHandler {
+            started: Arc::new(Notify::new()),
+            finished: Arc::new(Notify::new()),
+            resume: Arc::new(Notify::new()),
+            completed: Arc::new(Notify::new()),
+        });
+        let handler = GreptimeRequestHandler::new(
+            work.clone(),
+            None,
+            Some(common_runtime::query_runtime()),
+            FlightCompression::default(),
+        );
+        let service = GreptimeDatabaseServer::new(DatabaseService::new(handler))
+            .accept_compressed(CompressionEncoding::Zstd);
+        let service = MemoryLimiterExtensionLayer::new(limiter.clone(), 2048).layer(service);
+        let mut payload = GreptimeRequest {
+            header: None,
+            request: Some(QueryRequest::RowInserts(Default::default())),
+        }
+        .encode_to_vec();
+        let mut request = http::Request::post(format!("/greptime.v1.GreptimeDatabase/{method}"))
+            .header("content-type", "application/grpc");
+        if compressed {
+            request = request.header("grpc-encoding", "zstd");
+            payload = zstd::encode_all(payload.as_slice(), 1)?;
+        }
+        let mut frame = vec![u8::from(compressed)];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend(payload);
+        let task = AbortOnDropHandle::new(tokio::spawn(
+            service.oneshot(request.body(Body::from(frame))?),
+        ));
+        let wait = Duration::from_secs(5);
+        timeout(wait, work.started.notified()).await?;
+        // The limiter rounds a small plain message to 1 KiB. A compressed
+        // request uses its 2 KiB decode reservation exactly once.
+        let charged = if compressed { 2048 } else { 1024 };
+        assert_eq!(limiter.used_bytes(), charged);
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        let while_detached = limiter.used_bytes();
+        work.resume.notify_one();
+        timeout(wait, work.completed.notified()).await?;
+        timeout(wait, async {
+            while limiter.used_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(while_detached, charged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cancel_unary_keeps_write_charge() -> StdResult<(), Box<dyn StdError + Send + Sync>>
+    {
+        check_detached_charge("Handle", false).await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_stream_keeps_write_charge()
+    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        check_detached_charge("HandleRequests", false).await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_zstd_unary_keeps_write_charge()
+    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        check_detached_charge("Handle", true).await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_zstd_stream_keeps_write_charge()
+    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        check_detached_charge("HandleRequests", true).await
     }
 
     enum MockQueryHandler {
@@ -1192,7 +1298,7 @@ mod tests {
             })),
         };
         handler
-            .handle_request(req, vec![], Channel::Grpc)
+            .handle_request(req, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1227,7 +1333,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(explicit_public, vec![], Channel::Grpc)
+                .handle_request(explicit_public, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1242,7 +1348,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(malformed, vec![], Channel::Grpc)
+                .handle_request(malformed, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1257,7 +1363,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(bad_creds, vec![], Channel::Grpc)
+                .handle_request(bad_creds, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1274,7 +1380,7 @@ mod tests {
             };
             let status = Status::from(
                 handler
-                    .handle_request(req, vec![], Channel::Grpc)
+                    .handle_request(req, vec![], Channel::Grpc, None)
                     .await
                     .unwrap_err(),
             );
@@ -1287,7 +1393,7 @@ mod tests {
             request: Some(QueryRequest::Inserts(InsertRequests::default())),
         };
         handler
-            .handle_request(allowed_inserts, vec![], Channel::Grpc)
+            .handle_request(allowed_inserts, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1317,7 +1423,7 @@ mod tests {
             })),
         };
         open_handler
-            .handle_request(open_req, vec![], Channel::Grpc)
+            .handle_request(open_req, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(

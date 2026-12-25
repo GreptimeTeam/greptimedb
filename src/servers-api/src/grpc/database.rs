@@ -20,12 +20,11 @@ use common_error::status_code::StatusCode;
 use common_query::OutputData;
 use common_telemetry::{debug, warn};
 use futures::StreamExt;
-use prost::Message;
 use session::context::Channel;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::grpc::greptime_handler::GreptimeRequestHandler;
-use crate::grpc::memory_limit::PreDecodeMemoryReservation;
+use crate::grpc::memory_limit::{PreDecodeMemoryReservation, RequestCharge};
 use crate::grpc::{TonicResult, cancellation};
 use crate::hint_headers;
 use crate::request_memory_limiter::ServerMemoryLimiter;
@@ -58,30 +57,19 @@ impl GreptimeDatabase for DatabaseService {
             remote_addr, hints
         );
 
-        // Retain the pre-decode reservation for the whole request: the
-        // extension holding the guard would be dropped when the request is
-        // consumed below, but the post-decode charge is skipped while it is
-        // active.
-        let _pre_reservation = request
-            .extensions()
-            .get::<PreDecodeMemoryReservation>()
-            .cloned();
-        let _guard = if _pre_reservation.is_some() {
-            // Compressed requests already reserved the worst-case decoded
-            // size before tonic decompressed the message; skip the exact
-            // post-decode charge to avoid double accounting.
-            None
-        } else if let Some(limiter) = request.extensions().get::<ServerMemoryLimiter>() {
-            let message_size = request.get_ref().encoded_len() as u64;
-            Some(limiter.admit_stream(message_size).await?)
-        } else {
-            None
-        };
+        let charge = RequestCharge::admit(
+            request.extensions().get::<ServerMemoryLimiter>(),
+            request.extensions().get::<PreDecodeMemoryReservation>(),
+            request.get_ref(),
+        )
+        .await?;
 
         let handler = self.handler.clone();
         let request_future = async move {
             let request = request.into_inner();
-            let output = handler.handle_request(request, hints, channel).await?;
+            let output = handler
+                .handle_request(request, hints, channel, charge)
+                .await?;
             let message = match output.data {
                 OutputData::AffectedRows(rows) => GreptimeResponse {
                     header: Some(ResponseHeader {
@@ -141,28 +129,19 @@ impl GreptimeDatabase for DatabaseService {
             .extensions()
             .get::<PreDecodeMemoryReservation>()
             .cloned();
-        let pre_reserved = reservation.is_some();
 
         let handler = self.handler.clone();
         let request_future = async move {
             let mut affected_rows = 0;
 
-            // Hold the pre-decode reservation until the stream is exhausted.
-            let _reservation = reservation;
             let mut stream = request.into_inner();
             while let Some(request) = stream.next().await {
                 let request = request?;
 
-                let _guard = if pre_reserved {
-                    None
-                } else if let Some(limiter_ref) = &limiter {
-                    let message_size = request.encoded_len() as u64;
-                    Some(limiter_ref.admit_stream(message_size).await?)
-                } else {
-                    None
-                };
+                let charge =
+                    RequestCharge::admit(limiter.as_ref(), reservation.as_ref(), &request).await?;
                 let output = handler
-                    .handle_request(request, hints.clone(), channel)
+                    .handle_request(request, hints.clone(), channel, charge)
                     .await?;
                 match output.data {
                     OutputData::AffectedRows(rows) => affected_rows += rows,
