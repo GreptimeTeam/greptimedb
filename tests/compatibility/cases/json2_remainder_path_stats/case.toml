@@ -1,0 +1,8 @@
+name = "json2_remainder_path_stats"
+reason = "Read JSON2 SSTs whose file footer carries no per-row-group remainder path statistics, keeping fixed-path equality matches, nested paths, and missing paths correct on old data and after new SSTs join the same table."
+introduced_by = "JSON2 remainder path statistics"
+topologies = ["standalone", "distributed"]
+from_range = [">=v1.3.0"]
+to_range = [">=v1.3.0"]
+features = ["json2", "sst", "metadata", "read"]
+owner = "mito2"
