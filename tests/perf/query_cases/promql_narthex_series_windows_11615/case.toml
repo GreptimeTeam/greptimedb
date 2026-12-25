@@ -1,10 +1,13 @@
 # Windowed Narthex raw-series preparation (PR #11615): the scan enters
-# prepared::narthex::can_stream_windows only with one persisted index, no
-# memtable range and one output partition, then emits 4096-series windows.
+# prepared::narthex::can_stream_windows only with one persisted index and no
+# memtable range, then emits 4096-series windows across 24 output partitions.
 # Fixture: 20,480 series x 12 samples from one submission and one selected ADMIN
-# FLUSH_TABLE (one index, no memtable); query_parallelism = 1 pins the single
-# output partition. EVAL count() is the result and latency gate (expect 20480);
+# FLUSH_TABLE (one index, no memtable); query_parallelism = 24 pins the 24
+# output partitions. EVAL count() is the result and latency gate (expect 20480);
 # ANALYZE repeats that expression on the native route for the scan metrics.
+# Both scan-metric bounds pin narthex_prepare_window_partitions = 24, the total
+# streaming partition count read on the first poll of each execution, not the
+# number of non-empty output partitions.
 
 [case]
 name = "promql_narthex_series_windows_11615"
@@ -47,7 +50,7 @@ name = "tql_eval_count_all_series"
 kind = "tql"
 query = "TQL EVAL (1704067365, 1704067365, '15s') count(narthex_window_metric)"
 require_native = true
-query_parallelism = 1
+query_parallelism = 24
 warmup = 3
 iterations = 9
 
@@ -60,10 +63,10 @@ name = "tql_analyze_count_all_series"
 kind = "tql"
 query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067365, 1704067365, '15s') count(narthex_window_metric)"
 require_native = true
-query_parallelism = 1
+query_parallelism = 24
 warmup = 1
 iterations = 3
 
 [scenario.queries.thresholds]
-candidate_min_scan_metrics = { narthex_prepare_early_windows = 1, narthex_prepare_first_chunk_ns = 1, narthex_prepare_window_max_series = 1 }
-candidate_max_scan_metrics = { narthex_prepare_window_max_series = 4096 }
+candidate_min_scan_metrics = { narthex_prepare_early_windows = 1, narthex_prepare_first_chunk_ns = 1, narthex_prepare_window_max_series = 1, narthex_prepare_window_partitions = 24 }
+candidate_max_scan_metrics = { narthex_prepare_window_max_series = 4096, narthex_prepare_window_partitions = 24 }

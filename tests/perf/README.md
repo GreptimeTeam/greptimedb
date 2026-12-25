@@ -463,7 +463,7 @@ name = "tql_eval_count_all_series"
 kind = "tql"
 query = "TQL EVAL (1704067365, 1704067365, '15s') count(narthex_window_metric)"
 require_native = true
-query_parallelism = 1
+query_parallelism = 24
 warmup = 3
 iterations = 9
 
