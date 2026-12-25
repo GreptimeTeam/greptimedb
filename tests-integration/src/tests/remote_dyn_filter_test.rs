@@ -60,6 +60,98 @@ async fn test_remote_dyn_filter_join_e2e() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_remote_dyn_filter_query_option_e2e() {
+    common_telemetry::init_default_ut_logging();
+
+    let distributed =
+        tests::create_distributed_instance("test_remote_dyn_filter_query_option_e2e").await;
+    let frontend = distributed.frontend();
+    prepare_remote_dyn_filter_large_tables(&frontend).await;
+
+    // Exercise the SQL query option through a real distributed FE->DN query:
+    // its physical scan plan exposes whether the remote predicate arrived.
+    let join_sql = remote_dyn_filter_large_join_sql();
+    let explain_sql = format!("EXPLAIN ANALYZE VERBOSE {join_sql}");
+    let enabled = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!("SET query.enable_remote_dynamic_filter_pushdown = true; {explain_sql}"),
+        QueryContext::arc(),
+    )
+    .await;
+    assert!(enabled.iter().all(Result::is_ok), "{enabled:?}");
+    let mut enabled = enabled.into_iter();
+    let _ = enabled.next().unwrap().unwrap();
+    let enabled = output_to_pretty_string(enabled.next().unwrap().unwrap()).await;
+    assert_seq_scan_has_dyn_filter(&enabled);
+
+    let disabled = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!("SET query.enable_remote_dynamic_filter_pushdown = false; {explain_sql}"),
+        QueryContext::arc(),
+    )
+    .await;
+    assert!(disabled.iter().all(Result::is_ok), "{disabled:?}");
+    let mut disabled = disabled.into_iter();
+    let _ = disabled.next().unwrap().unwrap();
+    let disabled = output_to_pretty_string(disabled.next().unwrap().unwrap()).await;
+    assert_no_seq_scan_dyn_filter(&disabled);
+
+    let enabled_result = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!("SET query.enable_remote_dynamic_filter_pushdown = true; {join_sql}"),
+        QueryContext::arc(),
+    )
+    .await;
+    let mut enabled_result = enabled_result.into_iter();
+    let _ = enabled_result.next().unwrap().unwrap();
+    let enabled_result = output_to_pretty_string(enabled_result.next().unwrap().unwrap()).await;
+    let disabled_result = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!("SET query.enable_remote_dynamic_filter_pushdown = false; {join_sql}"),
+        QueryContext::arc(),
+    )
+    .await;
+    let mut disabled_result = disabled_result.into_iter();
+    let _ = disabled_result.next().unwrap().unwrap();
+    let disabled_result = output_to_pretty_string(disabled_result.next().unwrap().unwrap()).await;
+    assert_eq!(enabled_result, disabled_result);
+
+    // Native DataFusion pushdown is independent: disabling it keeps the result
+    // while suppressing the scan dynamic-filter evidence despite remote=true.
+    let native_disabled = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!(
+            "SET query.enable_remote_dynamic_filter_pushdown = true; SET datafusion.optimizer.enable_dynamic_filter_pushdown = false; {explain_sql}"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    assert!(
+        native_disabled.iter().all(Result::is_ok),
+        "{native_disabled:?}"
+    );
+    let mut native_disabled = native_disabled.into_iter();
+    let _ = native_disabled.next().unwrap().unwrap();
+    let _ = native_disabled.next().unwrap().unwrap();
+    let native_disabled = output_to_pretty_string(native_disabled.next().unwrap().unwrap()).await;
+    assert_no_seq_scan_dyn_filter(&native_disabled);
+    let native_disabled_result = SqlQueryHandler::do_query(
+        frontend.as_ref(),
+        &format!(
+            "SET query.enable_remote_dynamic_filter_pushdown = true; SET datafusion.optimizer.enable_dynamic_filter_pushdown = false; {join_sql}"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    let mut native_disabled_result = native_disabled_result.into_iter();
+    let _ = native_disabled_result.next().unwrap().unwrap();
+    let _ = native_disabled_result.next().unwrap().unwrap();
+    let native_disabled_result =
+        output_to_pretty_string(native_disabled_result.next().unwrap().unwrap()).await;
+    assert_eq!(native_disabled_result, enabled_result);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_remote_dyn_filter_left_join_e2e() {
     common_telemetry::init_default_ut_logging();
 
