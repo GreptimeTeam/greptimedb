@@ -72,7 +72,7 @@ ALTER TABLE write_buffer_size_options SET 'write_buffer_size' = '128MiB';
 
 SHOW CREATE TABLE write_buffer_size_options;
 
-ALTER TABLE ato SET 'compaction.twcs.remote_compaction'='true';
+ALTER TABLE ato SET 'COMPACTION.twcs.REMOTE_COMPACTION'='TrUe';
 
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE ato;

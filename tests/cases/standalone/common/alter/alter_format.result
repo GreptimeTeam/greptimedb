@@ -38,7 +38,7 @@ SELECT i, h FROM test_alt_format;
 | 0 | 11 |
 +---+----+
 
-ALTER TABLE test_alt_format SET 'sst_format' = 'flat';
+ALTER TABLE test_alt_format SET 'SST_FORMAT' = 'FlAt';
 
 Affected Rows: 0
 
