@@ -49,8 +49,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
-    ScannerProperties, SendableRawSeriesStream,
+    PartitionRange, PrepareRequest, PreparedSeriesSource, QueryScanContext, RawLabelSource,
+    RegionScanner, ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use table::predicate::Predicate;
@@ -107,6 +107,65 @@ impl SeriesScanMode {
     }
 }
 
+/// Shared streamed window execution exposed to the output partitions of one scanner.
+struct WindowStreamSlot {
+    labels: RawLabelSource,
+    opened: Vec<bool>,
+    shared: Arc<prepared::SharedWindows>,
+}
+
+impl WindowStreamSlot {
+    fn is_open(&self, partition: usize) -> bool {
+        self.opened.get(partition).copied().unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutionRoute {
+    Raw,
+    Batch,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScanLimitCheck {
+    Ok,
+    TooManyFiles { actual: usize, max: usize },
+}
+
+impl ScanLimitCheck {
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Ok => Ok(()),
+            Self::TooManyFiles { actual, max } => TooManyFilesToReadSnafu { actual, max }.fail(),
+        }
+    }
+}
+
+struct RawExecutionState {
+    ranges: Arc<Vec<PartitionRange>>,
+    streamable: bool,
+    limit: ScanLimitCheck,
+    window: Option<WindowStreamSlot>,
+}
+
+struct ExecutionState {
+    route: ExecutionRoute,
+    raw: Option<RawExecutionState>,
+}
+
+struct RawExecutionPlan {
+    ranges: Arc<Vec<PartitionRange>>,
+    streamable: bool,
+    limit: ScanLimitCheck,
+}
+
+fn mixed_execution_error() -> Error {
+    InvalidRecordBatchSnafu {
+        reason: "cannot mix streamed raw and batch series scans in one execution",
+    }
+    .build()
+}
+
 /// Scans a region and returns sorted rows of a series in the same partition.
 ///
 /// The output order is always order by `(primary key, time index)` inside every
@@ -127,6 +186,8 @@ pub struct SeriesScan {
     pruner: Arc<Pruner>,
     /// Legacy data receivers for each partition.
     legacy_receivers: Mutex<LegacyReceiverList>,
+    /// Output route and shared multi-partition streamed state for the current execution.
+    execution: Mutex<Option<ExecutionState>>,
     /// Metrics for each partition.
     /// The scanner only sets in query and keeps it empty during compaction.
     metrics_list: Arc<PartitionMetricsList>,
@@ -169,6 +230,7 @@ impl SeriesScan {
             stream_ctx,
             pruner,
             legacy_receivers: Mutex::new(Vec::new()),
+            execution: Mutex::new(None),
             metrics_list: Arc::new(PartitionMetricsList::default()),
             preflight: Mutex::new(None),
             #[cfg(test)]
@@ -191,6 +253,136 @@ impl SeriesScan {
     /// never outlive the state it was derived from.
     fn clear_preflight_cache(&self) {
         *self.preflight.lock().unwrap() = None;
+    }
+
+    /// Drops the current execution without interrupting streams that still hold it. The last
+    /// dropped stream releases its producer and windows.
+    fn clear_execution(&self) {
+        *self.execution.lock().unwrap() = None;
+    }
+
+    fn ensure_batch_execution(&self) -> Result<()> {
+        let mut guard = self.execution.lock().unwrap();
+        match guard.as_ref().map(|state| state.route) {
+            Some(ExecutionRoute::Raw) => Err(mixed_execution_error()),
+            Some(ExecutionRoute::Batch) => Ok(()),
+            None => {
+                *guard = Some(ExecutionState {
+                    route: ExecutionRoute::Batch,
+                    raw: None,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn raw_execution_plan(&self, partitions: usize) -> Result<RawExecutionPlan, BoxedError> {
+        let ranges = Arc::new(
+            self.properties
+                .partitions
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        let streamable = prepared::narthex::can_stream_windows(&self.stream_ctx, ranges.as_slice());
+        let limit = self.scan_limit_check();
+        if !streamable || partitions <= 1 {
+            return Ok(RawExecutionPlan {
+                ranges,
+                streamable,
+                limit,
+            });
+        }
+        let mut guard = self.execution.lock().unwrap();
+        match guard.as_ref().map(|state| state.route) {
+            Some(ExecutionRoute::Batch) => return Err(BoxedError::new(mixed_execution_error())),
+            Some(ExecutionRoute::Raw) => {}
+            None => {
+                *guard = Some(ExecutionState {
+                    route: ExecutionRoute::Raw,
+                    raw: Some(RawExecutionState {
+                        ranges: ranges.clone(),
+                        streamable,
+                        limit,
+                        window: None,
+                    }),
+                });
+            }
+        }
+        let Some(raw) = guard.as_ref().and_then(|state| state.raw.as_ref()) else {
+            return Err(BoxedError::new(mixed_execution_error()));
+        };
+        Ok(RawExecutionPlan {
+            ranges: raw.ranges.clone(),
+            streamable: raw.streamable,
+            limit: raw.limit,
+        })
+    }
+
+    /// Claims the next complete-series stream slot for `partition`.
+    ///
+    /// One scanner execution owns at most one shared window stream. A different binding, a
+    /// repeated partition or a canceled execution is rejected explicitly instead of replaying
+    /// or silently ending another partition's stream; a new execution starts after `prepare` or
+    /// `reset_state`.
+    #[allow(clippy::too_many_arguments)]
+    fn window_claim(
+        &self,
+        ctx: &QueryScanContext,
+        metrics_set: &ExecutionPlanMetricsSet,
+        partition: usize,
+        partitions: usize,
+        label_source: &RawLabelSource,
+        preparation: &RawScanPreparation,
+        ranges: Arc<Vec<PartitionRange>>,
+        metrics: PartitionMetrics,
+    ) -> Result<prepared::WindowClaim, BoxedError> {
+        let mut guard = self.execution.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
+            return Err(BoxedError::new(mixed_execution_error()));
+        };
+        if state.route != ExecutionRoute::Raw {
+            return Err(BoxedError::new(mixed_execution_error()));
+        }
+        let Some(raw) = state.raw.as_mut() else {
+            return Err(BoxedError::new(mixed_execution_error()));
+        };
+        if let Some(slot) = raw.window.as_ref() {
+            if !prepared::same_labels(&slot.labels, label_source) {
+                return Err(BoxedError::new(
+                    InvalidRecordBatchSnafu {
+                        reason: "label binding changed after series preparation",
+                    }
+                    .build(),
+                ));
+            }
+            if slot.is_open(partition) {
+                return Err(BoxedError::new(ScanMultiTimesSnafu { partition }.build()));
+            }
+        } else {
+            let shared = prepared::SharedWindows::new(
+                self.stream_ctx.clone(),
+                ranges.as_ref().clone(),
+                label_source.clone(),
+                preparation.clone(),
+                ctx.memory_pool.clone(),
+                partitions,
+            );
+            raw.window = Some(WindowStreamSlot {
+                labels: label_source.clone(),
+                opened: vec![false; partitions],
+                shared,
+            });
+        }
+        let Some(slot) = raw.window.as_mut() else {
+            return Err(BoxedError::new(mixed_execution_error()));
+        };
+        let claim = slot
+            .shared
+            .try_claim(metrics, metrics_set.clone(), partition)?;
+        slot.opened[partition] = true;
+        Ok(claim)
     }
 
     /// Returns the memoized preflight, if it was computed for the same label binding.
@@ -494,15 +686,14 @@ impl SeriesScan {
         metrics_set: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<SendableRecordBatchStream> {
-        let metrics = new_partition_metrics(
-            &self.stream_ctx,
-            ctx.explain_verbose,
-            metrics_set,
-            partition,
-            &self.metrics_list,
-        );
-
         if let Some(hint) = self.stream_ctx.input.metadata_tag_scan.as_ref() {
+            let metrics = new_partition_metrics(
+                &self.stream_ctx,
+                ctx.explain_verbose,
+                metrics_set,
+                partition,
+                &self.metrics_list,
+            );
             ensure!(
                 partition < self.properties.num_partitions(),
                 PartitionOutOfRangeSnafu {
@@ -537,8 +728,15 @@ impl SeriesScan {
             )));
         }
 
+        let metrics = partition_metrics(
+            &self.stream_ctx,
+            ctx.explain_verbose,
+            metrics_set,
+            partition,
+        );
         let batch_stream =
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
+        self.metrics_list.set(partition, metrics.clone());
 
         let input = &self.stream_ctx.input;
         let record_batch_stream = ConvertBatchStream::new(
@@ -585,20 +783,23 @@ impl SeriesScan {
         );
 
         match self.mode {
-            SeriesScanMode::Prepared => Ok(prepared::scan_batches(
-                self.prepared.clone(),
-                self.stream_ctx.clone(),
-                self.properties
-                    .partitions
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect(),
-                partition,
-                self.properties.num_partitions().max(1),
-                part_metrics,
-                ctx.memory_pool.clone(),
-            )),
+            SeriesScanMode::Prepared => {
+                self.ensure_batch_execution()?;
+                Ok(prepared::scan_batches(
+                    self.prepared.clone(),
+                    self.stream_ctx.clone(),
+                    self.properties
+                        .partitions
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect(),
+                    partition,
+                    self.properties.num_partitions().max(1),
+                    part_metrics,
+                    ctx.memory_pool.clone(),
+                ))
+            }
             SeriesScanMode::Legacy => self.scan_legacy_batch_in_partition(
                 partition,
                 part_metrics,
@@ -704,15 +905,11 @@ impl SeriesScan {
         let ctx = QueryScanContext::default();
         let streams = (0..self.properties.partitions.len())
             .map(|partition| {
-                let metrics = new_partition_metrics(
-                    &self.stream_ctx,
-                    false,
-                    &metrics_set,
-                    partition,
-                    &self.metrics_list,
-                );
-
-                self.scan_batch_in_partition(&ctx, partition, metrics, &metrics_set)
+                let metrics = partition_metrics(&self.stream_ctx, false, &metrics_set, partition);
+                let stream =
+                    self.scan_batch_in_partition(&ctx, partition, metrics.clone(), &metrics_set)?;
+                self.metrics_list.set(partition, metrics);
+                Ok(stream)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -721,6 +918,10 @@ impl SeriesScan {
 
     /// Checks resource limit for the scanner.
     pub(crate) fn check_scan_limit(&self) -> Result<()> {
+        self.scan_limit_check().into_result()
+    }
+
+    fn scan_limit_check(&self) -> ScanLimitCheck {
         // Sum the total number of files across all partitions
         let total_files: usize = self
             .properties
@@ -739,19 +940,18 @@ impl SeriesScan {
                 .observe(total_files as f64);
         }
         if self.stream_ctx.input.uses_scan_memory_limit() {
-            return Ok(());
+            return ScanLimitCheck::Ok;
         }
 
         let max_concurrent_files = self.stream_ctx.input.max_concurrent_scan_files;
         if total_files > max_concurrent_files {
-            return TooManyFilesToReadSnafu {
+            return ScanLimitCheck::TooManyFiles {
                 actual: total_files,
                 max: max_concurrent_files,
-            }
-            .fail();
+            };
         }
 
-        Ok(())
+        ScanLimitCheck::Ok
     }
 }
 
@@ -857,22 +1057,13 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
+            let RawExecutionPlan {
+                ranges: all_ranges,
+                streamable,
+                limit,
+            } = self.raw_execution_plan(partitions)?;
             let schema = preparation.schema.clone();
-            let ranges = self
-                .properties
-                .partitions
-                .first()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if partitions == 1 && prepared::narthex::can_stream_windows(&self.stream_ctx, ranges) {
-                let scan_limit = self.check_scan_limit().map_err(BoxedError::new);
-                let ranges = self
-                    .properties
-                    .partitions
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
+            if partitions == 1 && streamable {
                 let metrics = new_partition_metrics(
                     &self.stream_ctx,
                     ctx.explain_verbose,
@@ -880,21 +1071,26 @@ impl RegionScanner for SeriesScan {
                     partition,
                     &self.metrics_list,
                 );
-                let early_windows = MetricBuilder::new(metrics_set)
-                    .counter("narthex_prepare_early_windows", partition);
-                let first_chunk_ns = MetricBuilder::new(metrics_set)
-                    .subset_time("narthex_prepare_first_chunk_ns", partition);
-                let window_max_series = MetricBuilder::new(metrics_set)
-                    .gauge("narthex_prepare_window_max_series", partition);
                 let stream_ctx = self.stream_ctx.clone();
                 let labels = label_source.clone();
                 let raw = preparation;
                 let scan_pool = ctx.memory_pool.clone();
+                let ranges = (*all_ranges).clone();
+                let stream_metrics = metrics_set.clone();
                 let stream = try_stream! {
+                    let early_windows = MetricBuilder::new(&stream_metrics)
+                        .counter("narthex_prepare_early_windows", partition);
+                    let first_chunk_ns = MetricBuilder::new(&stream_metrics)
+                        .subset_time("narthex_prepare_first_chunk_ns", partition);
+                    let window_max_series = MetricBuilder::new(&stream_metrics)
+                        .gauge("narthex_prepare_window_max_series", partition);
+                    MetricBuilder::new(&stream_metrics)
+                        .counter("narthex_prepare_window_partitions", partition)
+                        .add(1);
                     // Starts on the first poll, before the producer spawns, and the first chunk
                     // clears it, so no later chunk pays for a clock read.
                     let mut first_chunk_started = Some(Instant::now());
-                    scan_limit?;
+                    limit.into_result().map_err(BoxedError::new)?;
                     let (sender, mut receiver) = mpsc::channel(1);
                     let producer = common_runtime::spawn_query(prepared::prepare_windows(
                         stream_ctx,
@@ -941,10 +1137,65 @@ impl RegionScanner for SeriesScan {
                 );
                 return Ok(Some(stream));
             }
-            let preparation = self
-                .check_scan_limit()
+            if streamable {
+                limit.into_result().map_err(BoxedError::new)?;
+                let metrics = partition_metrics(
+                    &self.stream_ctx,
+                    ctx.explain_verbose,
+                    metrics_set,
+                    partition,
+                );
+                let claim = self.window_claim(
+                    ctx,
+                    metrics_set,
+                    partition,
+                    partitions,
+                    label_source,
+                    &preparation,
+                    all_ranges,
+                    metrics.clone(),
+                )?;
+                self.metrics_list.set(partition, metrics.clone());
+                #[cfg(test)]
+                let region_id = self.stream_ctx.input.mapper.metadata().region_id;
+                let stream_metrics = metrics_set.clone();
+                let stream = try_stream! {
+                    MetricBuilder::new(&stream_metrics)
+                        .counter("narthex_prepare_window_partitions", partition)
+                        .add(1);
+                    let mut output_metrics = prepared::OutputMetrics::start(metrics.clone());
+                    let mut first = true;
+                    loop {
+                        let Some(mut chunk) = claim.next_chunk().await? else {
+                            break;
+                        };
+                        let mut reader = chunk.read_series(metrics.clone())?;
+                        #[cfg(test)]
+                        prepared::wait_window_chunk_gate(region_id).await;
+                        while let Some(series_chunk) = reader.try_next().await? {
+                            chunk.mark_delivered();
+                            if first {
+                                first = false;
+                                claim.record_first_chunk();
+                            }
+                            yield series_chunk;
+                        }
+                        chunk.mark_complete();
+                    }
+                    output_metrics.mark_eof();
+                };
+                let stream = raw::from_stream(
+                    schema,
+                    label_source.clone(),
+                    SeriesOrdering::KeyThenTime,
+                    Box::pin(stream),
+                );
+                return Ok(Some(stream));
+            }
+            let preparation = limit
+                .into_result()
                 .map_err(BoxedError::new)
-                .and(Ok(Some(preparation)));
+                .map(|_| Some(preparation));
             let future = self.prepare_series_with_raw(
                 ctx,
                 metrics_set,
@@ -969,16 +1220,16 @@ impl RegionScanner for SeriesScan {
             )));
         }
         // Read Parquet regions through the ordinary per-series scan.
-        let metrics = new_partition_metrics(
+        let metrics = partition_metrics(
             &self.stream_ctx,
             ctx.explain_verbose,
             metrics_set,
             partition,
-            &self.metrics_list,
         );
         let batches = self
             .scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)
             .map_err(BoxedError::new)?;
+        self.metrics_list.set(partition, metrics.clone());
         Ok(Some(raw::make_stream(
             batches,
             preparation.schema,
@@ -1013,6 +1264,7 @@ impl RegionScanner for SeriesScan {
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
+        self.clear_execution();
         self.ranges_narrowed |= !self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
@@ -1059,6 +1311,7 @@ impl RegionScanner for SeriesScan {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
+        self.clear_execution();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
@@ -1422,6 +1675,22 @@ impl SenderList {
     }
 }
 
+fn partition_metrics(
+    stream_ctx: &StreamContext,
+    explain_verbose: bool,
+    metrics_set: &ExecutionPlanMetricsSet,
+    partition: usize,
+) -> PartitionMetrics {
+    PartitionMetrics::new(
+        stream_ctx.input.mapper.metadata().region_id,
+        partition,
+        "SeriesScan",
+        stream_ctx.query_start,
+        explain_verbose,
+        metrics_set,
+    )
+}
+
 fn new_partition_metrics(
     stream_ctx: &StreamContext,
     explain_verbose: bool,
@@ -1429,15 +1698,7 @@ fn new_partition_metrics(
     partition: usize,
     metrics_list: &PartitionMetricsList,
 ) -> PartitionMetrics {
-    let metrics = PartitionMetrics::new(
-        stream_ctx.input.mapper.metadata().region_id,
-        partition,
-        "SeriesScan",
-        stream_ctx.query_start,
-        explain_verbose,
-        metrics_set,
-    );
-
+    let metrics = partition_metrics(stream_ctx, explain_verbose, metrics_set, partition);
     metrics_list.set(partition, metrics.clone());
     metrics
 }
