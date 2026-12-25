@@ -44,10 +44,10 @@ use catalog::CatalogManagerRef;
 use client::{OutputData, OutputMeta};
 use common_base::readable_size::ReadableSize;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, PARENT_SPAN_ID_COLUMN,
-    SERVICE_NAME_COLUMN, SPAN_ID_COLUMN, TIMESTAMP_END_COLUMN, TRACE_ID_COLUMN, TRACE_TABLE_NAME,
-    TRACE_TABLE_NAME_SESSION_KEY, default_engine, is_ddl_reserved_table,
-    trace_operations_table_name, trace_services_table_name,
+    DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, METRICS_NATIVE_HISTOGRAM_TABLE,
+    PARENT_SPAN_ID_COLUMN, SERVICE_NAME_COLUMN, SPAN_ID_COLUMN, TIMESTAMP_END_COLUMN,
+    TRACE_ID_COLUMN, TRACE_TABLE_NAME, TRACE_TABLE_NAME_SESSION_KEY, default_engine,
+    is_ddl_reserved_table, trace_operations_table_name, trace_services_table_name,
 };
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
@@ -2604,7 +2604,7 @@ impl Inserter {
         Ok(table)
     }
 
-    /// Validates Narthex physical and companion target routing for [RowInsertRequests]
+    /// Validates Narthex routing, including [METRICS_NATIVE_HISTOGRAM_TABLE],
     /// before Prometheus remote write dispatches any batch, short-circuiting non-Narthex
     /// selections and Auto-mode scalar-only writes to an existing float Narthex table.
     pub async fn ensure_narthex_metric_targets(
@@ -2729,14 +2729,24 @@ impl Inserter {
             Ok::<_, crate::error::Error>(target)
         };
         let resolve_all = |base: Option<&TableRef>| -> Result<LogicalCreateTargets> {
+            let float = needs_float
+                .then(|| resolve(base, MetricSampleKind::Float))
+                .transpose()?;
+            let histogram = needs_histogram
+                .then(|| resolve(base, MetricSampleKind::NativeHistogram))
+                .transpose()?;
+            if let (Some(float), Some(histogram)) = (&float, &histogram)
+                && float.physical_table == histogram.physical_table
+                && float.kind != histogram.kind
+            {
+                return InvalidInsertRequestSnafu {
+                    reason: format!("Physical table `{name}` cannot store both float and native histogram samples in Narthex; select a different float physical table"),
+                }.fail();
+            }
             Ok(LogicalCreateTargets {
                 observations: HashMap::new(),
-                float: needs_float
-                    .then(|| resolve(base, MetricSampleKind::Float))
-                    .transpose()?,
-                histogram: needs_histogram
-                    .then(|| resolve(base, MetricSampleKind::NativeHistogram))
-                    .transpose()?,
+                float,
+                histogram,
             })
         };
         let mut targets = resolve_all(base.as_ref())?;
@@ -3669,10 +3679,6 @@ pub fn apply_per_table_semantic_options(
     }
 }
 
-/// Suffix appended to a scalar Narthex physical table name to derive its companion
-/// native-histogram physical table name.
-pub const NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX: &str = "_histograms";
-
 /// Physical metric table schema layout determined by the underlying storage format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricPhysicalSchemaKind {
@@ -3681,16 +3687,9 @@ pub enum MetricPhysicalSchemaKind {
     ParquetBoth,
     /// Single-field Narthex physical table carrying float (`greptime_value`) samples.
     NarthexFloat,
-    /// Single-field Narthex physical table (either a `<phy>_histograms` companion or
-    /// an explicitly selected histogram physical table) carrying native histogram
-    /// (`greptime_native_histogram`) samples.
+    /// Single-field Narthex table for native histograms, either the schema's
+    /// [METRICS_NATIVE_HISTOGRAM_TABLE] or an explicitly selected histogram table.
     NarthexHistogram,
-}
-
-/// Returns the lazy histogram backing table name for `physical_table` using
-/// [NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX].
-pub fn narthex_histogram_companion_table(physical_table: &str) -> String {
-    format!("{physical_table}{NARTHEX_HISTOGRAM_PHYSICAL_TABLE_SUFFIX}")
 }
 
 /// Returns whether a normalized [RowInsertRequest] carries a single native histogram field.
@@ -3800,9 +3799,8 @@ impl LogicalCreateTargets {
 }
 
 /// Resolves the target physical metric table name and [MetricPhysicalSchemaKind] for
-/// `sample`, deriving the `<name>_histograms` companion name when Narthex histograms
-/// cannot live on `name` (either `base` is absent with `requested = true`, or `base`
-/// is a scalar Narthex table). The caller performs any catalog lookup for the companion.
+/// `sample`. Narthex histograms use [METRICS_NATIVE_HISTOGRAM_TABLE] unless
+/// the selected table already stores histograms. The caller looks up redirected targets.
 fn resolve_metric_physical_target(
     name: &str,
     base: Option<&TableRef>,
@@ -3843,7 +3841,12 @@ fn resolve_metric_physical_target(
             MetricSampleKind::Float => MetricPhysicalSchemaKind::NarthexFloat,
             MetricSampleKind::NativeHistogram => {
                 if !stores_histogram {
-                    physical_table = narthex_histogram_companion_table(name);
+                    if name == METRICS_NATIVE_HISTOGRAM_TABLE
+                        && let Some(table) = base
+                    {
+                        validate_narthex_histogram_physical_table(&table.table_info())?;
+                    }
+                    physical_table = METRICS_NATIVE_HISTOGRAM_TABLE.to_string();
                 }
                 MetricPhysicalSchemaKind::NarthexHistogram
             }
@@ -9277,7 +9280,7 @@ mod tests {
     #[tokio::test]
     async fn auto_scalar_preflight_skips_logical_destination_lookups() {
         let base = metric_physical("phy", "narthex", false);
-        let colliding_companion = metric_physical("phy_histograms", "parquet", false);
+        let colliding_companion = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "parquet", false);
         let cpu = logical_float(51, "cpu", "phy");
         let disk = logical_float(52, "disk", "phy");
         let (original, _, _, catalog, _) =
@@ -9336,7 +9339,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("phy_histograms"), "{err}");
+        assert!(err.contains(METRICS_NATIVE_HISTOGRAM_TABLE), "{err}");
     }
 
     fn register_metric(catalog: &catalog::memory::MemoryCatalogManager, table: TableRef) {
@@ -9444,6 +9447,30 @@ mod tests {
 
     #[test]
     fn metric_target_matrix() {
+        let float_at_companion = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
+        for requested in [false, true] {
+            assert!(
+                resolve_metric_physical_target(
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
+                    Some(&float_at_companion),
+                    requested,
+                    MetricSampleKind::NativeHistogram,
+                )
+                .is_err()
+            );
+        }
+        for name in ["phy_a", "phy_b"] {
+            let base = metric_physical(name, "narthex", false);
+            let target = resolve_metric_physical_target(
+                name,
+                Some(&base),
+                false,
+                MetricSampleKind::NativeHistogram,
+            )
+            .unwrap();
+            assert_eq!(METRICS_NATIVE_HISTOGRAM_TABLE, target.physical_table);
+        }
+
         let float = metric_physical("phy", "narthex", false);
         let hist = metric_physical("phy", "narthex", true);
         let renamed_hist = make_custom_table_ref_with_options(
@@ -9480,7 +9507,10 @@ mod tests {
                 None,
                 true,
                 MetricSampleKind::NativeHistogram,
-                Some(("phy_histograms", MetricPhysicalSchemaKind::NarthexHistogram)),
+                Some((
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
+                    MetricPhysicalSchemaKind::NarthexHistogram,
+                )),
             ),
             (Some(&ordinary), false, MetricSampleKind::Float, None),
             (
@@ -9511,7 +9541,10 @@ mod tests {
                 Some(&float),
                 false,
                 MetricSampleKind::NativeHistogram,
-                Some(("phy_histograms", MetricPhysicalSchemaKind::NarthexHistogram)),
+                Some((
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
+                    MetricPhysicalSchemaKind::NarthexHistogram,
+                )),
             ),
             (
                 Some(&float),
@@ -9567,8 +9600,11 @@ mod tests {
         ] {
             options.extra_options.insert(key.into(), value.into());
         }
-        let table =
-            TableReference::full(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "phy_histograms");
+        let table = TableReference::full(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            METRICS_NATIVE_HISTOGRAM_TABLE,
+        );
         let build = |base: &TableInfo| {
             build_companion_histogram_create_table_expr(
                 &table,
@@ -9627,7 +9663,7 @@ mod tests {
         let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[], true).await;
         for inserts in [
             vec![prom_float_request("phy", &[])],
-            vec![prom_histogram_request("phy_histograms")],
+            vec![prom_histogram_request(METRICS_NATIVE_HISTOGRAM_TABLE)],
             vec![
                 prom_histogram_request("latency"),
                 prom_float_request("latency", &[]),
@@ -9641,12 +9677,30 @@ mod tests {
                     .is_err()
             );
         }
+        let mixed = RowInsertRequests {
+            inserts: vec![
+                prom_float_request("cpu", &[]),
+                prom_histogram_request("latency"),
+            ],
+        };
+        assert!(
+            inserter
+                .resolve_metric_targets(
+                    &mixed,
+                    &narthex_ctx(),
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
+                    None,
+                    Some(&executor)
+                )
+                .await
+                .is_err()
+        );
         assert!(ddl.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn companion_collision_precedes_scalar_create() {
-        let collision = metric_physical("phy_histograms", "narthex", false);
+        let collision = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
         let (inserter, executor, ddl, _, _) = make_ddl_test_harness(&[&collision], true).await;
         let req = RowInsertRequests {
             inserts: vec![
@@ -9703,13 +9757,17 @@ mod tests {
                     register(metric_physical("phy", "narthex", false));
                     *weak.upgrade().unwrap().on_create.lock().unwrap() =
                         Some(Box::new(move || {
-                            register(metric_physical("phy_histograms", "narthex", true))
+                            register(metric_physical(
+                                METRICS_NATIVE_HISTOGRAM_TABLE,
+                                "narthex",
+                                true,
+                            ))
                         }));
                 } else if winner == "collision" {
                     register(make_custom_table_ref(
                         50,
                         DEFAULT_SCHEMA_NAME,
-                        "phy_histograms",
+                        METRICS_NATIVE_HISTOGRAM_TABLE,
                         default_engine(),
                         "ts",
                         TimeUnit::Millisecond,
@@ -9717,7 +9775,11 @@ mod tests {
                         &[],
                     ));
                 } else {
-                    register(metric_physical("phy_histograms", "narthex", true));
+                    register(metric_physical(
+                        METRICS_NATIVE_HISTOGRAM_TABLE,
+                        "narthex",
+                        true,
+                    ));
                     if winner != "absent" {
                         register(metric_physical("phy", winner, false));
                     }
@@ -9743,7 +9805,7 @@ mod tests {
             );
             if let Ok(targets) = result {
                 assert_eq!(
-                    "phy_histograms",
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
                     targets.histogram.as_ref().unwrap().physical_table
                 );
                 assert_eq!(
@@ -9757,7 +9819,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_logical_ddl_groups_and_validates_winners() {
         let base = metric_physical("phy", "narthex", false);
-        let companion = metric_physical("phy_histograms", "narthex", true);
+        let companion = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", true);
         for conflict in [false, true] {
             let (inserter, executor, ddl, _, _) =
                 make_ddl_test_harness(&[&base, &companion], true).await;
@@ -9821,19 +9883,20 @@ mod tests {
                     .push(tasks[0].create_table.table_options[LOGICAL_TABLE_METADATA_KEY].clone());
             }
             groups.sort();
-            assert_eq!(groups, ["phy", "phy_histograms"]);
+            assert_eq!(groups, [METRICS_NATIVE_HISTOGRAM_TABLE, "phy"]);
         }
     }
 
     #[tokio::test]
     async fn otlp_companion_preflight_is_read_only() {
         let base = metric_physical("phy", "narthex", false);
-        let collision = metric_physical("phy_histograms", "narthex", false);
-        let hist = metric_physical("phy_histograms", "narthex", true);
+        let collision = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
+        let hist = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", true);
         for (tables, selected, reject) in [
             (vec![&base], "phy", false),
             (vec![&base, &collision], "phy", true),
-            (vec![&hist], "phy_histograms", false),
+            (vec![&collision], METRICS_NATIVE_HISTOGRAM_TABLE, true),
+            (vec![&hist], METRICS_NATIVE_HISTOGRAM_TABLE, false),
         ] {
             let (inserter, _, ddl, _, _) = make_ddl_test_harness(&tables, true).await;
             let mut batches = [prom_histogram_request("latency")];
@@ -9848,7 +9911,10 @@ mod tests {
                 plan.rejections
             );
             if !reject {
-                assert_eq!("phy_histograms", plan.physical_tables["latency"]);
+                assert_eq!(
+                    METRICS_NATIVE_HISTOGRAM_TABLE,
+                    plan.physical_tables["latency"]
+                );
                 assert_eq!(
                     ColumnDataType::TimestampMicrosecond as i32,
                     batches[0].rows.as_ref().unwrap().schema[0].datatype

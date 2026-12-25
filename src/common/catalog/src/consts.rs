@@ -235,6 +235,9 @@ pub const TRACE_TABLE_NAME: &str = "opentelemetry_traces";
 pub const TRACE_TABLE_NAME_SESSION_KEY: &str = "trace_table_name";
 /// Shared exemplar destination within each source metric's schema.
 pub const METRICS_EXEMPLARS_TABLE: &str = concatcp!(DEFAULT_CATALOG_NAME, "_metrics_exemplars");
+/// Shared Narthex physical table for native histogram logical metrics within each schema.
+pub const METRICS_NATIVE_HISTOGRAM_TABLE: &str =
+    concatcp!(DEFAULT_CATALOG_NAME, "_metrics_native_histogram");
 // ---- End of special table and fields ----
 
 /// Generate the trace services table name from the trace table name by adding `_services` suffix.

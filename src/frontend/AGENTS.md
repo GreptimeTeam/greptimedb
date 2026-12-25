@@ -71,7 +71,7 @@ including caches owned by pipeline and protocol handlers.
   on `PromStoreCtx::with_metric_engine`. Metadata scans (`handle_query_metric_names_by_labels`
   across physical metric tables, plus native Narthex `handle_query_metadata` and
   `filtered_metric_tables` grouping logical tables per Narthex physical table—including
-  `<phy>_histograms` companions—with logical-scan fallback) execute candidate plans
+  the shared `greptime_metrics_native_histogram` table—with logical-scan fallback) execute candidate plans
   with bounded ordered concurrency (`MAX_CONCURRENT_METADATA_SCANS = 8`) to preserve
   series order and error precedence.
 - **Logical-table batch DDL** (`instance.rs`): dedicated SQL handler → bounded
