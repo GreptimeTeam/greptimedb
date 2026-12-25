@@ -9447,7 +9447,7 @@ async fn native_promql_label_rewrites_reach_the_native_route_and_keep_prometheus
     // that at each evaluation point exactly one of them holds a value.
     execute_all(
         &instance,
-        "CREATE TABLE probe_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true'); \
+        "CREATE TABLE probe_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true', 'metric_table_partitions'='1'); \
          CREATE TABLE probe (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
          CREATE TABLE probe_time (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
          CREATE TABLE probe_two (host STRING, dc STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host, dc)) ENGINE=metric WITH ('on_physical_table'='probe_phy'); \
@@ -12125,7 +12125,7 @@ async fn assert_native_promql_discovery_names_each_metric_it_reads(
         &format!(
             r#"
             CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
-                ENGINE=metric WITH ("physical_metric_table" = "true"{physical_options});
+                ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1"{physical_options});
             CREATE TABLE {alpha} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
                 ENGINE=metric WITH ("on_physical_table" = "{physical}");
             CREATE TABLE {beta} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
@@ -12320,7 +12320,7 @@ async fn native_promql_discovery_shared_scan_scale(
         instance,
         &format!(
             "CREATE TABLE {physical} (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job)) \
-             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"sst_format\" = \"narthex\")"
+             ENGINE=metric WITH (\"physical_metric_table\" = \"true\", \"metric_table_partitions\" = \"1\", \"sst_format\" = \"narthex\")"
         ),
         QueryContext::arc(),
     )
@@ -12517,7 +12517,7 @@ async fn native_promql_discovery_keeps_heterogeneous_logical_tags() {
         &instance,
         r#"
         CREATE TABLE native_ht_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true", "sst_format" = "narthex");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1", "sst_format" = "narthex");
         CREATE TABLE native_ht_alpha (job STRING, pod STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job, pod))
             ENGINE=metric WITH ("on_physical_table" = "native_ht_phy");
         CREATE TABLE native_ht_beta (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (job))
@@ -12583,7 +12583,7 @@ async fn native_promql_zero_match_or_real_tql() {
         &instance,
         r#"
         CREATE TABLE zero_match_phy (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         CREATE TABLE alpha_total (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host))
             ENGINE=metric WITH ("on_physical_table" = "zero_match_phy");
         INSERT INTO alpha_total (host, ts, val) VALUES
@@ -15271,7 +15271,7 @@ async fn native_promql_rate_and_abs_rate_match_legacy_across_storage_encodings()
         ),
         (
             "native_rate_sparse",
-            "CREATE TABLE native_rate_sparse_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse'); CREATE TABLE native_rate_sparse (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'native_rate_sparse_phy')",
+            "CREATE TABLE native_rate_sparse_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse'); CREATE TABLE native_rate_sparse (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'native_rate_sparse_phy')",
             "native_rate_sparse_phy",
             PrimaryKeyEncoding::Sparse,
             true,
@@ -15849,7 +15849,7 @@ const CTE_NATIVE_FIXTURE: &str = r#"
 CREATE TABLE cte_native_phy (
     ts TIMESTAMP TIME INDEX,
     val DOUBLE
-) ENGINE=metric WITH ("physical_metric_table" = "true");
+) ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
 CREATE TABLE cte_native (
     host STRING,
     ts TIMESTAMP TIME INDEX,
@@ -18396,7 +18396,7 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
         &instance,
         &format!(
             "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('a', 120000, 30), \
@@ -18532,7 +18532,7 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
         &instance,
         &format!(
             "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('b', 60000, 20); \
@@ -19045,7 +19045,7 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
     let instance = standalone.fe_instance().clone();
     execute_all(
         &instance,
-        "CREATE TABLE topk_metric_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true'); \
+        "CREATE TABLE topk_metric_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '1'); \
          CREATE TABLE topk_metric (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'topk_metric_phy'); \
          INSERT INTO topk_metric (host, ts, val) VALUES \
          ('a', 0, 2), ('b', 0, 7), ('c', 0, 11), ('a', 1000, 3), ('b', 1000, 13), ('c', 1000, 5); \
@@ -20334,7 +20334,7 @@ async fn native_promql_real_query_q07_throttled_periods() {
     // same exact half.
     let mut fixture = String::from(
         r#"CREATE TABLE real_q_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         ALTER TABLE real_q_phy SET 'compaction.twcs.trigger_file_num' = '100';
         ALTER TABLE real_q_phy SET 'compaction.twcs.inactive_window.trigger_file_num' = '100';
         CREATE TABLE container_cpu_cfs_throttled_periods_total (
@@ -20463,7 +20463,7 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
     // the division keeps answering what the numbers say.
     let mut fixture = String::from(
         r#"CREATE TABLE real_q04_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
-            ENGINE=metric WITH ("physical_metric_table" = "true");
+            ENGINE=metric WITH ("physical_metric_table" = "true", "metric_table_partitions" = "1");
         ALTER TABLE real_q04_phy SET 'compaction.twcs.trigger_file_num' = '100';
         ALTER TABLE real_q04_phy SET 'compaction.twcs.inactive_window.trigger_file_num' = '100';
         CREATE TABLE "node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m" (
@@ -21635,7 +21635,7 @@ async fn native_promql_corpus_route_matrix() {
     // these four range streams read all four. The flush thresholds keep the four flushed ranges
     // from being merged back before the queries run, so the streams stay separate.
     let mut fixture = String::from(
-        r#"CREATE TABLE corpus_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ("physical_metric_table"="true");
+        r#"CREATE TABLE corpus_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ("physical_metric_table"="true", "metric_table_partitions"="1");
         ALTER TABLE corpus_phy SET 'compaction.twcs.trigger_file_num'='100';
         ALTER TABLE corpus_phy SET 'compaction.twcs.inactive_window.trigger_file_num'='100';"#,
     );
@@ -26232,6 +26232,7 @@ async fn fresh_rows_until_split(
     instance: &Arc<Instance>,
     statement: &QueryStatement,
     query_ctx: Arc<QueryContext>,
+    region_count: usize,
 ) -> Vec<(i64, String, f64)> {
     let mut last = None;
     for _ in 0..20 {
@@ -26247,7 +26248,7 @@ async fn fresh_rows_until_split(
                     .clone()
                     .expect("the engine reports its physical plan");
                 let regions = merge_scan_region_counts(&physical);
-                if !regions.is_empty() && regions.iter().all(|count| *count == 2) {
+                if !regions.is_empty() && regions.iter().all(|count| *count == region_count) {
                     return native_rows(output, Some("host")).await;
                 }
                 last = Some(format!("the scan read regions {regions:?}"));
@@ -26257,7 +26258,7 @@ async fn fresh_rows_until_split(
         // The frontend's route cache is invalidated asynchronously after the DDL.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    panic!("a fresh plan never saw both regions: {last:?}");
+    panic!("a fresh plan never saw the new regions: {last:?}");
 }
 
 /// The regions each merge scan in `plan` dispatches its region plan to.
@@ -26273,9 +26274,11 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// series identity through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
-/// while fresh SQL and native plans answer both regions.
+/// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table
+/// through the repartition DDL, and checks every held plan is refused as `RequestOutdated` while
+/// fresh SQL and native plans answer from the new regions. Enterprise splits the series of the
+/// logical table across two regions. Open source can only split by table ID, which leaves the
+/// logical table in one region.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_narthex_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
@@ -26317,7 +26320,7 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         &instance,
         "CREATE TABLE nx_route_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
          WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', \
-         'sst_format' = 'narthex', 'append_mode' = 'true'); \
+         'metric_table_partitions' = '1', 'sst_format' = 'narthex', 'append_mode' = 'true'); \
          CREATE TABLE nx_route (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
          ENGINE=metric WITH ('on_physical_table' = 'nx_route_phy'); \
          INSERT INTO nx_route (host, ts, val) VALUES ('h0', 60000, 60), ('h0', 240000, 240); \
@@ -26373,14 +26376,46 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
     let root = common_error::root_source(&error).unwrap_or(&error);
     assert!(root.to_string().contains("Narthex requires"), "{root}");
 
+    let physical_table_id = instance
+        .catalog_manager()
+        .table("greptime", "public", "nx_route_phy", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .table_info()
+        .table_id();
+    let (split, region_count) = if cfg!(feature = "enterprise") {
+        ("(__table_id, __tsid) (__tsid < 100, __tsid >= 100)", 2)
+    } else {
+        // User table IDs start at 1024.
+        ("(__table_id) (__table_id < 1024, __table_id >= 1024)", 1)
+    };
     execute_all(
         &instance,
-        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (__table_id, __tsid) (__tsid < 100, __tsid >= 100)",
+        &format!("ALTER TABLE nx_route_phy PARTITION ON COLUMNS {split}"),
         QueryContext::arc(),
     )
     .await;
+    // In open source, old and new plans both read one region, so the region count alone does not
+    // show that the frontend has the new route.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while instance
+            .partition_manager()
+            .find_physical_table_route(physical_table_id)
+            .await
+            .unwrap()
+            .region_routes
+            .len()
+            != 2
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the frontend never saw the new route");
 
-    let fresh_sql = fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone()).await;
+    let fresh_sql =
+        fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone(), region_count).await;
     assert_eq!(
         vec![
             (60_000, "h0".to_string(), 60.0),
@@ -26389,7 +26424,8 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         fresh_sql,
         "a fresh SQL plan reads both rows after repartition"
     );
-    let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
+    let fresh_native =
+        fresh_rows_until_split(&instance, &native_topk, native_ctx.clone(), region_count).await;
     assert_eq!(
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,
@@ -26864,7 +26900,7 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     execute_all(
         &instance,
         "CREATE TABLE narthex_count_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-         WITH ('physical_metric_table'='true', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
+         WITH ('physical_metric_table'='true', 'metric_table_partitions'='1', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
          CREATE TABLE narthex_count (job STRING, instance STRING, pod_zone STRING, ts TIMESTAMP(3) TIME INDEX, \
          val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) ENGINE=metric \
          WITH ('on_physical_table'='narthex_count_phy'); \

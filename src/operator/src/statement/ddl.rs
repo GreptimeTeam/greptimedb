@@ -2070,6 +2070,24 @@ impl StatementExecutor {
             .map(|expr| convert_one_expr(expr, &target_column_name_and_type, &timezone))
             .collect::<Result<Vec<_>>>()?;
 
+        #[cfg(not(feature = "enterprise"))]
+        {
+            let explicit_columns = match &request.source {
+                RepartitionSource::Partitions {
+                    target_partition_columns,
+                    ..
+                } => target_partition_columns.as_deref(),
+                RepartitionSource::Unpartitioned { partition_columns } => {
+                    Some(partition_columns.as_slice())
+                }
+            };
+            crate::statement::partition::reject_tsid_split(
+                &table_info,
+                explicit_columns,
+                &into_partition_exprs,
+            )?;
+        }
+
         // `MERGE PARTITION` (and some `REPARTITION`) generates a single `OR` expression from
         // multiple source partitions; try to simplify it for better readability and stability.
         if matches!(&request.source, RepartitionSource::Partitions { .. })
@@ -2755,7 +2773,12 @@ fn validate_table_partition_columns(
             InvalidPartitionColumnsSnafu {
                 table: &table_info.name,
                 reason: format!(
-                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    "Narthex requires {}, got ({})",
+                    if cfg!(feature = "enterprise") {
+                        "(__table_id) or (__table_id, __tsid)"
+                    } else {
+                        "(__table_id)"
+                    },
                     partition_cols.join(", ")
                 ),
             }
@@ -3394,7 +3417,7 @@ async fn execute_undrop_table(
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -4440,7 +4463,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         assert!(err.to_string().contains("device_id"));
     }
 
-    fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
+    pub(crate) fn create_expr_from_sql(sql: &str) -> CreateTableExpr {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
                 .unwrap();
@@ -4507,7 +4530,7 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
                 .contains_key(METRIC_TABLE_PARTITIONS_KEY)
         );
 
-        for value in ["-1", "abc", "0", "1", "1025"] {
+        for value in ["-1", "abc", "0", "1025"] {
             assert!(prepare_table_partitions(&mut create(value), None, &ctx).is_err());
         }
         let explicit = Partitions {
