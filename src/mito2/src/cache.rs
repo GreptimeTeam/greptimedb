@@ -1644,15 +1644,30 @@ impl CacheManager {
         }
     }
 
-    /// Returns whether the authoritative SST metadata tier has reached its reservation.
-    pub(crate) fn sst_meta_cache_is_full(&self) -> bool {
+    /// Caches compact SST metadata only if it fits in the remaining capacity.
+    ///
+    /// Returns whether the metadata was cached.
+    pub(crate) fn put_compact_sst_meta_if_fits(
+        &self,
+        file_id: RegionFileId,
+        metadata: Arc<CompactSstMeta>,
+    ) -> bool {
         let Some(cache) = &self.sst_meta_cache else {
-            return true;
+            return false;
         };
-        cache
+        let key = SstMetaKey(file_id.region_id(), file_id.file_id());
+        // `weighted_size` does not include writes that are still pending.
+        cache.run_pending_tasks();
+        let size = cache.weighted_size() + u64::from(meta_cache_weight(&key, &metadata));
+        if cache
             .policy()
             .max_capacity()
-            .is_some_and(|capacity| cache.weighted_size() >= capacity)
+            .is_some_and(|capacity| size > capacity)
+        {
+            return false;
+        }
+        cache.insert(key, metadata);
+        true
     }
 
     /// Returns true if the in-memory SST meta cache is enabled.
