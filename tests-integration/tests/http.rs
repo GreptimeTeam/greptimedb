@@ -2731,6 +2731,237 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
     instance.guard.remove_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_promql_aggregate_parameter_authorization() {
+    common_telemetry::init_default_ut_logging();
+
+    struct ParameterPermission;
+
+    impl auth::PermissionChecker for ParameterPermission {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let checked = match req {
+                auth::PermissionReq::Action(action) => action == auth::PROMQL_QUERY,
+                auth::PermissionReq::SqlStatement(statement) => {
+                    matches!(statement, sql::statements::statement::Statement::Tql(_))
+                }
+                _ => false,
+            };
+            if !checked {
+                return Ok(auth::PermissionResp::Allow);
+            }
+            let denied = match targets {
+                // Denying an unresolved target cannot show that `auth_limit_deny` was checked.
+                auth::PermissionTableTargets::Unresolved => false,
+                auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|target| {
+                    target.catalog == "greptime"
+                        && target.schema == "public"
+                        && target.table == "auth_limit_deny"
+                }),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let observer = Arc::new(PromRouteObserver::default());
+    let checker: auth::PermissionCheckerRef = Arc::new(ParameterPermission);
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker);
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "promql_aggregate_parameter_authorization",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE auth_param_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE auth_limit_ok (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_limit_deny (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_value (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "INSERT INTO auth_limit_ok (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_limit_deny (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_value (host, ts, val) VALUES ('a', 0, 3), ('a', 1000, 3), ('b', 0, 7), ('b', 1000, 7)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    async fn prom_request(client: &TestClient, endpoint: &str, query: &str) -> TestResponse {
+        let bounds = match endpoint {
+            "query" => "time=0",
+            "query_range" => "start=0&end=1&step=1s",
+            _ => unreachable!("unsupported endpoint {endpoint}"),
+        };
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/{endpoint}?query={}&{bounds}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await
+    }
+
+    async fn assert_denied(res: TestResponse, context: &str) {
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        let error = body.error.as_deref().unwrap_or_default();
+        assert_eq!(body.status, "error", "{context}: {error}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}: {error}"
+        );
+        assert!(error.contains("not authorized"), "{context}: {error}");
+    }
+
+    let static_ok = "topk(scalar(auth_limit_ok), auth_value) * 1";
+    let static_denied = "topk(scalar(auth_limit_deny), auth_value) * 1";
+    let static_denied_regex = r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value"}) * 1"#;
+    let static_denied_queries = [
+        static_denied,
+        static_denied_regex,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value.*"}) * 1"#,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_missing.*"}) * 1"#,
+    ];
+    let discovery_ok = r#"topk(scalar({__name__=~"auth_limit_ok"}), auth_value) * 1"#;
+    // The regex sits in topk's parameter, which HTTP input splitting does not reach; bounded
+    // discovery drops the denied table, so the readable match still succeeds.
+    let discovery_mixed = r#"topk(scalar({__name__=~"auth_limit_.*"}), auth_value) * 1"#;
+
+    let instant_expected = json!({
+        "resultType": "vector",
+        "result": [{"metric": {"host": "b"}, "value": [0.0, "7.0"]}]
+    });
+    let range_expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {"host": "b"}, "values": [[0.0, "7.0"], [1.0, "7.0"]]}]
+    });
+
+    for (endpoint, expected) in [
+        ("query", &instant_expected),
+        ("query_range", &range_expected),
+    ] {
+        for query in [static_ok, discovery_ok, discovery_mixed] {
+            let res = prom_request(&client, endpoint, query).await;
+            assert_eq!(res.status(), StatusCode::OK, "{endpoint}: {query}");
+            let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+            assert_eq!(
+                body.status, "success",
+                "{endpoint}: {query}: {:?}",
+                body.error
+            );
+            assert_eq!(
+                &serde_json::to_value(&body.data).unwrap(),
+                expected,
+                "{endpoint}: {query}"
+            );
+            assert!(
+                executes_fused_series(&observer.take_plan()),
+                "{endpoint}: {query} did not execute the native route"
+            );
+        }
+        for query in static_denied_queries {
+            let res = prom_request(&client, endpoint, query).await;
+            let context = format!("{endpoint}: {query}");
+            assert_denied(res, &context).await;
+        }
+    }
+
+    async fn sql_request(client: &TestClient, sql: &str) -> TestResponse {
+        client.post("/v1/sql").form(&[("sql", sql)]).send().await
+    }
+
+    fn tql_rows(body: &str) -> Vec<(i64, String, f64)> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let records = &body["output"][0]["records"];
+        let columns = records["schema"]["column_schemas"].as_array().unwrap();
+        let ts = columns
+            .iter()
+            .position(|column| {
+                column["data_type"]
+                    .as_str()
+                    .is_some_and(|data_type| data_type.starts_with("Timestamp"))
+            })
+            .unwrap();
+        let host = columns
+            .iter()
+            .position(|column| column["name"].as_str() == Some("host"))
+            .unwrap();
+        let value = columns
+            .iter()
+            .position(|column| column["data_type"].as_str() == Some("Float64"))
+            .unwrap();
+        let mut rows = records["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[ts].as_i64().unwrap(),
+                    row[host].as_str().unwrap().to_string(),
+                    row[value].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        rows
+    }
+
+    let tql_expected = vec![(0, "b".to_string(), 7.0), (1000, "b".to_string(), 7.0)];
+    for query in [static_ok, discovery_ok, discovery_mixed] {
+        let sql = format!("TQL EVAL (0, 1, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+        let body = res.text().await;
+        assert_eq!(tql_rows(&body), tql_expected, "{sql}: {body}");
+    }
+
+    for query in [static_denied, static_denied_regex] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{sql}");
+        let body = serde_json::from_str::<ErrorResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            body.code(),
+            ErrorCode::PermissionDenied as u32,
+            "{sql}: {}",
+            body.error()
+        );
+        assert!(
+            body.error().contains("not authorized"),
+            "{sql}: {}",
+            body.error()
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
 async fn native_promql_standalone(
     name: &str,
     store_type: StorageType,
@@ -5471,6 +5702,8 @@ worker_request_batch_size = 64
 manifest_checkpoint_distance = 10
 compress_manifest = false
 experimental_series_index_maintenance_interval = "30m"
+experimental_series_index_cache_size = "0KiB"
+experimental_series_index_coverage_bucket = "6h"
 experimental_compaction_memory_limit = "unlimited"
 experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
@@ -8265,16 +8498,56 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
             assert_eq!(expected, values, "`{query}`: {native}");
         }
     }
-    // The frames the fold reads come from the segment below it, one producer per scan partition.
-    // Counting the samples each partition emitted is what shows the fold merged frames from more
-    // than one of them rather than a single partition's.
+    // A single point reaches the producer in one scan batch, so its fold runs in one partition.
+    // Giving each series a multi-point range in a separate compaction window leaves one file per
+    // series, so the scan hands the producer several partitions to fold across.
     let query = "sum(sum by (job) (nh_seg))";
+    let day_ms = 86_400_000_i64;
+    for (index, (job, host, count, sum)) in [
+        ("a", "x", 10_u64, 5.0),
+        ("a", "y", 20, 10.0),
+        ("b", "x", 30, 15.0),
+        ("b", "y", 40, 20.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let window = (index as i64 + 1) * day_ms;
+        for timestamp in [window, window + 1_800_000] {
+            write_native_histogram_sample(
+                &client,
+                &[
+                    (prom_store::METRIC_NAME_LABEL, metric),
+                    ("job", job),
+                    ("instance", host),
+                ],
+                1,
+                vec![],
+                timestamp,
+                count,
+                sum,
+            )
+            .await;
+        }
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+    // The lookback reaches the first window's last point from the last window, without reaching
+    // the old single point.
+    let grid_start = 4 * 86_400 + 1_800 + 1;
+    let params = format!(
+        "start={grid_start}&end={}&step=1&lookback_delta=3d2h",
+        grid_start + 2
+    );
     observer.clear();
-    sorted_prom_query(
+    let native = sorted_prom_query(
         &client,
-        "query",
+        "query_range",
         query,
-        "time=2",
+        &params,
         "query.experimental_native_promql=true,query_parallelism=4",
     )
     .await;
@@ -8304,6 +8577,53 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
         non_empty >= 2,
         "`{query}`: frames came from fewer than two partitions: {partitions:?}"
     );
+    let legacy = sorted_prom_query(
+        &client,
+        "query_range",
+        query,
+        &params,
+        "query.experimental_native_promql=false",
+    )
+    .await;
+    assert_eq!(
+        native, legacy,
+        "`{query}` over the multi-point range: native and existing answers differ"
+    );
+    assert_eq!(
+        native["resultType"], "matrix",
+        "`{query}`: a range answers a matrix: {native}"
+    );
+    let results = native["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no result in {native}"));
+    assert_eq!(results.len(), 1, "`{query}` folds to one series: {native}");
+    let histograms = results[0]["histograms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no histograms in {native}"));
+    assert_eq!(
+        histograms.len(),
+        3,
+        "`{query}` answers all three grid points: {native}"
+    );
+    // Each grid point sees the second point of every series: 10+20+30+40 observations totalling
+    // 5+10+15+20.
+    for (index, histogram) in histograms.iter().enumerate() {
+        assert_eq!(
+            histogram[0].as_f64(),
+            Some(grid_start as f64 + index as f64),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["count"].as_str(),
+            Some("100"),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["sum"].as_str(),
+            Some("50"),
+            "`{query}`: grid point {index} in {native}"
+        );
+    }
     let scalar = sorted_prom_query(
         &client,
         "query",
@@ -8774,8 +9094,8 @@ pub async fn test_remote_write_v2_histogram_multi_input_aggregate_native_route(
 
 pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
-    // The histogram answers at the end of this test are legacy ones, so the route observer is what
-    // proves the route they ran on: the engine-wide option stays off and no request carries a hint.
+    // The engine-wide option stays off, so unhinted requests take the legacy route and only the
+    // NaN loop hints the native one; the route observer proves which route each request ran on.
     let route = Arc::new(PromRouteObserver::default());
     let plugins = Plugins::default();
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
@@ -9036,29 +9356,118 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     let body = written.text().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
 
-    let res = client
-        .get(&format!(
-            "/v1/prometheus/api/v1/query?query={}&time=3",
-            encode("histogram_quantile(0.5, remote_write_v2_nan_quantile)")
-        ))
+    // The same NaN observation on a custom-bound histogram: custom bound [1] gives buckets of
+    // 1 and 8 observations, so the rank 9.5 belongs to the +Inf bucket, whose lower bound answers 1
+    // before the kernel checks the rank.
+    let custom_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "remote_write_v2_custom_nan_quantile",
+            ),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(10)),
+            sum: f64::NAN,
+            schema: common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA,
+            custom_values: vec![1.0],
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            // Increments: the two buckets hold 1 and then 8 observations.
+            positive_deltas: vec![1, 7],
+            reset_hint: 2,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let custom_payload = prom_store::snappy_compress(&custom_request.encode_to_vec()).unwrap();
+    let custom_written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(custom_payload)
         .send()
         .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: Value = res.json().await;
-    assert_eq!(body["data"]["resultType"], "vector", "{body}");
-    assert_eq!(
-        body["data"]["result"][0]["value"][1], "32.0",
-        "the NaN walk leaves the top bucket: {body}"
-    );
-    assert_eq!(
-        body["infos"],
-        json!(["input to histogram_quantile has NaN observations, result is skewed higher"]),
-        "{body}"
-    );
-    assert!(
-        !executes_fused_series(&route.take_plan()),
-        "`histogram_quantile` did not run on the legacy route"
-    );
+    let status = custom_written.status();
+    let body = custom_written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    for (query, expected, info) in [
+        (
+            "histogram_quantile(0.5, remote_write_v2_nan_quantile)",
+            "32.0",
+            Some("input to histogram_quantile has NaN observations, result is skewed higher"),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_nan_quantile)",
+            "NaN",
+            Some("input to histogram_quantile has NaN observations, result is NaN"),
+        ),
+        (
+            "histogram_fraction(0, 2, remote_write_v2_nan_quantile)",
+            "0.9",
+            Some(
+                "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+            ),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_custom_nan_quantile)",
+            "1.0",
+            None,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for native in [false, true] {
+            let mut request = client.get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=3",
+                encode(query)
+            ));
+            if native {
+                request =
+                    request.header("x-greptime-hints", "query.experimental_native_promql=true");
+            }
+            let res = request.send().await;
+            assert_eq!(res.status(), StatusCode::OK, "{query}: native={native}");
+            let body: Value = res.json().await;
+            assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+            assert_eq!(
+                body["data"]["result"][0]["value"][1], expected,
+                "{query}: native={native}: {body}"
+            );
+            match info {
+                Some(info) => assert_eq!(
+                    body["infos"],
+                    json!([info]),
+                    "{query}: native={native}: {body}"
+                ),
+                None => assert!(
+                    body.get("infos").is_none(),
+                    "{query}: native={native}: finite custom-bound result has no NaN note: {body}"
+                ),
+            }
+            assert_eq!(
+                executes_fused_series(&route.take_plan()),
+                native,
+                "{query}: native={native} ran on the other route"
+            );
+            let mut data = body["data"].clone();
+            data["result"][0]["metric"]
+                .as_object_mut()
+                .unwrap()
+                .remove("__name__");
+            answers.push(data);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{query}: the routes answer different vector data"
+        );
+    }
 
     for flushed in [false, true] {
         if flushed {

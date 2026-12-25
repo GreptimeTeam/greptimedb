@@ -27,6 +27,7 @@ use prometheus::IntCounter;
 use snafu::ResultExt;
 
 use crate::error::{OpenDalSnafu, Result};
+use crate::sst::byte_range;
 
 /// A wrapper around [`ObjectStore`] that adds instrumentation for monitoring
 /// metrics such as bytes read, bytes written, and the number of seek operations.
@@ -283,9 +284,6 @@ impl<W: AsyncWrite + Unpin + Send> AsyncWrite for InstrumentedAsyncWrite<'_, W> 
     }
 }
 
-/// Ranges fetched in parallel by one `read_vec`, as for parquet reads.
-const FETCH_CONCURRENCY: usize = 8;
-
 /// Implements `RangeReader` for `ObjectStore` and record metrics.
 pub struct InstrumentedRangeReader<'a> {
     store: ObjectStore,
@@ -338,18 +336,11 @@ impl RangeReader for InstrumentedRangeReader<'_> {
         // ranges, and fetch the rest in parallel like parquet reads do.
         // TODO: decide whether to merge across small gaps based on object store latency,
         // bytes read and query latency.
-        let bufs = self
-            .store
-            .reader_with(&self.path)
-            .gap(0)
-            .concurrent(FETCH_CONCURRENCY)
-            .await?
-            .fetch(ranges.to_owned())
-            .await?;
-        let total_size: usize = bufs.iter().map(|buf| buf.len()).sum();
+        let bufs = byte_range::fetch(&self.store, &self.path, ranges, 0).await?;
+        let total_size: usize = bufs.iter().map(Bytes::len).sum();
         self.read_byte_count.inc_by(total_size as _);
         self.read_count.inc_by(1);
-        Ok(bufs.into_iter().map(|buf| buf.to_bytes()).collect())
+        Ok(bufs)
     }
 }
 
@@ -385,6 +376,35 @@ mod tests {
     use object_store::services::Memory;
 
     use super::*;
+    use crate::test_util::sst_util;
+
+    #[tokio::test]
+    async fn test_index_range_reads_only_merge_adjacent_ranges() {
+        let (store, reads) = sst_util::record_reads(ObjectStore::new(Memory::default()).unwrap());
+        store.write("index", "abcdefgh").await.unwrap();
+        let store = InstrumentedStore::new(store);
+        let bytes = IntCounter::new("read_bytes", "read bytes").unwrap();
+        let count = IntCounter::new("reads", "reads").unwrap();
+        let reader = store.range_reader("index", &bytes, &count).await.unwrap();
+
+        let data = reader.read_vec(&[6..8, 0..2, 2..4]).await.unwrap();
+        assert_eq!(
+            data,
+            [
+                Bytes::from_static(b"gh"),
+                Bytes::from_static(b"ab"),
+                Bytes::from_static(b"cd")
+            ]
+        );
+        assert_eq!((count.get(), bytes.get()), (1, 6));
+        let mut ranges = reads
+            .take()
+            .into_iter()
+            .map(|(_, range)| (range.offset(), range.size().unwrap()))
+            .collect::<Vec<_>>();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(0, 4), (6, 2)]);
+    }
 
     #[tokio::test]
     async fn test_instrumented_store_read_write() {

@@ -47,11 +47,70 @@ pub(crate) trait FormatWriter: Send {
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
+/// Exact table IDs admitted by a `__table_id` restriction (`=`, positive `IN`, or an
+/// equality disjunction). The selection is derived from a single conjunct; readers
+/// still evaluate every pushed filter exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TableIdSelection {
+    #[default]
+    Unrestricted,
+    Singleton(u32),
+    /// Sorted, distinct IDs; at least two.
+    Multiple(Arc<[u32]>),
+}
+
+impl TableIdSelection {
+    pub(crate) fn only(ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.len() {
+            0 => Self::Unrestricted,
+            1 => Self::Singleton(ids[0]),
+            _ => Self::Multiple(ids.into()),
+        }
+    }
+
+    pub(crate) fn is_unrestricted(&self) -> bool {
+        matches!(self, Self::Unrestricted)
+    }
+
+    pub(crate) fn as_singleton(&self) -> Option<u32> {
+        match self {
+            Self::Singleton(table_id) => Some(*table_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn contains(&self, table_id: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Singleton(id) => *id == table_id,
+            Self::Multiple(ids) => ids.binary_search(&table_id).is_ok(),
+        }
+    }
+
+    /// Whether the inclusive table-ID span covers at least one admitted ID.
+    pub(crate) fn intersects(&self, first: u32, last: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Singleton(id) => first <= *id && *id <= last,
+            Self::Multiple(ids) => {
+                let index = ids.partition_point(|&id| id < first);
+                ids.get(index).is_some_and(|&id| id <= last)
+            }
+        }
+    }
+}
+
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
-    pub(crate) table_id: Option<u32>,
+    /// Direct-label discovery accepts dictionary-encoded UTF-8 tags as well as plain strings.
+    pub(crate) dictionary_labels: bool,
+    pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
     /// Already selected IDs in numeric order. Memtable discovery can skip their label decoding.
     pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
@@ -72,6 +131,7 @@ pub(crate) trait FormatReader: Send + Sync {
 /// Selection in the stored timestamp unit. No visibility filtering is implicit.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SamplesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     /// Native scans account transient read buffers against their query pool.
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
@@ -81,15 +141,18 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+    /// LastRow scans with proven disjoint source bounds (including memtables) may
+    /// decode only the last two selected values of a by-ID SST block with >2 selected
+    /// rows, strictly increasing timestamps, constant Put, and one projected non-null
+    /// shuffled Float64 field. Other blocks decode the full selection. If the last
+    /// selected block qualifies, the reader may skip earlier payloads for the same
+    /// series in that leaf.
+    pub(crate) last_row_block_tail: bool,
 }
 
 impl SamplesReadRequest {
     pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
-        self.table_id.is_none_or(|table| id.table_id == table)
-            && self
-                .selection
-                .ids()
-                .is_none_or(|ids| ids.binary_search(&id).is_ok())
+        self.table_id.is_none_or(|table| id.table_id == table) && self.selection.includes(id)
     }
 }
 
@@ -103,6 +166,10 @@ pub(crate) enum SampleSelection {
 }
 
 impl SampleSelection {
+    pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
+        self.ids().is_none_or(|ids| ids.binary_search(&id).is_ok())
+    }
+
     pub(crate) fn from_sorted_ids(ids: impl IntoIterator<Item = MetricSeriesId>) -> Self {
         let ids: Arc<[_]> = ids.into_iter().collect();
         debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));

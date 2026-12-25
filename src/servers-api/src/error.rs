@@ -969,11 +969,9 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         | StatusCode::InvalidArguments
         | StatusCode::SchemaTypeMismatch
         | StatusCode::InvalidSyntax
-        | StatusCode::RequestOutdated
         | StatusCode::RegionAlreadyExists
         | StatusCode::TableColumnExists
         | StatusCode::TableAlreadyExists
-        | StatusCode::RegionNotFound
         | StatusCode::DatabaseNotFound
         | StatusCode::TableNotFound
         | StatusCode::TableColumnNotFound
@@ -988,14 +986,19 @@ pub fn status_code_to_http_status(status_code: &StatusCode) -> HttpStatusCode {
         | StatusCode::InvalidAuthHeader
         | StatusCode::UserNotFound
         | StatusCode::UnsupportedPasswordType
-        | StatusCode::UserPasswordMismatch
-        | StatusCode::RegionReadonly => HttpStatusCode::UNAUTHORIZED,
+        | StatusCode::UserPasswordMismatch => HttpStatusCode::UNAUTHORIZED,
 
         StatusCode::PermissionDenied | StatusCode::AccessDenied => HttpStatusCode::FORBIDDEN,
 
         StatusCode::RateLimited => HttpStatusCode::TOO_MANY_REQUESTS,
 
-        StatusCode::RegionNotReady
+        // Users address tables, not regions: a region that is missing, read-only or
+        // has moved is a transient state of a restart, migration or repartition,
+        // and the client should retry.
+        StatusCode::RegionNotFound
+        | StatusCode::RegionReadonly
+        | StatusCode::RequestOutdated
+        | StatusCode::RegionNotReady
         | StatusCode::NotLeader
         | StatusCode::TableUnavailable
         | StatusCode::RegionBusy
@@ -1030,11 +1033,19 @@ mod tests {
     }
 
     #[test]
-    fn test_not_leader_maps_to_service_unavailable() {
-        assert_eq!(
-            HttpStatusCode::SERVICE_UNAVAILABLE,
-            status_code_to_http_status(&StatusCode::NotLeader)
-        );
+    fn test_transient_states_map_to_service_unavailable() {
+        for code in [
+            StatusCode::NotLeader,
+            StatusCode::RegionNotFound,
+            StatusCode::RegionReadonly,
+            StatusCode::RequestOutdated,
+        ] {
+            assert_eq!(
+                HttpStatusCode::SERVICE_UNAVAILABLE,
+                status_code_to_http_status(&code),
+                "{code}"
+            );
+        }
     }
 
     #[test]
@@ -1130,10 +1141,10 @@ mod tests {
 
     #[test]
     fn error_to_http_status_maps_retryable_errors_to_503() {
-        // Stale route (RegionNotFound) with RetryAfterRouteRefresh -> 503 instead of 400
+        // Retryable 400-class error (TableNotFound with RetryAfterRouteRefresh) -> 503 instead of 400
         let stale_route = Error::Other {
             source: BoxedError::new(
-                MockError::new(StatusCode::RegionNotFound)
+                MockError::new(StatusCode::TableNotFound)
                     .with_retry_hint(RetryHint::RetryAfterRouteRefresh),
             ),
             location: Location::default(),
@@ -1156,10 +1167,10 @@ mod tests {
             HttpStatusCode::SERVICE_UNAVAILABLE
         );
 
-        // Non-retryable RegionNotFound -> still 400
+        // Non-retryable TableNotFound -> still 400
         let non_retryable = Error::Other {
             source: BoxedError::new(
-                MockError::new(StatusCode::RegionNotFound).with_retry_hint(RetryHint::NonRetryable),
+                MockError::new(StatusCode::TableNotFound).with_retry_hint(RetryHint::NonRetryable),
             ),
             location: Location::default(),
         };

@@ -24,7 +24,7 @@ use common_meta::node_manager::{
     Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
 };
 use common_meta::peer::Peer;
-use common_query::request::QueryRequest;
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::tracing;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
@@ -120,6 +120,13 @@ impl Datanode for RegionInvoker {
             .await
             .map_err(BoxedError::new)
             .context(meta_error::ExternalSnafu)
+    }
+
+    async fn handle_scan_bounds(
+        &self,
+        request: BatchScanBoundsRequest,
+    ) -> MetaResult<BatchScanBoundsResponse> {
+        Ok(self.region_server.handle_scan_bounds(request).await)
     }
 }
 

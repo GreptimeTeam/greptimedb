@@ -518,7 +518,7 @@ mod tests {
         CommentObjectType, CommentOnTask, CreatorGrantIntent, DdlTask, QueryContext,
         SubmitDdlTaskRequest, TriggerReason,
     };
-    use common_telemetry::common_error::ext::ErrorExt;
+    use common_telemetry::common_error::ext::{ErrorExt, RetryHint};
     use common_telemetry::info;
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
@@ -826,5 +826,38 @@ mod tests {
         );
 
         server_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_submit_ddl_task_without_reachable_metasrv_is_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let mut client = MetaClientBuilder::new(0, Role::Frontend)
+            .enable_procedure()
+            .build();
+        client.start(&[addr.as_str()]).await.unwrap();
+
+        let err = ProcedureExecutor::submit_ddl_task(
+            &client,
+            ExecutorContext {
+                query_context: Some(QueryContext::default()),
+                ..Default::default()
+            },
+            SubmitDdlTaskRequest::new(DdlTask::new_comment_on(CommentOnTask {
+                catalog_name: "greptime".to_string(),
+                schema_name: "public".to_string(),
+                object_type: CommentObjectType::Table,
+                object_name: "test_table".to_string(),
+                column_name: None,
+                object_id: None,
+                comment: None,
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::StorageUnavailable, "{err:?}");
+        assert_eq!(err.retry_hint(), RetryHint::Retryable, "{err:?}");
     }
 }

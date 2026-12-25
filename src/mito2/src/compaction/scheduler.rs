@@ -518,12 +518,16 @@ impl CompactionScheduler {
         if !status.is_compacting() {
             return Err((sender, request));
         }
-        status.request_cancel();
-
+        let request = into_ddl_request(request);
+        if matches!(request, DdlRequest::EnterStaging(_)) {
+            status.cancel_for_staging();
+        } else {
+            status.request_cancel();
+        }
         let request = SenderDdlRequest {
             region_id,
             sender,
-            request: into_ddl_request(request),
+            request,
         };
         debug!(
             "Added pending DDL request for region: {}, ddl: {:?}",
@@ -606,7 +610,7 @@ impl CompactionScheduler {
             return Ok(false);
         }
         let current_state = manifest_ctx.current_state();
-        if current_state.in_staging_session() {
+        if current_state.is_staging_or_ending() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",
                 region_id, compact_options

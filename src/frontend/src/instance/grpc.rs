@@ -45,6 +45,7 @@ use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
 use servers_api::interceptor::{GrpcQueryInterceptor, GrpcQueryInterceptorRef};
 use servers_api::query_handler::grpc::GrpcQueryHandler;
 use session::context::QueryContextRef;
+use session::hints::PROMQL_SERIES_FRAME;
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
@@ -203,8 +204,12 @@ impl GrpcQueryHandler for Instance {
                                 lookback: promql.lookback,
                                 alias: None,
                             };
+                            let mut prom_ctx = ctx.clone();
+                            if ctx.extension(PROMQL_SERIES_FRAME) == Some("v1") {
+                                Arc::make_mut(&mut prom_ctx).request_promql_series_frame();
+                            }
                             let mut result =
-                                self.do_promql_query_inner(&prom_query, ctx.clone()).await;
+                                self.do_promql_query_inner(&prom_query, prom_ctx).await;
                             ensure!(
                                 result.len() == 1,
                                 NotSupportedSnafu {

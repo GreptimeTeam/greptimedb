@@ -1148,16 +1148,13 @@ mod tests {
         let cases: Vec<(MakeError, HttpStatusCode, u64)> = vec![
             (
                 Box::new(move || {
-                    mock(
-                        StatusCode::RegionNotFound,
-                        RetryHint::RetryAfterRouteRefresh,
-                    )
+                    mock(StatusCode::TableNotFound, RetryHint::RetryAfterRouteRefresh)
                 }),
                 HttpStatusCode::SERVICE_UNAVAILABLE,
                 8,
             ),
             (
-                Box::new(move || mock(StatusCode::RegionNotFound, RetryHint::NonRetryable)),
+                Box::new(move || mock(StatusCode::TableNotFound, RetryHint::NonRetryable)),
                 HttpStatusCode::BAD_REQUEST,
                 6,
             ),
