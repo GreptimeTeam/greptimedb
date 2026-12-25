@@ -783,7 +783,7 @@ impl ExportCreate {
 }
 
 /// Returns the names of the Metric physical tables of a schema.
-pub(super) async fn get_metric_physical_tables(
+pub(crate) async fn get_metric_physical_tables(
     client: &DatabaseClient,
     catalog: &str,
     schema: &str,
