@@ -331,10 +331,10 @@ impl RecordBatchStream for EvaluatedFrameStream {
 /// Packs evaluated chunks with the pending batching its poller can support.
 ///
 /// [`PendingBatching::Immediate`] behaves exactly like [`pack_evaluated_series`]. Only
-/// [`PendingBatching::Deadline`] holds buffered rows across pending periods; the row, byte and
-/// deadline bounds, immediate first pending, prompt EOF and error handling, and timer ownership are
-/// the raw path's. The returned [`EvaluatedFrameStream`] reports whether it still retains buffered
-/// rows or an installed cursor.
+/// [`PendingBatching::Deadline`] holds buffered rows across pending periods; the row and byte
+/// bounds, immediate first pending, prompt EOF and error handling, and timer ownership are the raw
+/// path's, while the deadline is the evaluated one. The returned [`EvaluatedFrameStream`] reports
+/// whether it still retains buffered rows or an installed cursor.
 pub fn pack_evaluated_series_with(
     source: SendableEvaluatedSeriesStream,
     schema: Arc<SeriesSchema>,
@@ -961,12 +961,20 @@ impl PackBatches {
     }
 }
 
-/// How long a pending source may keep buffered rows before they are published as a batch of their
-/// own.
+/// How long a pending raw source may keep buffered rows before they are published as a batch of
+/// their own.
 ///
 /// One fixed short delay bounds how long a partially filled batch is held, so a slow producer costs
 /// at most this latency per pending period instead of one batch per series.
 const PENDING_FLUSH_DELAY: Duration = Duration::from_millis(1);
+
+/// How long a pending chunk source may keep buffered rows before they are published as a batch of
+/// their own.
+///
+/// The chunk packer is [`PackChunkStream`], which serves evaluated series; aggregate-state chunks are
+/// always packed with [`PendingBatching::Immediate`] and so never arm a deadline. The raw path keeps
+/// [`PENDING_FLUSH_DELAY`], so the two bounds are independent.
+const EVALUATED_PENDING_FLUSH_DELAY: Duration = Duration::from_millis(2);
 
 /// How a pack stream treats the rows it has buffered when its source reports `Pending`.
 ///
@@ -1000,7 +1008,7 @@ pub enum PendingBatching {
 /// The first pending period that has buffered rows publishes them immediately, so a stream whose
 /// source delivers one chunk at a time keeps its original first-batch latency. Every later pending
 /// period keeps accumulating rows until the builder is full - which [`PackBatches::advance`] reports
-/// on its own - or until [`PENDING_FLUSH_DELAY`] elapses, whichever comes first. One deadline serves
+/// on its own - or until the delay its packer arms elapses, whichever comes first. One deadline serves
 /// the whole pending period, so rows arriving meanwhile extend the batch instead of restarting the
 /// wait, and a pending source with nothing buffered arms no timer at all.
 ///
@@ -1090,6 +1098,9 @@ impl PendingFlush {
 
     /// Arms the deadline for a later pending period, keeping an armed one as it is.
     ///
+    /// `delay` is the caller's bound; an already armed deadline keeps its own origin, so later rows
+    /// never extend it.
+    ///
     /// Returns `false` when there is nothing to wait for: the caller asked for
     /// [`PendingBatching::Immediate`], no rows are buffered, or this stream is polled outside a
     /// Tokio runtime. The caller then publishes the buffered rows immediately instead of waiting for
@@ -1101,7 +1112,7 @@ impl PendingFlush {
     /// has no time driver. That is the one environment a probe could not detect and an unwind only
     /// hides, so [`PendingBatching::Deadline`] is an explicit promise of the code that builds the
     /// stream.
-    fn arm(&mut self, cx: &mut Context<'_>) -> bool {
+    fn arm(&mut self, cx: &mut Context<'_>, delay: Duration) -> bool {
         if self.batching == PendingBatching::Immediate {
             return false;
         }
@@ -1114,7 +1125,7 @@ impl PendingFlush {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return false;
         };
-        let deadline = Instant::now() + PENDING_FLUSH_DELAY;
+        let deadline = Instant::now() + delay;
         let mut timer = Box::pin(tokio::time::sleep_until(deadline));
         // Polling a fresh sleep registers the waker, and it cannot be ready at once.
         if timer.as_mut().poll(cx).is_ready() {
@@ -1197,7 +1208,7 @@ impl PackStream {
                 }
             };
         }
-        if self.pending.arm(cx) {
+        if self.pending.arm(cx, PENDING_FLUSH_DELAY) {
             return Poll::Pending;
         }
         // Either nothing is buffered here, or this stream may not wait for a deadline where it is
@@ -1413,7 +1424,7 @@ impl<C: PackChunks> PackChunkStream<C> {
             }
             return flushed;
         }
-        if self.pending.arm(cx) {
+        if self.pending.arm(cx, EVALUATED_PENDING_FLUSH_DELAY) {
             return Poll::Pending;
         }
         self.publish_buffered()

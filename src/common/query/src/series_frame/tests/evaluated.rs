@@ -29,6 +29,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
@@ -52,8 +53,9 @@ use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
 use futures_util::{Stream, StreamExt};
 
 use super::super::{
-    PENDING_FLUSH_DELAY, PendingBatching, SendableEvaluatedSeriesStream, pack_evaluated_series,
-    pack_evaluated_series_with, series_frame_ordering, unpack_evaluated_series, unpack_raw_series,
+    EVALUATED_PENDING_FLUSH_DELAY, PendingBatching, SendableEvaluatedSeriesStream,
+    pack_evaluated_series, pack_evaluated_series_with, series_frame_ordering,
+    unpack_evaluated_series, unpack_raw_series,
 };
 use super::{
     CountingWake, df_source, evaluated_grid, evaluated_schema, expect_batch, poll_packed, schema,
@@ -1604,20 +1606,33 @@ async fn evaluated_deadline_publishes_first_pending_at_once_and_batches_later_ro
     let b = labels("b");
     let c = labels("c");
     source.send_chunk((series(&[(2, 1)], vec![Some(3.0)], b.clone()), true));
-    source.send_chunk((series(&[(3, 1)], vec![Some(4.0)], c.clone()), true));
     let wakes = wake.0.load(Ordering::SeqCst);
     assert!(matches!(poll_packed(&mut packed, &waker), Poll::Pending));
     assert_eq!(
-        5,
+        4,
         polls.load(Ordering::SeqCst),
-        "two chunks and one Pending poll"
+        "one chunk and one Pending poll"
     );
     assert_eq!(
         wakes,
         wake.0.load(Ordering::SeqCst),
         "no wake before the deadline"
     );
-    tokio::time::advance(PENDING_FLUSH_DELAY).await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(
+        wakes,
+        wake.0.load(Ordering::SeqCst),
+        "the deadline still has a millisecond left"
+    );
+    source.send_chunk((series(&[(3, 1)], vec![Some(4.0)], c.clone()), true));
+    assert!(matches!(poll_packed(&mut packed, &waker), Poll::Pending));
+    assert_eq!(
+        6,
+        polls.load(Ordering::SeqCst),
+        "one chunk and one Pending poll"
+    );
+    let wakes = wake.0.load(Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(
         wake.0.load(Ordering::SeqCst) - wakes,
         1,
@@ -1782,7 +1797,7 @@ async fn evaluated_deadline_publishes_row_cap_batch_before_deadline_and_tail_at_
     assert_eq!(SeriesFrameBuilder::DEFAULT_MAX_ROWS, full.num_rows());
     assert!(matches!(poll_packed(&mut packed, &waker), Poll::Pending));
     let wakes = wake.0.load(Ordering::SeqCst);
-    tokio::time::advance(PENDING_FLUSH_DELAY).await;
+    tokio::time::advance(EVALUATED_PENDING_FLUSH_DELAY).await;
     assert_eq!(
         wake.0.load(Ordering::SeqCst) - wakes,
         1,
