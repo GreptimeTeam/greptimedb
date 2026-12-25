@@ -1118,7 +1118,8 @@ impl BatchingTask {
             .await
     }
 
-    fn set_last_execution_error(&self, res: &Result<Option<(usize, Duration)>, Error>) {
+    pub fn set_last_execution_error(&self, out: &ExecuteOnceOutcome) {
+        let res = &out.result;
         let err_msg = if let Err(error) = res {
             Some(limit_error_size(error))
         } else {
@@ -1142,7 +1143,7 @@ impl BatchingTask {
                     new_query: None,
                     result: Err(err),
                 };
-                self.set_last_execution_error(&res.result);
+                self.set_last_execution_error(&res);
                 return res;
             }
         };
@@ -1165,11 +1166,12 @@ impl BatchingTask {
             // unsafe incremental delta is skipped) and currently still clears the error here;
             // distinguishing actual execution success (`Ok(Some(_))`) from skipped rounds
             // and refining full error state-machine semantics is deferred to a follow-up.
-            self.set_last_execution_error(&res);
-            ExecuteOnceOutcome {
+            let out = ExecuteOnceOutcome {
                 new_query: Some(new_query),
                 result: res,
-            }
+            };
+            self.set_last_execution_error(&out);
+            out
         } else {
             // No dirty data to execute: keep any previously recorded execution error rather
             // than treating an idle round as a successful recovery.
@@ -2117,7 +2119,7 @@ impl BatchingTask {
                     new_query: None,
                     result: Err(e),
                 };
-                self.set_last_execution_error(&res.result);
+                self.set_last_execution_error(&res);
                 return res;
             }
         };
