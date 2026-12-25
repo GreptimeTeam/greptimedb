@@ -30,6 +30,7 @@ use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{Expr, Operator, Volatility};
 use datatypes::arrow::array::ArrayRef;
@@ -1532,11 +1533,16 @@ impl ParquetReaderBuilder {
 /// is `json_get` with two arguments or a typed NULL third argument, or one of the two-argument
 /// typed `json_get` functions. Object keys and single fixed numeric indices are bounded; other
 /// selectors, disjunctions, `IS NULL`, negated and wrapped forms are not.
+///
+/// Returns an empty list instead when a conjunction that bounds no path holds a supported call
+/// whose constant path does not parse. Such a call fails the query wherever it is evaluated, so
+/// no row group may be pruned before it runs.
 fn collect_json2_non_null_paths(
     exprs: &[Expr],
     metadata: &RegionMetadataRef,
 ) -> Vec<(String, Vec<JsonPathSegment>)> {
     let mut targets = Vec::new();
+    let mut unbounded = Vec::new();
     for expr in exprs.iter().flat_map(split_conjunction) {
         let target = match expr {
             Expr::BinaryExpr(binary)
@@ -1583,21 +1589,42 @@ fn collect_json2_non_null_paths(
             }
             _ => None,
         };
-        if let Some(target) = target {
-            targets.push(target);
+        match target {
+            Some(target) => targets.push(target),
+            None => unbounded.push(expr),
         }
+    }
+    // Without a bounded path, or with every conjunction bounding one, there is nothing to check.
+    if targets.is_empty() || unbounded.is_empty() {
+        return targets;
+    }
+    if unbounded.iter().any(|expr| has_invalid_json_get_path(expr)) {
+        return Vec::new();
     }
     targets
 }
 
-/// Returns the non-null path of a direct supported `json_get` call in `metadata`.
-fn json_get_non_null_path(
-    expr: &Expr,
-    metadata: &RegionMetadataRef,
-) -> Option<(String, Vec<JsonPathSegment>)> {
-    let Expr::ScalarFunction(func) = expr else {
-        return None;
-    };
+/// Returns whether `expr` holds a supported `json_get` call with a constant path that fails to
+/// parse.
+fn has_invalid_json_get_path(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        let Expr::ScalarFunction(func) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        found = json_get_supported_path(func)
+            .is_some_and(|path| json_get::json_path_segments(path).is_err());
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
+}
+
+/// Returns the constant path text of a supported `json_get`-family call in `func`.
+fn json_get_supported_path(func: &ScalarFunction) -> Option<&str> {
     if func.func.name() == json_get::NAME {
         if !(2..=3).contains(&func.args.len()) {
             return None;
@@ -1619,6 +1646,19 @@ fn json_get_non_null_path(
         return None;
     }
 
+    func.args[1].as_literal()?.try_as_str().flatten()
+}
+
+/// Returns the non-null path of a direct supported `json_get` call in `metadata`.
+fn json_get_non_null_path(
+    expr: &Expr,
+    metadata: &RegionMetadataRef,
+) -> Option<(String, Vec<JsonPathSegment>)> {
+    let Expr::ScalarFunction(func) = expr else {
+        return None;
+    };
+    let path = json_get_supported_path(func)?;
+
     let Expr::Column(column) = &func.args[0] else {
         return None;
     };
@@ -1626,7 +1666,6 @@ fn json_get_non_null_path(
     if !column_meta.column_schema.data_type.is_json2() {
         return None;
     }
-    let path = func.args[1].as_literal()?.try_as_str().flatten()?;
     let path = json_get::json_path_segments(path).ok()??;
     if path.is_empty() {
         return None;
@@ -5495,6 +5534,100 @@ mod tests {
         }
     }
 
+    /// A filter whose constant JSON path does not parse keeps the batch from pruning on its
+    /// valid siblings, so the call still fails the query instead of matching nothing.
+    #[test]
+    fn test_collect_json2_non_null_paths_rejects_invalid_path() {
+        use datafusion_expr::expr::Cast;
+
+        let (metadata, _) = json2_test_metadata();
+        let paths = |exprs: Vec<Expr>| collect_json2_non_null_paths(&exprs, &metadata);
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let missing = vec![("j".to_string(), vec![key("missing")])];
+        // The file stores `missing` only in the remainder of `j`, so it bounds a path.
+        let bounded = || binary_expr(json_get_expr(col("j"), "missing"), Operator::Eq, lit(1_i64));
+
+        let calls = [
+            json_get_expr(col("j"), "bad["),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetFloat::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetString::default()))),
+                col("j"),
+                "bad[",
+            ),
+            json_get_expr_with(
+                Arc::new(create_udf(Arc::new(JsonGetBool::default()))),
+                col("j"),
+                "bad[",
+            ),
+        ];
+        // The bounded sibling alone bounds `j.missing`; every case below must cancel it.
+        assert_eq!(missing.clone(), paths(vec![bounded()]));
+
+        for call in calls {
+            let invalid = || binary_expr(call.clone(), Operator::Gt, lit(0_i64));
+            // Two filters in either order, and both conjuncts of one filter.
+            assert!(paths(vec![invalid(), bounded()]).is_empty(), "{call:?}");
+            assert!(paths(vec![bounded(), invalid()]).is_empty(), "{call:?}");
+            assert!(paths(vec![invalid().and(bounded())]).is_empty(), "{call:?}");
+
+            // Nested in a shape that bounds no path on its own.
+            let nested = [
+                Expr::Not(Box::new(invalid())),
+                binary_expr(invalid(), Operator::Or, bounded()),
+                invalid().alias("v"),
+                Expr::Cast(Cast {
+                    expr: Box::new(invalid()),
+                    field: Arc::new(Field::new("v", DataType::Int64, true)),
+                }),
+            ];
+            for expr in nested {
+                assert!(paths(vec![expr.clone(), bounded()]).is_empty(), "{expr:?}");
+                assert!(paths(vec![bounded(), expr]).is_empty(), "{expr:?}");
+            }
+        }
+
+        // A path the statistics cannot describe is not an error: the valid sibling still counts.
+        for path in ["a[*].x", "a.*", "a[last].x", "a[0,1].x", "$", ""] {
+            let call = binary_expr(json_get_expr(col("j"), path), Operator::Gt, lit(0_i64));
+            assert_eq!(
+                missing.clone(),
+                paths(vec![call.clone(), bounded()]),
+                "{path}"
+            );
+            assert_eq!(missing.clone(), paths(vec![bounded(), call]), "{path}");
+        }
+        // A path that is not a literal is not a constant path.
+        let dynamic = binary_expr(
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                JsonGetWithType::udf(),
+                vec![col("j"), col("ts")],
+            )),
+            Operator::Gt,
+            lit(0_i64),
+        );
+        assert_eq!(missing, paths(vec![dynamic, bounded()]));
+
+        // A lone invalid path bounds nothing, so there is nothing to prune.
+        assert!(
+            paths(vec![binary_expr(
+                json_get_expr(col("j"), "bad["),
+                Operator::Gt,
+                lit(0_i64)
+            )])
+            .is_empty()
+        );
+    }
+
     /// Builds a flat JSON2 SST batch holding `values` (JSON text) in its `j` column.
     fn json2_flat_batch(
         values: &[&str],
@@ -5799,6 +5932,67 @@ mod tests {
                 }
                 None => assert!(selection.is_none(), "valid statistics prune"),
             }
+        }
+        Ok(())
+    }
+
+    /// A filter whose constant JSON path does not parse keeps the row groups its valid sibling
+    /// would prune, so the call still fails the query instead of matching nothing.
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_row_groups_for_invalid_path()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"a": {"x": 1}}"#, r#"{"a": {"x": 2}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let bounded = || binary_expr(json_get_expr(col("j"), "missing"), Operator::Eq, lit(1_i64));
+        let invalid = || {
+            binary_expr(
+                json_get_expr_with(
+                    Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                    col("j"),
+                    "bad[",
+                ),
+                Operator::Gt,
+                lit(0_i64),
+            )
+        };
+
+        // The valid filter alone prunes every row group.
+        let selection = build_json2_selection(
+            &store,
+            &handle,
+            metadata.clone(),
+            Predicate::new(vec![bounded()]),
+            None,
+            false,
+        )
+        .await?;
+        assert!(selection.is_none());
+
+        // The invalid path keeps them in either order and behind `NOT`.
+        for exprs in [
+            vec![invalid(), bounded()],
+            vec![bounded(), invalid()],
+            vec![Expr::Not(Box::new(invalid())), bounded()],
+        ] {
+            let selection = build_json2_selection(
+                &store,
+                &handle,
+                metadata.clone(),
+                Predicate::new(exprs),
+                None,
+                false,
+            )
+            .await?
+            .ok_or("an invalid JSON path keeps every row group")?;
+            assert_eq!(2, selection.row_group_count());
         }
         Ok(())
     }
