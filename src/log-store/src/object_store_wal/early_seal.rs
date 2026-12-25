@@ -199,7 +199,8 @@ enum State {
 ///   wins [`KEEP_WINS`] pairs before it loses [`MAX_LOSSES`], and ends
 ///   otherwise.
 /// - A pair without any bytes ends the test and early sealing with it, and
-///   leaves the test period as it is.
+///   leaves the test period as it is. So does a batch that fails during a
+///   test: its bytes were counted when they came.
 ///
 /// Between tests without early sealing the policy watches how bytes arrive. A
 /// writer that sends its next request once the last one is answered appends
@@ -271,6 +272,15 @@ impl EarlySealPolicy {
             self.tick.waiting_bytes += bytes as u64;
         } else {
             self.tick.idle_bytes += bytes as u64;
+        }
+    }
+
+    /// Ends a running test, and early sealing with it, because a batch failed
+    /// whose bytes the test has counted. The test period stays as it is.
+    pub(crate) fn batch_failed(&mut self) {
+        if self.is_testing() {
+            self.next_test = self.since + self.test_period;
+            self.state = State::Off;
         }
     }
 
@@ -1243,6 +1253,44 @@ mod tests {
             [("off", 1), ("starts", START), ("off", 160), ("starts", 1)].as_slice(),
             states
         );
+    }
+
+    #[test]
+    fn test_policy_ends_a_test_at_a_failed_batch() {
+        let fails_at = |failed_at: usize, ticks: usize| {
+            states(ticks, move |policy, now, at| {
+                waiting_tick(policy, now);
+                if at == failed_at {
+                    policy.batch_failed();
+                }
+            })
+        };
+        // A batch fails in the second pair of the test that would start
+        // early sealing. The next test comes one period later, not two.
+        let failed_at = PAIR + 5;
+        let expected = [
+            ("off", 1),
+            ("starts", failed_at),
+            ("off", 80),
+            ("starts", 1),
+        ];
+        assert_eq!(expected.as_slice(), fails_at(failed_at, failed_at + 82));
+
+        // A batch fails in the test that would keep early sealing.
+        let failed_at = START + 85;
+        let expected = [
+            ("off", 1),
+            ("starts", START),
+            ("on", 80),
+            ("keeps", 5),
+            ("off", 80),
+            ("starts", 1),
+        ];
+        assert_eq!(expected.as_slice(), fails_at(failed_at, failed_at + 82));
+
+        // A batch that fails between two tests changes nothing.
+        let expected = [("off", 1), ("starts", START), ("on", 80), ("keeps", 1)];
+        assert_eq!(expected.as_slice(), fails_at(START + 10, START + 82));
     }
 
     #[test]

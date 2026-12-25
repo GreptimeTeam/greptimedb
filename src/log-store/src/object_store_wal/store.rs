@@ -2720,6 +2720,9 @@ impl Actor {
     fn roll_back(&mut self, error: Arc<Error>) {
         let stopped = self.is_stopped();
         let backlog_dropped = !self.open_batch.is_empty() || !self.sealed.is_empty();
+        if backlog_dropped && let Some(policy) = &mut self.early_seal_policy {
+            policy.batch_failed();
+        }
         let failure = || {
             if stopped {
                 ObjectStoreWalStoppedSnafu.build()
@@ -8390,6 +8393,35 @@ mod tests {
         let next = submit(&store, region(1), "next").await;
         let next = timeout(WAIT, next).await.unwrap().unwrap();
         assert_eq!(id(2, 1), next.last_entry_ids[&region(1)]);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_test_ends_when_a_batch_fails() {
+        let _serialized = SERIALIZED.lock().await;
+        // The wait is long, so the batch stays open in either half of a pair.
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_secs(1800), true);
+        let store = open(memory_store(), &cfg).await;
+        let permit = Arc::new(TestIoPermit(AtomicBool::new(true)));
+        store.set_io_permit(permit.clone()).unwrap();
+        inspect_actor(&store, |a| {
+            a.early_seal_policy = Some(EarlySealPolicy::one_pair_short());
+        })
+        .await;
+        let failed = submit(&store, region(1), "failed").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+
+        permit.0.store(false, Ordering::Release);
+        assert!(store.seal_open_batch().await.is_err());
+        assert!(timeout(WAIT, failed).await.unwrap().is_err());
+        let state = inspect_actor(&store, |a| {
+            let policy = a.early_seal_policy.as_ref().unwrap();
+            (policy.is_testing(), policy.seals_early())
+        })
+        .await;
+        assert_eq!((false, false), state);
+
+        permit.0.store(true, Ordering::Release);
         store.stop().await.unwrap();
     }
 
