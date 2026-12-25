@@ -1223,6 +1223,17 @@ impl SamplesFormatReader for SamplesReadRecorder {
     }
 }
 
+fn partition_zero_convert_cost(metrics: &ExecutionPlanMetricsSet) -> usize {
+    // DataFusion's Time aggregation adds at least 1 ns even for a zero timer.
+    let recorded = metrics.clone_inner();
+    let mut costs = recorded
+        .iter()
+        .filter(|metric| metric.partition() == Some(0) && metric.value().name() == "convert_cost");
+    let cost = costs.next().expect("missing partition 0 convert_cost");
+    assert!(costs.next().is_none());
+    cost.value().as_usize()
+}
+
 #[tokio::test]
 async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     use common_time::{Timestamp, range::TimestampRange};
@@ -1298,7 +1309,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let result = stream.try_collect::<Vec<_>>().await.unwrap();
     let recorded = metrics.clone_inner();
     let nanos = |name| recorded.sum_by_name(name).unwrap().as_usize();
-    assert!(nanos("convert_cost") > 0);
+    assert!(partition_zero_convert_cost(&metrics) > 0);
     assert_eq!(
         recorded.elapsed_compute().unwrap(),
         nanos("scan_cost") + nanos("yield_cost")
@@ -2039,6 +2050,138 @@ async fn raw_series_scan_uses_direct_path_for_safe_last_row_after_merge() {
     assert!(counts["float_put_blocks"].as_u64().unwrap() > 0);
     assert!(metrics["num_sst_batches"].as_u64().unwrap() > 0);
     assert_eq!(0, metrics["num_sst_record_batches"].as_u64().unwrap());
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_last_row_raw_output_matches_ordinary_scan_with_skipped_inputs() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for offset in 0..32 {
+        write_with_tags(
+            &engine,
+            &region,
+            1,
+            1000 + offset,
+            Some(10_000.0 + offset as f64),
+            &["a", "x"],
+        )
+        .await;
+        write_with_tags(
+            &engine,
+            &region,
+            2,
+            1000 + offset,
+            Some(20_000.0 + offset as f64),
+            &["b", "y"],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    for offset in 0..32 {
+        write_with_tags(
+            &engine,
+            &region,
+            1,
+            2000 + offset,
+            Some(30_000.0 + offset as f64),
+            &["a", "x"],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let (full_rows, full_reported) =
+        scan_rows(&engine, region.region_id, ScanRequest::default()).await;
+    assert_eq!(96, full_rows.len());
+    let full_requested = narthex_bytes(&full_reported, "requested");
+    let full_blocks = narthex_count(&full_reported, "blocks");
+    assert!(full_requested > 0);
+    assert!(full_blocks > 0);
+
+    let metadata = region.version().metadata.clone();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    input.predicate = PredicateGroup::new(&metadata, &[]).unwrap();
+    input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+    let scan = SeriesScan::new(input);
+    let binding = labels(scan.metadata());
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    assert!(scan.raw_series_schema(&binding).unwrap().is_some());
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    let data = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    assert!(data.direct_raw_output());
+
+    let mut direct = Vec::new();
+    for chunk in &chunks {
+        let SeriesIdentity::Metric(id) = &chunk.identity else {
+            panic!("expected metric identity");
+        };
+        for row in 0..chunk.time.len() {
+            let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(row) else {
+                panic!("expected float field");
+            };
+            direct.push((
+                id.table_id,
+                id.tsid,
+                chunk.time.timestamp(row).unwrap(),
+                value,
+            ));
+        }
+    }
+    direct.sort_unstable_by_key(|(table_id, tsid, time, _)| (*table_id, *tsid, *time));
+    let expected: Vec<(u32, u64, i64, f64)> =
+        vec![(10, 1, 2031, 30_031.0), (10, 2, 1031, 20_031.0)];
+    assert_eq!(expected, direct);
+
+    let reported = verbose_metrics(&scan);
+    let requested = narthex_bytes(&reported, "requested");
+    let blocks = narthex_count(&reported, "blocks");
+    assert!(requested > 0 && requested < full_requested);
+    assert!(blocks > 0 && blocks < full_blocks);
+    assert_eq!(0, partition_zero_convert_cost(&metrics));
+
+    let (mut ordinary, _) = scan_rows(
+        &engine,
+        region.region_id,
+        ScanRequest {
+            series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+            ..Default::default()
+        },
+    )
+    .await;
+    ordinary.sort_unstable_by_key(|(table_id, tsid, time, _)| (*table_id, *tsid, *time));
+    assert_eq!(expected, ordinary);
+
+    let direct_metrics = ExecutionPlanMetricsSet::new();
+    let partition_metrics = crate::read::series_scan::new_partition_metrics(
+        &scan.stream_ctx,
+        false,
+        &direct_metrics,
+        0,
+        &scan.metrics_list,
+    );
+    let mut outputs = data
+        .read_output(
+            0..data.candidates.len(),
+            data.direct_raw_output(),
+            partition_metrics,
+        )
+        .unwrap();
+    let mut raw_outputs = 0;
+    while let Some(output) = outputs.try_next().await.unwrap() {
+        assert!(matches!(output, PreparedOutput::Raw(_)));
+        raw_outputs += 1;
+    }
+    assert!(raw_outputs > 0);
+
     engine.stop().await.unwrap();
 }
 
