@@ -1317,7 +1317,6 @@ mod tests {
         assert!(decoded.may_contain("data", 0, &path(&["k0", "v"])));
         assert!(decoded.may_contain("data", 0, &path(&["k255", "v"])));
         assert!(!decoded.may_contain("data", 0, &path(&["k256"])));
-        // The value is validated once, so nested leaves stay described.
         assert!(!decoded.may_contain("data", 0, &path(&["k0", "missing"])));
 
         let long = "k".repeat(1024);

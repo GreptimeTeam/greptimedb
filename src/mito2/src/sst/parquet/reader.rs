@@ -5665,7 +5665,7 @@ mod tests {
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
         let handle = sst_file_handle(1, 2);
-        let metadata = write_json2_stats_file(
+        write_json2_stats_file(
             &store,
             &handle,
             &[r#"{"a": {"x": 1}}"#],
