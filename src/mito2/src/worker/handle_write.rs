@@ -1510,10 +1510,24 @@ pub(crate) mod tests {
         skip_wal: bool,
     ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
         let version_control = Arc::new(VersionControlBuilder::new().build());
-        let mut ctx = RegionWriteCtx::new(
+        ctx_with_provider(
             region_id,
             &version_control,
             Provider::raft_engine_provider(region_id.as_u64()),
+            skip_wal,
+        )
+    }
+
+    fn ctx_with_provider(
+        region_id: RegionId,
+        version_control: &crate::region::version::VersionControlRef,
+        provider: Provider,
+        skip_wal: bool,
+    ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
+        let mut ctx = RegionWriteCtx::new(
+            region_id,
+            version_control,
+            provider,
             None,
             WriteSource::Request,
         );
@@ -1540,6 +1554,147 @@ pub(crate) mod tests {
             skip_wal,
         );
         (ctx, rx)
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_submit_cannot_acknowledge_a_write() {
+        let id = RegionId::new(1, 1);
+        let (release, held) = oneshot::channel();
+        let store = Arc::new(MockLogStore {
+            held_submit: std::sync::Mutex::new(Some(held)),
+            ..Default::default()
+        });
+        let wal = Wal::new(store.clone());
+        let (ctx, row_rx) = new_region_ctx(id, false);
+        let vc = ctx.version_control().clone();
+        let other = RegionId::new(1, 2);
+        let other_vc = Arc::new(VersionControlBuilder::new().build());
+        let mut bulk = RegionWriteCtx::new(
+            other,
+            &other_vc,
+            Provider::object_store_provider(other, "wal".into()),
+            None,
+            WriteSource::Request,
+        );
+        let (tx, bulk_rx) = oneshot::channel();
+        assert!(bulk.push_bulk(OptionOutputTx::from(tx), new_bulk_part(2), None, false));
+        let submission = async move {
+            let mut contexts = HashMap::from([(id, ctx), (other, bulk)]);
+            submit_wal(&wal, &mut contexts).await
+        };
+        // Poll up to the suspended submit and cancel the owner of both contexts.
+        assert!(submission.now_or_never().is_none());
+        assert!(store.held_submit.lock().unwrap().is_none());
+        assert!(release.send(()).is_err());
+        for v in [&vc, &other_vc] {
+            assert_eq!(0, v.committed_sequence());
+            assert!(v.current().version.memtables.is_empty());
+        }
+        let results = [row_rx.await.unwrap(), bulk_rx.await.unwrap()];
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_install_cannot_acknowledge_a_write() {
+        let id = RegionId::new(1, 1);
+        let vc = Arc::new(VersionControlBuilder::new().build());
+        let mut ctx = RegionWriteCtx::new(
+            id,
+            &vc,
+            Provider::object_store_provider(id, "wal".into()),
+            None,
+            WriteSource::Request,
+        );
+        let (tx, rx) = oneshot::channel();
+        assert!(ctx.push_bulk(OptionOutputTx::from(tx), new_bulk_part(2), None, false));
+        let wal = Wal::new(Arc::new(MockLogStore::default()));
+        let mut contexts = HashMap::from([(id, ctx)]);
+        let ticket = submit_ticket(&wal, &mut contexts).await;
+        assert!(complete_wal(ticket.await, &mut contexts));
+        let _barrier =
+            crate::region_write_ctx::test_hooks::arm_bulk_install_barrier(id, vc.clone());
+        let mut ctx = contexts.remove(&id).unwrap();
+        assert!(ctx.write_memtables().now_or_never().is_none());
+        drop(ctx);
+        assert_eq!(0, vc.committed_sequence());
+        assert!(vc.current().version.memtables.is_empty());
+        let result = rx.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_object_wal_submit_does_not_reply_success() {
+        use common_base::readable_size::ReadableSize;
+        use common_wal::config::object_store::FIXED_DIRECTORY_GENERATION;
+        use log_store::ObjectStoreLogStore;
+        use object_store::ObjectStore;
+        use object_store::services::Memory;
+
+        use crate::engine::object_store_wal_test::{stored_entry_ids, wal_config};
+
+        let mut config = wal_config();
+        config.max_batch_bytes = ReadableSize(1);
+        let prefix = config.node_prefix(0, FIXED_DIRECTORY_GENERATION);
+        let backend = ObjectStore::new(Memory::default()).unwrap();
+        let store =
+            ObjectStoreLogStore::try_new(backend.clone(), &config, 0, FIXED_DIRECTORY_GENERATION)
+                .await
+                .unwrap();
+        let filler = RegionId::new(1, 1);
+        let provider = Provider::object_store_provider(filler, prefix.clone());
+        store.hold_creates();
+        let mut tickets = Vec::new();
+        // Seven batches can seal. One more waits in the actor and 16 in the append channel.
+        for i in 1..=24 {
+            let entry = store.entry(vec![i as u8], i, filler, &provider).unwrap();
+            let ticket =
+                tokio::time::timeout(Duration::from_secs(5), store.submit_batch(vec![entry]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            tickets.push(ticket);
+        }
+        let id = RegionId::new(1, 2);
+        let vc = Arc::new(VersionControlBuilder::new().build());
+        let (ctx, mut rx) =
+            ctx_with_provider(id, &vc, Provider::object_store_provider(id, prefix), false);
+        let wal = Wal::new(store.clone());
+        let mut owner = Box::pin(async move {
+            let mut contexts = HashMap::from([(id, ctx)]);
+            submit_wal(&wal, &mut contexts).await
+        });
+        assert!(owner.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(owner);
+        let result = rx.await.unwrap();
+        store.release_creates();
+        for ticket in tickets {
+            tokio::time::timeout(Duration::from_secs(5), ticket)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(0, vc.committed_sequence());
+        assert!(vc.current().version.memtables.is_empty());
+        store.stop().await.unwrap();
+        drop(store);
+        let reopened =
+            ObjectStoreLogStore::try_new(backend, &config, 0, FIXED_DIRECTORY_GENERATION)
+                .await
+                .unwrap();
+        let controls = stored_entry_ids(&reopened, filler).await;
+        let target = stored_entry_ids(&reopened, id).await;
+        reopened.stop().await.unwrap();
+        assert_eq!(24, controls.len());
+        assert!(target.is_empty());
+        assert!(
+            result.is_err(),
+            "cancelled write returned {result:?}, recovered {} control entries and {target:?} for the cancelled region",
+            controls.len()
+        );
     }
 
     #[tokio::test]
