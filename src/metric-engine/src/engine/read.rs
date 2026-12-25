@@ -385,7 +385,7 @@ mod test {
     use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
     use mito2::config::MitoConfig;
     use store_api::region_engine::{BoundTag, RawLabelSource};
-    use store_api::region_engine::{PrepareRequest, QueryScanContext};
+    use store_api::region_engine::{PrepareRequest, QueryScanContext, ScanSplit, ScanSplitKind};
     use store_api::region_request::{RegionFlushRequest, RegionPutRequest, RegionRequest};
     use store_api::storage::{TimeSeriesDistribution, TimeSeriesRowSelector};
 
@@ -938,7 +938,10 @@ mod test {
             .await
             .unwrap();
         assert_eq!(scanner.properties().exact_num_rows(), None);
-        let split = scanner.take_statistics_split().unwrap();
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("expected a statistics split");
+        };
         assert_eq!(split.exact_rows(), Some(10));
         let data_region_id = utils::to_data_region_id(env.default_physical_region_id());
         assert!(split.residual.properties().is_logical_region());
@@ -1053,7 +1056,10 @@ mod test {
             .unwrap();
         // logical_a's SST is answered from metadata (`[10_000..=12_000]`),
         // while logical_b's disjoint SST stays residual without leaking `[1_000..=25_000]`.
-        let split = scanner.take_statistics_split().unwrap();
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("expected a statistics split");
+        };
         assert_eq!(split.stats.exact_rows, Some(3));
         assert_eq!(
             split.stats.columns[&ts_id].min_value,
@@ -1111,7 +1117,11 @@ mod test {
             .await
             .unwrap();
         assert!(shared_scanner.properties().metadata_aggr_stats().is_none());
-        assert!(shared_scanner.take_statistics_split().is_none());
+        assert!(
+            shared_scanner
+                .take_split(ScanSplitKind::Statistics)
+                .is_none()
+        );
     }
 
     #[tokio::test]

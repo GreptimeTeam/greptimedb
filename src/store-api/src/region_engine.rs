@@ -897,7 +897,7 @@ impl TimeRangeFingerprint {
 /// A scan of the rows matching term filters split into two source-disjoint
 /// scans.
 #[derive(Debug)]
-pub struct TermSelection {
+pub struct TermRowsSplit {
     /// Scan of the sources whose term filter rows are proven, without the
     /// filtered column and already restricted to the matching rows.
     pub proven: RegionScannerRef,
@@ -935,6 +935,21 @@ impl StatisticsSplit {
     }
 }
 
+/// Which kind of [`ScanSplit`] an optimizer rule takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSplitKind {
+    Statistics,
+    TermRows,
+}
+
+/// Sources of a scan an engine split off for an optimizer rule to rewrite the
+/// plan with. An engine prepares at most one split per scan.
+#[derive(Debug)]
+pub enum ScanSplit {
+    Statistics(StatisticsSplit),
+    TermRows(TermRowsSplit),
+}
+
 /// A scanner that provides a way to scan the region concurrently.
 ///
 /// The scanner splits the region into partitions so that each partition can be scanned concurrently.
@@ -944,24 +959,21 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
 
     /// Borrows the metadata statistics of a prepared split without consuming
     /// it, allowing an optimizer rule to validate all aggregate expressions
-    /// before committing to [`Self::take_statistics_split`].
+    /// before taking it with [`Self::take_split`].
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
         None
     }
 
-    /// Takes the source split an engine prepared for a scan hinted with
-    /// `metadata_aggr_hint`. On success the caller must replace this scanner
-    /// with the residual scan and merge `stats` once. Partition assignments
-    /// must use the residual scanner's ranges.
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
-        None
-    }
-
-    /// Takes the term selection an engine prepared for a scan hinted with
-    /// `select_term_rows`. On success the caller must replace this scan with
-    /// the union of both scans, applying the term filters to the residual
-    /// scan only.
-    fn take_term_selection(&mut self) -> Option<TermSelection> {
+    /// Takes the split of `kind` an engine prepared for this scan, if any.
+    ///
+    /// A [`ScanSplit::Statistics`] answers a scan hinted with
+    /// `metadata_aggr_hint`: the caller must replace this scanner with the
+    /// residual scan and merge `stats` once, and partition assignments must use
+    /// the residual scanner's ranges. A [`ScanSplit::TermRows`] answers a scan
+    /// hinted with `select_term_rows`: the caller must replace this scan with
+    /// the union of both scans, applying the term filters to the residual scan
+    /// only.
+    fn take_split(&mut self, _kind: ScanSplitKind) -> Option<ScanSplit> {
         None
     }
 

@@ -77,8 +77,8 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
-    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TableScanProgress,
-    TimeRangeRows,
+    RawLabelSource, RawSeriesStream, RegionScannerRef, ScanSplit, ScanSplitKind,
+    SendableRawSeriesStream, TableScanProgress, TimeRangeRows,
 };
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
@@ -739,10 +739,7 @@ impl RegionScanExec {
     /// no split, or if the scan was partitioned or received dynamic filters
     /// since the split was prepared.
     pub fn take_statistics_split(&self) -> DfResult<Option<(MetadataAggrStats, Self)>> {
-        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
-            return Ok(None);
-        }
-        let Some(split) = self.scanner.lock().unwrap().take_statistics_split() else {
+        let Some(ScanSplit::Statistics(split)) = self.take_split(ScanSplitKind::Statistics) else {
             return Ok(None);
         };
         // `new` only reads the distribution from the request.
@@ -762,10 +759,7 @@ impl RegionScanExec {
     /// ordering. Returns `None` if there is no selection, or if the scan was
     /// partitioned or received dynamic filters.
     pub fn take_term_selection(&self) -> DfResult<Option<(Self, Self)>> {
-        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
-            return Ok(None);
-        }
-        let Some(selection) = self.scanner.lock().unwrap().take_term_selection() else {
+        let Some(ScanSplit::TermRows(selection)) = self.take_split(ScanSplitKind::TermRows) else {
             return Ok(None);
         };
         // Neither part keeps this scan's series layout or ordering.
@@ -779,6 +773,15 @@ impl RegionScanExec {
             Ok::<_, DataFusionError>(part)
         };
         Ok(Some((part(selection.proven)?, part(selection.residual)?)))
+    }
+
+    /// Takes the split of `kind` the scanner prepared, unless the scan was
+    /// partitioned or received dynamic filters since.
+    fn take_split(&self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
+            return None;
+        }
+        self.scanner.lock().unwrap().take_split(kind)
     }
 
     /// Adds dynamic filters directly to the underlying region scanner predicate.

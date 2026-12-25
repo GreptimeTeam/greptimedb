@@ -23,8 +23,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use catalog_api::error::Result as CatalogResult;
 use catalog_api::{CatalogManager, CatalogManagerRef};
-use common_catalog::consts::FILE_ENGINE;
-use common_catalog::consts::RELATIONAL_ENGINE;
+use common_catalog::consts::{FILE_ENGINE, MITO_ENGINE, RELATIONAL_ENGINE};
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, Session};
@@ -432,7 +431,9 @@ impl DummyTableProvider {
     /// hide it from the Top-K scan optimizations.
     pub(crate) fn needs_select_term_rows(&self) -> bool {
         let request = self.scan_request.lock().unwrap();
-        self.engine.name() == "mito" && !request.select_term_rows && request.time_topk.is_none()
+        self.engine.name() == MITO_ENGINE
+            && !request.select_term_rows
+            && request.time_topk.is_none()
     }
 
     pub(crate) fn with_select_term_rows(&self) {
@@ -441,7 +442,7 @@ impl DummyTableProvider {
 
     /// Whether this Mito scan may still be told about a time-index Top-K.
     pub(crate) fn needs_time_topk(&self) -> bool {
-        self.engine.name() == "mito" && self.scan_request.lock().unwrap().time_topk.is_none()
+        self.engine.name() == MITO_ENGINE && self.scan_request.lock().unwrap().time_topk.is_none()
     }
 
     pub(crate) fn with_time_topk(&self, topk: TimeTopK) {

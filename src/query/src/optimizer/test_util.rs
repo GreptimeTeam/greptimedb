@@ -40,9 +40,9 @@ use store_api::metadata::{
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::region_engine::{
     PartitionRange, PrepareRequest, QueryScanContext, RegionEngine, RegionRole, RegionScanner,
-    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
-    ScannerProperties, SetRegionRoleStateResponse, SettableRegionRoleState, SinglePartitionScanner,
-    StatisticsSplit, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse, ScanSplit,
+    ScanSplitKind, ScannerProperties, SetRegionRoleStateResponse, SettableRegionRoleState,
+    SinglePartitionScanner, StatisticsSplit, SyncRegionFromRequest, SyncRegionFromResponse,
 };
 use store_api::region_request::RegionRequest;
 use store_api::storage::{ConcreteDataType, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber};
@@ -539,8 +539,11 @@ impl RegionScanner for RangesScanner {
         self.statistics_split.as_ref().map(|split| &split.stats)
     }
 
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
-        self.statistics_split.take()
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        if kind != ScanSplitKind::Statistics {
+            return None;
+        }
+        self.statistics_split.take().map(ScanSplit::Statistics)
     }
 
     fn has_predicate_without_region(&self) -> bool {

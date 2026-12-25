@@ -42,6 +42,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
 use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanRequest};
+use tokio::sync::OnceCell;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::{CacheStrategy, CachedSstMeta};
@@ -53,6 +54,7 @@ use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
+use crate::sst::parquet::reader::{ProvenRows, TimeTopKSelection};
 
 /// Maximum SST footers missing from the decoded and compact memory caches
 /// that one metadata aggregation pass can fetch during planning.
@@ -255,16 +257,21 @@ async fn count_term_rows(
 /// Other filters must be ones the scan applies exactly by itself.
 pub(crate) struct TermDecision {
     applier: FulltextIndexApplierRef,
+    /// The text column the term filters read.
     column_id: ColumnId,
+    /// Terms a proven row must contain, all of them.
     positives: Vec<String>,
+    /// Terms a proven row must not contain, any of them.
     negatives: Vec<String>,
     access_layer: AccessLayerRef,
     cache_strategy: CacheStrategy,
     /// Files with a native index on the column; the others are never proven.
     files: Vec<FileHandle>,
-    /// Kept for the whole scan and not charged to its memory; a roaring
-    /// bitmap takes at most about one bit per row of its file.
-    rows: HashMap<FileId, tokio::sync::OnceCell<Option<Arc<RoaringBitmap>>>>,
+    /// The decision of each of `files`: its proven rows, or `None` if the
+    /// residual part reads it. Kept for the whole scan and not charged to its
+    /// memory; a roaring bitmap takes at most about one bit per row of its
+    /// file.
+    rows: HashMap<FileId, OnceCell<Option<Arc<RoaringBitmap>>>>,
 }
 
 impl TermDecision {
@@ -298,7 +305,7 @@ impl TermDecision {
             cache_strategy: input.cache_strategy.clone(),
             rows: files
                 .iter()
-                .map(|file| (file.file_id().file_id(), tokio::sync::OnceCell::new()))
+                .map(|file| (file.file_id().file_id(), OnceCell::new()))
                 .collect(),
             files,
         })
@@ -371,10 +378,14 @@ fn rows_satisfy_filters(input: &ScanInput, filters: &AggrFilters, file: &FileHan
 /// narrow. A file qualifies only if each of its rows satisfies the scan's
 /// filters other than the terms, so every proven row satisfies them all.
 pub(crate) struct TimeTopKRows {
+    /// Proven rows of the files with a native index.
     decision: TermDecision,
+    /// The files whose proven rows satisfy every filter of the scan.
     files: HashSet<FileId>,
-    pub(crate) fetch: usize,
-    pub(crate) descending: bool,
+    /// Number of rows the sort keeps.
+    fetch: usize,
+    /// Whether the sort keeps the latest rows rather than the earliest.
+    descending: bool,
 }
 
 impl TimeTopKRows {
@@ -405,21 +416,59 @@ impl TimeTopKRows {
         })
     }
 
-    /// Returns the proven rows of `file`, or `None` if it isn't narrowed.
-    pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+    /// Returns the rows of `file` to read, or `None` if it isn't narrowed.
+    async fn select(&self, file: &FileHandle) -> Option<TimeTopKSelection> {
         if !self.files.contains(&file.file_id().file_id()) {
             return None;
         }
-        self.decision.rows(file).await
+        let rows = self.decision.rows(file).await?;
+        // A file with at most `fetch` proven rows has nothing to narrow, so it
+        // keeps read-ahead and the lazy page index.
+        (rows.len() > self.fetch as u64).then_some(TimeTopKSelection {
+            rows,
+            fetch: self.fetch,
+            descending: self.descending,
+        })
     }
 }
 
-/// The part of a term selection a scan input reads.
-pub(crate) enum TermRole {
-    /// Reads only the proven rows of proven files.
+/// How a scan input narrows the rows it reads of each file.
+pub(crate) enum FileRows {
+    /// The proven part of a term selection: reads only the proven rows of
+    /// proven files.
     Proven(Arc<TermDecision>),
-    /// Reads every source except the proven files.
+    /// The residual part of a term selection: reads every source except the
+    /// proven files.
     Residual(Arc<TermDecision>),
+    /// Reads, of the files a time-index Top-K narrows, only the rows it may
+    /// keep.
+    TimeTopK(Arc<TimeTopKRows>),
+}
+
+/// How a scan reads one file.
+pub(crate) enum FileSelection {
+    Skip,
+    All,
+    Rows(ProvenRows),
+}
+
+impl FileRows {
+    pub(crate) async fn select(&self, file: &FileHandle) -> FileSelection {
+        match self {
+            FileRows::Proven(decision) => match decision.rows(file).await {
+                Some(rows) => FileSelection::Rows(ProvenRows::Exact(rows)),
+                None => FileSelection::Skip,
+            },
+            FileRows::Residual(decision) => match decision.rows(file).await {
+                Some(_) => FileSelection::Skip,
+                None => FileSelection::All,
+            },
+            FileRows::TimeTopK(topk) => match topk.select(file).await {
+                Some(selection) => FileSelection::Rows(ProvenRows::TimeTopK(selection)),
+                None => FileSelection::All,
+            },
+        }
+    }
 }
 
 /// Returns the column of the term filters whose rows `request` asks to select.

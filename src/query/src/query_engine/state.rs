@@ -1234,7 +1234,8 @@ mod tests {
     use session::context::QueryContext;
     use store_api::metadata::RegionMetadataRef;
     use store_api::region_engine::{
-        PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+        PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScanSplit, ScanSplitKind,
+        ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution};
     use table::table::scan::{PartialStatAggrExec, PartialStatAggrRule, RegionScanExec};
@@ -1567,10 +1568,11 @@ mod tests {
         scanner
             .prepare(PrepareRequest::default().with_ranges(partitions.clone()))
             .unwrap();
-        assert_eq!(
-            scanner.take_statistics_split().unwrap().exact_rows(),
-            Some(10)
-        );
+        let Some(ScanSplit::Statistics(split)) = scanner.take_split(ScanSplitKind::Statistics)
+        else {
+            panic!("the partitioned scanner keeps its split");
+        };
+        assert_eq!(split.exact_rows(), Some(10));
 
         let scan = Arc::new(scan.with_new_partitions(partitions, 2).unwrap());
         assert!(scan.is_partition_set());

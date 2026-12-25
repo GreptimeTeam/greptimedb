@@ -21,6 +21,7 @@ use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_expr::Expr;
+use datafusion_expr::utils::split_conjunction;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::ExecutionPlan;
@@ -43,12 +44,7 @@ impl TermSelectionRule {
     /// Returns the column the scan's term filters read.
     fn term_column(scan: &RegionScanExec) -> Option<String> {
         let mut name: Option<String> = None;
-        for expr in scan
-            .request()
-            .filters
-            .iter()
-            .flat_map(datafusion_expr::utils::split_conjunction)
-        {
+        for expr in scan.request().filters.iter().flat_map(split_conjunction) {
             let expr = match expr {
                 Expr::Not(inner) => inner.as_ref(),
                 expr => expr,
