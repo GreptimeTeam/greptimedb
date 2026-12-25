@@ -2924,6 +2924,23 @@ impl StreamContext {
         self.input.predicate.add_dyn_filters(filter_expr);
         supported
     }
+
+    /// Returns dynamic filter expressions installed on this scan context.
+    pub(crate) fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.input
+            .predicate
+            .predicate()
+            .map(|predicate| {
+                predicate
+                    .dyn_filters()
+                    .iter()
+                    .map(|filter| {
+                        Arc::clone(filter) as Arc<dyn datafusion::physical_plan::PhysicalExpr>
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Predicates to evaluate.

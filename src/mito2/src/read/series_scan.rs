@@ -972,6 +972,10 @@ impl RegionScanner for SeriesScan {
         matched
     }
 
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.stream_ctx.dyn_filters()
+    }
+
     fn reset_state(&mut self) {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());

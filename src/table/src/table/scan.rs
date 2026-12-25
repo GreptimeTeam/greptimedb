@@ -1348,11 +1348,21 @@ impl ExecutionPlan for RegionScanExec {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
         let pushed_dyn_filters = self.pushed_dyn_filters.lock().unwrap().clone();
+        let scanner_dyn_filters = self
+            .scanner
+            .try_read()
+            .map(|scanner| scanner.dyn_filters())
+            .unwrap_or_default();
         apply_expression_roots(
             self.output_ordering
                 .iter()
                 .flat_map(|ordering| ordering.iter().map(|sort_expr| &sort_expr.expr))
-                .chain(pushed_dyn_filters.iter()),
+                .chain(pushed_dyn_filters.iter())
+                .chain(
+                    scanner_dyn_filters.iter().filter(|expr| {
+                        !pushed_dyn_filters.iter().any(|existing| existing == *expr)
+                    }),
+                ),
             f,
         )
     }
@@ -1769,6 +1779,15 @@ mod test {
                         false
                     }
                 })
+                .collect()
+        }
+
+        fn dyn_filters(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+            self.dynamic_filters
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|filter| Arc::clone(filter) as Arc<dyn PhysicalExpr>)
                 .collect()
         }
 
@@ -2686,6 +2705,55 @@ mod test {
             plan.apply_expressions(&mut |_| Ok(TreeNodeRecursion::Stop))
                 .unwrap(),
             TreeNodeRecursion::Stop
+        );
+
+        // Direct scanner dynamic filter installation (`add_dyn_filters_to_predicate`)
+        // must also be exposed by `apply_expressions` without duplicating filters
+        // already present in `pushed_dyn_filters`.
+        let (schema, batch, metadata) = dynamic_filter_test_data(5686, false);
+        let scanner = RepeatableScanner {
+            batches: RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            properties: ScannerProperties::default(),
+            metadata,
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        };
+        let repeatable_plan =
+            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None).unwrap();
+        let _ = repeatable_plan
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: dynamic_filter.clone(),
+                        child_results: vec![PushedDown::No],
+                    }],
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap();
+        let direct_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            lit(true),
+        ));
+        assert_eq!(
+            repeatable_plan.add_dyn_filters_to_predicate(vec![direct_filter.clone()]),
+            vec![true]
+        );
+        let mut visited_ids = Vec::new();
+        repeatable_plan
+            .apply_expressions(&mut |expr| {
+                visited_ids.push(expr.expression_id());
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(
+            visited_ids,
+            vec![
+                dynamic_filter.expression_id(),
+                direct_filter.expression_id()
+            ]
         );
     }
 

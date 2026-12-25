@@ -1088,6 +1088,11 @@ pub trait RegionScanner: Debug + DisplayAs + Send + Sync {
         filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Vec<bool>;
 
+    /// Returns dynamic filter expressions installed on this scanner.
+    fn dyn_filters(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        Vec::new()
+    }
+
     /// Resets execution state after streams from the previous execution have been dropped.
     ///
     /// Callers must not concurrently execute, reset, or install filters through scanner aliases.
