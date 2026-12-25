@@ -26185,6 +26185,14 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
     let root = common_error::root_source(&error).unwrap_or(&error);
     assert!(root.to_string().contains("Narthex requires"), "{root}");
 
+    let physical_table_id = instance
+        .catalog_manager()
+        .table("greptime", "public", "nx_route_phy", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .table_info()
+        .table_id();
     let (split, region_count) = if cfg!(feature = "enterprise") {
         ("(__table_id, __tsid) (__tsid < 100, __tsid >= 100)", 2)
     } else {
@@ -26197,6 +26205,23 @@ async fn distributed_narthex_repartition_rejects_stale_plans() {
         QueryContext::arc(),
     )
     .await;
+    // In open source, old and new plans both read one region, so the region count alone does not
+    // show that the frontend has the new route.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while instance
+            .partition_manager()
+            .find_physical_table_route(physical_table_id)
+            .await
+            .unwrap()
+            .region_routes
+            .len()
+            != 2
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the frontend never saw the new route");
 
     let fresh_sql =
         fresh_rows_until_split(&instance, &sql_statement, sql_ctx.clone(), region_count).await;

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use api::v1::CreateTableExpr;
+use common_function::scalars::{ICEBERG_HASH_MAX_BUCKETS, iceberg_hash_bounds};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
 use datatypes::value::Value;
@@ -223,14 +224,15 @@ fn is_unpartitioned_physical_metric(table: &TableInfo) -> bool {
 }
 
 fn hash_partitions(count: u32) -> Result<Vec<PartitionExpr>> {
-    let bounds =
-        common_function::scalars::iceberg_hash_bounds(METRIC_TABLE_PARTITIONS_KEY, count.into())
-            .map_err(|e| {
-                InvalidSqlSnafu {
-                    err_msg: e.to_string(),
-                }
-                .build()
-            })?;
+    let bounds = iceberg_hash_bounds(METRIC_TABLE_PARTITIONS_KEY, count.into()).map_err(|_| {
+        InvalidSqlSnafu {
+            err_msg: format!(
+                "metric_table_partitions must be between 1 and \
+                         {ICEBERG_HASH_MAX_BUCKETS}, got {count}"
+            ),
+        }
+        .build()
+    })?;
     let hash = || Operand::IcebergHash(IcebergHash::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
     let mut exprs = Vec::with_capacity(count as usize);
     let mut lower: Option<PartitionExpr> = None;
@@ -266,7 +268,7 @@ mod tests {
 
     use super::*;
     use crate::statement::ddl::test::create_expr_from_sql;
-    use crate::statement::partition::prepare_table_partitions;
+    use crate::statement::partition::{create_partitions_stmt, prepare_table_partitions};
 
     #[test]
     fn test_metric_table_partitions_match_live_rules() {
@@ -339,13 +341,30 @@ mod tests {
     }
 
     #[test]
+    fn test_partition_count_range() {
+        for count in ["0", "1025"] {
+            let mut create = create_expr_from_sql(&format!(
+                "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+                 ENGINE=metric WITH (physical_metric_table='', metric_table_partitions='{count}')"
+            ));
+            let err = expand(&mut create, None).err().unwrap().to_string();
+            assert!(err.contains("between 1 and 1024"), "{err}");
+        }
+    }
+
+    #[test]
     fn test_unpartitioned_table_replays_as_one_partition() {
         for (options, expected) in [
             (", metric_table_partitions='1'", Some("1")),
             (", 'repartition.column.hint'='host'", None),
         ] {
             let (_, mut table) = physical_table(options);
-            assert_eq!(restore_shorthand(&mut table, &[]), expected.is_some());
+            let region = PartitionInfoWithVersion {
+                id: RegionId::new(42, 0),
+                partition_expr: None,
+                partition_expr_version: None,
+            };
+            create_partitions_stmt(&mut table, &[region]).unwrap();
             assert_eq!(
                 table
                     .meta

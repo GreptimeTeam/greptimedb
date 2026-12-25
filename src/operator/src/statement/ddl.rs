@@ -3403,7 +3403,7 @@ async fn execute_undrop_table(
 }
 
 #[cfg(test)]
-pub(crate) mod test {
+pub(super) mod test {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
