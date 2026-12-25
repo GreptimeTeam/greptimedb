@@ -26900,7 +26900,7 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     execute_all(
         &instance,
         "CREATE TABLE narthex_count_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-         WITH ('physical_metric_table'='true', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
+         WITH ('physical_metric_table'='true', 'metric_table_partitions'='1', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
          CREATE TABLE narthex_count (job STRING, instance STRING, pod_zone STRING, ts TIMESTAMP(3) TIME INDEX, \
          val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) ENGINE=metric \
          WITH ('on_physical_table'='narthex_count_phy'); \
