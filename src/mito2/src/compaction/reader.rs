@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
@@ -31,8 +31,8 @@ use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::{OptionExt, ResultExt};
-use store_api::metadata::{RegionMetadata, RegionMetadataRef};
-use store_api::storage::SequenceNumber;
+use store_api::metadata::RegionMetadataRef;
+use store_api::storage::{ColumnId, SequenceNumber};
 
 use crate::access_layer::AccessLayerRef;
 use crate::batch_size::{estimate_batch_size, row_group_statistics};
@@ -54,7 +54,6 @@ use crate::read::seq_scan::SeqScan;
 use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
 use crate::sst::file::{FileHandle, FileTimeRange};
-use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::json_path_stats::{PathStats, PathStatsCarry, fits_one_row_group};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
@@ -255,6 +254,11 @@ impl CompactionSstReaderBuilder<'_> {
                     "input {index} describes its paths only approximately"
                 ));
             }
+            // The statistics name their columns, and a dropped column can come back under the
+            // same name: only the ids the file itself states tie the paths to these values.
+            let Some(file_ids) = file_column_ids(footer) else {
+                return reject(&format!("input {index} states no column ids"));
+            };
             let described = stats.described_columns();
             // The output describes exactly the JSON2 columns of this region, so an input that
             // describes another set either holds a column the output does not or leaves one
@@ -265,7 +269,11 @@ impl CompactionSstReaderBuilder<'_> {
                 return reject(&format!("input {index} describes columns {:?}", described));
             }
             for column in described {
-                if !keeps_column_id(footer, &self.metadata, column) {
+                let target = self
+                    .metadata
+                    .column_by_name(column)
+                    .map(|column| column.column_id);
+                if file_ids.get(column).copied() != target {
                     return reject(&format!(
                         "input {index} stores {column} under another column id"
                     ));
@@ -424,25 +432,27 @@ impl CompactionSstReaderBuilder<'_> {
     }
 }
 
-/// Returns whether the file of `footer` stores the region's `column` under its own id.
+/// Returns the column id of every column of the file's own Parquet schema.
 ///
-/// The statistics name their columns, and a dropped column can come back under the same name as a
-/// new column. Only the id ties the described paths to the values this merge reads.
-fn keeps_column_id(footer: &ParquetMetaData, metadata: &RegionMetadataRef, column: &str) -> bool {
-    let Some(target) = metadata
-        .column_by_name(column)
-        .map(|column| column.column_id)
-    else {
-        return false;
-    };
-    let source = footer
+/// The ids are the ones the writer stamped for this file, which the footer keeps even when its
+/// region metadata entry is dropped by the metadata cache. A file that states no id for some
+/// column is not identified at all: its statistics describe whichever column it stored, which
+/// need not be the one this region holds under that name.
+fn file_column_ids(footer: &ParquetMetaData) -> Option<HashMap<&str, ColumnId>> {
+    let mut ids = HashMap::new();
+    for field in footer
         .file_metadata()
-        .key_value_metadata()
-        .and_then(|entries| entries.iter().find(|kv| kv.key == PARQUET_METADATA_KEY))
-        .and_then(|kv| kv.value.as_deref())
-        .and_then(|json| RegionMetadata::from_json(json).ok());
-    source.and_then(|source| source.column_by_name(column).map(|column| column.column_id))
-        == Some(target)
+        .schema_descr()
+        .root_schema()
+        .get_fields()
+    {
+        let basic_info = field.get_basic_info();
+        if !basic_info.has_id() {
+            return None;
+        }
+        ids.insert(field.name(), u32::try_from(basic_info.id()).ok()?);
+    }
+    Some(ids)
 }
 
 /// Returns whether rewriting `column` of `schema` with `plan` keeps its physical layout.
@@ -900,6 +910,170 @@ mod tests {
         let mut expected: Vec<_> = keys.iter().map(|ts| ("a".to_string(), *ts)).collect();
         expected.sort_unstable();
         assert_eq!(expected, read_back, "each key must be read back once");
+    }
+
+    /// The metadata cache drops the region metadata entry from the footers it hands out, so the
+    /// column identity of an input has to come from the Parquet schema it stores.
+    #[tokio::test]
+    async fn test_json_path_stats_carry_reads_column_ids_from_the_footer_schema() {
+        use api::v1::SemanticType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::JsonSettings;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::types::json_type::JsonNativeType;
+        use parquet::file::metadata::PageIndexPolicy;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        use crate::access_layer::{Metrics, OperationType, SstWriteRequest};
+        use crate::cache::CacheManager;
+        use crate::sst::FormatType;
+        use crate::sst::file_purger::NoopFilePurger;
+        use crate::sst::parquet::PARQUET_METADATA_KEY;
+        use crate::sst::parquet::WriteOptions;
+        use crate::sst::parquet::json_path_stats::test_util::json2_batch_with_key;
+        use crate::sst::parquet::reader::MetadataCacheMetrics;
+        use crate::test_util::scheduler_util::SchedulerEnv;
+
+        let env = SchedulerEnv::new().await;
+        // The compaction metadata cache is what drops the region metadata entry.
+        let cache = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        );
+        let (metadata, batch) = json2_batch_with_key("a");
+        let infos = env
+            .access_layer
+            .write_sst(
+                SstWriteRequest {
+                    index_build_inputs: None,
+                    op_type: OperationType::Flush,
+                    metadata: metadata.clone(),
+                    source: crate::test_util::sst_util::new_flat_source_from_record_batches(vec![
+                        batch,
+                    ]),
+                    cache_manager: cache.clone(),
+                    max_sequence: None,
+                    sst_write_format: FormatType::Flat,
+                    preserve_row_sequence: false,
+                    index_options: Default::default(),
+                    index_config: Default::default(),
+                    inverted_index_config: Default::default(),
+                    fulltext_index_config: Default::default(),
+                    bloom_filter_index_config: Default::default(),
+                },
+                &WriteOptions {
+                    row_group_size: 1024,
+                    ..Default::default()
+                },
+                &mut Metrics::new(crate::access_layer::WriteType::Compaction),
+            )
+            .await
+            .unwrap();
+        let info = &infos[0];
+        let handle = FileHandle::new(
+            crate::sst::file::FileMeta {
+                region_id: metadata.region_id,
+                file_id: info.file_id,
+                time_range: info.time_range,
+                level: 0,
+                file_size: info.file_size,
+                max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
+                max_row_group_decoded_size: info.max_row_group_decoded_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                num_series: info.num_series,
+                ..Default::default()
+            },
+            Arc::new(NoopFilePurger),
+        );
+        let inputs = vec![handle];
+
+        // Read the footer back the way the merge does: the entry naming the region metadata is
+        // gone, so only the Parquet schema still states the column id.
+        let path = inputs[0].file_path(env.access_layer.table_dir(), env.access_layer.path_type());
+        let (cached, _) = env
+            .access_layer
+            .read_sst(inputs[0].clone())
+            .cache(CacheStrategy::Compaction(cache.clone()))
+            .read_parquet_metadata(
+                &path,
+                inputs[0].meta_ref().file_size,
+                &mut MetadataCacheMetrics::default(),
+                PageIndexPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let footer = cached.parquet_metadata();
+        assert!(
+            footer
+                .file_metadata()
+                .key_value_metadata()
+                .is_none_or(|entries| entries.iter().all(|kv| kv.key != PARQUET_METADATA_KEY)),
+            "the metadata cache drops the region metadata entry"
+        );
+        assert_eq!(
+            Some(0),
+            file_column_ids(&footer).unwrap().get("j").copied(),
+            "the footer schema states the id the writer stamped for j"
+        );
+
+        let builder = |metadata: RegionMetadataRef| CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
+            metadata,
+            sst_layer: env.access_layer.clone(),
+            cache: cache.clone(),
+            inputs: &inputs,
+            append_mode: true,
+            filter_deleted: false,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: false,
+        };
+        let (_, _, carry) = builder(metadata.clone())
+            .build_flat_sst_reader_and_row_group_size(100_000, true, None)
+            .await
+            .unwrap();
+        assert!(
+            carry.is_some(),
+            "the merge must identify the column from the footer schema"
+        );
+
+        // The same file under a region that recreated the column under another id carries nothing.
+        let settings = JsonSettings::try_new(Vec::new(), Some(0)).unwrap();
+        let mut recreated = RegionMetadataBuilder::new(metadata.region_id);
+        let mut column_schema =
+            ColumnSchema::new("j", ConcreteDataType::json2(JsonNativeType::object()), true);
+        column_schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings,
+        ))));
+        recreated.push_column_metadata(ColumnMetadata {
+            column_schema,
+            semantic_type: SemanticType::Field,
+            column_id: 5,
+        });
+        recreated.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 1,
+        });
+        let recreated = Arc::new(recreated.build().unwrap());
+        let (_, _, carry) = builder(recreated)
+            .build_flat_sst_reader_and_row_group_size(100_000, true, None)
+            .await
+            .unwrap();
+        assert!(
+            carry.is_none(),
+            "a recreated column keeps its own id and must not inherit the stored paths"
+        );
     }
 
     #[tokio::test]
