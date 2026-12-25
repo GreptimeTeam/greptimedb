@@ -101,6 +101,13 @@ pub struct ObjectStoreWalConfig {
     pub durable_batch_wait_adaptive: bool,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,
+    /// Whether objects are written in format version 2, in which segments are
+    /// compressed with LZ4 where that pays. Otherwise every object is written in
+    /// format version 1, the only one that versions without this option read:
+    /// they do not open a prefix that holds an object of version 2, not even
+    /// the one that an open writes. Both are read whatever this says. Defaults
+    /// to true.
+    pub compress_segments: bool,
     /// When an append returns, defaults to `durable`.
     pub ack_mode: AckMode,
     /// Size of the unpersisted backlog at which appends stall until an
@@ -130,6 +137,7 @@ impl Default for ObjectStoreWalConfig {
             durable_batch_wait: Duration::from_micros(6250),
             durable_batch_wait_adaptive: true,
             max_batch_bytes: ReadableSize::mb(8),
+            compress_segments: true,
             ack_mode: AckMode::Durable,
             max_unpersisted_bytes: ReadableSize::mb(64),
             max_unpersisted_age: Duration::from_secs(8),
