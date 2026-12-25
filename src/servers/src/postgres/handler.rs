@@ -32,8 +32,8 @@ use operator::statement::{admin_output_schema, ddl_procedure_id_schema};
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
-    CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, DataRowEncoder,
-    DescribePortalResponse, DescribeStatementResponse, FieldInfo, QueryResponse, Response, Tag,
+    CopyResponse, DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldInfo,
+    QueryResponse, Response, Tag,
 };
 use pgwire::api::stmt::{QueryParser, StoredStatement};
 use pgwire::api::{ClientInfo, ErrorHandler, Type};
@@ -58,7 +58,9 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::SqlPlan;
-use crate::postgres::copy_out::{ArrowCopyOutStream, CopyOutFormat};
+use crate::postgres::copy_out::{
+    ArrowCopyOutStream, CopyOutFormat, RowCopyFormat, arrow_copy_response,
+};
 use crate::postgres::types::*;
 use crate::postgres::utils::convert_err;
 use crate::postgres::{PostgresServerHandlerInner, copy_in, fixtures};
@@ -120,10 +122,17 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
                 if statements.is_empty() {
                     return Ok(vec![Response::EmptyQuery]);
                 }
-                statements
-                    .iter()
-                    .map(|statement| (statement_to_query(statement), Some(statement)))
-                    .collect::<Vec<_>>()
+                // Resolve every COPY OUT format before anything runs: an
+                // unsupported one must fail the whole batch here, not only
+                // its own statement after the rest of the batch executed.
+                let mut queries = Vec::with_capacity(statements.len());
+                for statement in statements {
+                    queries.push((
+                        statement_to_query(statement),
+                        copy_to_stdout_format(statement)?,
+                    ));
+                }
+                queries
             }
             Err(_) => vec![(query.to_string(), None)],
         };
@@ -132,13 +141,13 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
         // them run as one batch, so a fixture never swallows its neighbours.
         let mut results = Vec::with_capacity(queries.len());
         let mut batch = Vec::new();
-        for (query, statement) in queries {
+        for (query, copy_format) in queries {
             if let Some(resps) = fixtures::process(&query, query_ctx.clone()) {
                 self.run_simple_batch(std::mem::take(&mut batch), &query_ctx, &mut results)
                     .await?;
                 results.extend(resps);
             } else {
-                batch.push((query, statement));
+                batch.push((query, copy_format));
             }
         }
         self.run_simple_batch(batch, &query_ctx, &mut results)
@@ -150,9 +159,12 @@ impl SimpleQueryHandler for PostgresServerHandlerInner {
 }
 
 impl PostgresServerHandlerInner {
+    /// Each entry carries the COPY OUT format `do_query` resolved for its
+    /// statement, so an unsupported format was already rejected before any
+    /// of the batch ran.
     async fn run_simple_batch(
         &self,
-        batch: Vec<(String, Option<&SqlParserStatement>)>,
+        batch: Vec<(String, Option<CopyOutFormat>)>,
         query_ctx: &QueryContextRef,
         results: &mut Vec<Response>,
     ) -> PgWireResult<()> {
@@ -166,12 +178,9 @@ impl PostgresServerHandlerInner {
             .join(";");
         let outputs = self.query_handler.do_query(&query, query_ctx.clone()).await;
         for (idx, output) in outputs.into_iter().enumerate() {
-            let copy_format = match batch.get(idx).and_then(|(_, statement)| *statement) {
-                Some(statement) => copy_to_stdout_format(statement)?,
-                None => None,
-            };
-            let resp = if let Some(format) = &copy_format {
-                output_to_copy_response(query_ctx.clone(), output, *format)?
+            let copy_format = batch.get(idx).and_then(|(_, format)| *format);
+            let resp = if let Some(format) = copy_format {
+                output_to_copy_response(query_ctx.clone(), output, format)?
             } else {
                 output_to_query_response(query_ctx.clone(), output, &Format::UnifiedText)?
             };
@@ -326,23 +335,22 @@ fn recordbatches_to_copy_response<S>(
 where
     S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
 {
-    if format == CopyOutFormat::Arrow {
-        let num_columns = schema.num_columns();
-        let copy_stream = ArrowCopyOutStream::try_new(schema, recordbatches_stream)?;
-        return Ok(Response::CopyOut(CopyResponse::new(
-            format.wire_format_code(),
-            num_columns,
-            copy_stream,
-        )));
+    match format.row() {
+        None => Ok(Response::CopyOut(arrow_copy_response(
+            schema.num_columns(),
+            ArrowCopyOutStream::try_new(schema, recordbatches_stream)?,
+        ))),
+        Some(row) => {
+            recordbatches_to_row_copy_response(query_ctx, recordbatches_stream, schema, row)
+        }
     }
-    recordbatches_to_row_copy_response(query_ctx, recordbatches_stream, schema, format)
 }
 
 fn recordbatches_to_row_copy_response<S>(
     query_ctx: QueryContextRef,
     recordbatches_stream: S,
     schema: SchemaRef,
-    format: CopyOutFormat,
+    format: RowCopyFormat,
 ) -> PgWireResult<Response>
 where
     S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
@@ -383,20 +391,7 @@ where
 
     let pg_schema = Arc::new(pg_fields);
     let num_columns = pg_schema.len();
-
-    let copy_encoder = match format {
-        CopyOutFormat::Csv => CopyEncoder::new_csv(pg_schema.clone(), CopyCsvOptions::default()),
-        CopyOutFormat::Binary => CopyEncoder::new_binary(pg_schema.clone()),
-        CopyOutFormat::Text => CopyEncoder::new_text(pg_schema.clone(), CopyTextOptions::default()),
-        // Routed to the Arrow stream encoder above.
-        CopyOutFormat::Arrow => {
-            return Ok(Response::CopyOut(CopyResponse::new(
-                format.wire_format_code(),
-                num_columns,
-                ArrowCopyOutStream::try_new(schema, recordbatches_stream)?,
-            )));
-        }
-    };
+    let copy_encoder = format.encoder(pg_schema.clone());
 
     let row_stream = RecordBatchRowStream::new(
         query_ctx.clone(),
@@ -698,7 +693,7 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
             })
             .collect::<Vec<_>>();
 
-        let fields = describe_fields(sql_plan, &Format::UnifiedText, &self.session)?;
+        let fields = describe_fields(&stmt.statement, &Format::UnifiedText, &self.session)?;
 
         Ok(DescribeStatementResponse::new(param_types, fields))
     }
@@ -711,20 +706,26 @@ impl ExtendedQueryHandler for PostgresServerHandlerInner {
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
-        let sql_plan = &portal.statement.statement.plan;
         let format = &portal.result_column_format;
 
-        let fields = describe_fields(sql_plan, format, &self.session)?;
+        let fields = describe_fields(&portal.statement.statement, format, &self.session)?;
 
         Ok(DescribePortalResponse::new(fields))
     }
 }
 
 fn describe_fields(
-    sql_plan: &SqlPlan,
+    pg_sql_plan: &PgSqlPlan,
     format: &Format,
     session: &Arc<Session>,
 ) -> PgWireResult<Vec<FieldInfo>> {
+    // Like PostgreSQL, COPY describes no result columns. An Arrow COPY OUT
+    // in particular may export types the PostgreSQL wire cannot carry, so
+    // mapping its schema here would fail the prepare instead of the export.
+    if pg_sql_plan.copy_to_stdout_format == Some(CopyOutFormat::Arrow) {
+        return Ok(vec![]);
+    }
+    let sql_plan = &pg_sql_plan.plan;
     match sql_plan {
         // Execution swaps in DistAnalyzeExec (stage/node/plan), whose schema
         // differs from the logical `Analyze` plan's (plan_type/plan).

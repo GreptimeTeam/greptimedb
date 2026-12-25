@@ -874,6 +874,7 @@ async fn test_postgres_copy_out_in_timestamp_round_trip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_postgres_copy_out_arrow_round_trip() {
     use arrow::array::{Array, AsArray};
+    use arrow::datatypes::DataType;
     use arrow::ipc::reader::StreamReader;
     use futures::StreamExt;
     use std::io::Cursor;
@@ -1005,6 +1006,22 @@ async fn test_postgres_copy_out_arrow_round_trip() {
     assert_eq!(reader.schema().fields().len(), 3);
     assert_eq!(reader.count(), 0);
 
+    // Extended-protocol clients describe before executing. COPY describes
+    // no columns, so a type the PostgreSQL wire cannot carry (a nested
+    // list) still exports over `copy_out` instead of failing to prepare.
+    let nested = copy_out_arrow(
+        &client,
+        "COPY (SELECT make_array(make_array(1, 2)) AS nested) TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+    let reader = StreamReader::try_new(nested.as_slice(), None).expect("valid Arrow IPC stream");
+    assert!(
+        matches!(reader.schema().field(0).data_type(), DataType::List(_)),
+        "{:?}",
+        reader.schema()
+    );
+    assert_eq!(reader.count(), 1);
+
     // An unsupported format is an error, not a silent text export.
     let err = match client
         .copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)")
@@ -1020,6 +1037,63 @@ async fn test_postgres_copy_out_arrow_round_trip() {
         Some("COPY TO STDOUT does not support format \"parquet\"")
     );
     // The rejected Parse leaves the session usable.
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
+/// A simple-query batch holding an unsupported COPY OUT format is rejected
+/// as a whole, before any of its statements runs. Checking the format only
+/// when encoding the output would apply the statements around the COPY while
+/// the client sees nothing but the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_rejected_format_fails_whole_batch() {
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_batch").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    client
+        .simple_query(
+            "CREATE TABLE batch_src (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX);
+             CREATE TABLE batch_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX);
+             INSERT INTO batch_src VALUES ('a', '2024-01-01 00:00:00');",
+        )
+        .await
+        .unwrap();
+
+    let err = match client
+        .simple_query(
+            "INSERT INTO batch_dst VALUES ('before', '2024-01-01 00:00:01');
+             COPY (SELECT host, ts FROM batch_src) TO STDOUT WITH (FORMAT parquet);
+             INSERT INTO batch_dst VALUES ('after', '2024-01-01 00:00:02')",
+        )
+        .await
+    {
+        Ok(_) => panic!("the batch must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    let message = err.as_db_error().map(|e| e.message().to_string());
+    assert_eq!(
+        message.as_deref(),
+        Some("COPY TO STDOUT does not support format \"parquet\"")
+    );
+
+    // Neither the statement before the COPY nor the one after it ran.
+    let messages = client
+        .simple_query("SELECT COUNT(*) FROM batch_dst")
+        .await
+        .unwrap();
+    let count = messages
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some(host_of(m, 0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(count, "0");
+    // The session stays usable.
     assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
 
     server.shutdown().await.unwrap();

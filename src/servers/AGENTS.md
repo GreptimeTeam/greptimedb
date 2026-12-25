@@ -49,8 +49,9 @@ provided through handler traits, mostly implemented by `frontend`.
   routing and keep ingestion behavior in the existing frontend Flight handler.
 - PostgreSQL Arrow COPY OUT (`postgres/copy_out.rs`) emits a plain Arrow IPC
   stream whose bytes must stay exactly what the COPY IN Arrow decoder accepts
-  (nothing after the end-of-stream marker, which is why it advertises wire
-  format code 0 rather than pgwire's trailer-appending code 1).
+  (nothing after the end-of-stream marker). It advertises wire format code 1
+  like COPY IN but must bypass `CopyResponse::new`, which appends the PGCOPY
+  trailer to every format-1 copy-out.
 
 ## Testing
 

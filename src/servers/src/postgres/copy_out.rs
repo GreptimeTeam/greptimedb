@@ -23,6 +23,7 @@
 //! and carry no meaning; clients concatenate them.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -30,7 +31,8 @@ use bytes::Bytes;
 use common_recordbatch::RecordBatch;
 use common_recordbatch::error::Result as RecordBatchResult;
 use datatypes::schema::SchemaRef;
-use futures::Stream;
+use futures::{Stream, stream};
+use pgwire::api::results::{CopyCsvOptions, CopyEncoder, CopyResponse, CopyTextOptions, FieldInfo};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::copy::CopyData;
 use snafu::IntoError;
@@ -73,20 +75,66 @@ impl CopyOutFormat {
         }
     }
 
+    /// The row-wise encoding for the formats pgwire encodes field by field;
+    /// `None` for Arrow, which goes out as one byte stream.
+    pub(crate) fn row(self) -> Option<RowCopyFormat> {
+        match self {
+            Self::Text => Some(RowCopyFormat::Text),
+            Self::Csv => Some(RowCopyFormat::Csv),
+            Self::Binary => Some(RowCopyFormat::Binary),
+            Self::Arrow => None,
+        }
+    }
+}
+
+/// The COPY OUT formats encoded row by row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowCopyFormat {
+    Text,
+    Csv,
+    /// PostgreSQL's binary COPY format (PGCOPY).
+    Binary,
+}
+
+impl RowCopyFormat {
     /// The per-column format code advertised in `CopyOutResponse`.
-    ///
-    /// Arrow deliberately advertises code 0: pgwire appends the PGCOPY
-    /// trailer to every copy-out that advertises code 1, and the COPY IN
-    /// Arrow decoder rejects bytes after the end-of-stream marker, so
-    /// code 1 would break the byte-exact `TO STDOUT` -> `FROM STDIN`
-    /// round trip. The code is informational either way; clients treat
-    /// COPY OUT payloads as an opaque byte stream.
     pub(crate) fn wire_format_code(self) -> i8 {
         match self {
-            Self::Text | Self::Csv | Self::Arrow => 0,
+            Self::Text | Self::Csv => 0,
             Self::Binary => 1,
         }
     }
+
+    /// pgwire's per-row encoder over the PostgreSQL field list.
+    pub(crate) fn encoder(self, pg_schema: Arc<Vec<FieldInfo>>) -> CopyEncoder {
+        match self {
+            Self::Text => CopyEncoder::new_text(pg_schema, CopyTextOptions::default()),
+            Self::Csv => CopyEncoder::new_csv(pg_schema, CopyCsvOptions::default()),
+            Self::Binary => CopyEncoder::new_binary(pg_schema),
+        }
+    }
+}
+
+/// The `CopyOutResponse` carrying an Arrow IPC stream.
+///
+/// Advertises wire format code 1 (binary), matching the COPY IN Arrow
+/// format: drivers branch on the code, and Npgsql's `BeginRawBinaryCopy`
+/// refuses a COPY advertised as text. The PGCOPY trailer that pgwire's
+/// `CopyResponse::new` appends to every format-1 copy-out must not go out
+/// though — the COPY IN Arrow decoder rejects bytes after the end-of-stream
+/// marker — and the struct cannot be built directly (`#[non_exhaustive]`).
+/// Its fields are public, so start from an empty stream and replace it,
+/// discarding the chained trailer.
+pub(crate) fn arrow_copy_response<S>(
+    num_columns: usize,
+    copy_stream: ArrowCopyOutStream<S>,
+) -> CopyResponse
+where
+    S: Stream<Item = RecordBatchResult<RecordBatch>> + Send + Unpin + 'static,
+{
+    let mut response = CopyResponse::new(1, num_columns, stream::empty());
+    response.data_stream = Box::pin(copy_stream);
+    response
 }
 
 /// An Arrow IPC stream of a record batch stream, as COPY OUT chunks: the
@@ -362,11 +410,38 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_out_wire_format_code() {
-        assert_eq!(CopyOutFormat::Text.wire_format_code(), 0);
-        assert_eq!(CopyOutFormat::Csv.wire_format_code(), 0);
-        assert_eq!(CopyOutFormat::Binary.wire_format_code(), 1);
-        // Must not trigger pgwire's PGCOPY trailer; see `wire_format_code`.
-        assert_eq!(CopyOutFormat::Arrow.wire_format_code(), 0);
+    fn test_copy_out_row_formats() {
+        assert_eq!(CopyOutFormat::Text.row(), Some(RowCopyFormat::Text));
+        assert_eq!(CopyOutFormat::Csv.row(), Some(RowCopyFormat::Csv));
+        assert_eq!(CopyOutFormat::Binary.row(), Some(RowCopyFormat::Binary));
+        assert_eq!(CopyOutFormat::Arrow.row(), None);
+
+        assert_eq!(RowCopyFormat::Text.wire_format_code(), 0);
+        assert_eq!(RowCopyFormat::Csv.wire_format_code(), 0);
+        assert_eq!(RowCopyFormat::Binary.wire_format_code(), 1);
+    }
+
+    /// The response is advertised as binary, like COPY IN Arrow, but the
+    /// PGCOPY trailer pgwire appends to format-1 copy-outs must not go out:
+    /// the bytes must be exactly the IPC stream, ending at its marker.
+    #[tokio::test]
+    async fn test_arrow_copy_response_is_binary_without_trailer() {
+        let rows = &[("a", Some(1.0), 1), ("b", Some(2.0), 2)];
+        let bare = collect(stream_of(schema(), rows)).await;
+        // The stream ends with the 8-byte IPC end-of-stream marker.
+        assert_eq!(
+            &bare[bare.len() - 8..],
+            [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]
+        );
+
+        let mut response = arrow_copy_response(3, stream_of(schema(), rows));
+        assert_eq!(response.format, 1);
+        assert_eq!(response.columns, 3);
+        let mut sent = Vec::new();
+        while let Some(chunk) = response.data_stream.next().await {
+            sent.extend_from_slice(&chunk.unwrap().data);
+        }
+        // Exactly the stream: pgwire's chained PGCOPY trailer is not sent.
+        assert_eq!(sent, bare);
     }
 }
