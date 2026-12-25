@@ -2838,12 +2838,14 @@ mod tests {
         let (merged, rows) =
             BulkParts::prepare_merged_parts(vec![output(), None, output()], &groups, &tracker);
         assert_eq!(rows, 2);
-        drop(groups);
+        // Pin the last input so pairing its output with the skipped group costs an extra charge.
+        let last_group = groups.into_iter().next_back().ok_or("missing last group")?;
         let mut installed = BulkParts::default();
         for part in merged {
             installed.install(part);
         }
         assert_eq!(installed.held_bytes(), tracker.bytes_allocated());
+        drop(last_group);
         drop(installed);
         assert_eq!(0, tracker.bytes_allocated());
         Ok(())

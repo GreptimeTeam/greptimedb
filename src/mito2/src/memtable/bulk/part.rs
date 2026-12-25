@@ -85,7 +85,7 @@ use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
-    skip_statistics, var_len_value_bytes,
+    skip_statistics,
 };
 
 const INIT_DICT_VALUE_CAPACITY: usize = 8;
@@ -1596,9 +1596,7 @@ impl EncodedBulkPart {
                     .map(|column| column.uncompressed_size() as u64)
                     .sum()
             });
-        encoded
-            .max(self.metadata.var_len_bytes)
-            .max(self.metadata.decoded_bytes)
+        encoded.max(self.metadata.decoded_bytes)
     }
 
     /// Returns the size of the encoded data in bytes
@@ -1781,8 +1779,6 @@ pub struct BulkPartMeta {
     pub min_sequence: SequenceNumber,
     /// Maximum sequence number in part.
     pub max_sequence: u64,
-    /// Decoded bytes of string and binary values.
-    pub var_len_bytes: u64,
     /// Decoded Arrow bytes before encoding, including nested view payloads.
     pub decoded_bytes: u64,
 }
@@ -1894,14 +1890,12 @@ impl BulkPartEncoder {
                 Default::default(),
             )?;
             let mut total_rows = 0;
-            let mut var_len_bytes = 0;
             for batch in iter {
                 let batch = batch?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
                 metrics.raw_size += batch_decoded_size(&batch);
-                var_len_bytes += var_len_value_bytes(&batch);
                 let start = Instant::now();
                 total_rows += part.push_memory(&batch)?;
                 metrics.write_cost += start.elapsed();
@@ -1919,7 +1913,6 @@ impl BulkPartEncoder {
                 payload: EncodedBulkPayload::Narthex(part),
                 metadata: BulkPartMeta {
                     num_rows: total_rows,
-                    var_len_bytes,
                     decoded_bytes: (metrics.raw_size - initial_raw_size) as u64,
                     min_timestamp,
                     max_timestamp,
@@ -1950,7 +1943,6 @@ impl BulkPartEncoder {
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
-        let mut var_len_bytes = 0;
         let mut series_estimator = SeriesEstimator::default();
 
         for batch_result in std::iter::once(Ok(first)).chain(iter) {
@@ -1961,7 +1953,6 @@ impl BulkPartEncoder {
             }
 
             series_estimator.update_flat(&batch);
-            var_len_bytes += var_len_value_bytes(&batch);
             row_group_value_bytes.update(&batch);
             metrics.raw_size += batch_decoded_size(&batch);
             let write_start = Instant::now();
@@ -2005,7 +1996,6 @@ impl BulkPartEncoder {
                 num_series,
                 min_sequence: *sequence_bounds.start(),
                 max_sequence: *sequence_bounds.end(),
-                var_len_bytes,
                 decoded_bytes: (metrics.raw_size - initial_raw_size) as u64,
             },
             schema: arrow_schema,
@@ -2060,7 +2050,6 @@ impl BulkPartEncoder {
                 num_series: part.estimated_series_count() as u64,
                 max_sequence: part.sequence,
                 min_sequence: part.min_sequence,
-                var_len_bytes: var_len_value_bytes(&part.batch),
                 decoded_bytes: part.decoded_size() as u64,
             },
             schema: arrow_schema,
