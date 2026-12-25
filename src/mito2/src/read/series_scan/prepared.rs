@@ -24,14 +24,16 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use api::v1::SemanticType;
+use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
+    StringDictionaryBuilder, UInt8Array, UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -51,8 +53,10 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::SequenceRange;
-use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::consts::{
+    OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME,
+};
+use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -62,11 +66,11 @@ use crate::error::{
 use crate::metrics::columnar_timer;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
 };
-use crate::read::seq_scan::SeqScan;
+use crate::read::seq_scan::{FlatDedupMode, SeqScan};
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
@@ -76,9 +80,10 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
-use crate::series_index::samples::{SampleIds, encode_metric_prefix};
+use crate::series_index::samples::{SampleIds, encode_metric_prefix, series_id};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
+use crate::sst::parquet::flat_format::time_index_column_index;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -275,7 +280,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
 }
 
 /// Flattens the scanner predicate into the conjuncts shared by pushdown and residual filters.
-fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
+pub(super) fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
     predicate
         .into_iter()
         .flat_map(|predicate| predicate.exprs())
@@ -294,8 +299,7 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
 /// whole only when the block crosses neither bound, and a source that does not clip is filtered
 /// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
 /// which is "unknown" rather than "no rows", so it keeps its replay.
-fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
-    let input = &context.input;
+pub(super) fn scan_range_implies_time_conjuncts(input: &ScanInput, conjuncts: &[&Expr]) -> bool {
     let Some(range) = input.time_range.as_ref() else {
         return false;
     };
@@ -341,6 +345,7 @@ struct PreparedData {
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
+    has_large_tag: bool,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
@@ -352,6 +357,8 @@ pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
     // Only SST readers clip the requested time bounds.
     file_id: Option<crate::sst::file::RegionFileId>,
+    // Inclusive bounds on all rows the reader can yield, including later writes.
+    time_range: Option<FileTimeRange>,
 }
 
 /// Series indexes whose first batch is read before discovery reaches them.
@@ -443,7 +450,10 @@ impl PreparedData {
                 }
             }
         }
+        let needs_tag_values =
+            batch_output || sample_schema.is_none() || sample_partition.is_some();
         let mut retained_rows = 0_usize;
+        let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
@@ -526,6 +536,9 @@ impl PreparedData {
                         .map_err(|error| invalid(error.to_string()))?,
                 );
             }
+            // Discovery residuals expect the logical Utf8 schema. Sample predicates run
+            // separately on the merged sample columns, not on these label arrays.
+            request.dictionary_labels = !needs_tag_values && filters.is_empty();
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
@@ -637,6 +650,7 @@ impl PreparedData {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
+                    .filter(|_| needs_tag_values)
                     .map(|(id, index)| {
                         let strings = batch
                             .columns()
@@ -659,6 +673,11 @@ impl PreparedData {
                     } else {
                         fresh.push((id, row));
                     }
+                }
+                if fresh.is_empty() {
+                    preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                    preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                    continue;
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -690,9 +709,12 @@ impl PreparedData {
                     let owner = Arc::new(
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
-                    let label_batch =
-                        SeriesLabelBatch::try_new(retained.clone(), columns, owner.clone())
-                            .map_err(|e| invalid(e.to_string()))?;
+                    let label_batch = SeriesLabelBatch::try_new(
+                        compact_label_dictionaries(retained)?,
+                        columns,
+                        owner.clone(),
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
                     owner
                         .try_grow(label_batch.estimated_size())
                         .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -707,10 +729,15 @@ impl PreparedData {
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
-                            values.insert(
-                                *column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
+                            let value = (!strings.is_null(row)).then(|| strings.value(row));
+                            // Arrow Binary page offsets cover up to PAGE_ROWS keys.
+                            if value.is_some_and(|s| {
+                                s.len()
+                                    > i32::MAX as usize / crate::series_index::samples::PAGE_ROWS
+                            }) {
+                                has_large_tag = true;
+                            }
+                            values.insert(*column_id, value.map(str::to_owned));
                         }
                     } else if let Some(filter) = &sample_partition {
                         for column_id in filter.tag_ids() {
@@ -774,6 +801,7 @@ impl PreparedData {
             merge_field_start,
             dedup_append_raw,
             sample_partition: sample_partition.map(Arc::new),
+            has_large_tag,
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
             scan_pool,
@@ -818,13 +846,274 @@ impl ColumnarPreparedSource {
     }
 }
 
+const CROSS_SOURCE_SKIP_BUFFER_LIMIT: usize = 1 << 20;
+
+struct LastRowSources {
+    order: Vec<usize>,
+    // Only overlapping inputs need a per-series proof against the other sources.
+    other_max: Option<i64>,
+}
+
+#[derive(Default)]
+struct PutWitness {
+    non_put: bool,
+    newer: bool,
+}
+
+impl PutWitness {
+    fn covers(&self) -> bool {
+        !self.non_put && self.newer
+    }
+}
+
+enum WitnessOutcome {
+    Complete {
+        items: Vec<(RawInput, usize)>,
+        witnesses: HashMap<MetricSeriesId, PutWitness>,
+        supported: bool,
+        /// Held while the witnesses narrow the selection.
+        witnesses_reservation: Option<MemoryReservation>,
+    },
+    Stream(RawInputStream),
+    Retry,
+}
+
+enum WitnessFold {
+    /// The input was folded into the witness map.
+    Observed,
+    /// The input has a shape the witness proof cannot use.
+    Unsupported,
+    /// The pool or the allocator denied the witness map's next table.
+    Denied,
+}
+
+fn raw_input_memory(input: &RawInput) -> usize {
+    match input {
+        RawInput::Flat(batch) | RawInput::Dense { batch, .. } => batch.get_array_memory_size(),
+        RawInput::FloatPut { block, .. } => {
+            let sequence_bytes = match &block.sequence {
+                format::PutSequence::Constant(_) => 0,
+                format::PutSequence::PerRow(values) => values.inner().capacity(),
+            };
+            block
+                .time
+                .buffer_capacity()
+                .saturating_add(block.values.inner().capacity())
+                .saturating_add(sequence_bytes)
+        }
+    }
+}
+
+/// An upper bound on the bytes a witness map holding `capacity` entries has allocated.
+///
+/// Follows the current `std` map layout (hashbrown): four buckets per three usable entries in
+/// the smallest table and eight per seven above, plus one control byte per bucket, so three
+/// buckets per entry cover it. This is a charging estimate, not an API guarantee.
+fn witness_map_bytes(capacity: usize) -> Option<usize> {
+    capacity
+        .checked_mul(3)?
+        .checked_mul(size_of::<(MetricSeriesId, PutWitness)>() + 1)
+}
+
+/// Returns the witness of `id`, charging the witness map's next table before it grows.
+///
+/// A rehash frees the replaced table only after the new one holds every entry, so the
+/// reservation covers both tables while the map grows and then shrinks to the retained one.
+/// Returns `None` when the pool or the allocator denies the growth.
+fn admit_witness<'m>(
+    witnesses: &'m mut HashMap<MetricSeriesId, PutWitness>,
+    id: MetricSeriesId,
+    reservation: &MemoryReservation,
+) -> Option<&'m mut PutWitness> {
+    if witnesses.len() < witnesses.capacity() || witnesses.contains_key(&id) {
+        return Some(witnesses.entry(id).or_default());
+    }
+    let grown = witness_map_bytes(witnesses.capacity().checked_mul(2)?.max(7))?;
+    if reservation.try_grow(grown).is_err() {
+        return None;
+    }
+    if witnesses.try_reserve(1).is_err() {
+        let _ = reservation.try_shrink(grown);
+        return None;
+    }
+    let retained = witness_map_bytes(witnesses.capacity())?;
+    let replaced = reservation.size().saturating_sub(retained);
+    if replaced != 0 {
+        let _ = reservation.try_shrink(replaced);
+    }
+    Some(witnesses.entry(id).or_default())
+}
+
+fn observe_witness_batch(
+    input: &RawInput,
+    witnesses: &mut HashMap<MetricSeriesId, PutWitness>,
+    reservation: &MemoryReservation,
+    other_max: Option<i64>,
+) -> WitnessFold {
+    // filter_visibility already checked the region unit and removed invisible rows.
+    let timestamps = |column: &ArrayRef| {
+        datatypes::timestamp::timestamp_array_to_primitive(column).map(|(time, _)| time)
+    };
+    match input {
+        RawInput::Flat(batch) => {
+            if batch.num_rows() == 0 {
+                return WitnessFold::Observed;
+            }
+            let Some(keys) = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME) else {
+                return WitnessFold::Unsupported;
+            };
+            let Some(operations) = batch.column_by_name(OP_TYPE_COLUMN_NAME) else {
+                return WitnessFold::Unsupported;
+            };
+            let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
+                return WitnessFold::Unsupported;
+            };
+            let Ok(ids) = SampleIds::new(keys.as_ref()) else {
+                return WitnessFold::Unsupported;
+            };
+            let time = other_max.and_then(|_| {
+                timestamps(batch.column(time_index_column_index(batch.num_columns())))
+            });
+            let rows = batch.num_rows();
+            let mut row = 0;
+            while row < rows {
+                let Ok((id, end)) = ids.run(row, rows) else {
+                    return WitnessFold::Unsupported;
+                };
+                let run_all_put = (row..end).all(|index| {
+                    !operations.is_null(index) && operations.value(index) == OpType::Put as u8
+                });
+                let Some(witness) = admit_witness(witnesses, id, reservation) else {
+                    return WitnessFold::Denied;
+                };
+                witness.non_put |= !run_all_put;
+                witness.newer |= other_max.is_none_or(|bound| {
+                    time.as_ref()
+                        .is_some_and(|time| time.values()[row..end].iter().any(|&t| t > bound))
+                });
+                row = end;
+            }
+            WitnessFold::Observed
+        }
+        RawInput::Dense {
+            batch,
+            key,
+            columns,
+        } => {
+            let Some(operations) = batch.columns().get(columns[3]) else {
+                return WitnessFold::Unsupported;
+            };
+            let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
+                return WitnessFold::Unsupported;
+            };
+            if operations.len() != batch.num_rows() {
+                return WitnessFold::Unsupported;
+            }
+            let all = operations.null_count() == 0
+                && operations
+                    .values()
+                    .iter()
+                    .all(|&op| op == OpType::Put as u8);
+            let Some(witness) = admit_witness(witnesses, *key, reservation) else {
+                return WitnessFold::Denied;
+            };
+            witness.non_put |= !all;
+            witness.newer |= other_max.is_none_or(|bound| {
+                timestamps(batch.column(columns[1]))
+                    .is_some_and(|time| max(&time).is_some_and(|t| t > bound))
+            });
+            WitnessFold::Observed
+        }
+        RawInput::FloatPut { key, block } => {
+            // FloatPut blocks contain strictly increasing millisecond timestamps.
+            let time = block.time.view();
+            let Some(witness) = admit_witness(witnesses, *key, reservation) else {
+                return WitnessFold::Denied;
+            };
+            witness.newer |= time.len() != 0
+                && other_max.is_none_or(|bound| time.timestamp(time.len() - 1) > bound);
+            WitnessFold::Observed
+        }
+    }
+}
+
+fn replay_buffered(
+    items: Vec<(RawInput, usize)>,
+    reservation: Arc<MemoryReservation>,
+) -> RawInputStream {
+    Box::pin(async_stream::stream! {
+        for (item, bytes) in items {
+            yield Ok::<RawInput, Error>(item);
+            let _ = reservation.try_shrink(bytes);
+        }
+    })
+}
+
+async fn consume_witness_stream(
+    mut stream: RawInputStream,
+    reservation: Arc<MemoryReservation>,
+    scan_pool: &Arc<dyn MemoryPool>,
+    used_bytes: &mut usize,
+    observe: bool,
+    other_max: Option<i64>,
+    unbounded: bool,
+) -> Result<WitnessOutcome> {
+    let mut items = Vec::new();
+    let mut witnesses = HashMap::new();
+    let mut witnesses_reservation: Option<MemoryReservation> = None;
+    let mut supported = true;
+    loop {
+        let next = stream.try_next().await;
+        let input = match next {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                return Ok(WitnessOutcome::Complete {
+                    items,
+                    witnesses,
+                    supported,
+                    witnesses_reservation,
+                });
+            }
+            Err(Error::ScanMemoryExhausted { .. }) => return Ok(WitnessOutcome::Retry),
+            Err(error) => return Err(error),
+        };
+        let bytes =
+            raw_input_memory(&input).saturating_add(std::mem::size_of::<(RawInput, usize)>());
+        if (*used_bytes).saturating_add(bytes) > CROSS_SOURCE_SKIP_BUFFER_LIMIT {
+            if !unbounded {
+                return Ok(WitnessOutcome::Retry);
+            }
+            // The suspended source still charges the item that crossed the cap.
+            // Its partial witnesses cannot narrow the remaining selection.
+            let tail = replay_buffered(items, reservation)
+                .chain(futures::stream::iter([Ok(input)]))
+                .chain(stream);
+            return Ok(WitnessOutcome::Stream(tail.boxed()));
+        }
+        if reservation.try_grow(bytes).is_err() {
+            return Ok(WitnessOutcome::Retry);
+        }
+        *used_bytes += bytes;
+        if observe && supported {
+            let charge = witnesses_reservation.get_or_insert_with(|| {
+                MemoryConsumer::new("ColumnarSamplesWitnesses").register(scan_pool)
+            });
+            match observe_witness_batch(&input, &mut witnesses, charge, other_max) {
+                WitnessFold::Observed => {}
+                WitnessFold::Unsupported => supported = false,
+                WitnessFold::Denied => return Ok(WitnessOutcome::Retry),
+            }
+        }
+        items.push((input, bytes));
+    }
+}
+
 impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
             && input.filter_deleted
-            && input.series_row_selector.is_none()
             && ((!input.append_mode && input.merge_mode == MergeMode::LastRow)
                 || self.dedup_append_raw)
             && self.sample_schema.as_ref().is_some_and(|schema| {
@@ -833,10 +1122,10 @@ impl PreparedData {
                     && schema.field(1).data_type()
                         == &DataType::Timestamp(TimeUnit::Millisecond, None)
             })
-            && (self.raw.predicates.is_empty() || self.scan_range_covers_residuals())
+            && (self.raw.predicates.is_empty() || self.scan_range_covers_residuals(false))
     }
 
-    fn scan_range_covers_residuals(&self) -> bool {
+    fn scan_range_covers_residuals(&self, empty_residuals_covered: bool) -> bool {
         // Discovery already applies the tag conjuncts. Every other conjunct must
         // follow from the bounds enforced by the sample visibility check.
         let metadata = self.context.input.region_metadata();
@@ -848,7 +1137,86 @@ impl PreparedData {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        scan_range_implies_time_conjuncts(&self.context, &residuals)
+        if empty_residuals_covered && residuals.is_empty() {
+            return true;
+        }
+        scan_range_implies_time_conjuncts(&self.context.input, &residuals)
+    }
+
+    fn last_row_source_order(&self) -> Option<LastRowSources> {
+        let input = &self.context.input;
+        #[cfg(feature = "enterprise")]
+        if !input.extension_ranges().is_empty() {
+            return None;
+        }
+        if !matches!(
+            input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        ) || input.append_mode
+            || input.merge_mode != MergeMode::LastRow
+            || !input.filter_deleted
+            || input.snapshot_sequence.is_some()
+            || input.sequence_range.is_some()
+            || input.compaction
+            || self.sample_partition.is_some()
+            || !self.samples.iter().any(|source| source.file_id.is_some())
+        {
+            return None;
+        }
+        if !self.scan_range_covers_residuals(true) {
+            return None;
+        }
+        // Prove disjointness across the entire input, not just the opened subset.
+        // A live memtable's current stats cannot bound writes after preparation.
+        let mut ranges: Vec<_> = input.files.iter().map(|file| file.time_range()).collect();
+        let newest_sst = ranges.iter().map(|range| range.1).max()?;
+        let mut memtables_newer = true;
+        for memtable in &input.memtables {
+            let range = memtable.container_time_range()?;
+            memtables_newer &= range.0 > newest_sst;
+            ranges.push(range);
+        }
+        if ranges.iter().any(|(start, end)| start > end)
+            || self
+                .samples
+                .iter()
+                .any(|source| source.time_range.is_none())
+        {
+            return None;
+        }
+        ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.1));
+        let mut order: Vec<_> = (0..self.samples.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.samples[i].time_range.map(|r| r.1)));
+        if ranges.windows(2).all(|pair| pair[0].0 > pair[1].1) {
+            if !memtables_newer {
+                return None;
+            }
+            return Some(LastRowSources {
+                order,
+                other_max: None,
+            });
+        }
+
+        // Overlap disables block tails. Only a complete set of readers with a unique
+        // highest upper bound can prove a visible Put newer than every other source.
+        let unit = input.region_metadata().time_index_type().unit();
+        if self.samples.len() != ranges.len() || ranges.iter().any(|range| range.1.unit() != unit) {
+            return None;
+        }
+        let highest = self.samples[order[0]].time_range?.1;
+        let other_max = self.samples[order[1]].time_range?.1;
+        if highest <= other_max {
+            return None;
+        }
+        if let Some(end) = input.time_range.as_ref().and_then(|range| *range.end())
+            && end.convert_to_ceil(unit)?.value() <= other_max.value().checked_add(1)?
+        {
+            return None;
+        }
+        Some(LastRowSources {
+            order,
+            other_max: Some(other_max.value()),
+        })
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -892,7 +1260,7 @@ impl PreparedData {
                 filters.push(filter);
             }
         }
-        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+        if scan_range_implies_time_conjuncts(&context.input, &time_conjuncts) {
             time_filters.clear();
         }
         Ok((time_filters, filters))
@@ -912,6 +1280,8 @@ impl PreparedData {
             .sample_schema
             .clone()
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
+        let explicit_labels = matches!(self.labels, RawLabelSource::Explicit);
+        let has_large_tag = self.has_large_tag;
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -926,6 +1296,12 @@ impl PreparedData {
         // Volatile conjuncts never get here: DataFusion's `PushDownFilter` keeps them in the
         // `Filter` above the scan.
         let (time_filters, filters) = self.compile_predicates()?;
+        let source_order = if time_filters.is_empty() {
+            self.last_row_source_order()
+        } else {
+            None
+        };
+        let last_row_block_tail = source_order.as_ref().is_some_and(|s| s.other_max.is_none());
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -937,31 +1313,48 @@ impl PreparedData {
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
-            let mut sources = Vec::<RawInputStream>::new();
-            for source in samples.iter() {
+            let metadata = context.input.region_metadata();
+            let allow_pages = sample_partition.is_none()
+                && (sample_schema.fields().iter().all(|field| {
+                    metadata
+                        .column_by_name(field.name())
+                        .is_none_or(|column| column.semantic_type != SemanticType::Tag)
+                }) || (explicit_labels
+                    // Tagged pages can reserve more memory than the per-series path.
+                    // A wrapper may report an infinite limit but enforce a parent budget.
+                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && output_keeps_tag_dictionary(&context)
+                    && !has_large_tag));
+            let mut filtered_selection: Option<MemoryReservation> = None;
+            let make_source = {
+                let context = context.clone();
                 let candidates = candidates.clone();
                 let range = range.clone();
-                let context = context.clone();
-                let reader = source.reader.clone();
-                let file_id = source.file_id;
-                let partition = metrics.clone();
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
                 let time_filters = time_filters.clone();
-                let selection = selection.clone();
-                sources.push(Box::pin(async_stream::try_stream! {
+                move |source: &PreparedSamplesSource,
+                      selection: SampleSelection,
+                      partition: PartitionMetrics|
+                 -> RawInputStream {
+                    let context = context.clone();
+                    let candidates = candidates.clone();
+                    let range = range.clone();
+                    let sample_schema = sample_schema.clone();
+                    let scan_pool = scan_pool.clone();
+                    let sample_partition = sample_partition.clone();
+                    let time_filters = time_filters.clone();
+                    let reader = source.reader.clone();
+                    let file_id = source.file_id;
+                    Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
-                    let metadata = context.input.region_metadata();
                     let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
                     let time_range_applied = file_id.is_some() && exact_bounds;
-                    let page_batches = reader.supports_page_batches() && sample_partition.is_none()
-                        && sample_schema.fields().iter().all(|field| {
-                            metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                        });
+                    let page_batches = allow_pages && reader.supports_page_batches();
                     let mut projection = sample_projection(&schema, &context);
                     if page_batches {
                         projection.retain(|name| sample_schema.index_of(name).is_ok());
@@ -994,6 +1387,7 @@ impl PreparedData {
                         selection,
                         start,
                         end,
+                        last_row_block_tail: last_row_block_tail && time_range_applied,
                         ..Default::default()
                     };
                     let allow_float_put = time_range_applied && direct_columns.is_some();
@@ -1050,10 +1444,13 @@ impl PreparedData {
                         };
                         let started = std::time::Instant::now();
                         let flat = match samples {
-                            SamplesBatch::Page(batch) => sample_page_to_flat(
-                                batch,
-                                &sample_schema,
-                            )?,
+                            SamplesBatch::Page(batch) => {
+                                let labels = explicit_labels.then(|| (
+                                    &candidates[range.clone()],
+                                    context.input.region_metadata().as_ref(),
+                                ));
+                                page_to_flat(batch, &sample_schema, labels)?
+                            }
                             SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
                             SamplesBatch::Metric { batch, id: key } => {
                                 let ordinal = candidates[range.clone()]
@@ -1092,12 +1489,187 @@ impl PreparedData {
                         yield RawInput::Flat(flat);
                         reservation.shrink(bytes);
                     }
-                }));
+                    })
+                }
+            };
+            let mut cross_order = source_order.filter(|sources| sources.order.len() > 1);
+            if cross_order.is_some() {
+                for source in samples.iter() {
+                    let (_, _, exact) = sample_bounds(&source.reader.schema(), &context)?;
+                    if !exact || source.reader.supports_page_batches() {
+                        cross_order = None;
+                        break;
+                    }
+                }
             }
+            let speculative_sources: Option<Vec<RawInputStream>> =
+                if let Some(LastRowSources { order, other_max }) = cross_order {
+                    let mut source_slots: Vec<Option<RawInputStream>> =
+                        (0..samples.len()).map(|_| None).collect();
+                    // Only this pool cannot deny later reads while buffered siblings
+                    // are live. Other pools must be able to retry before any output.
+                    let unbounded = scan_pool.as_ref().is::<UnboundedMemoryPool>();
+                    let mut remaining = selection.clone();
+                    let buffer_reservation = Arc::new(
+                        MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
+                    );
+                    let mut buffered_bytes = 0usize;
+                    let mut filtered_bytes = 0usize;
+                    let mut next_position = 0;
+                    let mut retry = false;
+                    while next_position < order.len() {
+                        if remaining.ids().is_some_and(|ids| ids.is_empty()) {
+                            break;
+                        }
+                        let position = next_position;
+                        let index = order[position];
+                        let last = position + 1 == order.len();
+                        // With overlap a prior Delete could invalidate a later witness.
+                        let observe = !last && (other_max.is_none() || position == 0);
+                        if !observe && (unbounded || buffered_bytes == 0) {
+                            break;
+                        }
+                        let source_stream = make_source(
+                            &samples[index],
+                            remaining.clone(),
+                            metrics.clone(),
+                        );
+                        match consume_witness_stream(
+                            source_stream,
+                            buffer_reservation.clone(),
+                            &scan_pool,
+                            &mut buffered_bytes,
+                            observe,
+                            other_max,
+                            unbounded,
+                        ).await? {
+                            WitnessOutcome::Stream(stream) => {
+                                source_slots[index] = Some(stream);
+                                next_position = position + 1;
+                                break;
+                            }
+                            WitnessOutcome::Retry => {
+                                retry = true;
+                                break;
+                            }
+                            WitnessOutcome::Complete {
+                                items,
+                                witnesses,
+                                supported,
+                                witnesses_reservation: _witnesses_reservation,
+                            } => {
+                                if !items.is_empty() {
+                                    source_slots[index] = Some(replay_buffered(
+                                        items,
+                                        buffer_reservation.clone(),
+                                    ));
+                                }
+                                next_position = position + 1;
+                                if last || !supported || witnesses.is_empty() {
+                                    continue;
+                                }
+                                let old_len = remaining.ids().map_or(0, |ids| ids.len());
+                                let kept_len = remaining
+                                    .ids()
+                                    .map(|ids| {
+                                        ids.iter()
+                                            .filter(|id| {
+                                                !witnesses.get(*id).is_some_and(PutWitness::covers)
+                                            })
+                                            .count()
+                                    })
+                                    .unwrap_or_default();
+                                if kept_len == old_len {
+                                    continue;
+                                }
+                                let new_bytes =
+                                    kept_len * std::mem::size_of::<MetricSeriesId>();
+                                let charge_failed = {
+                                    let filtered_reservation =
+                                        filtered_selection.get_or_insert_with(|| {
+                                            MemoryConsumer::new("ColumnarSamplesFilteredSelection")
+                                                .register(&scan_pool)
+                                        });
+                                    filtered_reservation.try_grow(new_bytes).is_err()
+                                };
+                                if charge_failed {
+                                    retry = true;
+                                    break;
+                                }
+                                let collected: Arc<[MetricSeriesId]> = remaining
+                                    .ids()
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
+                                    .filter(|id| !witnesses.get(id).is_some_and(PutWitness::covers))
+                                    .collect();
+                                let old = std::mem::replace(
+                                    &mut remaining,
+                                    SampleSelection::SelectedIds(collected),
+                                );
+                                drop(old);
+                                if filtered_bytes != 0
+                                    && let Some(filtered_reservation) = filtered_selection.as_ref()
+                                {
+                                    let _ = filtered_reservation.try_shrink(filtered_bytes);
+                                }
+                                filtered_bytes = new_bytes;
+                            }
+                        }
+                    }
+                    let result = if retry {
+                        drop(source_slots);
+                        None
+                    } else {
+                        if !remaining.ids().is_some_and(|ids| ids.is_empty()) {
+                            for &index in &order[next_position..] {
+                                source_slots[index] = Some(make_source(
+                                    &samples[index],
+                                    remaining.clone(),
+                                    metrics.clone(),
+                                ));
+                            }
+                        }
+                        Some(source_slots.into_iter().flatten().collect())
+                    };
+                    drop(remaining);
+                    // Live source streams still own the last filtered selection.
+                    if retry || !unbounded {
+                        drop(filtered_selection.take());
+                    }
+                    if retry {
+                        buffer_reservation.free();
+                    }
+                    drop(buffer_reservation);
+                    result
+                } else {
+                    None
+                };
+            let sources: Vec<RawInputStream> = if let Some(sources) = speculative_sources {
+                sources
+            } else {
+                let mut sources = Vec::with_capacity(samples.len());
+                for source in samples.iter() {
+                    sources.push(make_source(
+                        source,
+                        selection.clone(),
+                        metrics.clone(),
+                    ));
+                }
+                sources
+            };
             if direct_raw {
                 let start = Instant::now();
-                let mut merged =
-                    merge_raw_float(sources, context.input.batch_size(), Some(metrics.clone()));
+                let last_row_only = matches!(
+                    context.input.series_row_selector,
+                    Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+                );
+                let mut merged = merge_raw_float(
+                    sources,
+                    context.input.batch_size(),
+                    Some(metrics.clone()),
+                    last_row_only,
+                );
                 metrics.inc_build_reader_cost(start.elapsed());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
@@ -1108,19 +1680,14 @@ impl PreparedData {
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
             // The merge eagerly polls multiple sources. Each source already times its reader.
+            let dedup = if dedup_append_raw {
+                FlatDedupMode::AppendLastRow
+            } else {
+                FlatDedupMode::Default
+            };
             let mut merged = SeqScan::merge_flat_sources(
-                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+                &context, sources, Some(&metrics), dedup, sample_schema, field_column_start,
             ).await?;
-            // Append mode skips dedup in the merge reader, but raw series reads
-            // require unique timestamps. Non-append reads use the configured merge
-            // mode above; batch reads retain append semantics.
-            if dedup_append_raw {
-                merged = Box::pin(crate::read::flat_dedup::FlatDedupReader::new(
-                    merged,
-                    crate::read::flat_dedup::FlatLastRow::new(context.input.filter_deleted),
-                    Some(metrics.dedup_metrics_reporter()),
-                ).into_stream());
-            }
             while let Some(mut batch) = merged.try_next().await? {
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
@@ -1225,6 +1792,58 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             ),
         ))
     }
+}
+
+/// Shares the decoded block unless filtering or deduplication left a sparse dictionary.
+fn compact_label_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
+    // Check occupancy only for unusually heavy values; this is not a reservation estimate.
+    const BYTES_PER_ROW: usize = 256;
+    let rows = batch.num_rows();
+    let mut compact = None;
+    for (index, array) in batch.columns().iter().enumerate() {
+        let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
+            continue;
+        };
+        // Narthex represents slot zero with null keys. Unconditional Arrow GC would
+        // drop that slot and copy even a fully referenced dictionary on every scan.
+        let values = dict.values();
+        let slots = values.len() - values.null_count();
+        let prune = slots > rows.saturating_mul(2)
+            || values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    let payload = strings.value_data().len();
+                    if payload <= rows.saturating_mul(BYTES_PER_ROW) {
+                        return false;
+                    }
+                    // Count each referenced slot once, excluding offsets and allocation padding.
+                    let used = dict.occupancy().set_indices().fold(0usize, |bytes, i| {
+                        bytes.saturating_add(strings.value(i).len())
+                    });
+                    payload > used.saturating_mul(2)
+                });
+        let retained = if prune {
+            arrow_select::dictionary::garbage_collect_dictionary::<UInt32Type>(dict)
+                .context(ComputeArrowSnafu)?
+        } else if dict.keys().values().inner().capacity()
+            > rows.saturating_mul(4 * size_of::<u32>())
+        {
+            // A small contiguous slice can still pin all block keys. Keep the shared values.
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_iter(dict.keys().iter()),
+                values.clone(),
+            )
+            .context(ComputeArrowSnafu)?
+        } else {
+            continue;
+        };
+        compact.get_or_insert_with(|| batch.columns().to_vec())[index] = Arc::new(retained);
+    }
+    let Some(arrays) = compact else {
+        return Ok(batch);
+    };
+    RecordBatch::try_new(batch.schema(), arrays).context(ComputeArrowSnafu)
 }
 
 /// Omits tags only when every predicate is enforced either on the series index
@@ -1357,7 +1976,7 @@ pub(crate) async fn compact_samples(
             let tags = HashMap::new();
             while let Some(batch) = batches.try_next().await? {
                 let flat = match batch {
-                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Page(batch) => page_to_flat(batch, &schema, None)?,
                     SamplesBatch::Metric { batch, id } => {
                         let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
                         match &partition {
@@ -1375,31 +1994,166 @@ pub(crate) async fn compact_samples(
         }));
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
-    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+    SeqScan::merge_flat_sources(
+        context,
+        sources,
+        Some(metrics),
+        FlatDedupMode::Default,
+        schema,
+        0,
+    )
+    .await
 }
 
-fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let columns = schema
+/// Tagged pages share one dictionary per page. Expanding that dictionary to plain
+/// UTF-8 for the output can overflow Arrow string offsets, so pages are only safe
+/// when every projected string tag keeps its dictionary encoding.
+fn output_keeps_tag_dictionary(context: &StreamContext) -> bool {
+    let metadata = context.input.region_metadata();
+    context
+        .input
+        .mapper
+        .output_schema()
+        .arrow_schema()
         .fields()
         .iter()
-        .map(|field| {
-            let Some(array) = batch.column_by_name(field.name()) else {
-                if field.is_nullable() {
-                    return Ok(datatypes::arrow::array::new_null_array(
-                        field.data_type(),
-                        batch.num_rows(),
-                    ));
-                }
-                return Err(invalid(format!("missing sample column {}", field.name())));
-            };
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                cast(array, field.data_type()).context(ComputeArrowSnafu)
+        .all(|field| {
+            metadata.column_by_name(field.name()).is_none_or(|column| {
+                column.semantic_type != SemanticType::Tag
+                    || !column.column_schema.data_type.is_string()
+                    || matches!(field.data_type(), DataType::Dictionary(_, _))
+            })
+        })
+}
+
+fn page_to_flat(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    labels: Option<(&[Candidate], &store_api::metadata::RegionMetadata)>,
+) -> Result<RecordBatch> {
+    let mut resolved: Option<(UInt32Array, Vec<usize>)> = None;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let array = if let Some((candidates, metadata)) = labels
+            && let Some(column) = metadata.column_by_name(field.name())
+            && column.semantic_type == SemanticType::Tag
+        {
+            if resolved.is_none() {
+                resolved = Some(resolve_page_labels(&batch, candidates)?);
             }
+            let (row_keys, entries) = resolved.as_ref().unwrap();
+            page_tag_column(row_keys, entries, candidates, column.column_id)?
+        } else if let Some(array) = batch.column_by_name(field.name()) {
+            array.clone()
+        } else if field.is_nullable() {
+            datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
+        } else {
+            return Err(invalid(format!("missing sample column {}", field.name())));
+        };
+        columns.push(if array.data_type() == field.data_type() {
+            array
+        } else {
+            cast(&array, field.data_type()).context(ComputeArrowSnafu)?
+        });
+    }
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+}
+
+/// Resolves the page's canonical sparse ID prefixes to candidate ordinals.
+fn resolve_page_labels(
+    batch: &RecordBatch,
+    candidates: &[Candidate],
+) -> Result<(UInt32Array, Vec<usize>)> {
+    let primary_key = batch
+        .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+        .ok_or_else(|| invalid(format!("missing sample column {PRIMARY_KEY_COLUMN_NAME}")))?;
+    let dictionary = primary_key
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .ok_or_else(|| invalid("invalid sample primary key column"))?;
+    let row_keys = dictionary.keys();
+    if row_keys.null_count() != 0 {
+        return Err(invalid("null sample series identity"));
+    }
+    let key_values = dictionary
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("invalid sample primary key dictionary"))?;
+    let mut entries = Vec::with_capacity(key_values.len());
+    for index in 0..key_values.len() {
+        if key_values.is_null(index) {
+            return Err(invalid("null sample series identity"));
+        }
+        let bytes = key_values.value(index);
+        let id = series_id(bytes)?;
+        if bytes != &encode_metric_prefix(id)[..] {
+            return Err(invalid("invalid sample series identity"));
+        }
+        let ordinal = candidates
+            .binary_search_by(|candidate| candidate.key.cmp(&id))
+            .map_err(|_| invalid("sample contains an unselected series"))?;
+        entries.push(ordinal);
+    }
+    if row_keys
+        .values()
+        .iter()
+        .any(|&key| key as usize >= entries.len())
+    {
+        return Err(invalid("invalid sample series identity"));
+    }
+    Ok((row_keys.clone(), entries))
+}
+
+fn page_tag_column(
+    row_keys: &UInt32Array,
+    entries: &[usize],
+    candidates: &[Candidate],
+    column_id: u32,
+) -> Result<ArrayRef> {
+    if column_id == ReservedColumnId::table_id() {
+        return Ok(Arc::new(UInt32Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.table_id),
+        )));
+    }
+    if column_id == ReservedColumnId::tsid() {
+        return Ok(Arc::new(UInt64Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.tsid),
+        )));
+    }
+    let entry_tags = entries
+        .iter()
+        .map(|&ordinal| {
+            candidates[ordinal]
+                .tags
+                .get(&column_id)
+                .map(|value| value.as_deref())
+                .ok_or_else(|| invalid("missing series tag"))
         })
         .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    tag_page_array(&entry_tags, row_keys)
+}
+
+fn tag_page_array(entry_tags: &[Option<&str>], row_keys: &UInt32Array) -> Result<ArrayRef> {
+    // Dictionary values share one i32 offset buffer; the builder panics if it overflows.
+    let bytes = entry_tags
+        .iter()
+        .flatten()
+        .fold(0_usize, |bytes, tag| bytes.saturating_add(tag.len()));
+    if bytes > i32::MAX as usize {
+        return Err(invalid("sample tag values exceed i32::MAX bytes"));
+    }
+    let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+    for run in row_keys.values().chunk_by(|a, b| a == b) {
+        builder.append_options(entry_tags[run[0] as usize], run.len());
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Materializes a tag column that holds one value for the whole block: one dictionary value and an

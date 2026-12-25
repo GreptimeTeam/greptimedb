@@ -1690,23 +1690,14 @@ struct VectorRuntime {
 impl VectorRuntime {
     /// Validates the operation's grouping against `schema`.
     fn try_new(op: BoundVectorOp, schema: Arc<SeriesSchema>) -> Result<Self> {
-        // These operations group by labels only; a `by` naming a value field would wrongly merge
-        // groups.
-        let bound_grouping = match &op {
-            BoundVectorOp::TopK { group, .. }
-            | BoundVectorOp::LimitK { group, .. }
-            | BoundVectorOp::CountValues { group, .. } => Some(group),
-            _ => None,
-        };
-        if let Some(group) = bound_grouping {
-            let names = group.names();
-            let grouping = group.kernel(&names);
-            match &op {
-                BoundVectorOp::CountValues { label, .. } => {
-                    aggregate::validate_count_values(&schema, label, grouping)?
-                }
-                _ => aggregate::validate_vector_grouping(&schema, grouping)?,
+        match &op {
+            BoundVectorOp::CountValues { label, .. } => {
+                aggregate::validate_count_values(&schema, label)?
             }
+            BoundVectorOp::TopK { .. } | BoundVectorOp::LimitK { .. } => {
+                aggregate::validate_vector_grouping(&schema)?
+            }
+            _ => {}
         }
         Ok(Self {
             op,

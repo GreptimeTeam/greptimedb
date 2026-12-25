@@ -40,6 +40,7 @@ use store_api::region_engine::{
 use store_api::storage::ColumnId;
 
 use crate::cache::{CacheStrategy, CachedSstMeta};
+use crate::memtable::MemoryUsage;
 use crate::read::scan_region::aggr::{AggrFilters, KeyBoundMatch, leftmost_primary_key};
 use crate::region::version::Version;
 use crate::sst::FormatType;
@@ -79,7 +80,7 @@ pub(crate) async fn scan_version_bounds(
     let pruning_range = parsed.pruning_time_range();
 
     let mut total_rows: u64 = 0;
-    let mut total_bytes: u64 = 0;
+    let mut usage = MemoryUsage::default();
 
     for memtable in version.memtables.list_memtables() {
         if !budget.check_deadline() || !budget.consume(1) {
@@ -110,24 +111,21 @@ pub(crate) async fn scan_version_bounds(
                 return budget.outcome(None);
             }
             if !parsed.is_contradictory() {
-                let (Ok(mem_rows), Ok(mem_bytes)) = (
-                    u64::try_from(stats.num_rows),
-                    u64::try_from(stats.estimated_bytes),
-                ) else {
+                let Ok(mem_rows) = u64::try_from(stats.num_rows) else {
                     return budget.outcome(None);
                 };
-                let (Some(next_rows), Some(next_bytes)) = (
-                    total_rows.checked_add(mem_rows),
-                    total_bytes.checked_add(mem_bytes),
-                ) else {
+                let Some(next_rows) = total_rows.checked_add(mem_rows) else {
                     return budget.outcome(None);
                 };
                 total_rows = next_rows;
-                total_bytes = next_bytes;
+                memtable.accumulate_memory(&mut usage);
             }
         }
     }
 
+    let Ok(total_bytes) = u64::try_from(usage.bytes) else {
+        return budget.outcome(None);
+    };
     let files = version
         .ssts
         .levels()

@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use common_query::series_frame::series_frame_ordering;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{LogicalPlan, UserDefinedLogicalNode};
@@ -30,12 +33,15 @@ use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
 use store_api::region_engine::RawLabelSource;
-use table::table::scan::{RegionScanExec, SeriesScanExec};
+use table::table::scan::{
+    AdaptiveScanParallelism, RegionScanExec, SeriesScanExec, assign_partition_ranges,
+    series_scan_partitions,
+};
 
 use crate::extension_plan::{
     Absent, EmptyMetric, FrameRedeclare, FusedSeries, HistogramFold, InstantManipulate,
-    RangeManipulate, RawSeriesSource, RowSeriesSource, ScalarCalculate, SeriesDivide,
-    SeriesNormalize, UnionDistinctOn,
+    RangeManipulate, RawSeriesSource, RowSeriesSource, RowSeriesSourceExec, ScalarCalculate,
+    SeriesDivide, SeriesNormalize, SeriesRepartitionExec, UnionDistinctOn,
 };
 
 pub struct PromExtensionPlanner;
@@ -77,18 +83,22 @@ impl ExtensionPlanner for PromExtensionPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<Absent>() {
             Ok(Some(node.to_execution_plan(physical_inputs[0].clone())))
         } else if let Some(node) = node.as_any().downcast_ref::<FusedSeries>() {
+            let config = session.config_options();
             plan_fused_series(
                 node,
                 physical_inputs,
-                session.config_options().execution.target_partitions,
+                config.execution.target_partitions,
+                adaptive_scan_parallelism(config),
             )
         } else if let Some(node) = node.as_any().downcast_ref::<FrameRedeclare>() {
             node.to_execution_plan(physical_inputs[0].clone()).map(Some)
         } else if let Some(node) = node.as_any().downcast_ref::<RawSeriesSource>() {
+            let config = session.config_options();
             plan_raw_series_source(
                 node,
                 physical_inputs,
-                session.config_options().execution.target_partitions,
+                config.execution.target_partitions,
+                adaptive_scan_parallelism(config),
             )
             .map(Some)
         } else if let Some(node) = node.as_any().downcast_ref::<RowSeriesSource>() {
@@ -102,6 +112,14 @@ impl ExtensionPlanner for PromExtensionPlanner {
 /// The label `__name__` is reported under, which is a column of this node's output but not a tag
 /// column of any region.
 const METRIC_NAME: &str = "__name__";
+
+/// Whether the session enables adaptive budgeting of the raw-series scan leaves.
+fn adaptive_scan_parallelism(config: &ConfigOptions) -> bool {
+    config
+        .extensions
+        .get::<AdaptiveScanParallelism>()
+        .is_some_and(|option| option.enabled)
+}
 
 /// Builds the physical node of a [`FusedSeries`] over the raw series its inputs can provide.
 ///
@@ -120,6 +138,7 @@ fn plan_fused_series(
     fused: &FusedSeries,
     physical_inputs: &[Arc<dyn ExecutionPlan>],
     target_partitions: usize,
+    adaptive: bool,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     if physical_inputs.len() != fused.children().len() {
         return Err(DataFusionError::Plan(
@@ -143,16 +162,31 @@ fn plan_fused_series(
         })
         .collect::<Option<Vec<_>>>()
     {
+        // The budget sizes scans whose width this plan already fixes. A row source's width follows
+        // its child, which the enforcement that runs after planning re-partitions, so those inputs
+        // keep the configured width, and the routers the fused node needs are sized for it.
+        let compute_partitions = if adaptive && !explicit_inputs.iter().any(row_series_source_below)
+        {
+            explicit_inputs
+                .iter()
+                .map(|input| input.properties().output_partitioning().partition_count())
+                .max()
+                .unwrap_or(1)
+                .clamp(1, target_partitions.max(1))
+        } else {
+            target_partitions
+        };
         return fused
-            .to_execution_plan_with_parallelism(inputs, target_partitions)
+            .to_execution_plan_with_parallelism(inputs, compute_partitions)
             .map(Some);
     }
-    if physical_inputs
+    let Some(scans) = physical_inputs
         .iter()
-        .any(|input| input.downcast_ref::<RegionScanExec>().is_none())
-    {
+        .map(|input| input.downcast_ref::<RegionScanExec>())
+        .collect::<Option<Vec<_>>>()
+    else {
         return Ok(None);
-    }
+    };
 
     let binding = fused.binding();
     let Some(metric_name) = binding.metric_name.as_deref() else {
@@ -168,17 +202,37 @@ fn plan_fused_series(
             "FusedSeries physical plan source count mismatch".into(),
         ));
     }
-    let mut series_inputs = Vec::with_capacity(physical_inputs.len());
-    for (physical, field_names) in physical_inputs.iter().zip(source_fields) {
-        let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
-            return Ok(None);
-        };
+    let scan_target_partitions = fused_scan_width(&scans, target_partitions, adaptive);
+    let mut series_inputs = Vec::with_capacity(scans.len());
+    for (scan, field_names) in scans.into_iter().zip(source_fields) {
+        let projected;
+        let tags: &[String] =
+            if physical_inputs.len() == 1 && scan.supports_partial_label_projection() {
+                let schema = scan.schema();
+                let scan_names = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<HashSet<_>>();
+                projected = binding
+                    .tags
+                    .iter()
+                    .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected) {
+                    return Err(DataFusionError::Plan("required labels missing".into()));
+                }
+                &projected
+            } else {
+                &binding.tags
+            };
         let series_scan = series_scan(
             scan,
             metric_name,
-            &binding.tags,
+            tags,
             &field_names,
-            target_partitions,
+            scan_target_partitions,
         )?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
@@ -187,8 +241,33 @@ fn plan_fused_series(
         ));
     }
     fused
-        .to_execution_plan_with_parallelism(series_inputs, target_partitions)
+        .to_execution_plan_with_parallelism(series_inputs, scan_target_partitions)
         .map(Some)
+}
+
+/// Whether a [`RowSeriesSourceExec`] cuts this explicit input into series somewhere below it.
+///
+/// Such a node hands its child's width on, and that child asks the optimizer for its rows
+/// partitioned by the tag columns, so the width the node reports while this plan is built is not
+/// the width the enforcement after planning leaves it with: the plan would read one of the input's
+/// partitions, and a matching or state input would be refused when the optimizer rebuilds the node
+/// above the widened child. The walk stops at the first row source and at a router, which keeps its
+/// own width, so it never enters the rows below either of them.
+fn row_series_source_below(input: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut found = false;
+    // Visiting an execution plan has no fallible step of its own.
+    let _ = input.apply(|node| {
+        if node.is::<RowSeriesSourceExec>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(if node.is::<SeriesRepartitionExec>() {
+            TreeNodeRecursion::Jump
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    found
 }
 
 /// Builds the region half of a [`RawSeriesSource`]: the region's raw-series leaf for its binding.
@@ -199,6 +278,7 @@ fn plan_raw_series_source(
     source: &RawSeriesSource,
     physical_inputs: &[Arc<dyn ExecutionPlan>],
     target_partitions: usize,
+    adaptive: bool,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
     let [input] = physical_inputs else {
         return Err(DataFusionError::Plan(
@@ -212,14 +292,38 @@ fn plan_raw_series_source(
             input.name()
         )));
     };
+    let partition_count = series_scan_width(scan, target_partitions, adaptive);
     let series_scan = series_scan(
         scan,
         source.metric_name(),
         source.tags(),
         source.fields(),
-        target_partitions,
+        partition_count,
     )?;
     source.merged_by_label_set(source.to_per_series_execution_plan(series_scan)?)
+}
+
+/// The width used to prepare an unassigned raw-series scan.
+fn series_scan_width(scan: &RegionScanExec, target_partitions: usize, adaptive: bool) -> usize {
+    let target_partitions = target_partitions.max(1);
+    if adaptive && !scan.is_partition_set() {
+        series_scan_partitions(
+            &scan.get_partition_ranges(),
+            scan.num_sst_files(),
+            target_partitions,
+        )
+    } else {
+        target_partitions
+    }
+}
+
+/// The width shared by every direct source of a fused node.
+fn fused_scan_width(scans: &[&RegionScanExec], target_partitions: usize, adaptive: bool) -> usize {
+    scans
+        .iter()
+        .map(|scan| series_scan_width(scan, target_partitions, adaptive))
+        .max()
+        .unwrap_or_else(|| target_partitions.max(1))
 }
 
 /// The raw-series leaf of a region scan bound to one metric.
@@ -232,17 +336,15 @@ fn series_scan(
     metric_name: &str,
     tags: &[String],
     fields: &[String],
-    target_partitions: usize,
+    partition_count: usize,
 ) -> DfResult<Arc<SeriesScanExec>> {
+    let partition_count = partition_count.max(1);
     let scan = if scan.is_partition_set() {
         Arc::new(scan.clone())
     } else {
-        let partitions = table::table::scan::assign_partition_ranges(
-            scan.get_partition_ranges(),
-            target_partitions.max(1),
-        );
+        let partitions = assign_partition_ranges(scan.get_partition_ranges(), partition_count);
         Arc::new(
-            scan.with_new_partitions(partitions, target_partitions.max(1))
+            scan.with_new_partitions(partitions, partition_count)
                 .map_err(|error| DataFusionError::External(error.into_inner()))?,
         )
     };
@@ -340,13 +442,18 @@ mod tests {
         raw_series_frame_schema_with_ordering, series_frame_ordering,
     };
     use common_recordbatch::{EmptyRecordBatchStream, SendableRecordBatchStream};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::DFSchema;
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::replace_children_if_necessary;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner};
+    use datafusion::prelude::SessionContext;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaRef as DatatypesSchemaRef};
     use datatypes::series::SeriesOrdering;
@@ -354,14 +461,21 @@ mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::region_engine::{
-        PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+        PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
     };
     use store_api::storage::{RegionId, ScanRequest};
-    use table::table::scan::RegionScanExec;
+    use table::table::scan::{AdaptiveScanParallelism, RegionScanExec};
 
-    use super::{METRIC_NAME, normalize_raw_union, plan_fused_series};
-    use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
-    use crate::native::plan::{BoundInput, NativeExpr, NativeNode, NativeTree, NativeType};
+    use super::{
+        METRIC_NAME, PromExtensionPlanner, SeriesScanExec, fused_scan_width, normalize_raw_union,
+        plan_fused_series, series_scan_width,
+    };
+    use crate::extension_plan::{
+        FusedSeries, FusedSeriesBinding, RowSeriesSource, SeriesRepartitionExec, SeriesRouting,
+    };
+    use crate::native::plan::{
+        BoundInput, BoundInstant, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    };
 
     fn raw_frame(ordering: SeriesOrdering) -> Arc<datafusion::arrow::datatypes::Schema> {
         let series = SeriesSchema {
@@ -423,8 +537,6 @@ mod tests {
         );
     }
 
-    /// A region whose only column is the time index: the scan below publishes an ordinary region
-    /// schema, not a series frame.
     fn region_metadata() -> RegionMetadataRef {
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
         builder
@@ -437,6 +549,11 @@ mod tests {
                 .with_time_index(true),
                 semantic_type: api::v1::SemanticType::Timestamp,
                 column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
+                semantic_type: api::v1::SemanticType::Field,
+                column_id: 2,
             })
             .primary_key(vec![]);
         Arc::new(builder.build().expect("the fixture metadata is valid"))
@@ -488,6 +605,26 @@ mod tests {
             ))))
         }
 
+        fn raw_series_schema(
+            &self,
+            _label_source: &store_api::region_engine::RawLabelSource,
+        ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
+            Ok(Some(Arc::new(SeriesSchema {
+                fields: vec![FieldSpec {
+                    name: Arc::from("val"),
+                }]
+                .into(),
+                eval_grid: None,
+            })))
+        }
+
+        fn raw_series_has_explicit_labels(
+            &self,
+            _label_source: &store_api::region_engine::RawLabelSource,
+        ) -> Result<bool, BoxedError> {
+            Ok(true)
+        }
+
         fn set_logical_region(&mut self, logical_region: bool) {
             self.properties.set_logical_region(logical_region);
         }
@@ -517,6 +654,43 @@ mod tests {
         Arc::new(
             RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
                 .expect("the fixture scanner scans"),
+        )
+    }
+
+    /// One range of `num_rows` rows.
+    fn range(num_rows: usize) -> PartitionRange {
+        PartitionRange {
+            num_rows,
+            ..Default::default()
+        }
+    }
+
+    /// An unassigned scan with `ranges` and `num_sst_files` distinct files.
+    fn region_scan_with(ranges: Vec<PartitionRange>, num_sst_files: usize) -> Arc<RegionScanExec> {
+        let total_rows = ranges
+            .iter()
+            .map(|range| range.num_rows)
+            .fold(0usize, usize::saturating_add);
+        let properties = ScannerProperties::new(vec![ranges], false, total_rows)
+            .with_num_sst_files(num_sst_files);
+        let scanner = BareScanner {
+            metadata: region_metadata(),
+            properties,
+        };
+        Arc::new(
+            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
+                .expect("the fixture scanner scans"),
+        )
+    }
+
+    /// The same fixture scan with its partitions already assigned.
+    fn assigned_region_scan(partitions: usize) -> Arc<RegionScanExec> {
+        let scan = region_scan_with(vec![range(64)], 1);
+        let mut ranges = vec![Vec::new(); partitions];
+        ranges[0] = scan.get_partition_ranges();
+        Arc::new(
+            scan.with_new_partitions(ranges, partitions)
+                .expect("the fixture scan accepts partitions"),
         )
     }
 
@@ -583,11 +757,284 @@ mod tests {
         )
         .expect("one source binds one child");
         assert_eq!(1, node.children().len(), "the node has its one input");
-        let error = plan_fused_series(&node, &[bare_region_scan()], 4)
+        let error = plan_fused_series(&node, &[bare_region_scan()], 4, false)
             .expect_err("a region scan has no series to answer without the bound name");
         assert!(
             error.to_string().contains("binds no metric name"),
             "the refusal names what is missing: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn adaptive_option_changes_raw_series_scan_width() {
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::empty()),
+        });
+        let source = crate::extension_plan::RawSeriesSource::try_new(
+            Arc::from("cpu"),
+            vec![],
+            vec!["val".to_string()],
+            input,
+        )
+        .unwrap();
+        let planner = DefaultPhysicalPlanner::default();
+
+        for (adaptive, expected) in [(false, 8), (true, 3)] {
+            let child = region_scan_with(vec![range(64)], 1) as Arc<dyn ExecutionPlan>;
+            let mut option = AdaptiveScanParallelism::default();
+            option.enabled = adaptive;
+            let mut config = datafusion::prelude::SessionConfig::new();
+            config.options_mut().execution.target_partitions = 8;
+            config.options_mut().extensions.insert(option);
+            let session = SessionContext::new_with_config(config);
+            let plan = PromExtensionPlanner
+                .plan_extension(
+                    &planner,
+                    &source,
+                    &[],
+                    &[child],
+                    &session.state(),
+                    &PhysicalPlanningContext::default(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let mut node = plan;
+            let width = loop {
+                if let Some(scan) = node.downcast_ref::<SeriesScanExec>() {
+                    break scan.properties().output_partitioning().partition_count();
+                }
+                let children = node.children();
+                let [child] = children.as_slice() else {
+                    panic!("raw source plan has no single series scan child");
+                };
+                node = Arc::clone(child);
+            };
+            assert_eq!(expected, width);
+        }
+    }
+
+    fn raw_instant_fused(grid_len: u64) -> FusedSeries {
+        let grid = Arc::new(
+            EvalGrid::try_deferred(GridSpec::try_new(0, 60_000, grid_len).unwrap()).unwrap(),
+        );
+        let fields: Arc<[FieldSpec]> = Arc::from([FieldSpec {
+            name: Arc::from("val"),
+        }]);
+        let raw = NativeType::Samples(Arc::new(SeriesSchema {
+            fields: Arc::clone(&fields),
+            eval_grid: None,
+        }));
+        let evaluated = NativeType::Samples(Arc::new(SeriesSchema {
+            fields,
+            eval_grid: Some(Arc::clone(&grid)),
+        }));
+        let tree = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Instant {
+                input: Box::new(NativeNode {
+                    expr: NativeExpr::Input(BoundInput {
+                        output: raw.clone(),
+                        source_index: 0,
+                        ordering: SeriesOrdering::Contiguous,
+                        time_unit: Default::default(),
+                    }),
+                    output: raw,
+                }),
+                op: BoundInstant {
+                    lookback_ms: 0,
+                    offset_ms: 0,
+                    at_ms: None,
+                    value: InstantValue::Sample,
+                    output_grid: Arc::clone(&grid),
+                },
+            },
+            output: evaluated,
+        })
+        .expect("raw samples bind an instant selector");
+        let child = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(
+                DFSchema::try_from(raw_frame(SeriesOrdering::Contiguous).as_ref().clone())
+                    .expect("the frame schema is legal"),
+            ),
+        });
+        let output = Schema::new(vec![
+            Field::new("val", DataType::Float64, true),
+            Field::new(METRIC_NAME, DataType::Utf8, true),
+            Field::new(
+                "time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+        ]);
+        FusedSeries::try_new(
+            Arc::from("cpu"),
+            tree,
+            FusedSeriesBinding {
+                grid,
+                metric_name: Some(Arc::from("cpu")),
+                time_index: "time".to_string(),
+                tags: vec![METRIC_NAME.to_string()],
+            },
+            vec![child],
+            Arc::new(DFSchema::try_from(output).expect("the output schema is legal")),
+        )
+        .expect("the node binds one explicit raw input")
+    }
+
+    #[test]
+    fn adaptive_fused_explicit_raw_keeps_input_width_without_router() {
+        for grid_len in [2, 8192] {
+            let node = raw_instant_fused(grid_len);
+            let input =
+                Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Contiguous)).with_partitions(3))
+                    as Arc<dyn ExecutionPlan>;
+            let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+                .expect("the explicit frame is supported")
+                .expect("the fused plan is built");
+            assert_eq!(3, plan.properties().output_partitioning().partition_count());
+            assert!(
+                plan.children()[0]
+                    .downcast_ref::<SeriesRepartitionExec>()
+                    .is_none()
+            );
+            assert!(Arc::ptr_eq(plan.children()[0], &input));
+        }
+    }
+
+    #[test]
+    fn adaptive_fused_explicit_interleaved_raw_still_routes() {
+        let node = raw_instant_fused(2);
+        let input =
+            Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Interleaved)).with_partitions(3))
+                as Arc<dyn ExecutionPlan>;
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+            .expect("the explicit frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(3, plan.properties().output_partitioning().partition_count());
+        let children = plan.children();
+        let router = children[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("interleaved inputs require routing");
+        assert_eq!(3, router.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, router.routing_policy());
+        assert!(Arc::ptr_eq(router.children()[0], &input));
+    }
+
+    /// A real `RowSeriesSource` node over the rows of one table, read in `partitions` partitions.
+    ///
+    /// The node hands the scan's width on, and the scan is the child the optimizer re-partitions
+    /// by the tag columns after this node was planned.
+    fn row_source(partitions: usize) -> (Arc<dyn ExecutionPlan>, Arc<Schema>) {
+        let rows = Arc::new(Schema::new(vec![
+            Field::new(
+                "time",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("job", DataType::Utf8, true),
+            Field::new("val", DataType::Float64, true),
+        ]));
+        let logical = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(
+                DFSchema::try_from(rows.as_ref().clone()).expect("the rows are a legal schema"),
+            ),
+        });
+        let source = RowSeriesSource::try_new(
+            Arc::from("cpu"),
+            vec!["job".to_string()],
+            "time".to_string(),
+            vec!["val".to_string()],
+            logical,
+        )
+        .expect("the row source binds one tag and one field");
+        let scan = Arc::new(EmptyExec::new(Arc::clone(&rows)).with_partitions(partitions))
+            as Arc<dyn ExecutionPlan>;
+        let input = source
+            .to_execution_plan(scan)
+            .expect("the row source plans over the rows it reads");
+        (input, rows)
+    }
+
+    /// A row source's width is its child's, and the rows below it are re-partitioned by the tag
+    /// columns after this plan is built. The fused node is planned at the configured width with
+    /// the router that holds it, so widening those rows changes neither what it reads nor its own
+    /// width.
+    #[test]
+    fn adaptive_fused_row_source_keeps_the_configured_width() {
+        let node = raw_instant_fused(2);
+        let (input, rows) = row_source(1);
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, true)
+            .expect("the row source frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(8, plan.properties().output_partitioning().partition_count());
+        let router = Arc::clone(plan.children()[0]);
+        let routing = router
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("the row source's width is fixed by a router");
+        assert_eq!(8, routing.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, routing.routing_policy());
+        assert!(Arc::ptr_eq(routing.children()[0], &input));
+
+        let widened = Arc::new(EmptyExec::new(rows).with_partitions(4)) as Arc<dyn ExecutionPlan>;
+        let row_source = replace_children_if_necessary(input, vec![widened])
+            .expect("the row source follows its rows");
+        let router = replace_children_if_necessary(router, vec![row_source])
+            .expect("the router keeps its own width");
+        let rebuilt = replace_children_if_necessary(plan, vec![router])
+            .expect("the fused node was planned for rows the optimizer re-partitions");
+        assert_eq!(
+            8,
+            rebuilt.properties().output_partitioning().partition_count()
+        );
+    }
+
+    #[test]
+    fn nonadaptive_fused_explicit_raw_routes_to_configured_width() {
+        let node = raw_instant_fused(2);
+        let input =
+            Arc::new(EmptyExec::new(raw_frame(SeriesOrdering::Contiguous)).with_partitions(3))
+                as Arc<dyn ExecutionPlan>;
+        let plan = plan_fused_series(&node, &[Arc::clone(&input)], 8, false)
+            .expect("the explicit frame is supported")
+            .expect("the fused plan is built");
+        assert_eq!(8, plan.properties().output_partitioning().partition_count());
+        let children = plan.children();
+        let router = children[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .expect("the explicit width requires routing");
+        assert_eq!(8, router.outputs());
+        assert_eq!(&SeriesRouting::RawPrimaryKey, router.routing_policy());
+        assert!(Arc::ptr_eq(router.children()[0], &input));
+    }
+
+    #[test]
+    fn adaptive_width_only_changes_unassigned_series_scans() {
+        let scan = region_scan_with(vec![range(64)], 1);
+        assert_eq!(8, series_scan_width(&scan, 8, false));
+        assert_eq!(3, series_scan_width(&scan, 8, true));
+
+        let assigned = assigned_region_scan(2);
+        assert_eq!(8, series_scan_width(&assigned, 8, true));
+
+        let mut unknown = range(64);
+        unknown.num_rows_unknown = true;
+        let unknown_scan = region_scan_with(vec![unknown], 1);
+        assert_eq!(8, series_scan_width(&unknown_scan, 8, true));
+    }
+
+    #[test]
+    fn adaptive_fused_width_is_the_widest_budget_and_keeps_assigned_scans() {
+        let small = region_scan_with(vec![range(8)], 1);
+        let wider = region_scan_with(vec![range(64)], 2);
+        assert_eq!(1, series_scan_width(&small, 8, true));
+        assert_eq!(3, series_scan_width(&wider, 8, true));
+        assert_eq!(3, fused_scan_width(&[&small, &wider], 8, true));
+        assert_eq!(8, fused_scan_width(&[&small, &wider], 8, false));
+
+        let assigned = assigned_region_scan(2);
+        assert_eq!(8, fused_scan_width(&[&small, &assigned], 8, true));
     }
 }

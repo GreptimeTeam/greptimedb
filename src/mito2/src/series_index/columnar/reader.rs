@@ -22,9 +22,9 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, DictionaryArray, StringArray, UInt32Array, UInt64Array,
 };
-use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::value::{Value, ValueRef};
 use futures::TryStreamExt;
@@ -1094,7 +1094,7 @@ impl Decoded {
                 }
             }
             Self::Strings(dict) => {
-                let values: ArrayRef = Arc::new(StringArray::from_iter(dict.values()));
+                let values: ArrayRef = dict.values.clone();
                 let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
                 selected.retain(|&i| mask.value(dict.codes[i] as usize));
             }
@@ -1663,6 +1663,20 @@ async fn read_block(
                 .clone(),
         );
     }
+    let schema = if request.dictionary_labels {
+        let mut fields = schema.fields().to_vec();
+        for (field, column) in fields.iter_mut().zip(&columns) {
+            if matches!(column.as_ref(), Decoded::Strings(_)) {
+                *field = Arc::new(field.as_ref().clone().with_data_type(DataType::Dictionary(
+                    Box::new(DataType::UInt32),
+                    Box::new(DataType::Utf8),
+                )));
+            }
+        }
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    } else {
+        schema
+    };
     Ok(Some(ProjectedBlock {
         columns,
         selected,
@@ -1709,8 +1723,21 @@ impl ProjectedBlock {
         let arrays = self
             .columns
             .iter()
-            .map(|column| column.array(selected))
-            .collect();
+            .zip(self.schema.fields())
+            .map(|(column, field)| -> Result<ArrayRef> {
+                if let Decoded::Strings(dict) = column.as_ref()
+                    && matches!(field.data_type(), DataType::Dictionary(..))
+                {
+                    let array = DictionaryArray::<UInt32Type>::try_new(
+                        dict.keys(selected),
+                        dict.values.clone(),
+                    )
+                    .map_err(|e| invalid(format!("invalid dictionary keys: {e}")))?;
+                    return Ok(Arc::new(array));
+                }
+                Ok(column.array(selected))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(
             RecordBatch::try_new_with_options(
                 self.schema.clone(),
