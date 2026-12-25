@@ -267,7 +267,7 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use crate::statement::ddl::test::create_expr_from_sql;
+    use crate::statement::ddl::tests::create_expr_from_sql;
     use crate::statement::partition::{create_partitions_stmt, prepare_table_partitions};
 
     #[test]
