@@ -30,7 +30,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{Column as PhysicalColumn, InListExpr};
 use datatypes::arrow::array::{
     Array, ArrayAccessor, ArrayData, BooleanArray, BooleanBufferBuilder, DictionaryArray,
-    RecordBatch, StringArrayType,
+    RecordBatch, StringArrayType, StringViewArray,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::error::ArrowError;
@@ -288,6 +288,15 @@ impl SimplePredicate {
             return Ok(result);
         }
 
+        // JSON2 leaves and other explicit strings arrive as Utf8View, which the cast above misses.
+        if let Some(view_array) = array.as_any().downcast_ref::<StringViewArray>() {
+            let mut result = regexp_is_match_scalar(view_array, regex)?;
+            if negative {
+                result = datatypes::compute::not(&result)?;
+            }
+            return Ok(result);
+        }
+
         // Try to cast to StringDictionaryArray
         if let Some(dict_array) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() {
             let mut result = regexp_is_match_dictionary(dict_array, regex)?;
@@ -298,7 +307,7 @@ impl SimplePredicate {
         }
 
         Err(ArrowError::CastError(format!(
-            "Cannot cast {:?} to StringArray or StringDictionaryArray",
+            "Cannot cast {:?} to StringArray, StringViewArray or StringDictionaryArray",
             array.data_type()
         )))
     }
@@ -1698,6 +1707,27 @@ mod tests {
 
         let negative = regex_evaluator(Operator::RegexNotMatch);
         assert!(!negative.evaluate_scalar(&ScalarValue::Utf8(None)).unwrap());
+    }
+
+    /// A `Utf8View` column, as a JSON2 leaf column is, runs through the string kernels with the
+    /// same masks and `NULL` semantics as `Utf8` instead of failing to cast.
+    #[test]
+    fn test_regex_scan_masks_accept_utf8_view() {
+        let view = Arc::new(StringViewArray::from(vec![
+            Some("api"),
+            Some("API"),
+            Some("db"),
+            None,
+        ])) as ArrayRef;
+        assert_regex_scan_masks(
+            &view,
+            [
+                vec![true, false, false, false],
+                vec![true, true, false, false],
+                vec![false, true, true, false],
+                vec![false, false, true, false],
+            ],
+        );
     }
 
     fn assert_regex_scan_masks(input: &ArrayRef, expected: [Vec<bool>; 4]) {
