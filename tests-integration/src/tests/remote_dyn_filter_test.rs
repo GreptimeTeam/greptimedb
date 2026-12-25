@@ -324,6 +324,17 @@ async fn test_time_range_join_chunk_select_e2e() {
         assert_eq!(hash_joins.len(), 1, "{metrics}");
         assert_eq!(hash_joins[0]["output_rows"].as_u64(), Some(4), "{metrics}");
 
+        // Both inputs of a partitioned join pass their rows through a repartition.
+        let repartitions = plan_nodes(hash_joins[0], "RepartitionExec");
+        assert_eq!(repartitions.len(), 2, "enabled={enabled}: {metrics}");
+        for repartition in repartitions {
+            assert_eq!(
+                repartition["output_rows"].as_u64(),
+                Some(4),
+                "enabled={enabled}: {metrics}"
+            );
+        }
+
         let merge_scans = plan_nodes(stage0, "MergeScanExec");
         assert_eq!(merge_scans.len(), 2, "{metrics}");
         for merge_scan in merge_scans {

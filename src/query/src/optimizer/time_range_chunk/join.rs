@@ -24,17 +24,21 @@
 //! segment with fresh dynamic-filter state.
 //!
 //! The join subtree is a bucket source with one partition per segment, drained
-//! through a shared throttle to keep execution sequential. The rule is enabled
-//! by `query.experimental_time_range_join_chunk` (default off). Flow queries
-//! with incremental bounds or a sink scan keep the original plan. Those that
-//! only request terminal region watermarks are chunked, and their segment
-//! watermarks are reported only after every segment finished and proved all its
-//! regions. Any unsupported shape keeps the original plan.
+//! through a shared throttle to keep execution sequential. A segment's own
+//! figures are folded into the template node it ran once it finishes: counts and
+//! durations add up, and a peak memory keeps the highest value one segment
+//! reached. The rule is enabled by `query.experimental_time_range_join_chunk`
+//! (default off). Flow queries with incremental bounds or a sink scan keep the
+//! original plan. Those that only request terminal region watermarks are
+//! chunked, and their segment watermarks are reported only after every segment
+//! finished and proved all its regions. Any unsupported shape keeps the original
+//! plan.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow::datatypes::{DataType, SchemaRef};
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
+use common_recordbatch::adapter::CollectedNodeMetrics;
 use common_telemetry::info;
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
@@ -44,7 +48,9 @@ use datafusion::physical_expr::expressions::{Column as PhysicalColumn, UnKnownCo
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
 use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+use datafusion::physical_plan::metrics::{
+    ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
+};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -798,6 +804,7 @@ pub(crate) struct JoinChunks {
     segments: Vec<JoinSegment>,
     guard_region_watermark: bool,
     progress: Arc<Mutex<JoinProgress>>,
+    node_metrics: Arc<ChunkNodeMetrics>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -873,6 +880,7 @@ impl JoinChunks {
         guard_region_watermark: bool,
     ) -> Self {
         let segment_count = segments.len();
+        let node_metrics = Arc::new(ChunkNodeMetrics::default());
         Self {
             template,
             left_leaf,
@@ -883,6 +891,7 @@ impl JoinChunks {
                 segment_count,
                 guard_region_watermark,
             ))),
+            node_metrics,
         }
     }
 
@@ -945,6 +954,7 @@ impl JoinChunks {
         {
             reject_template!("refreshed_template_leaves");
         }
+        let node_metrics = Arc::new(ChunkNodeMetrics::default());
         Ok(Self {
             template,
             left_leaf: refreshed_left,
@@ -955,7 +965,13 @@ impl JoinChunks {
                 self.segments.len(),
                 self.guard_region_watermark,
             ))),
+            node_metrics,
         })
+    }
+
+    /// The figures the segments recorded for the nodes of the join template.
+    pub(crate) fn node_metrics(&self) -> Vec<CollectedNodeMetrics> {
+        self.node_metrics.report()
     }
 
     pub(crate) fn execute_bucket(
@@ -969,6 +985,7 @@ impl JoinChunks {
         if !progress.lock().unwrap().start_bucket(partition) {
             return internal_err!("{JOIN_EXEC_NAME} duplicate partition {partition} execution");
         }
+        let node_metrics = Arc::clone(&self.node_metrics);
         let template = Arc::clone(&self.template);
         let left_leaf = Arc::clone(&self.left_leaf);
         let right_leaf = Arc::clone(&self.right_leaf);
@@ -995,12 +1012,13 @@ impl JoinChunks {
 
             let mut segment_proved = guard_region_watermark;
             let segment_output_rows = {
-                let (segment_plan, leaves) = instantiate_join_template(
+                let (segment_plan, nodes) = instantiate_join_template(
                     &template,
                     &left_leaf,
                     &right_leaf,
                     &segment_spec,
                 )?;
+                let segment = node_metrics.begin_segment(partition, &nodes);
                 let mut stream = execute_stream(segment_plan.clone(), context.clone())?;
                 let mut rows_total = 0usize;
                 while let Some(batch) = stream.next().await {
@@ -1011,18 +1029,20 @@ impl JoinChunks {
                     yield batch;
                 }
                 drop(stream);
-                for (template_leaf, segment_leaf) in &leaves {
-                    if let (Some(template_scan), Some(segment_scan)) = (
-                        template_leaf.downcast_ref::<MergeScanExec>(),
-                        segment_leaf.downcast_ref::<MergeScanExec>(),
-                    ) {
-                        let proved = template_scan.absorb_sub_stage_metrics(segment_scan);
-                        if guard_region_watermark && !proved {
-                            segment_proved = false;
-                        }
+                for (template_node, segment_node) in &nodes {
+                    let (Some(template_scan), Some(segment_scan)) = (
+                        template_node.downcast_ref::<MergeScanExec>(),
+                        segment_node.downcast_ref::<MergeScanExec>(),
+                    ) else {
+                        continue;
+                    };
+                    let proved = template_scan.absorb_sub_stage_metrics(segment_scan);
+                    if guard_region_watermark && !proved {
+                        segment_proved = false;
                     }
                 }
-                drop(leaves);
+                drop(segment);
+                drop(nodes);
                 drop(segment_plan);
                 rows_total
             };
@@ -1045,6 +1065,193 @@ impl JoinChunks {
             );
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// Figures the segments recorded for the nodes of the join template, by metric name.
+///
+/// One entry per node that ran, so a segment only adds to figures that already exist and nothing it
+/// ran outlives it.
+#[derive(Default)]
+struct ChunkNodeMetrics {
+    state: Mutex<ChunkMetrics>,
+}
+
+#[derive(Default)]
+struct ChunkMetrics {
+    finished: Vec<NodeFigures>,
+    /// Segments that are running, by the partition that runs them.
+    running: Vec<RunningSegment>,
+}
+
+/// The figures one node of the template accumulated over the segments that ended.
+struct NodeFigures {
+    node: Arc<dyn ExecutionPlan>,
+    metrics: Vec<Metric>,
+}
+
+struct RunningSegment {
+    partition: usize,
+    nodes: Vec<RunningNode>,
+}
+
+struct RunningNode {
+    template: Arc<dyn ExecutionPlan>,
+    segment: Weak<dyn ExecutionPlan>,
+}
+
+impl ChunkNodeMetrics {
+    /// Registers the segment `partition` runs so a reader sees it while it runs. Dropping the guard
+    /// folds it in, whether it ended, failed, or was cancelled.
+    fn begin_segment(self: &Arc<Self>, partition: usize, nodes: &[NodePair]) -> SegmentGuard {
+        let nodes = nodes
+            .iter()
+            .filter(|(template_node, _)| collects_segments(template_node))
+            .map(|(template_node, segment_node)| RunningNode {
+                template: Arc::clone(template_node),
+                segment: Arc::downgrade(segment_node),
+            })
+            .collect();
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .running
+            .push(RunningSegment { partition, nodes });
+        SegmentGuard {
+            owner: Arc::clone(self),
+            partition,
+        }
+    }
+
+    /// The figures of the nodes that ran or are running, for a reader to report on their lines.
+    fn report(&self) -> Vec<CollectedNodeMetrics> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A running segment is read into a copy: folding it in here would count it again when it ends.
+        let mut figures: Vec<NodeFigures> = state
+            .finished
+            .iter()
+            .map(|figures| NodeFigures {
+                node: Arc::clone(&figures.node),
+                metrics: figures.metrics.iter().map(owned_metric).collect(),
+            })
+            .collect();
+        for running in &state.running {
+            for node in &running.nodes {
+                if let Some(metrics) = node.segment.upgrade().and_then(|plan| plan.metrics()) {
+                    merge_node(&mut figures, &node.template, &metrics);
+                }
+            }
+        }
+        figures
+            .into_iter()
+            .filter(|figures| !figures.metrics.is_empty())
+            .map(|figures| CollectedNodeMetrics {
+                node: figures.node,
+                metrics: figures.metrics.into_iter().map(Arc::new).collect(),
+            })
+            .collect()
+    }
+
+    /// Folds the figures of one segment in, once.
+    fn fold_segment(&self, partition: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(position) = state
+            .running
+            .iter()
+            .position(|running| running.partition == partition)
+        else {
+            return;
+        };
+        let running = state.running.swap_remove(position);
+        for node in running.nodes {
+            if let Some(metrics) = node.segment.upgrade().and_then(|plan| plan.metrics()) {
+                merge_node(&mut state.finished, &node.template, &metrics);
+            }
+        }
+    }
+}
+
+/// Folds the figures of a segment in when it ends, however it ends.
+struct SegmentGuard {
+    owner: Arc<ChunkNodeMetrics>,
+    partition: usize,
+}
+
+impl Drop for SegmentGuard {
+    fn drop(&mut self) {
+        self.owner.fold_segment(self.partition);
+    }
+}
+
+/// Whether the segments collect `node`'s figures: a join and its repartitions are rebuilt per
+/// segment, while a merge scan reports itself as it runs.
+fn collects_segments(node: &Arc<dyn ExecutionPlan>) -> bool {
+    node.is::<HashJoinExec>() || node.is::<RepartitionExec>()
+}
+
+/// Folds `segment_metrics` for `template_node` in, already summed over the partitions that ran the
+/// node concurrently.
+fn merge_node(
+    figures: &mut Vec<NodeFigures>,
+    template_node: &Arc<dyn ExecutionPlan>,
+    segment_metrics: &MetricsSet,
+) {
+    let position = figures
+        .iter()
+        .position(|figures| Arc::ptr_eq(&figures.node, template_node));
+    let figures = match position {
+        Some(index) => &mut figures[index],
+        None => {
+            figures.push(NodeFigures {
+                node: Arc::clone(template_node),
+                metrics: Vec::new(),
+            });
+            let Some(added) = figures.last_mut() else {
+                return;
+            };
+            added
+        }
+    };
+    for metric in segment_metrics.aggregate_by_name().iter() {
+        let position = figures
+            .metrics
+            .iter()
+            .position(|held| held.value().name() == metric.value().name());
+        match position {
+            Some(index) => merge_metric(figures.metrics[index].value_mut(), metric.value()),
+            None => figures.metrics.push(owned_metric(metric.as_ref())),
+        }
+    }
+}
+
+/// A copy of `metric` the accumulator owns, keeping the kind of figure it is.
+fn owned_metric(metric: &Metric) -> Metric {
+    let mut value = metric.value().new_empty();
+    value.aggregate(metric.value());
+    Metric::new(value, None).with_type(metric.metric_type())
+}
+
+/// Merges `next` into `existing`: a count or a duration adds up, while a peak memory stays the
+/// highest value one segment reached, because the segments run one after another.
+fn merge_metric(existing: &mut MetricValue, next: &MetricValue) {
+    // One node registers a name the same way in every segment; anything else is another figure.
+    if std::mem::discriminant(&*existing) != std::mem::discriminant(next) {
+        return;
+    }
+    match (existing, next) {
+        (
+            MetricValue::PeakMemoryUsage { gauge, .. },
+            MetricValue::PeakMemoryUsage {
+                gauge: next_gauge, ..
+            },
+        ) => gauge.set_max(next_gauge.value()),
+        (existing, next) => existing.aggregate(next),
     }
 }
 
@@ -1073,9 +1280,10 @@ fn same_join_output_partitioning(left: &Partitioning, right: &Partitioning) -> b
         })
 }
 
-type LeafPair = (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>);
-type LeafPairs = Vec<LeafPair>;
-type SegmentPlan = (Arc<dyn ExecutionPlan>, LeafPairs);
+/// A template node and the node that ran it for one segment.
+type NodePair = (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>);
+type NodePairs = Vec<NodePair>;
+type SegmentPlan = (Arc<dyn ExecutionPlan>, NodePairs);
 
 fn instantiate_join_template(
     template: &Arc<dyn ExecutionPlan>,
@@ -1083,9 +1291,9 @@ fn instantiate_join_template(
     right_leaf: &Arc<dyn ExecutionPlan>,
     segment: &JoinSegment,
 ) -> DfResult<SegmentPlan> {
-    let mut leaves = Vec::with_capacity(2);
-    let plan = instantiate_node(template, left_leaf, right_leaf, segment, &mut leaves)?;
-    Ok((plan, leaves))
+    let mut nodes = Vec::with_capacity(5);
+    let plan = instantiate_node(template, left_leaf, right_leaf, segment, &mut nodes)?;
+    Ok((plan, nodes))
 }
 
 fn instantiate_node(
@@ -1093,7 +1301,7 @@ fn instantiate_node(
     left_leaf: &Arc<dyn ExecutionPlan>,
     right_leaf: &Arc<dyn ExecutionPlan>,
     segment: &JoinSegment,
-    leaves: &mut LeafPairs,
+    nodes: &mut NodePairs,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
     if Arc::ptr_eq(node, left_leaf) || Arc::ptr_eq(node, right_leaf) {
         let merge = node.downcast_ref::<MergeScanExec>().ok_or_else(|| {
@@ -1106,7 +1314,7 @@ fn instantiate_node(
         };
         let rebuilt =
             Arc::new(merge.with_segment_remote_input(plan.clone())?) as Arc<dyn ExecutionPlan>;
-        leaves.push((Arc::clone(node), Arc::clone(&rebuilt)));
+        nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
         return Ok(rebuilt);
     }
     let children = node.children();
@@ -1124,16 +1332,17 @@ fn instantiate_node(
     let mut rebuilt_children = Vec::with_capacity(children.len());
     for child in children {
         rebuilt_children.push(instantiate_node(
-            child, left_leaf, right_leaf, segment, leaves,
+            child, left_leaf, right_leaf, segment, nodes,
         )?);
     }
     if let Some(join) = join {
-        // Share the sanitized template's metrics set so stage-0 join counters include every
-        // segment. Partitioned ordinary joins build their left side per partition and never
-        // touch the cloned `left_fut`.
+        // Each segment records its own figures, which are folded into the template's once the
+        // segment ends: a set shared with the template would add one segment's build memory to
+        // the next one's, and `build_mem_used` is a peak, not a total.
         let rebuilt = join
             .builder()
             .with_new_children(rebuilt_children)?
+            .reset_state()
             .build_exec()?;
         if rebuilt.schema() != node.schema()
             || !same_join_output_partitioning(
@@ -1146,6 +1355,7 @@ fn instantiate_node(
         {
             return internal_err!("{JOIN_EXEC_NAME} rebuilt join properties changed");
         }
+        nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
         return Ok(rebuilt);
     }
     let rebuilt = node.clone().replace_children(
@@ -1160,6 +1370,7 @@ fn instantiate_node(
     {
         return internal_err!("{JOIN_EXEC_NAME} rebuilt template node properties changed");
     }
+    nodes.push((Arc::clone(node), Arc::clone(&rebuilt)));
     Ok(rebuilt)
 }
 
@@ -1347,6 +1558,7 @@ fn refresh_join_leaves(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use common_catalog::consts::MITO2_ENGINE;
     use common_error::ext::BoxedError;
@@ -1355,6 +1567,7 @@ mod tests {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+    use datafusion::physical_plan::common::collect as collect_batches;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::execution_plan::{ExecutionPlanProperties, reset_plan_states};
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
@@ -1365,6 +1578,11 @@ mod tests {
     };
     use datafusion_common::{Column, Result as DfResult, ScalarValue};
     use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr};
+    use datatypes::arrow::array::Int32Array;
+    use datatypes::arrow::datatypes::{
+        DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
+    };
+    use datatypes::arrow::record_batch::RecordBatch as ArrowRecordBatch;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, SchemaBuilder};
     use session::context::{QueryContext, QueryContextRef};
@@ -1382,6 +1600,7 @@ mod tests {
         FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
     };
     use crate::region_query::tests::PlanningOnlyRegionQueryHandler;
+    use crate::test_util::MockInputExec;
 
     const FULL_SPAN_MS: i64 = 12 * 3_600_000;
     const SEGMENT_SPAN_MS: i64 = FULL_SPAN_MS / 2;
@@ -1672,6 +1891,90 @@ mod tests {
                 "{extensions:?}"
             );
         }
+    }
+
+    fn segment_metrics(partitions: &[(usize, usize, usize)]) -> MetricsSet {
+        let metrics = ExecutionPlanMetricsSet::new();
+        for &(partition, peak, rows) in partitions {
+            MetricBuilder::new(&metrics)
+                .peak_memory_usage("build_mem_used", partition)
+                .set(peak);
+            MetricBuilder::new(&metrics)
+                .elapsed_compute(partition)
+                .add_duration(Duration::from_nanos(rows as u64));
+        }
+        metrics.clone_inner()
+    }
+
+    /// The peak memory and elapsed compute the figures of `join` report.
+    fn peak_and_elapsed(figures: &[NodeFigures]) -> (usize, usize) {
+        let Some(metrics) = figures
+            .iter()
+            .find(|figures| figures.node.is::<HashJoinExec>())
+            .map(|figures| &figures.metrics)
+        else {
+            return (0, 0);
+        };
+        let value = |name: &str| {
+            metrics
+                .iter()
+                .find(|metric| metric.value().name() == name)
+                .map_or(0, |metric| metric.value().as_usize())
+        };
+        (value("build_mem_used"), value("elapsed_compute"))
+    }
+
+    #[tokio::test]
+    async fn segment_metrics_sum_partitions_and_fold_once_when_a_segment_ends() {
+        let provider = test_table_provider();
+        let query_ctx = QueryContext::arc();
+        let source = source_fixture(&provider, &query_ctx, false);
+        let join = source.chunks.template();
+
+        // The partitions of one segment ran together, so their peaks add up; the segments ran one
+        // after another, so the peak is the highest one reached and the counts add up.
+        let mut figures = Vec::new();
+        for segment in [
+            &[(0, 100, 10), (1, 50, 20)][..],
+            &[(0, 80, 30)][..],
+            &[(0, 200, 40)][..],
+        ] {
+            merge_node(&mut figures, join, &segment_metrics(segment));
+        }
+        assert_eq!(peak_and_elapsed(&figures), (200, 100));
+
+        // A running segment is reported while it runs, then folded in once when it ends.
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let batch = ArrowRecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3])) as _],
+        )
+        .unwrap();
+        let segment: Arc<dyn ExecutionPlan> =
+            Arc::new(MockInputExec::new(vec![vec![batch]], Arc::clone(&schema)));
+        let context = SessionStateBuilder::new().build().task_ctx();
+        collect_batches(segment.execute(0, context).unwrap())
+            .await
+            .unwrap();
+        let pairs = [(Arc::clone(join), segment)];
+        let rows = || {
+            source
+                .node_metrics()
+                .into_iter()
+                .find(|entry| Arc::ptr_eq(&entry.node, join))
+                .and_then(|entry| entry.metrics.output_rows())
+                .unwrap_or_default()
+        };
+
+        let running = source.chunks.node_metrics.begin_segment(0, &pairs);
+        assert_eq!(rows(), 3);
+        // Dropping the segment guard is how a segment ends, fails, or is cancelled.
+        drop(running);
+        assert_eq!(rows(), 3);
     }
 
     #[test]

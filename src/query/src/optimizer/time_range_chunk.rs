@@ -31,6 +31,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, SchemaRef};
+use common_recordbatch::adapter::CollectedNodeMetrics;
 use common_telemetry::{debug, info};
 use common_time::timestamp::TimeUnit;
 use datafusion::config::ConfigOptions;
@@ -104,6 +105,13 @@ impl PhysicalOptimizerRule for TimeRangeJoinChunk {
     }
 }
 
+/// The figures the segments recorded for the nodes of a chunked join's template, for a reader that
+/// reached that join while walking the plan.
+pub(crate) fn chunked_node_metrics(plan: &dyn ExecutionPlan) -> Option<Vec<CollectedNodeMetrics>> {
+    plan.downcast_ref::<TimeRangeChunkSourceExec>()
+        .map(TimeRangeChunkSourceExec::node_metrics)
+}
+
 fn same_partitioning(left: &Partitioning, right: &Partitioning) -> bool {
     match (left, right) {
         (Partitioning::UnknownPartitioning(a), Partitioning::UnknownPartitioning(b)) => a == b,
@@ -158,7 +166,7 @@ fn timestamp_literal_expr(value: i64, unit: TimeUnit, data_type: &DataType) -> E
     Expr::Literal(scalar, None)
 }
 
-struct TimeRangeChunkSourceExec {
+pub(crate) struct TimeRangeChunkSourceExec {
     chunks: join::JoinChunks,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -184,6 +192,11 @@ fn chunk_source_properties(
 }
 
 impl TimeRangeChunkSourceExec {
+    /// The figures the segments recorded for the nodes of the join template it drives.
+    pub(crate) fn node_metrics(&self) -> Vec<CollectedNodeMetrics> {
+        self.chunks.node_metrics()
+    }
+
     fn join(chunks: join::JoinChunks, schema: SchemaRef) -> Self {
         let properties =
             chunk_source_properties(chunks.template(), schema.clone(), chunks.bucket_count());
