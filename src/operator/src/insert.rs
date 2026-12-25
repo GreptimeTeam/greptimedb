@@ -8362,6 +8362,7 @@ mod tests {
         expr.table_options = std::collections::HashMap::from([
             ("PHYSICAL_METRIC_TABLE".to_string(), "true".to_string()),
             ("SST_FORMAT".to_string(), "Narthex".to_string()),
+            ("METRIC_TABLE_PARTITIONS".to_string(), "4".to_string()),
         ]);
 
         let table = executor
@@ -8375,6 +8376,213 @@ mod tests {
         };
         assert_eq!(task.create_table.table_options[SST_FORMAT_KEY], "narthex");
         assert!(!task.create_table.table_options.contains_key("SST_FORMAT"));
+        assert_eq!(task.partitions.len(), 4);
+        assert!(
+            !task
+                .create_table
+                .table_options
+                .contains_key(table::requests::METRIC_TABLE_PARTITIONS_KEY)
+        );
+        assert!(
+            !task
+                .create_table
+                .table_options
+                .contains_key("METRIC_TABLE_PARTITIONS")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_table_like_skips_legacy_mixed_case_ttl_option() {
+        let (_, executor, _, _, _) = make_ddl_test_harness(&[], false).await;
+        let src = make_custom_table_ref_with_options(
+            1024,
+            DEFAULT_SCHEMA_NAME,
+            "legacy_src",
+            common_catalog::consts::MITO_ENGINE,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("v", ConcreteDataType::int32_datatype())],
+            &[],
+            &[("TTL", "instant"), ("Extension.Key", "KeepCase")],
+        );
+        let mut create_stmt = query::sql::create_table_stmt(&src.table_info(), None, '"').unwrap();
+        create_stmt.name = sql::ast::ObjectName(vec![sql::ast::ObjectNamePart::Identifier(
+            sql::ast::Ident::new("legacy_dst"),
+        )]);
+        let ctx = QueryContext::arc();
+        let mut create_expr = crate::expr_helper::create_to_expr(&create_stmt, &ctx).unwrap();
+        let dst = executor
+            .create_table_inner(&mut create_expr, None, ctx, TriggerReason::Manual)
+            .await
+            .unwrap();
+        let dst_info = dst.table_info();
+        assert!(!dst_info.is_ttl_instant_table());
+        assert_eq!(dst_info.meta.options.ttl, None);
+        assert!(!dst_info.meta.options.extra_options.contains_key("TTL"));
+        assert_eq!(
+            dst_info
+                .meta
+                .options
+                .extra_options
+                .get("Extension.Key")
+                .map(String::as_str),
+            Some("KeepCase")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_mixed_case_schema_options_not_inherited_as_storage_options() {
+        let (_, executor, _, _, kv_backend) = make_ddl_test_harness(&[], false).await;
+        let schema_name = "legacy_schema_opts";
+        let schema_manager = common_meta::key::schema_name::SchemaManager::new(kv_backend);
+        schema_manager
+            .create(
+                common_meta::key::schema_name::SchemaNameKey::new(
+                    DEFAULT_CATALOG_NAME,
+                    schema_name,
+                ),
+                Some(common_meta::key::schema_name::SchemaNameValue {
+                    ttl: None,
+                    extra_options: std::collections::BTreeMap::from([
+                        ("TTL".to_string(), "instant".to_string()),
+                        ("COMPACTION.TYPE".to_string(), "twcs".to_string()),
+                        ("INGEST_ROWS_RATE_LIMIT".to_string(), "100".to_string()),
+                        ("append_mode".to_string(), "true".to_string()),
+                        ("Extension.Key".to_string(), "KeepCase".to_string()),
+                    ]),
+                    create_procedure_id: None,
+                }),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let parse_create = |sql: &str| match sql::parser::ParserContext::create_with_dialect(
+            sql,
+            &sql::dialect::GreptimeDbDialect {},
+            sql::parser::ParseOptions::default(),
+        )
+        .unwrap()
+        .remove(0)
+        {
+            sql::statements::statement::Statement::CreateTable(stmt) => stmt,
+            other => panic!("expected CreateTable, got {other:?}"),
+        };
+
+        let table = executor
+            .create_table(
+                parse_create(&format!(
+                    "CREATE TABLE {schema_name}.t_plain (ts TIMESTAMP TIME INDEX, v INT)"
+                )),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        let info = table.table_info();
+        assert!(!info.is_ttl_instant_table());
+        assert_eq!(info.meta.options.ttl, None);
+        assert!(!info.meta.options.extra_options.contains_key("TTL"));
+        assert!(!info.meta.options.extra_options.contains_key("ttl"));
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key("compaction.type")
+        );
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key("ingest_rows_rate_limit")
+        );
+        assert_eq!(
+            info.meta
+                .options
+                .extra_options
+                .get("append_mode")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            info.meta
+                .options
+                .extra_options
+                .get("Extension.Key")
+                .map(String::as_str),
+            Some("KeepCase")
+        );
+
+        let table_explicit = executor
+            .create_table(
+                parse_create(&format!(
+                    "CREATE TABLE {schema_name}.t_explicit (ts TIMESTAMP TIME INDEX, v INT) WITH (ttl = '7d')"
+                )),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            table_explicit.table_info().meta.options.ttl,
+            Some(common_time::TimeToLive::from_humantime_or_str("7d").unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_alter_table_rejects_case_colliding_options_before_ddl() {
+        let table = make_custom_table_ref_with_options(
+            1024,
+            DEFAULT_SCHEMA_NAME,
+            "t_alter_collision",
+            common_catalog::consts::MITO_ENGINE,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("v", ConcreteDataType::int32_datatype())],
+            &["host"],
+            &[("append_mode", "false"), ("merge_mode", "last_non_null")],
+        );
+        let (_, executor, ddl, _, _) = make_ddl_test_harness(&[&table], false).await;
+
+        for options in [
+            vec![
+                api::v1::Option {
+                    key: "ttl".to_string(),
+                    value: "30d".to_string(),
+                },
+                api::v1::Option {
+                    key: "TTL".to_string(),
+                    value: "1d".to_string(),
+                },
+            ],
+            vec![
+                api::v1::Option {
+                    key: "APPEND_MODE".to_string(),
+                    value: "true".to_string(),
+                },
+                api::v1::Option {
+                    key: "append_mode".to_string(),
+                    value: "false".to_string(),
+                },
+            ],
+        ] {
+            let expr = AlterTableExpr {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: "t_alter_collision".to_string(),
+                kind: Some(api::v1::alter_table_expr::Kind::SetTableOptions(
+                    api::v1::SetTableOptions {
+                        table_options: options,
+                    },
+                )),
+            };
+            let err = executor
+                .alter_table_inner(expr, QueryContext::arc(), TriggerReason::Manual)
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        }
+        assert!(ddl.requests.lock().unwrap().is_empty());
     }
 
     #[allow(clippy::too_many_arguments)]

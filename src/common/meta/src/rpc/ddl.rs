@@ -54,7 +54,9 @@ use serde_with::{DefaultOnNull, serde_as};
 use snafu::{OptionExt, ResultExt};
 use store_api::mito_engine_options;
 use table::metadata::{TableId, TableInfo};
-use table::requests::{validate_database_option, validate_database_option_value};
+use table::requests::{
+    normalize_database_option_list, validate_database_option, validate_database_option_value,
+};
 use table::table_name::TableName;
 use table::table_reference::TableReference;
 
@@ -1205,7 +1207,9 @@ impl TryFrom<PbAlterDatabaseKind> for AlterDatabaseKind {
 
     fn try_from(pb: PbAlterDatabaseKind) -> Result<Self> {
         match pb {
-            PbAlterDatabaseKind::SetDatabaseOptions(options) => {
+            PbAlterDatabaseKind::SetDatabaseOptions(mut options) => {
+                normalize_database_option_list(&mut options.set_database_options)
+                    .context(error::TableSnafu)?;
                 Ok(AlterDatabaseKind::SetDatabaseOptions(SetDatabaseOptions(
                     options
                         .set_database_options
@@ -2032,6 +2036,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_alter_database_rejects_case_colliding_options() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let kind = PbAlterDatabaseKind::SetDatabaseOptions(api::v1::SetDatabaseOptions {
+            set_database_options: vec![
+                PbOption {
+                    key: "ttl".to_string(),
+                    value: "30d".to_string(),
+                },
+                PbOption {
+                    key: "TTL".to_string(),
+                    value: "1d".to_string(),
+                },
+            ],
+        });
+        let err = AlterDatabaseKind::try_from(kind).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(err, error::Error::Table { .. }));
     }
 
     #[test]

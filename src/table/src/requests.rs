@@ -232,15 +232,27 @@ pub fn canonical_storage_key(key: &str) -> Option<String> {
     (is_mito_engine_option_key(&lower)
         || is_metric_engine_option_key(&lower)
         || validate_database_option(&lower)
-        || lower == SKETCH_TIME_WINDOW)
+        || lower == SKETCH_TIME_WINDOW
+        || lower == METRIC_TABLE_PARTITIONS_KEY)
         .then_some(lower)
 }
 
-/// Normalizes new DDL options without letting map iteration order resolve duplicate keys.
-pub fn normalize_storage_options(options: &mut HashMap<String, String>) -> Result<()> {
+/// Returns the lowercase spelling of a mixed-case database option key.
+pub fn canonical_database_key(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    validate_database_option(&lower).then_some(lower)
+}
+
+fn normalize_options_map_with(
+    options: &mut HashMap<String, String>,
+    canonicalize: fn(&str) -> Option<String>,
+) -> Result<()> {
     let mut renamed = Vec::new();
     options.retain(|key, value| {
-        if let Some(lower) = canonical_storage_key(key) {
+        if let Some(lower) = canonicalize(key) {
             renamed.push((lower, std::mem::take(value)));
             false
         } else {
@@ -257,6 +269,83 @@ pub fn normalize_storage_options(options: &mut HashMap<String, String>) -> Resul
         normalize_option_value(key, value);
     }
     Ok(())
+}
+
+/// Normalizes new table DDL options without letting map iteration order resolve duplicate keys,
+/// and folds matching TWCS trigger aliases into the legacy persisted key.
+pub fn normalize_storage_options(options: &mut HashMap<String, String>) -> Result<()> {
+    normalize_options_map_with(options, canonical_storage_key)?;
+    normalize_twcs_trigger_options(options).map_err(|conflict| {
+        ConflictingTableOptionsSnafu {
+            first_key: TWCS_TRIGGER_FILE_NUM,
+            first_value: conflict.legacy_value,
+            second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+            second_value: conflict.canonical_value,
+        }
+        .build()
+    })
+}
+
+/// Normalizes database DDL options without activating table-only keys.
+pub fn normalize_database_options(options: &mut HashMap<String, String>) -> Result<()> {
+    normalize_options_map_with(options, canonical_database_key)
+}
+
+fn normalize_option_list_with(
+    options: &mut Vec<api::v1::Option>,
+    canonicalize: fn(&str) -> Option<String>,
+) -> Result<()> {
+    let mut normalized = BTreeMap::new();
+    for mut option in std::mem::take(options) {
+        if let Some(key) = canonicalize(&option.key) {
+            option.key = key;
+        }
+        normalize_option_value(&option.key, &mut option.value);
+        if normalized.contains_key(&option.key) {
+            return DuplicateOptionSnafu { key: option.key }.fail();
+        }
+        normalized.insert(option.key, option.value);
+    }
+
+    if let Some(canonical_value) = normalized.get(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM).cloned()
+        && let Some(legacy_value) = normalized.get(TWCS_TRIGGER_FILE_NUM)
+    {
+        if legacy_value != &canonical_value {
+            return ConflictingTableOptionsSnafu {
+                first_key: TWCS_TRIGGER_FILE_NUM,
+                first_value: legacy_value.clone(),
+                second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+                second_value: canonical_value,
+            }
+            .fail();
+        }
+        normalized.remove(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM);
+    }
+
+    *options = normalized
+        .into_iter()
+        .map(|(key, value)| api::v1::Option { key, value })
+        .collect();
+    Ok(())
+}
+
+/// Normalizes a table DDL SET option list through a unique-key map, rejecting duplicate keys.
+pub fn normalize_storage_option_list(options: &mut Vec<api::v1::Option>) -> Result<()> {
+    // Leave annotation batches (and mixed annotation/storage batches) to `validate_annotation_keys`
+    // so family-specific duplicate and mixed-batch diagnostics remain unchanged.
+    if options
+        .iter()
+        .any(|option| AnnotationFamily::of_key(&option.key).is_some())
+    {
+        return Ok(());
+    }
+
+    normalize_option_list_with(options, canonical_storage_key)
+}
+
+/// Normalizes a database DDL SET option list through a unique-key map, rejecting duplicate keys.
+pub fn normalize_database_option_list(options: &mut Vec<api::v1::Option>) -> Result<()> {
+    normalize_option_list_with(options, canonical_database_key)
 }
 
 /// Validates a database option value, returning the violated constraint on error.
@@ -420,16 +509,6 @@ impl TableOptions {
                 }
             }
         }
-
-        normalize_twcs_trigger_options(&mut kvs).map_err(|conflict| {
-            ConflictingTableOptionsSnafu {
-                first_key: TWCS_TRIGGER_FILE_NUM,
-                first_value: conflict.legacy_value,
-                second_key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
-                second_value: conflict.canonical_value,
-            }
-            .build()
-        })?;
 
         if let Some(write_buffer_size) = kvs.get(WRITE_BUFFER_SIZE_KEY) {
             let size = ReadableSize::from_str(write_buffer_size).map_err(|_| {
@@ -1495,6 +1574,169 @@ mod tests {
                 matches!(err, crate::error::Error::DuplicateOption { key, .. } if key == SST_FORMAT_KEY)
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_storage_option_list() {
+        let mut options = vec![
+            api::v1::Option {
+                key: "TTL".to_string(),
+                value: "1M".to_string(),
+            },
+            api::v1::Option {
+                key: "APPEND_MODE".to_string(),
+                value: "TrUe".to_string(),
+            },
+        ];
+        normalize_storage_option_list(&mut options).unwrap();
+        assert_eq!(
+            options,
+            vec![
+                api::v1::Option {
+                    key: APPEND_MODE_KEY.to_string(),
+                    value: "true".to_string(),
+                },
+                api::v1::Option {
+                    key: TTL_KEY.to_string(),
+                    value: "1M".to_string(),
+                },
+            ]
+        );
+
+        for (first, second, expected_key) in [
+            (("ttl", "30d"), ("TTL", "1d"), TTL_KEY),
+            (("ttl", "30d"), ("ttl", "1d"), TTL_KEY),
+            (
+                ("APPEND_MODE", "true"),
+                ("append_mode", "false"),
+                APPEND_MODE_KEY,
+            ),
+        ] {
+            let mut colliding = vec![
+                api::v1::Option {
+                    key: first.0.to_string(),
+                    value: first.1.to_string(),
+                },
+                api::v1::Option {
+                    key: second.0.to_string(),
+                    value: second.1.to_string(),
+                },
+            ];
+            let err = normalize_storage_option_list(&mut colliding).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert!(
+                matches!(err, crate::error::Error::DuplicateOption { key, .. } if key == expected_key)
+            );
+        }
+
+        let mut conflicting_twcs = vec![
+            api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            },
+            api::v1::Option {
+                key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                value: "8".to_string(),
+            },
+        ];
+        let err = normalize_storage_option_list(&mut conflicting_twcs).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingTableOptions { .. }
+        ));
+
+        let mut matching_twcs = vec![
+            api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            },
+            api::v1::Option {
+                key: TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                value: "4".to_string(),
+            },
+        ];
+        normalize_storage_option_list(&mut matching_twcs).unwrap();
+        assert_eq!(
+            matching_twcs,
+            vec![api::v1::Option {
+                key: TWCS_TRIGGER_FILE_NUM.to_string(),
+                value: "4".to_string(),
+            }]
+        );
+
+        let mut annotations = vec![
+            api::v1::Option {
+                key: REPARTITION_COLUMN_HINT_KEY.to_string(),
+                value: "host".to_string(),
+            },
+            api::v1::Option {
+                key: REPARTITION_COLUMN_HINT_KEY.to_string(),
+                value: "region".to_string(),
+            },
+        ];
+        let original = annotations.clone();
+        normalize_storage_option_list(&mut annotations).unwrap();
+        assert_eq!(annotations, original);
+
+        let mut semantic = vec![
+            api::v1::Option {
+                key: "greptime.semantic.source".to_string(),
+                value: "prometheus".to_string(),
+            },
+            api::v1::Option {
+                key: "greptime.semantic.source".to_string(),
+                value: "opentelemetry".to_string(),
+            },
+        ];
+        let original = semantic.clone();
+        normalize_storage_option_list(&mut semantic).unwrap();
+        assert_eq!(semantic, original);
+    }
+
+    #[test]
+    fn test_scoped_key_canonicalization_and_twcs_alias_normalization() {
+        assert_eq!(
+            canonical_storage_key("METRIC_TABLE_PARTITIONS"),
+            Some(METRIC_TABLE_PARTITIONS_KEY.to_string())
+        );
+        assert_eq!(canonical_database_key("WRITE_BUFFER_SIZE"), None);
+
+        let mut table_opts = HashMap::from([
+            (TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string()),
+            (
+                TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                "4".to_string(),
+            ),
+        ]);
+        normalize_storage_options(&mut table_opts).unwrap();
+        assert_eq!(
+            table_opts,
+            HashMap::from([(TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string())])
+        );
+
+        let mut conflicting = HashMap::from([
+            (TWCS_TRIGGER_FILE_NUM.to_string(), "4".to_string()),
+            (
+                TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_ascii_uppercase(),
+                "8".to_string(),
+            ),
+        ]);
+        let err = normalize_storage_options(&mut conflicting).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingTableOptions { .. }
+        ));
+
+        let mut db_opts = HashMap::from([
+            ("COMPACTION.TYPE".to_string(), "Twcs".to_string()),
+            ("WRITE_BUFFER_SIZE".to_string(), "invalid".to_string()),
+        ]);
+        normalize_database_options(&mut db_opts).unwrap();
+        assert_eq!(db_opts["compaction.type"], "twcs");
+        assert_eq!(db_opts["WRITE_BUFFER_SIZE"], "invalid");
+        assert!(!db_opts.contains_key(WRITE_BUFFER_SIZE_KEY));
     }
 
     #[test]

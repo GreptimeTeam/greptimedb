@@ -104,14 +104,14 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::{self, APPEND_MODE_KEY, TTL_KEY};
+use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{self, TableId, TableInfo, TableMeta, TableType};
 use table::requests::{
     AlterKind, AlterTableRequest, COMMENT_KEY, DDL_TIMEOUT, DDL_WAIT, INGEST_ROWS_RATE_LIMIT_KEY,
-    TableOptions, canonical_storage_key, normalize_storage_options,
+    TableOptions, canonical_storage_key, normalize_storage_option_list, normalize_storage_options,
     validate_and_normalize_annotation_options,
 };
 use table::table_name::TableName;
@@ -430,9 +430,14 @@ impl StatementExecutor {
 
         let mut create_expr = expr_helper::create_to_expr(stmt, ctx)?;
         // TTL and compaction options are handled separately; ingestion quota is database-only.
+        // Mixed-case storage keys in persisted schema extra_options came from pre-upgrade
+        // gRPC database creation where they were unrecognized and inert.
         if let Some(schema_options) = schema_options {
             for (key, value) in schema_options.extra_options.iter() {
-                if key == INGEST_ROWS_RATE_LIMIT_KEY || key.starts_with("compaction.") {
+                if key == INGEST_ROWS_RATE_LIMIT_KEY
+                    || key.starts_with("compaction.")
+                    || canonical_storage_key(key).is_some()
+                {
                     continue;
                 }
                 create_expr
@@ -2257,12 +2262,7 @@ impl StatementExecutor {
 
         let table_id = table.table_info().ident.table_id;
         if let Some(Kind::SetTableOptions(options)) = &mut expr.kind {
-            for option in &mut options.table_options {
-                if let Some(key) = canonical_storage_key(&option.key) {
-                    option.key = key;
-                }
-                mito_engine_options::normalize_option_value(&option.key, &mut option.value);
-            }
+            normalize_storage_option_list(&mut options.table_options).context(error::TableSnafu)?;
         }
         let need_alter = verify_alter(table_id, table.table_info(), expr.clone())?;
         if !need_alter {

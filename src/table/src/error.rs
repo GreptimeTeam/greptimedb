@@ -141,7 +141,7 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Duplicate option key '{}' after case normalization", key))]
+    #[snafu(display("Duplicate option key '{}'", key))]
     DuplicateOption {
         key: String,
         #[snafu(implicit)]
