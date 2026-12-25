@@ -3496,14 +3496,8 @@ fn narthex_requested(ctx: &QueryContextRef) -> bool {
 }
 
 fn ensure_narthex_physical_table(info: &TableInfo) -> Result<()> {
-    let narthex = info
-        .meta
-        .options
-        .extra_options
-        .get(SST_FORMAT_KEY)
-        .is_some_and(|format| format.eq_ignore_ascii_case(NARTHEX_SST_FORMAT));
     ensure!(
-        narthex,
+        info.meta.options.is_narthex_physical_table(),
         InvalidInsertRequestSnafu {
             reason: format!(
                 "Physical table `{}` does not use Narthex storage; \
@@ -8651,6 +8645,25 @@ mod tests {
             "{err}"
         );
         assert!(ddl.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_narthex_format_alone_does_not_make_a_logical_table_physical() {
+        let logical = make_custom_table_ref_with_options(
+            71,
+            DEFAULT_SCHEMA_NAME,
+            "cpu",
+            METRIC_ENGINE_NAME,
+            "ts",
+            TimeUnit::Millisecond,
+            &[("val", ConcreteDataType::float64_datatype())],
+            &["host"],
+            &[
+                (LOGICAL_TABLE_METADATA_KEY, "phy"),
+                (SST_FORMAT_KEY, NARTHEX_SST_FORMAT),
+            ],
+        );
+        assert!(ensure_narthex_physical_table(&logical.table_info()).is_err());
     }
 
     #[tokio::test]

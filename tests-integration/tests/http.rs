@@ -764,6 +764,8 @@ async fn logical_ddl_http_benchmark() {
 }
 
 async fn check_logical_ddl_http(distributed: bool) {
+    use store_api::mito_engine_options::SST_FORMAT_KEY;
+
     common_telemetry::init_default_ut_logging();
     let events = tests_integration::test_util::test_event_recorder_options();
     let mut instance = if distributed {
@@ -958,6 +960,49 @@ async fn check_logical_ddl_http(distributed: bool) {
             .extra_options
             .contains_key("compaction.type")
     );
+
+    // Replayed and database-inherited SST format hints stay out of raw logical metadata;
+    // the logical view derives the format from the already-resolved physical table.
+    let response = execute_sql(
+        &client,
+        "ALTER DATABASE inherited SET 'sst_format'='narthex'; \
+         CREATE TABLE inherited.inherited_format (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE) ENGINE=metric WITH (on_physical_table='phy'); \
+         CREATE TABLE inherited.replayed_format (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE) ENGINE=metric WITH (on_physical_table='phy', sst_format='flat')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
+    for name in ["inherited_format", "replayed_format"] {
+        let table = catalog
+            .table("greptime", "inherited", name, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table
+                .table_info()
+                .meta
+                .options
+                .extra_options
+                .get(SST_FORMAT_KEY)
+                .map(String::as_str),
+            None,
+            "{name} must omit sst_format when the physical table does not declare it"
+        );
+        let raw = frontend
+            .table_metadata_manager()
+            .table_info_manager()
+            .get(table.table_info().table_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner()
+            .table_info;
+        assert!(
+            !raw.meta.options.extra_options.contains_key(SST_FORMAT_KEY),
+            "{name} must not persist a logical sst_format hint: {:?}",
+            raw.meta.options.extra_options
+        );
+    }
 
     let response = execute_sql(&client, "CREATE TABLE partitioned (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric WITH (physical_metric_table='')").await;
     assert!(response.status().is_success(), "{}", response.text().await);

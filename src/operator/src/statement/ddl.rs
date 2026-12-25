@@ -104,7 +104,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
     METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
-use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
+use store_api::mito_engine_options::{APPEND_MODE_KEY, SST_FORMAT_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::TableRef;
 use table::dist_table::DistTable;
@@ -770,6 +770,8 @@ impl StatementExecutor {
                 {
                     create.table_options.remove(TTL_KEY);
                 }
+                // Logical tables derive SST format from their physical table.
+                create.table_options.remove(SST_FORMAT_KEY);
                 create
             })
             .collect::<Vec<_>>();
@@ -4647,8 +4649,6 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
 
     #[test]
     fn test_create_metric_physical_table_repartition_hints() {
-        use store_api::mito_engine_options::SST_FORMAT_KEY;
-
         let count = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
         let expr = create_expr_from_sql(&format!(
             "CREATE TABLE metrics (host STRING, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host))

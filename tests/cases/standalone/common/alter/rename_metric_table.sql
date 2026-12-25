@@ -47,6 +47,12 @@ CREATE TABLE nlogical (
   cpu DOUBLE
 ) ENGINE=metric WITH (on_physical_table='nphy');
 
+CREATE TABLE nlogical_stale_hint (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (on_physical_table='nphy', sst_format='flat');
+
 INSERT INTO nlogical (ts, host, cpu) VALUES (1000, 'a', 1.5);
 
 SHOW CREATE TABLE nlogical;
@@ -55,7 +61,27 @@ ALTER TABLE nphy RENAME nphy_new;
 
 SHOW CREATE TABLE nlogical;
 
+SHOW CREATE TABLE nlogical_stale_hint;
+
 SELECT host, cpu FROM nlogical;
+
+-- Replay the displayed DDL against the same physical table under a fresh logical name.
+CREATE TABLE IF NOT EXISTS "nlogical_replayed_narthex" (
+  "cpu" DOUBLE NULL,
+  "host" STRING NULL,
+  "ts" TIMESTAMP(3) NOT NULL,
+  TIME INDEX ("ts"),
+  PRIMARY KEY ("host")
+)
+ENGINE=metric
+WITH(
+  on_physical_table = 'nphy_new',
+  sst_format = 'narthex'
+);
+
+SHOW CREATE TABLE nlogical_replayed_narthex;
+
+DROP TABLE nlogical_replayed_narthex;
 
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE logical_tbl;
@@ -77,5 +103,7 @@ DROP TABLE phy;
 DROP TABLE phy_new;
 
 DROP TABLE nlogical;
+
+DROP TABLE nlogical_stale_hint;
 
 DROP TABLE nphy_new;
