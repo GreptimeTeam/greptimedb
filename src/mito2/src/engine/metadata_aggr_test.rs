@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, classify_builtin_stat_aggr};
 use common_function::function_registry::FUNCTION_REGISTRY;
 use common_time::Timestamp;
@@ -56,7 +57,7 @@ use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
 use crate::engine::index_build_test::async_build_mode_config;
 use crate::engine::listener::IndexBuildListener;
 use crate::manifest::action::RegionManifest;
-use crate::read::scan_region::aggr::FileRows;
+use crate::read::scan_region::aggr::{FileRows, TermDecision};
 use crate::read::scan_region::{ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
 use crate::sst::parquet::file_range::PreFilterMode;
@@ -4012,24 +4013,28 @@ async fn test_metadata_aggr_counts_term_postings() {
     // the text column.
     let metadata = region.version().metadata.clone();
     let text_id = metadata.column_by_name("field_0").unwrap().column_id;
-    let input = ScanRegion::new(
-        region.version(),
-        region.access_layer.clone(),
-        ScanRequest {
-            filters: vec![term("error")],
-            projection: Some(vec![
-                metadata.column_index_by_name("tag_0").unwrap(),
-                metadata.column_index_by_name("ts").unwrap(),
-            ]),
-            select_term_rows: true,
-            ..Default::default()
-        },
-        CacheStrategy::EnableAll(cache.clone()),
-    )
-    .with_experimental_metadata_aggr(true)
-    .scan_input()
-    .await
-    .unwrap();
+    let select_request = ScanRequest {
+        filters: vec![term("error")],
+        projection: Some(vec![
+            metadata.column_index_by_name("tag_0").unwrap(),
+            metadata.column_index_by_name("ts").unwrap(),
+        ]),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_input = || async {
+        ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            select_request.clone(),
+            CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+        .scan_input()
+        .await
+        .unwrap()
+    };
+    let input = scan_input().await;
     let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
         unreachable!()
     };
@@ -4079,6 +4084,26 @@ async fn test_metadata_aggr_counts_term_postings() {
         StreamContext::seq_scan_ctx(selection.proven).time_range_fingerprints(&[whole]),
         vec![TimeRangeRows::Unknown]
     );
+
+    // An older sst-replace can leave manifest bounds the footer contradicts
+    // next to correct rebuilt postings. Such a file isn't proven, so the
+    // Top-K never trusts its bounds.
+    let mut input = scan_input().await;
+    let file = input.files[0].clone();
+    let stale_keys = FileHandle::new_with_primary_key_range(
+        file.meta_ref().clone(),
+        file.file_purger(),
+        Some((Bytes::from_static(b"stale"), Bytes::from_static(b"stale"))),
+    );
+    let mut stale_meta = file.meta_ref().clone();
+    let (start, end) = stale_meta.time_range;
+    stale_meta.time_range = (start, Timestamp::new(end.value() + 1, end.unit()));
+    let stale_time = FileHandle::new(stale_meta, file.file_purger());
+    for stale in [stale_keys, stale_time] {
+        input.files = vec![stale.clone()];
+        let decision = TermDecision::new(&input, &select_request).unwrap();
+        assert!(decision.rows(&stale).await.is_none());
+    }
 }
 
 /// A file whose postings fail to read once is left to the residual part for

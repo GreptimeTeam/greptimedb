@@ -47,7 +47,9 @@ use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
 use object_store::ObjectStore;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, RowSelection};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::properties::DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT;
@@ -2190,9 +2192,10 @@ impl RowGroupReaderBuilder {
         if len == 0 || start + len > u64::from(u32::MAX) + 1 {
             return Ok(build_ctx.row_selection.clone());
         }
-        // The offsets, time index values and their sorted copy of every
-        // proven row of the row group bound the scratch space. The Top-K only
-        // saves reads, so without the memory the row group is read in full.
+        // At its peak the scratch space holds, per proven row of the row
+        // group, its offset, time and sorted time, and the range and up to two
+        // selectors of the row selection being built. The Top-K only saves
+        // reads, so without the memory the row group is read in full.
         let proven = selection
             .rows
             .range_cardinality(start as u32..=(start + len - 1) as u32)
@@ -2200,7 +2203,11 @@ impl RowGroupReaderBuilder {
         if proven <= selection.fetch {
             return Ok(build_ctx.row_selection.clone());
         }
-        let scratch = proven * (size_of::<usize>() + 2 * size_of::<i64>());
+        let scratch = proven
+            * (size_of::<usize>()
+                + 2 * size_of::<i64>()
+                + size_of::<Range<usize>>()
+                + 2 * size_of::<RowSelector>());
         let _reservation = match &self.memory_tracker {
             Some(tracker) => match tracker.try_reserve_optional(scratch) {
                 Some(reservation) => Some(reservation),
@@ -2236,7 +2243,7 @@ impl RowGroupReaderBuilder {
         let mut stream = self
             .build_with_projection(
                 row_group_idx,
-                Some(candidates.clone()),
+                Some(candidates),
                 mask,
                 build_ctx.fetch_metrics,
                 None,
@@ -2254,6 +2261,8 @@ impl RowGroupReaderBuilder {
             );
             times.extend_from_slice(column.as_primitive::<Int64Type>().values());
         }
+        // Frees the candidate selection before the kept one is built.
+        drop(stream);
         ensure!(
             times.len() == count,
             UnexpectedSnafu {

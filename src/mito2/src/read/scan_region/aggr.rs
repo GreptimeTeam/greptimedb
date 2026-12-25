@@ -259,6 +259,8 @@ pub(crate) struct TermDecision {
     applier: FulltextIndexApplierRef,
     /// The text column the term filters read.
     column_id: ColumnId,
+    /// The time index of the scan, checked against each file's footer.
+    time_id: ColumnId,
     /// Terms a proven row must contain, all of them.
     positives: Vec<String>,
     /// Terms a proven row must not contain, any of them.
@@ -299,6 +301,7 @@ impl TermDecision {
                 .next()?
                 .clone(),
             column_id,
+            time_id: metadata.time_index_column().column_id,
             positives: terms.positives,
             negatives: terms.negatives,
             access_layer: input.access_layer.clone(),
@@ -321,7 +324,8 @@ impl TermDecision {
     }
 
     /// Returns the proven rows of `file`, or `None` if the residual part
-    /// reads it, including when its postings can't be read.
+    /// reads it, including when its postings can't be read or its footer
+    /// contradicts its manifest bounds.
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
         let cell = self.rows.get(&file.file_id().file_id())?;
         cell.get_or_init(|| async {
@@ -335,7 +339,12 @@ impl TermDecision {
                     warn!(err; "Failed to read footer of {}", file.file_id());
                 })
                 .ok()?;
-            if !sst_has_string_column(&sst, self.column_id) {
+            // Top-K proves the other filters of a file from its manifest
+            // bounds, which an older sst-replace can leave stale while a
+            // rebuild writes correct postings.
+            if !sst_has_string_column(&sst, self.column_id)
+                || !bounds_match(file, &sst, self.time_id, true)
+            {
                 return None;
             }
             let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
@@ -399,10 +408,7 @@ impl TimeTopKRows {
         let files: HashSet<_> = decision
             .files()
             .iter()
-            .filter(|file| {
-                let (start, end) = file.time_range();
-                start <= end && rows_satisfy_filters(input, &filters, file)
-            })
+            .filter(|file| rows_satisfy_filters(input, &filters, file))
             .map(|file| file.file_id().file_id())
             .collect();
         if files.is_empty() {
