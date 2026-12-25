@@ -264,4 +264,40 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[tokio::test]
+    async fn skipped_chunks_are_valid_only_before_version_3_and_without_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = url::Url::from_directory_path(dir.path()).unwrap();
+        let storage = OpenDalStorage::from_uri(uri.as_str(), &Default::default()).unwrap();
+
+        let mut incremental = decode(&sample_manifest()).unwrap();
+        incremental.data_layout = Some("metric-parquet-packs".into());
+        let mut packed = Manifest::new_schema_only("greptime".into(), vec!["public".into()]);
+        packed.version = 2;
+        packed.data_layout = incremental.data_layout.clone();
+        packed.schema_only = false;
+        packed.chunks = vec![ChunkMeta::skipped(1, TimeRange::unbounded())];
+
+        for (ddl, valid_in_version_2) in [
+            ("CREATE DATABASE public;", true),
+            ("CREATE TABLE cpu (ts TIMESTAMP TIME INDEX);", false),
+        ] {
+            for path in ["schema/ddl/public.sql", "schema/41/ddl/public.sql"] {
+                storage.write_text(path, ddl).await.unwrap();
+            }
+            assert_eq!(
+                validate_snapshot(&storage, &packed, &packed.schemas)
+                    .await
+                    .is_ok(),
+                valid_in_version_2,
+                "{ddl}"
+            );
+            let error = validate_snapshot(&storage, &incremental, &incremental.schemas)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("chunk 1 cannot be skipped"), "{error}");
+        }
+    }
 }

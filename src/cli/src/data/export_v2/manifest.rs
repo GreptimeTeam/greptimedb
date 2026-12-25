@@ -258,8 +258,8 @@ pub struct Manifest {
     /// Chunk metadata (empty for schema-only snapshots).
     #[serde(default)]
     pub chunks: Vec<ChunkMeta>,
-    /// Directory of the published schema files, `schema/<schema_id>/`. Set only
-    /// in version 3, once the first run is published.
+    /// Id of the published schema files in `schema/<schema_id>/`. Set only in
+    /// version 3, once the first run is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_id: Option<u32>,
     /// State of an incremental snapshot. Set only in version 3.
@@ -299,6 +299,13 @@ impl Manifest {
 
     /// Validates the encoding contract before any snapshot operation.
     pub fn validate_layout(&self) -> std::result::Result<(), String> {
+        if matches!(self.version, 1 | 2) && (self.schema_id.is_some() || self.incremental.is_some())
+        {
+            return Err(format!(
+                "version-{} manifest cannot hold incremental state",
+                self.version
+            ));
+        }
         match (self.version, self.data_layout.as_deref(), self.format) {
             (1, None, _) => Ok(()),
             (2, Some(PACKED_LAYOUT), DataFormat::Parquet) => {
@@ -342,13 +349,19 @@ impl Manifest {
     }
 
     /// Validates that a chunk lists distinct files in its own directories.
-    pub(super) fn validate_chunk_files(
+    pub(crate) fn validate_chunk_files(
         &self,
         chunk_id: u32,
         status: ChunkStatus,
         files: &[String],
     ) -> std::result::Result<(), String> {
         let version = self.version;
+        // A packed chunk always has an index, also when it holds no rows.
+        if self.is_incremental() && self.is_packed() && status == ChunkStatus::Skipped {
+            return Err(format!(
+                "version-{version} packed chunk {chunk_id} cannot be skipped"
+            ));
+        }
         if files.iter().collect::<HashSet<_>>().len() != files.len() {
             return Err(format!("duplicate version-{version} chunk files"));
         }
@@ -378,6 +391,7 @@ impl Manifest {
         self.data_layout.as_deref() == Some(PACKED_LAYOUT)
     }
 
+    /// Returns true if the snapshot is extended by incremental runs.
     pub fn is_incremental(&self) -> bool {
         self.version == INCREMENTAL_MANIFEST_VERSION
     }
@@ -556,6 +570,8 @@ fn generate_single_chunk(time_range: &TimeRange) -> Vec<ChunkMeta> {
 
 #[cfg(test)]
 mod tests {
+    use crate::data::export_v2::incremental::tests::{decode, sample_manifest};
+
     #[test]
     fn packed_manifest_read_contract_preserves_legacy_writer() {
         let mut manifest =
@@ -569,9 +585,41 @@ mod tests {
         assert!(manifest.validate_layout().is_err());
         manifest.format = super::DataFormat::Parquet;
         manifest.version = 3;
-        assert!(manifest.validate_layout().is_err());
+        assert_eq!(
+            manifest.validate_layout().unwrap_err(),
+            "version-3 manifest requires the incremental state"
+        );
+        manifest.version = super::INCREMENTAL_MANIFEST_VERSION + 1;
+        assert!(
+            manifest
+                .validate_layout()
+                .unwrap_err()
+                .contains("Manifest version mismatch")
+        );
         manifest.version = 1;
         assert!(manifest.validate_layout().is_err());
+    }
+
+    #[test]
+    fn older_versions_reject_incremental_state() {
+        let incremental = decode(&sample_manifest()).unwrap();
+        for (version, data_layout) in [(1, None), (2, Some("metric-parquet-packs".to_string()))] {
+            let mut manifest =
+                super::Manifest::new_schema_only("greptime".into(), vec!["public".into()]);
+            manifest.version = version;
+            manifest.data_layout = data_layout;
+            manifest.validate_layout().unwrap();
+
+            let mut with_schema_id = manifest.clone();
+            with_schema_id.schema_id = incremental.schema_id;
+            manifest.incremental = incremental.incremental.clone();
+            for manifest in [with_schema_id, manifest] {
+                assert_eq!(
+                    manifest.validate_layout().unwrap_err(),
+                    format!("version-{version} manifest cannot hold incremental state")
+                );
+            }
+        }
     }
 
     #[test]
