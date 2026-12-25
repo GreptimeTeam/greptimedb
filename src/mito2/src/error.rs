@@ -1567,6 +1567,14 @@ pub enum Error {
     },
 
     #[cfg(feature = "enterprise")]
+    #[snafu(display("Leader read view for region {region_id} is stale"))]
+    StaleLeaderView {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[cfg(feature = "enterprise")]
     #[snafu(display("Failed to scan external range"))]
     ScanExternalRange {
         source: BoxedError,
@@ -1945,6 +1953,8 @@ impl ErrorExt for Error {
 
             #[cfg(feature = "enterprise")]
             ScanExternalRange { source, .. } => source.status_code(),
+            #[cfg(feature = "enterprise")]
+            StaleLeaderView { .. } => StatusCode::RegionNotReady,
 
             InconsistentTimestampLength { .. } => StatusCode::InvalidArguments,
 
@@ -2066,6 +2076,8 @@ impl ErrorExt for Error {
 
             #[cfg(feature = "enterprise")]
             ScanExternalRange { source, .. } => source.retry_hint(),
+            #[cfg(feature = "enterprise")]
+            StaleLeaderView { .. } => RetryHint::RetryAfterRouteRefresh,
 
             _ => RetryHint::NonRetryable,
         }

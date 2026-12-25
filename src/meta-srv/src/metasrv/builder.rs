@@ -733,12 +733,12 @@ impl MetasrvBuilder {
         let mut resource_stat = ResourceStatImpl::default();
         resource_stat.start_collect_cpu_usage();
 
-        let datanode_lease =
+        let node_lease =
             DistributedTimeConstants::from_heartbeat_interval(options.heartbeat_interval)
-                .datanode_lease;
+                .node_lease;
         let node_expiry_listener = Arc::new(
             NodeExpiryListener::new(options.node_max_idle_time, in_memory.clone())
-                .with_role_idle_limit(Role::Datanode, datanode_lease.saturating_mul(5)),
+                .with_role_idle_limit(Role::Datanode, node_lease.saturating_mul(5)),
         );
 
         Ok(Metasrv {
