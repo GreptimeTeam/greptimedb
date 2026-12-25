@@ -20813,7 +20813,7 @@ async fn native_promql_scalar_multi_field_is_declined() {
     assert_native_decline(
         &instance,
         sql,
-        "cannot execute this combination of operators",
+        "scalar() requires a single value field",
         sql,
     )
     .await;

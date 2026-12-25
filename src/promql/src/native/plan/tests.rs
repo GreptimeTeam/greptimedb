@@ -3600,7 +3600,7 @@ fn native_tree_failure_reports_nested_scalar_requirement() {
     let tree = NativeTree::try_new(root).unwrap();
     assert_eq!(
         super::native_tree_failure(&tree),
-        Some("scalar_requires_one_field")
+        Some("scalar() requires a single value field")
     );
 }
 
