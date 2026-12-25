@@ -44,8 +44,9 @@ a fixed trailing window does not close the gap.
 - Every row that a scan of a source table returns, with a timestamp in the
   snapshot range, is contained in the snapshot after some later run, however
   late it was written. This holds under the assumptions stated in
-  [What the argument assumes](#what-the-argument-assumes), and it excludes a row
-  that becomes readable again through a removal, as described under Non-goals.
+  [What the argument assumes](#what-the-argument-assumes). It excludes a row
+  that becomes readable again through a removal, and tables of other engines
+  than Mito and Metric, as described under Non-goals.
 - Each run extends the range to the run's end time. Besides the chunks of the
   added range, a run exports again only the tables and existing chunks whose
   time ranges were written since the previous run, at the granularity of SST
@@ -83,6 +84,10 @@ a fixed trailing window does not close the gap.
   a target that does not already hold the earlier data of its append-mode tables.
 - A consistent point-in-time snapshot. Chunks are still exported by separate
   queries at different times.
+- Detecting later changes to tables of other engines, such as external tables.
+  They have no rows in `region_info`. A chunk that is exported for all tables
+  includes them, but a later change to their data in an existing chunk is not
+  found. Detection logs a warning that names each such table.
 
 # Guide-level explanation
 
