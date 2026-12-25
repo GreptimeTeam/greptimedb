@@ -1465,13 +1465,21 @@ mod tests {
                 "opaque": [],
             }])
         );
+        let decoded = PathStats::from_metadata(&metadata).expect("wide stats");
+        assert!(decoded.may_contain("data", 0, &path(&["k0"])));
+        assert!(decoded.may_contain("data", 0, &path(&["k0", "v"])));
+        assert!(decoded.may_contain("data", 0, &path(&["k255", "v"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["k256"])));
+        // The value is validated once, so nested leaves stay described.
+        assert!(!decoded.may_contain("data", 0, &path(&["k0", "missing"])));
 
         let long = "k".repeat(1024);
         let long_json = format!(r#"{{"p": {{"{long}": 1, "k": 1}}, "short": 2}}"#);
         let batch = one_column(&[Some(long_json.as_str())]);
-        assert_footer_stats(
-            &[batch],
-            1,
+        let metadata = footer(&[batch], 1);
+        let (_, stats) = path_stats_json(&metadata);
+        assert_eq!(
+            stats,
             json!({
                 "version": 1,
                 "nodes": [
@@ -1484,8 +1492,15 @@ mod tests {
                 ],
                 "roots": [1],
                 "groups": [{"rows": 1, "nodes": [1, 2, 3, 4, 5], "opaque": []}],
-            }),
+            })
         );
+        let decoded = PathStats::from_metadata(&metadata).expect("long stats");
+        assert!(decoded.may_contain("data", 0, &path(&["p"])));
+        assert!(decoded.may_contain("data", 0, &path(&["p", long.as_str()])));
+        assert!(decoded.may_contain("data", 0, &path(&["p", "k"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["p", "missing"])));
+        assert!(decoded.may_contain("data", 0, &path(&["short"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["missing"])));
 
         let log600 = format!(r#"{{"msg": "{}", "level": "info"}}"#, "l".repeat(600));
         let log4k = format!(r#"{{"msg": "{}", "level": "warn"}}"#, "l".repeat(4096));
@@ -1496,9 +1511,10 @@ mod tests {
             Some(log4k.as_str()),
             Some(log70k.as_str()),
         ]);
-        assert_footer_stats(
-            &[batch],
-            4,
+        let metadata = footer(&[batch], 4);
+        let (_, stats) = path_stats_json(&metadata);
+        assert_eq!(
+            stats,
             json!({
                 "version": 1,
                 "nodes": [
@@ -1510,8 +1526,14 @@ mod tests {
                 ],
                 "roots": [1],
                 "groups": [{"rows": 4, "nodes": [1, 2, 3, 4], "opaque": []}],
-            }),
+            })
         );
+        let decoded = PathStats::from_metadata(&metadata).expect("long value stats");
+        assert!(decoded.may_contain("data", 0, &path(&["id"])));
+        assert!(decoded.may_contain("data", 0, &path(&["msg"])));
+        assert!(decoded.may_contain("data", 0, &path(&["level"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["missing"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["msg", "missing"])));
     }
 
     #[test]
@@ -1553,6 +1575,13 @@ mod tests {
         let nodes = stats["nodes"].as_array().expect("nodes");
         assert!(nodes.len() > 4096);
         assert!(payload.len() <= MAX_ENCODED_SIZE);
+        let decoded = PathStats::from_metadata(&metadata).expect("many keys stats");
+        assert!(decoded.may_contain("data", 0, &path(&["key_0000"])));
+        assert!(decoded.may_contain("data", 0, &path(&["key_0000", "subfield_a"])));
+        assert!(decoded.may_contain("data", 0, &path(&["key_1099", "subfield_c"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["key_0000", "missing"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["key_1100"])));
+        assert!(!decoded.may_contain("data", 0, &path(&["missing"])));
 
         let json = many_keys_json(2000);
         let batch = one_column(&[Some(json.as_str())]);
@@ -1758,6 +1787,43 @@ mod tests {
     }
 
     #[test]
+    fn test_raw_variant_bytes_are_decoded() {
+        let values = [Some(r#"{"a": {"b": 1}, "c": 2}"#), Some(r#"{"d": 1}"#)];
+        let (_, array) = json2_column("data", &values);
+        let root = array.as_any().downcast_ref::<StructArray>().expect("root");
+        let structs = root
+            .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+            .and_then(|x| x.as_any().downcast_ref::<StructArray>())
+            .expect("remainders");
+        let metadata = structs
+            .column_by_name(VARIANT_METADATA_FIELD)
+            .expect("metadata");
+        let value = structs.column_by_name(VARIANT_VALUE_FIELD).expect("value");
+        let parts = (0..values.len())
+            .map(|index| {
+                (
+                    (!metadata.is_null(index))
+                        .then(|| binary_array_value(metadata, index).to_vec()),
+                    (!value.is_null(index)).then(|| binary_array_value(value, index).to_vec()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let borrowed = parts
+            .iter()
+            .map(|(metadata, value)| (metadata.as_deref(), value.as_deref()))
+            .collect::<Vec<_>>();
+        let (field, array) = raw_variant_column("data", &borrowed);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let stats = stats_of(&[batch], 2);
+
+        assert!(stats.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(stats.may_contain("data", 0, &path(&["c"])));
+        assert!(stats.may_contain("data", 0, &path(&["d"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a", "missing"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
     fn test_stats_prune_paths_by_row_group() {
         let batch = one_column(&[
             Some(r#"{"a": {"b": 1}}"#),
@@ -1942,23 +2008,107 @@ mod tests {
     }
 
     #[test]
-    fn test_array_elements_use_one_shared_marker() {
-        let batch = one_column(&[Some(r#"{"items": [1, 2]}"#), Some(r#"{"x": 1}"#)]);
-        let stats = stats_of(&[batch], 2);
+    fn test_array_path_matrix_keeps_row_group_pruning_precise() {
+        let key = |name: &str| JsonPathSegment::Key(name.to_string());
+        let check = |stats: &PathStats, group: usize, path: &[JsonPathSegment], expected: bool| {
+            assert_eq!(expected, stats.may_contain("data", group, path), "{path:?}");
+        };
 
-        assert!(stats.may_contain("data", 0, &path(&["items"])));
-        assert!(stats.may_contain(
-            "data",
+        // Scalar elements record no object keys, while literal keys stay object keys.
+        let stats = stats_of(
+            &[one_column(&[
+                Some(r#"{"items": [1, 2]}"#),
+                Some(r#"{"x": 1}"#),
+            ])],
+            2,
+        );
+        check(&stats, 0, &[key("items")], true);
+        check(&stats, 0, &[key("items"), JsonPathSegment::Array], true);
+        check(&stats, 0, &[key("items"), key("0")], false);
+        check(&stats, 0, &[key("items"), key("name")], false);
+        check(&stats, 0, &[key("missing")], false);
+
+        // Element keys, nested markers, empty arrays and literal selector-like keys.
+        let stats = stats_of(
+            &[one_column(&[
+                Some(r#"{"events": [{"other": 1}, {"name": 7}]}"#),
+                Some(r#"{"events": [[{"name": 7}]]}"#),
+                Some(r#"{"events": []}"#),
+                Some(r#"{"events": {"0": {"name": 7}, "[*]": {"name": 7}, "": {"name": 7}}}"#),
+            ])],
+            1,
+        );
+        let events_name = [key("events"), JsonPathSegment::Array, key("name")];
+        let events_array = [key("events"), JsonPathSegment::Array];
+        check(&stats, 0, &events_name, true);
+        check(
+            &stats,
             0,
+            &[key("events"), JsonPathSegment::Array, key("other")],
+            true,
+        );
+        check(
+            &stats,
+            0,
+            &[key("events"), JsonPathSegment::Array, key("missing")],
+            false,
+        );
+        // An object path does not descend through an array marker.
+        check(&stats, 0, &[key("events"), key("name")], false);
+        check(
+            &stats,
+            1,
             &[
-                JsonPathSegment::Key("items".to_string()),
-                JsonPathSegment::Array
-            ]
-        ));
-        // Literal object keys stay distinct from array elements.
-        assert!(!stats.may_contain("data", 0, &path(&["items", "0"])));
-        assert!(!stats.may_contain("data", 0, &path(&["items", "name"])));
-        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+                key("events"),
+                JsonPathSegment::Array,
+                JsonPathSegment::Array,
+                key("name"),
+            ],
+            true,
+        );
+        check(
+            &stats,
+            1,
+            &[
+                key("events"),
+                JsonPathSegment::Array,
+                JsonPathSegment::Array,
+                key("missing"),
+            ],
+            false,
+        );
+        check(&stats, 2, &[key("events")], true);
+        check(&stats, 2, &events_array, false);
+        check(&stats, 2, &events_name, false);
+        for name in ["0", "[*]", ""] {
+            check(&stats, 3, &[key("events"), key(name), key("name")], true);
+        }
+        check(&stats, 3, &[key("events"), key("name")], false);
+        check(&stats, 3, &events_name, false);
+
+        // A long scalar array mixed with ordinary rows keeps siblings and the next group precise.
+        let elements = (0..512)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let row = format!(r#"{{"items": [{elements}], "z": 1}}"#);
+        let stats = stats_of(
+            &[one_column(&[
+                Some(row.as_str()),
+                Some(r#"{"id": 1}"#),
+                Some(r#"{"nested": {"b": 1}}"#),
+            ])],
+            2,
+        );
+        check(&stats, 0, &[key("items")], true);
+        check(&stats, 0, &[key("items"), key("x")], false);
+        check(&stats, 0, &[key("z")], true);
+        check(&stats, 0, &[key("z"), key("nested")], false);
+        check(&stats, 0, &[key("missing")], false);
+        check(&stats, 0, &[key("id")], true);
+        check(&stats, 1, &[key("nested"), key("b")], true);
+        check(&stats, 1, &[key("items")], false);
+        check(&stats, 1, &[key("missing")], false);
     }
 
     #[test]
@@ -2085,45 +2235,6 @@ mod tests {
     }
 
     #[test]
-    fn test_raw_variant_bytes_are_decoded() {
-        let values = [Some(r#"{"a": {"b": 1}, "c": 2}"#), Some(r#"{"d": 1}"#)];
-        let (_, array) = json2_column("data", &values);
-        let root = array.as_any().downcast_ref::<StructArray>().expect("root");
-        let structs = root
-            .column_by_name(JSON2_REMAINDER_FIELD_NAME)
-            .and_then(|x| x.as_any().downcast_ref::<StructArray>())
-            .expect("remainders");
-        let metadata = structs
-            .column_by_name(VARIANT_METADATA_FIELD)
-            .expect("metadata");
-        let value = structs.column_by_name(VARIANT_VALUE_FIELD).expect("value");
-        let parts = (0..values.len())
-            .map(|index| {
-                (
-                    (!metadata.is_null(index))
-                        .then(|| binary_array_value(metadata, index).to_vec()),
-                    (!value.is_null(index)).then(|| binary_array_value(value, index).to_vec()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let borrowed = parts
-            .iter()
-            .map(|(metadata, value)| (metadata.as_deref(), value.as_deref()))
-            .collect::<Vec<_>>();
-
-        // The raw parts of the writer must describe the same paths as the writer's own batches.
-        let (field, array) = raw_variant_column("data", &borrowed);
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
-        let stats = stats_of(&[batch], 2);
-
-        assert!(stats.may_contain("data", 0, &path(&["a", "b"])));
-        assert!(stats.may_contain("data", 0, &path(&["c"])));
-        assert!(stats.may_contain("data", 0, &path(&["d"])));
-        assert!(!stats.may_contain("data", 0, &path(&["a", "missing"])));
-        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
-    }
-
-    #[test]
     fn test_null_variant_parts_record_no_paths() {
         let parts: &[VariantParts<'_>] = &[(None, None), (None, None)];
         let (field, array) = raw_variant_column("data", parts);
@@ -2201,87 +2312,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wide_object_keeps_paths_precise() {
-        let keys = (0..256)
-            .map(|index| format!(r#""k{index}": {{"v": {index}}}"#))
-            .collect::<Vec<_>>()
-            .join(",");
-        let json = format!("{{{keys}}}");
-
-        let batch = one_column(&[Some(json.as_str())]);
-        let stats = stats_of(&[batch], 1);
-
-        assert!(stats.may_contain("data", 0, &path(&["k0"])));
-        assert!(stats.may_contain("data", 0, &path(&["k0", "v"])));
-        assert!(stats.may_contain("data", 0, &path(&["k255", "v"])));
-        assert!(!stats.may_contain("data", 0, &path(&["k256"])));
-        // The value is validated once, so nested leaves stay described.
-        assert!(!stats.may_contain("data", 0, &path(&["k0", "missing"])));
-    }
-
-    #[test]
-    fn test_nested_and_partial_array_paths_by_row_group() {
-        let key = |name: &str| JsonPathSegment::Key(name.to_string());
-        let batch = one_column(&[
-            Some(r#"{"events": [{"other": 1}, {"name": 7}]}"#),
-            Some(r#"{"events": [[{"name": 7}]]}"#),
-            Some(r#"{"events": []}"#),
-            Some(r#"{"events": {"0": {"name": 7}, "[*]": {"name": 7}, "": {"name": 7}}}"#),
-        ]);
-        let stats = stats_of(&[batch], 1);
-
-        // Any element with the key keeps the group, while a missing key prunes it.
-        let events_name = [key("events"), JsonPathSegment::Array, key("name")];
-        assert!(stats.may_contain("data", 0, &events_name));
-        assert!(stats.may_contain(
-            "data",
-            0,
-            &[key("events"), JsonPathSegment::Array, key("other")]
-        ));
-        assert!(!stats.may_contain(
-            "data",
-            0,
-            &[key("events"), JsonPathSegment::Array, key("missing")]
-        ));
-        // An object path does not descend through an array marker.
-        assert!(!stats.may_contain("data", 0, &path(&["events", "name"])));
-
-        // Each nested array layer adds its own marker node.
-        assert!(stats.may_contain(
-            "data",
-            1,
-            &[
-                key("events"),
-                JsonPathSegment::Array,
-                JsonPathSegment::Array,
-                key("name")
-            ]
-        ));
-        assert!(!stats.may_contain(
-            "data",
-            1,
-            &[
-                key("events"),
-                JsonPathSegment::Array,
-                JsonPathSegment::Array,
-                key("missing")
-            ]
-        ));
-
-        // An empty array has no element marker.
-        assert!(stats.may_contain("data", 2, &path(&["events"])));
-        assert!(!stats.may_contain("data", 2, &[key("events"), JsonPathSegment::Array]));
-        assert!(!stats.may_contain("data", 2, &events_name));
-
-        // Literal keys such as "0", "[*]" and "" are not array selectors.
-        assert!(stats.may_contain("data", 3, &path(&["events", "0", "name"])));
-        assert!(stats.may_contain("data", 3, &path(&["events", "[*]", "name"])));
-        assert!(stats.may_contain("data", 3, &path(&["events", "", "name"])));
-        assert!(!stats.may_contain("data", 3, &path(&["events", "name"])));
-        assert!(!stats.may_contain("data", 3, &events_name));
-    }
-
-    #[test]
     fn test_legacy_opaque_array_payload_stays_possible() {
         let body = r#"{"version":1,"nodes":[{"parent":null,"segment":""},{"parent":0,"segment":"data"},{"parent":1,"segment":"events"}],"roots":[1],"groups":[{"rows":1,"nodes":[1,2],"opaque":[2]}]}"#;
         let stats = PathStats::decode(&with_checksum(body)).expect("legacy decode");
@@ -2333,34 +2363,6 @@ mod tests {
         assert!(mutated(&|value| value["nodes"][marker]["segment"] = json!("a")).is_none());
         assert!(mutated(&|value| value["nodes"][marker]["parent"] = json!(ROOT)).is_none());
         assert!(mutated(&|value| value["version"] = json!(LEGACY_FORMAT_VERSION)).is_none());
-    }
-
-    #[test]
-    fn test_long_array_mixed_with_ordinary_rows_keeps_pruning() {
-        let elements = (0..512)
-            .map(|index| index.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let row = format!(r#"{{"items": [{elements}], "z": 1}}"#);
-        let batch = one_column(&[
-            Some(row.as_str()),
-            Some(r#"{"id": 1}"#),
-            Some(r#"{"nested": {"b": 1}}"#),
-        ]);
-        let stats = stats_of(&[batch], 2);
-
-        // The scalar elements record no object keys while siblings stay described.
-        assert!(stats.may_contain("data", 0, &path(&["items"])));
-        assert!(!stats.may_contain("data", 0, &path(&["items", "x"])));
-        assert!(stats.may_contain("data", 0, &path(&["z"])));
-        assert!(!stats.may_contain("data", 0, &path(&["z", "nested"])));
-        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
-        assert!(stats.may_contain("data", 0, &path(&["id"])));
-
-        // The next row group keeps its exact description.
-        assert!(stats.may_contain("data", 1, &path(&["nested", "b"])));
-        assert!(!stats.may_contain("data", 1, &path(&["items"])));
-        assert!(!stats.may_contain("data", 1, &path(&["missing"])));
     }
 
     #[test]
