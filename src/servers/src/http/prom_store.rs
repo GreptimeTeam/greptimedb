@@ -1376,6 +1376,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::{Router, middleware, routing};
+    use common_catalog::consts::METRICS_NATIVE_HISTOGRAM_TABLE;
     use common_query::Output;
     use pipeline::GreptimePipelineParams;
     use session::context::{QueryContext, QueryContextRef};
@@ -1556,7 +1557,7 @@ mod tests {
         for (id, name, owner) in [
             (10, "phy", None),
             (11, "sample", Some("phy")),
-            (12, "histogram", Some("phy_histograms")),
+            (12, "histogram", Some(METRICS_NATIVE_HISTOGRAM_TABLE)),
         ] {
             let field = if name == "histogram" {
                 Column::new(
@@ -1930,7 +1931,7 @@ mod tests {
             record_write_event(&self.events, "pre", request);
             if request.inserts[0].table_name == "collision" {
                 return InternalSnafu {
-                    err_msg: "phy_histograms is not a physical metric table",
+                    err_msg: "greptime_metrics_native_histogram is not a physical metric table",
                 }
                 .fail();
             }

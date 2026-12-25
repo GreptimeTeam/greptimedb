@@ -775,6 +775,7 @@ fn validate_and_fill_rows(rows: &mut Rows, columns: &[(DataColumn, SemanticType)
 mod tests {
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row};
+    use common_catalog::consts::METRICS_NATIVE_HISTOGRAM_TABLE;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnDefaultConstraint;
     use datatypes::value::Value as DataValue;
@@ -790,7 +791,7 @@ mod tests {
     async fn repeated_target_failures_preserve_the_original_reason() {
         let histogram = metric_physical("phy", "narthex", true);
         let float = metric_physical("phy", "narthex", false);
-        let collision = metric_physical("phy_histograms", "narthex", false);
+        let collision = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
         for (tables, mut batches, reason) in [
             (
                 vec![&histogram],
@@ -806,7 +807,7 @@ mod tests {
                     prom_histogram_request("latency"),
                     prom_histogram_request("size"),
                 ],
-                "Physical table `phy_histograms` has no native histogram field; select another table with an explicit physical_table override",
+                format!("Physical table `{METRICS_NATIVE_HISTOGRAM_TABLE}` has no native histogram field; select another table with an explicit physical_table override").as_str(),
             ),
         ] {
             let (inserter, _, _, _, _) = make_ddl_test_harness(&tables, true).await;
@@ -825,8 +826,8 @@ mod tests {
     #[tokio::test]
     async fn companion_checks_are_independent_of_existing_float_backings() {
         let base = metric_physical("phy", "narthex", false);
-        let backing = metric_physical("phy_histograms", "narthex", false);
-        let cpu = logical_float(51, "cpu", "phy_histograms");
+        let backing = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
+        let cpu = logical_float(51, "cpu", METRICS_NATIVE_HISTOGRAM_TABLE);
         let (inserter, _, _, _, _) = make_ddl_test_harness(&[&base, &backing, &cpu], true).await;
         for float_index in [0, 1] {
             let mut batches = [
@@ -845,7 +846,7 @@ mod tests {
                     .unwrap()
                     .contains("has no native histogram field")
             );
-            assert_eq!(plan.physical_tables["cpu"], "phy_histograms");
+            assert_eq!(plan.physical_tables["cpu"], METRICS_NATIVE_HISTOGRAM_TABLE);
             assert!(!plan.physical_tables.contains_key("latency"));
         }
     }
