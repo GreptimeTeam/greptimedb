@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 
+use api::v1::value::ValueData;
 use api::v1::{ColumnSchema, Mutation, OpType, Row, Rows};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::value::ValueRef;
@@ -169,11 +170,22 @@ impl KeyValue<'_> {
     }
 
     /// Get field columns.
+    ///
+    /// A value of a JSON2 v2 column is returned without its native type, which is inferred when
+    /// it is first read. An object without entries is then typed as an empty object, not as null.
     pub fn fields(&self) -> impl Iterator<Item = ValueRef<'_>> {
         self.helper.indices[self.helper.num_primary_key_column + 1..]
             .iter()
-            .map(|idx| match idx {
-                Some(i) => decode_validated_value(&self.row.values[*i], &self.schema[*i]),
+            .zip(&self.helper.json2_v2_fields)
+            .map(|(idx, is_json2_v2)| match idx {
+                Some(i) => {
+                    let value = &self.row.values[*i];
+                    if *is_json2_v2 && let Some(ValueData::JsonValue(json)) = &value.value_data {
+                        let variant = api::helper::decode_json_variant(json);
+                        return ValueRef::Json(Box::new(variant.into()));
+                    }
+                    decode_validated_value(value, &self.schema[*i])
+                }
                 None => ValueRef::Null,
             })
     }
@@ -228,6 +240,10 @@ struct SparseReadRowHelper {
     indices: Vec<Option<usize>>,
     /// Number of primary key columns.
     num_primary_key_column: usize,
+    /// Whether each field column has the JSON2 v2 layout. Its vector builders take the types of
+    /// the paths they store from the type hints of the column and from the buffered values, and
+    /// never read the type of a whole value.
+    json2_v2_fields: Vec<bool>,
 }
 
 impl SparseReadRowHelper {
@@ -241,9 +257,16 @@ impl SparseReadRowHelper {
         primary_key_encoding: PrimaryKeyEncoding,
     ) -> SparseReadRowHelper {
         let order = read_order(metadata, rows, primary_key_encoding);
+        let json2_v2_fields = order.columns[order.num_primary_key_column + 1..]
+            .iter()
+            .map(|(_, column)| {
+                column.is_some_and(|c| c.column_schema.json2_v2_extension().is_some())
+            })
+            .collect();
         SparseReadRowHelper {
             indices: order.columns.into_iter().map(|(index, _)| index).collect(),
             num_primary_key_column: order.num_primary_key_column,
+            json2_v2_fields,
         }
     }
 }
@@ -339,7 +362,16 @@ fn name_to_index(rows: &Rows) -> HashMap<&String, usize> {
 
 #[cfg(test)]
 mod tests {
-    use api::v1::{self, ColumnDataType, SemanticType};
+    use std::sync::Arc;
+
+    use api::v1::json_object::Entry;
+    use api::v1::{
+        self, ColumnDataType, JsonList, JsonObject, JsonValue, SemanticType, json_value,
+    };
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::types::json_type::JsonNativeType;
+    use store_api::metadata::RegionMetadataBuilder;
     use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
     use super::*;
@@ -490,6 +522,80 @@ mod tests {
         // ts: 2,
         // fields: [v0=1, v1=4]
         check_key_values(&kvs, 3, &[Some(0), Some(3)], 2, &[Some(1), Some(4)]);
+    }
+
+    #[test]
+    fn test_json2_v2_fields_skip_type_inference() {
+        let json = |value| JsonValue { value: Some(value) };
+        let array = |items| json(json_value::Value::Array(JsonList { items }));
+        let object = |entries: Vec<(&str, Option<JsonValue>)>| {
+            let entries = entries
+                .into_iter()
+                .map(|(key, value)| Entry {
+                    key: key.to_string(),
+                    value,
+                })
+                .collect();
+            json(json_value::Value::Object(JsonObject { entries }))
+        };
+        let payloads = [
+            object(vec![
+                ("a", Some(json(json_value::Value::Int(1)))),
+                // The last duplicate wins.
+                ("a", Some(json(json_value::Value::Str("last".to_string())))),
+                ("missing", None),
+                (
+                    "b",
+                    Some(array(vec![
+                        JsonValue::default(),
+                        json(json_value::Value::Int(i64::MIN)),
+                        json(json_value::Value::Uint(u64::MAX)),
+                        json(json_value::Value::Float(-2.0)),
+                        json(json_value::Value::Boolean(true)),
+                        json(json_value::Value::Variant(vec![1, 2, 3])),
+                    ])),
+                ),
+            ]),
+            object(vec![("nested", Some(object(vec![("missing", None)])))]),
+            object(vec![]),
+        ];
+        let mut mutation = new_mutation(&["v0", TS_NAME], payloads.len());
+        let rows = mutation.rows.as_mut().unwrap();
+        rows.schema[0].datatype = ColumnDataType::Json as i32;
+        for (row, payload) in rows.rows.iter_mut().zip(payloads) {
+            row.values[0].value_data = Some(ValueData::JsonValue(payload));
+        }
+
+        let explicit_only = JsonSettings::try_new(vec![], Some(0)).unwrap();
+        for (json_metadata, infers_type) in [
+            (JsonMetadata::new(JsonSettings::new_v2()), false),
+            (JsonMetadata::new(explicit_only), false),
+            (JsonMetadata::new_v1(JsonSettings::default()), true),
+        ] {
+            let mut region = new_region_metadata(0, 1);
+            let schema = &mut region.column_metadatas[1].column_schema;
+            schema.data_type = ConcreteDataType::json2(JsonNativeType::object());
+            schema.with_extension_type(&Json2ExtensionType::new(Arc::new(json_metadata)));
+            let region = RegionMetadataBuilder::from_existing(region)
+                .build()
+                .unwrap();
+
+            let kvs = KeyValues::new(&region, mutation.clone()).unwrap();
+            let rows = &mutation.rows.as_ref().unwrap().rows;
+            for ((row, kv), has_empty_object) in
+                rows.iter().zip(kvs.iter()).zip([false, true, true])
+            {
+                let field = kv.fields().next().unwrap();
+                let typed = api::helper::pb_value_to_value_ref(&row.values[0], None).unwrap();
+                assert_eq!(typed, field);
+                // Only the decoder that infers the type gives an object without entries the
+                // null type.
+                assert_eq!(
+                    infers_type || !has_empty_object,
+                    typed.data_type() == field.data_type()
+                );
+            }
+        }
     }
 
     #[test]

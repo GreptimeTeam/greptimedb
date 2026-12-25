@@ -172,7 +172,8 @@ impl ColumnSchema {
         Box::new(self.json2_builder(json, capacity, strings))
     }
 
-    fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
+    /// Returns the JSON2 extension if the column uses layout version 2.
+    pub fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
         self.extension_type::<Json2ExtensionType>()
             .ok()
             .flatten()
