@@ -412,7 +412,7 @@ fn find_remainder_leaves(parquet_schema_desc: &SchemaDescriptor, root_idx: usize
 ///
 /// JSON2 can materialize keys in plain object structs. A primitive, a list, a Variant leaf
 /// that holds further keys, or a repeated field can hold values of its descendants on its own.
-fn json2_struct_can_continue(field: &SchemaType) -> bool {
+pub(crate) fn json2_struct_can_continue(field: &SchemaType) -> bool {
     if !field.is_group() {
         return false;
     }

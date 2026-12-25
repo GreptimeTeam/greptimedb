@@ -47,6 +47,7 @@ pub mod file_range;
 pub mod flat_format;
 pub mod format;
 pub(crate) mod json_align;
+pub(crate) mod json_path_index;
 pub(crate) mod json_path_stats;
 pub mod metadata;
 pub mod parallel_writer;

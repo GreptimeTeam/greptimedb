@@ -57,6 +57,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
 
+/// One step of a remainder path relative to a JSON2 column root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum JsonPathStep {
+    /// An exact object key.
+    Key(String),
+    /// One array element layer selected by a fixed numeric index.
+    Array,
+}
+
+/// Steps of a remainder path relative to a JSON2 column root.
+pub(crate) type JsonPathKey = Vec<JsonPathStep>;
+
+/// Converts parsed `json_get` path steps to the key used by the file path directory.
+pub(crate) fn json_path_key(path: &[JsonPathSegment]) -> JsonPathKey {
+    path.iter()
+        .map(|segment| match segment {
+            JsonPathSegment::Key(key) => JsonPathStep::Key(key.clone()),
+            JsonPathSegment::Array => JsonPathStep::Array,
+        })
+        .collect()
+}
+
+/// One recorded step below a JSON2 column root.
+///
+/// A summary lists one edge per recorded prefix: the index of its parent edge, the single step
+/// from that parent, and the flags of the prefix. A shared prefix is recorded once instead of
+/// once per descendant, and every edge stores one step instead of a whole path.
+#[derive(Debug)]
+pub(crate) struct PathEdge {
+    /// Index of the parent edge in the same list, `None` for a direct child of the column root.
+    pub(crate) parent: Option<usize>,
+    /// The single step from the parent, or from the column root for a top-level edge.
+    pub(crate) step: JsonPathStep,
+    /// Whether some row group records this path.
+    pub(crate) exact: bool,
+    /// Whether the paths below this one are not completely described in some row group.
+    pub(crate) prefix: bool,
+}
+
 /// Node id of the synthetic root that parents the node of every JSON2 column of a file.
 const ROOT: u32 = 0;
 
@@ -705,6 +744,91 @@ impl PathStats {
             }
         }
         group.nodes.binary_search(&node).is_ok()
+    }
+
+    /// Decodes a payload for module tests in sibling modules.
+    #[cfg(test)]
+    pub(crate) fn decode_for_test(payload: &str) -> Option<Self> {
+        Self::decode(payload)
+    }
+
+    /// Returns the paths recorded under each of `columns` by any row group of the file.
+    ///
+    /// The row-group node sets are summarized once for all requested columns. An entry is
+    /// `None` when its column is not described or when its root is missing or opaque in any
+    /// row group, which leaves every path below the column unknown. Otherwise it lists one edge
+    /// per recorded prefix below the column root, and an edge always precedes its children.
+    pub(crate) fn column_path_edges(&self, columns: &[&str]) -> Vec<Option<Vec<PathEdge>>> {
+        let roots = columns
+            .iter()
+            .map(|column| self.described_root(column))
+            .collect::<Vec<_>>();
+        if roots.iter().all(Option::is_none) {
+            return roots.into_iter().map(|_| None).collect();
+        }
+
+        let mut present_nodes = HashSet::new();
+        let mut opaque_nodes = HashSet::new();
+        for group in &self.groups {
+            present_nodes.extend(group.nodes.iter().copied());
+            opaque_nodes.extend(group.opaque.iter().copied());
+        }
+        roots
+            .into_iter()
+            .map(|root| {
+                root.map(|root| self.column_path_edges_from(root, &present_nodes, &opaque_nodes))
+            })
+            .collect()
+    }
+
+    /// Returns the root of `column` when its paths are completely described in every row group.
+    fn described_root(&self, column: &str) -> Option<u32> {
+        let root = *self.roots.get(column)?;
+        if self.groups.is_empty()
+            || self.groups.iter().any(|group| {
+                group.nodes.binary_search(&root).is_err()
+                    || group.opaque.binary_search(&root).is_ok()
+            })
+        {
+            return None;
+        }
+        Some(root)
+    }
+
+    /// Collects one edge per recorded prefix below `root` from the summarized row-group node sets.
+    fn column_path_edges_from(
+        &self,
+        root: u32,
+        present_nodes: &HashSet<u32>,
+        opaque_nodes: &HashSet<u32>,
+    ) -> Vec<PathEdge> {
+        let mut edges = Vec::new();
+        let mut stack = vec![(root, None)];
+        while let Some((node, parent)) = stack.pop() {
+            if let Some(children) = self.children.get(&node) {
+                for (segment, child) in children {
+                    let edge = edges.len();
+                    edges.push(PathEdge {
+                        parent,
+                        step: JsonPathStep::Key(segment.clone()),
+                        exact: present_nodes.contains(child),
+                        prefix: opaque_nodes.contains(child),
+                    });
+                    stack.push((*child, Some(edge)));
+                }
+            }
+            if let Some(child) = self.array_children.get(&node) {
+                let edge = edges.len();
+                edges.push(PathEdge {
+                    parent,
+                    step: JsonPathStep::Array,
+                    exact: present_nodes.contains(child),
+                    prefix: opaque_nodes.contains(child),
+                });
+                stack.push((*child, Some(edge)));
+            }
+        }
+        edges
     }
 
     /// Restores the statistics from the footer payload.
@@ -2555,6 +2679,17 @@ mod tests {
         assert!(mutate(&|value| value["groups"][0]["nodes"] = json!([999])).is_none());
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([999])).is_none());
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([ROOT])).is_none());
+    }
+    #[test]
+    fn test_cache_path_stats_decodes_footer_or_stays_absent() {
+        let metadata = footer(&[one_column(&[Some(r#"{"a": 1}"#)])], 1);
+        let stats =
+            PathStats::from_metadata_for_cache(&metadata).expect("statistics of the written file");
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
+
+        let without = footer_with(&[one_column(&[Some(r#"{"a": 1}"#)])], 1, vec![]);
+        assert!(PathStats::from_metadata_for_cache(&without).is_none());
     }
 }
 
