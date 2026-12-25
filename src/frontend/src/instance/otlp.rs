@@ -16,7 +16,7 @@ mod trace_ingest;
 pub mod trace_semconv;
 pub mod trace_types;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use api::v1::RowInsertRequests;
@@ -27,7 +27,7 @@ use auth::{
 };
 use client::Output;
 use common_catalog::consts::{
-    METRICS_EXEMPLARS_TABLE, trace_operations_table_name, trace_services_table_name,
+    metrics_exemplar_table_name, trace_operations_table_name, trace_services_table_name,
 };
 use common_error::ext::BoxedError;
 use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
@@ -177,23 +177,31 @@ impl OpenTelemetryProtocolHandler for Instance {
 
         // The engine option only controls new tables; existing ordinary sources cannot bind exemplars.
         let before = exemplars.len();
+        let mut physical_tables = BTreeSet::new();
         exemplars.retain(|exemplar| {
-            preflight
-                .physical_tables
-                .contains_key(exemplar.metric.as_ref())
+            let Some(phy) = preflight.physical_tables.get(exemplar.metric.as_ref()) else {
+                return false;
+            };
+            physical_tables.insert(phy.as_str());
+            true
         });
         servers_api::metrics::EXEMPLARS_DROPPED_TOTAL
             .with_label_values(&["otlp"])
             .inc_by((before - exemplars.len()) as u64);
         if !exemplars.is_empty() {
+            let targets = physical_tables
+                .into_iter()
+                .map(metrics_exemplar_table_name)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|name| {
+                    PermissionTableTarget::new(ctx.current_catalog(), ctx.current_schema(), name)
+                })
+                .collect();
             self.check_table_permission(
                 &ctx,
                 PermissionReq::Action(OTLP_WRITE),
-                PermissionTableTargets::resolved(vec![PermissionTableTarget::new(
-                    ctx.current_catalog(),
-                    ctx.current_schema(),
-                    METRICS_EXEMPLARS_TABLE,
-                )]),
+                PermissionTableTargets::resolved(targets),
             )
             .context(AuthSnafu)?;
         }

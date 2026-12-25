@@ -115,6 +115,7 @@ impl Inserter {
                     .options
                     .extra_options
                     .get(LOGICAL_TABLE_METADATA_KEY)
+                    .filter(|phy| !phy.is_empty())
                     .cloned(),
                 None if metric_engine => {
                     if !tables.contains_key(physical_table) {
@@ -775,7 +776,7 @@ fn validate_and_fill_rows(rows: &mut Rows, columns: &[(DataColumn, SemanticType)
 mod tests {
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, Row};
-    use common_catalog::consts::METRICS_NATIVE_HISTOGRAM_TABLE;
+    use common_catalog::consts::metrics_native_histogram_table_name;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnDefaultConstraint;
     use datatypes::value::Value as DataValue;
@@ -791,7 +792,8 @@ mod tests {
     async fn repeated_target_failures_preserve_the_original_reason() {
         let histogram = metric_physical("phy", "narthex", true);
         let float = metric_physical("phy", "narthex", false);
-        let collision = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
+        let companion = metrics_native_histogram_table_name("phy");
+        let collision = metric_physical(&companion, "narthex", false);
         for (tables, mut batches, reason) in [
             (
                 vec![&histogram],
@@ -807,7 +809,7 @@ mod tests {
                     prom_histogram_request("latency"),
                     prom_histogram_request("size"),
                 ],
-                format!("Physical table `{METRICS_NATIVE_HISTOGRAM_TABLE}` has no native histogram field; select another table with an explicit physical_table override").as_str(),
+                format!("Physical table `{companion}` has no native histogram field; select another table with an explicit physical_table override").as_str(),
             ),
         ] {
             let (inserter, _, _, _, _) = make_ddl_test_harness(&tables, true).await;
@@ -826,8 +828,9 @@ mod tests {
     #[tokio::test]
     async fn companion_checks_are_independent_of_existing_float_backings() {
         let base = metric_physical("phy", "narthex", false);
-        let backing = metric_physical(METRICS_NATIVE_HISTOGRAM_TABLE, "narthex", false);
-        let cpu = logical_float(51, "cpu", METRICS_NATIVE_HISTOGRAM_TABLE);
+        let companion = metrics_native_histogram_table_name("phy");
+        let backing = metric_physical(&companion, "narthex", false);
+        let cpu = logical_float(51, "cpu", &companion);
         let (inserter, _, _, _, _) = make_ddl_test_harness(&[&base, &backing, &cpu], true).await;
         for float_index in [0, 1] {
             let mut batches = [
@@ -846,8 +849,47 @@ mod tests {
                     .unwrap()
                     .contains("has no native histogram field")
             );
-            assert_eq!(plan.physical_tables["cpu"], METRICS_NATIVE_HISTOGRAM_TABLE);
+            assert_eq!(plan.physical_tables["cpu"], companion);
             assert!(!plan.physical_tables.contains_key("latency"));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_physical_table_rejects_new_targets_but_keeps_existing_logical() {
+        let base = metric_physical("phy", "narthex", false);
+        let cpu = logical_float(51, "cpu", "phy");
+        let (inserter, _, _, _, _) = make_ddl_test_harness(&[&base, &cpu], true).await;
+
+        let mut existing = [prom_float_request("cpu", &[])];
+        let plan = inserter
+            .validate_and_normalize_otlp_metrics(&mut existing, &default_ctx(), true, "")
+            .await
+            .unwrap();
+        assert_eq!(plan.rejections, vec![vec![None]]);
+        assert_eq!(plan.physical_tables["cpu"], "phy");
+
+        for requested in [false, true] {
+            let ctx = if requested {
+                let mut ctx = default_ctx().fork();
+                ctx.set_extension(session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY, "true");
+                std::sync::Arc::new(ctx)
+            } else {
+                default_ctx()
+            };
+            for mut batches in [
+                [prom_float_request("new_cpu", &[])],
+                [prom_histogram_request("new_hist")],
+            ] {
+                let err = inserter
+                    .validate_and_normalize_otlp_metrics(&mut batches, &ctx, true, "")
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(err, error::Error::InvalidTableName { ref table_name, .. } if table_name.is_empty()),
+                    "requested={requested}, err={err}"
+                );
+            }
         }
     }
 

@@ -671,7 +671,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_exemplar_authorization_and_interception() {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+        const DEFAULT_EXEMPLAR: &str = "greptime_physical_table_metrics_exemplar";
         use servers::exemplar::query::Query;
         use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
         use servers::prometheus_handler::PrometheusHandler;
@@ -697,7 +697,7 @@ mod tests {
                 assert!(query.expression.starts_with("metric"));
                 assert_eq!(table.catalog, ctx.current_catalog());
                 assert_eq!(table.schema, ctx.current_schema());
-                assert_eq!(table.table, METRICS_EXEMPLARS_TABLE);
+                assert_eq!(table.table, DEFAULT_EXEMPLAR);
                 self.tables.lock().unwrap().push(table.to_string());
                 if self.reject.load(Ordering::Relaxed) {
                     return servers::error::NotSupportedSnafu {
@@ -733,7 +733,8 @@ mod tests {
                     auth::PermissionTableTargets::Unresolved => true,
                     auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|t| {
                         t.schema == "secret" && t.table == "metric"
-                            || t.schema == "shared_denied" && t.table == METRICS_EXEMPLARS_TABLE
+                            || t.schema == "shared_denied" && t.table == DEFAULT_EXEMPLAR
+                            || t.table == "denied_metrics_exemplar"
                     }),
                 };
                 Ok(if denied {
@@ -755,9 +756,19 @@ mod tests {
         let instance = standalone.fe_instance();
         query(instance, "CREATE DATABASE other").await;
         for schema in ["public", "other"] {
-            create_table(instance, &format!("CREATE TABLE {schema}.{METRICS_EXEMPLARS_TABLE} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
+            create_table(instance, &format!("CREATE TABLE {schema}.{DEFAULT_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
         }
+        // Exact resolution must skip an unrelated denied table. A missing source
+        // falls back to discovery and must authorize it before scanning either schema.
+        create_table(instance, "CREATE TABLE greptime_physical_table (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
+        create_table(instance, "CREATE TABLE metric (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='greptime_physical_table')").await;
+        create_table(
+            instance,
+            "CREATE TABLE denied_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+        )
+        .await;
         for expression in [
+            r#"metric{__schema__="other"} + absent_metric"#,
             "rate(metric{__schema__=\"public\"}[5m]) + metric{__database__=\"secret\"}",
             "metric{__schema__=\"public\" or __schema__=\"secret\"}",
             "metric{__database__=\"shared_denied\"}",
@@ -795,15 +806,15 @@ mod tests {
         );
         let checks = checker.0.lock().unwrap().clone();
         for schema in ["public", "other"] {
-            for table in ["metric", METRICS_EXEMPLARS_TABLE] {
+            for table in ["metric", DEFAULT_EXEMPLAR] {
                 assert!(checks.iter().any(|c| matches!(c, auth::PermissionTableTargets::Resolved(t) if t.iter().any(|t| t.schema == schema && t.table == table))));
             }
         }
         assert_eq!(
             *hook.tables.lock().unwrap(),
             [
-                format!("greptime.other.{METRICS_EXEMPLARS_TABLE}"),
-                format!("greptime.public.{METRICS_EXEMPLARS_TABLE}"),
+                format!("greptime.other.{DEFAULT_EXEMPLAR}"),
+                format!("greptime.public.{DEFAULT_EXEMPLAR}"),
             ],
         );
         hook.tables.lock().unwrap().clear();
