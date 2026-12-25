@@ -30,7 +30,9 @@ use crate::ddl::utils::map_to_procedure_error;
 use crate::error::{Result, SchemaNotFoundSnafu};
 use crate::instruction::CacheIdent;
 use crate::key::DeserializedValueWithBytes;
-use crate::key::schema_name::{SchemaName, SchemaNameKey, SchemaNameValue};
+use crate::key::schema_name::{
+    SchemaName, SchemaNameKey, SchemaNameValue, ensure_schema_extra_options_compatible,
+};
 use crate::lock_key::{CatalogLock, SchemaLock};
 use crate::rpc::ddl::UnsetDatabaseOption::{self};
 use crate::rpc::ddl::{AlterDatabaseKind, AlterDatabaseTask, SetDatabaseOption};
@@ -92,6 +94,7 @@ fn build_new_schema_value(
             }
         }
     }
+    ensure_schema_extra_options_compatible(&value.extra_options)?;
     Ok(value)
 }
 
@@ -384,5 +387,49 @@ mod tests {
                     .contains_key(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM)
             );
         }
+    }
+
+    #[test]
+    fn test_alter_database_rejects_append_mode_with_merge_mode() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+        use store_api::mito_engine_options::{APPEND_MODE_KEY, MERGE_MODE_KEY};
+
+        let mut with_merge = SchemaNameValue::default();
+        with_merge
+            .extra_options
+            .insert(MERGE_MODE_KEY.to_string(), "last_non_null".to_string());
+        let set_append = AlterDatabaseKind::SetDatabaseOptions(SetDatabaseOptions(vec![
+            SetDatabaseOption::Other(APPEND_MODE_KEY.to_string(), "true".to_string()),
+        ]));
+        let err = build_new_schema_value(with_merge.clone(), &set_append).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingSchemaOptions { .. }
+        ));
+
+        let unset_merge = AlterDatabaseKind::UnsetDatabaseOptions(UnsetDatabaseOptions(vec![
+            UnsetDatabaseOption::Other(MERGE_MODE_KEY.to_string()),
+        ]));
+        let cleared = build_new_schema_value(with_merge, &unset_merge).unwrap();
+        let enabled = build_new_schema_value(cleared, &set_append).unwrap();
+        assert_eq!(
+            enabled
+                .extra_options
+                .get(APPEND_MODE_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+
+        let set_merge = AlterDatabaseKind::SetDatabaseOptions(SetDatabaseOptions(vec![
+            SetDatabaseOption::Other(MERGE_MODE_KEY.to_string(), "last_non_null".to_string()),
+        ]));
+        let err = build_new_schema_value(enabled, &set_merge).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(matches!(
+            err,
+            crate::error::Error::ConflictingSchemaOptions { .. }
+        ));
     }
 }

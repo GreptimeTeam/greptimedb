@@ -308,7 +308,7 @@ SHOW CREATE TABLE write_buffer_size_options;
 |                           | )                                                        |
 +---------------------------+----------------------------------------------------------+
 
-ALTER TABLE ato SET 'compaction.twcs.remote_compaction'='true';
+ALTER TABLE ato SET 'COMPACTION.twcs.REMOTE_COMPACTION'='TrUe';
 
 Affected Rows: 0
 

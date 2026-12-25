@@ -14,7 +14,7 @@ SELECT * FROM test_alt_format;
 -- SQLNESS SORT_RESULT 3 1
 SELECT i, h FROM test_alt_format;
 
-ALTER TABLE test_alt_format SET 'sst_format' = 'flat';
+ALTER TABLE test_alt_format SET 'SST_FORMAT' = 'FlAt';
 
 SHOW CREATE TABLE test_alt_format;
 
