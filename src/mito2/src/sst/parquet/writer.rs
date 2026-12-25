@@ -66,13 +66,14 @@ use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
+use crate::sst::parquet::json_path_stats::PathStatsBuilder;
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo, WriteOptions,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
-    skip_statistics,
+    skip_statistics, strip_json2_remainder_paths_metadata,
 };
 use crate::sst::upload::{self, UploadError};
 use crate::sst::{
@@ -245,6 +246,8 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     large_value_columns: Vec<String>,
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
+    /// JSON2 remainder path stats per row group of the current file.
+    json_path_stats: Option<PathStatsBuilder>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -460,6 +463,7 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            json_path_stats: None,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -545,6 +549,13 @@ where
                 .take()
                 .map(RowGroupValueBytes::into_key_values)
                 .unwrap_or_default()
+            {
+                writer.append_key_value_metadata(kv);
+            }
+            if let Some(kv) = self
+                .json_path_stats
+                .take()
+                .and_then(PathStatsBuilder::finish)
             {
                 writer.append_key_value_metadata(kv);
             }
@@ -759,7 +770,8 @@ where
     ) -> Result<()> {
         let result = async {
             self.check_cancelled()?;
-            let arrow_batch = converter.convert_batch(batch)?;
+            let mut arrow_batch = converter.convert_batch(batch)?;
+            strip_json2_remainder_paths_metadata(&mut arrow_batch);
             self.check_cancelled()?;
             let start = Instant::now();
             if self.writer.is_none() {
@@ -776,6 +788,9 @@ where
                 .map_err(map_write_error)?;
             if let Some(value_bytes) = &mut self.row_group_value_bytes {
                 value_bytes.update(&arrow_batch);
+            }
+            if let Some(path_stats) = &mut self.json_path_stats {
+                path_stats.update(&arrow_batch);
             }
             self.metrics.write_batch += start.elapsed();
 
@@ -856,6 +871,7 @@ where
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
             self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
+            self.json_path_stats = Some(PathStatsBuilder::new(opts.row_group_size));
             let props_builder = apply_float_field_encoding(
                 props_builder,
                 &self.metadata,
@@ -2155,5 +2171,59 @@ mod tests {
         assert!(memory.try_acquire(memory.limit_bytes()).is_some());
         assert!(writer.writer.is_none());
         assert_eq!(0, writer.bytes_written.load(Ordering::Relaxed));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_strips_stale_json2_path_stats_metadata(
+        #[values(1, 2)] encode_parallelism: usize,
+    ) {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::sst::parquet::json_path_stats::test_util::{
+            assert_clean_schema, assert_two_group_path_stats, embedded_arrow_schema,
+            stale_json2_batches,
+        };
+
+        let (metadata, batches, expected_fields) = stale_json2_batches();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_provider = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            path_provider.clone(),
+            &mut metrics,
+        )
+        .await;
+        let options = WriteOptions {
+            row_group_size: 2,
+            encode_parallelism,
+            ..Default::default()
+        };
+        let schema = batches[0].schema();
+        let source = FlatSource::new_stream(
+            schema,
+            Box::pin(async_stream::try_stream! {
+                for batch in batches {
+                    yield batch;
+                }
+            }),
+        );
+        let ssts = writer.write_all_flat(source, None, &options).await.unwrap();
+        assert_eq!(1, ssts.len());
+        let path = path_provider
+            .build_sst_file_path(RegionFileId::new(metadata.region_id, ssts[0].file_id));
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let parquet_metadata = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .metadata()
+            .clone();
+
+        assert_two_group_path_stats(&parquet_metadata);
+        let embedded = embedded_arrow_schema(&parquet_metadata);
+        assert_clean_schema(&embedded, &expected_fields);
     }
 }

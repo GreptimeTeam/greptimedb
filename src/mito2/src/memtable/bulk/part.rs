@@ -75,12 +75,14 @@ use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
+use crate::sst::parquet::json_path_stats::PathStatsBuilder;
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
-    skip_statistics, var_len_value_bytes,
+    skip_statistics, strip_json2_remainder_paths_metadata, strip_json2_remainder_paths_schema,
+    var_len_value_bytes,
 };
 
 const INIT_DICT_VALUE_CAPACITY: usize = 8;
@@ -1647,14 +1649,12 @@ impl BulkPartEncoder {
         self
     }
 
-    /// Returns a tracker cutting row groups like a writer using `props`.
-    fn row_group_value_bytes(props: &Option<WriterProperties>) -> RowGroupValueBytes {
-        RowGroupValueBytes::new(
-            props
-                .as_ref()
-                .and_then(WriterProperties::max_row_group_row_count)
-                .unwrap_or(usize::MAX),
-        )
+    /// Returns the row group row count a writer using `props` cuts at.
+    fn row_group_rows(props: &Option<WriterProperties>) -> usize {
+        props
+            .as_ref()
+            .and_then(WriterProperties::max_row_group_row_count)
+            .unwrap_or(usize::MAX)
     }
 
     /// Returns writer properties for a part whose first batch is `batch`.
@@ -1720,6 +1720,7 @@ impl BulkPartEncoder {
                 schema: arrow_schema,
             }));
         }
+        let arrow_schema = strip_json2_remainder_paths_schema(&arrow_schema);
         let mut iter_start = Instant::now();
         // The first non-empty batch decides which columns skip statistics.
         let first = loop {
@@ -1735,7 +1736,9 @@ impl BulkPartEncoder {
         };
         let mut buf = Vec::with_capacity(4096);
         let props = self.writer_props_for(&first);
-        let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+        let row_group_rows = Self::row_group_rows(&props);
+        let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+        let mut json_path_stats = PathStatsBuilder::new(row_group_rows);
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
@@ -1744,14 +1747,16 @@ impl BulkPartEncoder {
 
         for batch_result in std::iter::once(Ok(first)).chain(iter) {
             metrics.iter_cost += iter_start.elapsed();
-            let batch = batch_result?;
+            let mut batch = batch_result?;
             if batch.num_rows() == 0 {
                 continue;
             }
+            strip_json2_remainder_paths_metadata(&mut batch);
 
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
             row_group_value_bytes.update(&batch);
+            json_path_stats.update(&batch);
             metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
@@ -1763,6 +1768,9 @@ impl BulkPartEncoder {
 
         let close_start = Instant::now();
         for kv in row_group_value_bytes.into_key_values() {
+            writer.append_key_value_metadata(kv);
+        }
+        if let Some(kv) = json_path_stats.finish() {
             writer.append_key_value_metadata(kv);
         }
         if self.dedup_mode == Some(MergeMode::LastNonNull) {
@@ -1817,16 +1825,22 @@ impl BulkPartEncoder {
             );
         }
         let mut buf = Vec::with_capacity(4096);
-        let arrow_schema = part.batch.schema();
+        let arrow_schema = strip_json2_remainder_paths_schema(part.batch.schema_ref());
 
         let file_metadata = {
             let props = self.writer_props_for(&part.batch);
-            let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+            let row_group_rows = Self::row_group_rows(&props);
+            let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+            let mut json_path_stats = PathStatsBuilder::new(row_group_rows);
             let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
                 .context(EncodeMemtableSnafu)?;
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
             row_group_value_bytes.update(&part.batch);
+            json_path_stats.update(&part.batch);
             for kv in row_group_value_bytes.into_key_values() {
+                writer.append_key_value_metadata(kv);
+            }
+            if let Some(kv) = json_path_stats.finish() {
                 writer.append_key_value_metadata(kv);
             }
             writer.finish().context(EncodeMemtableSnafu)?
@@ -2391,6 +2405,11 @@ mod tests {
 
     use super::*;
     use crate::memtable::bulk::context::BulkIterContext;
+    use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+    use crate::sst::parquet::json_path_stats::test_util::{
+        assert_clean_schema, assert_single_group_path_stats, assert_two_group_path_stats,
+        embedded_arrow_schema, json2_batch_with_key, stale_json2_batches, with_stale_path_stats,
+    };
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
 
@@ -4199,5 +4218,63 @@ mod tests {
             part.first_dense_pk_bounds_with_codec(&metadata, &*converter),
             None
         );
+    }
+
+    #[test]
+    fn test_encode_record_batch_iter_strips_stale_json2_path_stats_metadata() {
+        let (metadata, batches, expected_fields) = stale_json2_batches();
+        let mut arrow_schema = (*batches[0].schema()).clone();
+        arrow_schema.metadata.insert(
+            JSON2_REMAINDER_PATHS_KEY.to_string(),
+            "stale-schema".to_string(),
+        );
+        arrow_schema
+            .metadata
+            .insert("greptime:keep".to_string(), "kept".to_string());
+        let iter: BoxedRecordBatchIterator = Box::new(batches.into_iter().map(Ok));
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+        let encoded = encoder
+            .encode_record_batch_iter(
+                iter,
+                Arc::new(arrow_schema),
+                0,
+                2,
+                0..=1,
+                &mut BulkPartEncodeMetrics::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let parquet_metadata = encoded.parquet_metadata().unwrap();
+        assert_eq!(4, encoded.metadata().num_rows);
+        assert_two_group_path_stats(parquet_metadata);
+        let embedded = embedded_arrow_schema(parquet_metadata);
+        assert_clean_schema(&embedded, &expected_fields);
+        assert_clean_schema(&encoded.schema(), &expected_fields);
+    }
+
+    #[test]
+    fn test_encode_part_strips_stale_json2_path_stats_metadata() {
+        let (metadata, batch) = json2_batch_with_key("a");
+        let batch = with_stale_path_stats(batch, "stale-a");
+        let expected_fields = batch.schema().fields().clone();
+        let part = BulkPart {
+            batch,
+            max_timestamp: 2,
+            min_timestamp: 1,
+            sequence: 1,
+            min_sequence: 1,
+            timestamp_index: 1,
+            raw_data: None,
+        };
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+        let encoded = encoder.encode_part(&part).unwrap().unwrap();
+
+        let parquet_metadata = encoded.parquet_metadata().unwrap();
+        assert_single_group_path_stats(parquet_metadata);
+
+        let embedded = embedded_arrow_schema(parquet_metadata);
+        assert_clean_schema(&embedded, &expected_fields);
+        assert_clean_schema(&encoded.schema(), &expected_fields);
     }
 }
