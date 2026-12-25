@@ -42,14 +42,14 @@ struct Shard(Mutex<HashMap<usize, TrackedConsumer>>);
 /// Does what DataFusion's `TrackConsumersPool` does, whose single lock is taken by every
 /// registration, growth and shrink in the process. Scans and PromQL operators make several of
 /// those per block, so the consumers are spread over [`SHARDS`] locks by ID here.
-pub(super) struct ShardedTrackConsumersPool<I> {
+pub(crate) struct ShardedTrackConsumersPool<I> {
     inner: I,
     top: usize,
     shards: [Shard; SHARDS],
 }
 
 impl<I: MemoryPool> ShardedTrackConsumersPool<I> {
-    pub(super) fn new(inner: I, top: usize) -> Self {
+    pub(crate) fn new(inner: I, top: usize) -> Self {
         Self {
             inner,
             top,
