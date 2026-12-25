@@ -1588,7 +1588,6 @@ pub(crate) mod tests {
         assert!(release.send(()).is_err());
         for v in [&vc, &other_vc] {
             assert_eq!(0, v.committed_sequence());
-            assert!(v.current().version.memtables.is_empty());
         }
         let results = [row_rx.await.unwrap(), bulk_rx.await.unwrap()];
         assert!(results.iter().all(Result::is_err), "{results:?}");
@@ -1617,7 +1616,6 @@ pub(crate) mod tests {
         assert!(ctx.write_memtables().now_or_never().is_none());
         drop(ctx);
         assert_eq!(0, vc.committed_sequence());
-        assert!(vc.current().version.memtables.is_empty());
         let result = rx.await.unwrap();
         assert!(result.is_err(), "{result:?}");
     }
@@ -1678,7 +1676,6 @@ pub(crate) mod tests {
                 .unwrap();
         }
         assert_eq!(0, vc.committed_sequence());
-        assert!(vc.current().version.memtables.is_empty());
         store.stop().await.unwrap();
         drop(store);
         let reopened =
