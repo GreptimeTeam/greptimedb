@@ -404,7 +404,9 @@ mod tests {
             inputs,
             output_level: 1,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
+            unselected_ranges: None,
         }
     }
 

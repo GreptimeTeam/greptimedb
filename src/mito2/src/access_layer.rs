@@ -429,8 +429,7 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// Set `use_file_sequence` when the destination's admission sequence should
-    /// apply to every row, regardless of the input `__sequence` values.
+    /// `use_file_sequence` must be true, see [`write_narthex_pair`].
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
@@ -781,7 +780,7 @@ pub struct SstWriteRequest {
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
     /// The caller must supply a safe upper bound for the merged input source.
-    /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
+    /// `None` retains input sequences: LastNonNull flushes and most compactions need them.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
 
@@ -932,6 +931,12 @@ impl TempFileCleaner {
 }
 
 pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    clean_fs_cache_dirs(root).await?;
+    build_fs_cache_store(root)
+}
+
+/// Removes the staging areas a previous process may have left below a local cache root.
+async fn clean_fs_cache_dirs(root: &str) -> Result<()> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
@@ -944,7 +949,15 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
     clean_dir(&old_atomic_temp_dir).await?;
+    Ok(())
+}
 
+/// Builds the local store for a cache root.
+///
+/// OpenDAL reads the root and creates `atomic_write_dir` synchronously, so a caller on an async
+/// task must run this on a blocking worker.
+pub(crate) fn build_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     let builder = Fs::default()
         .root(root)
         .atomic_write_dir(&atomic_write_dir.to_string_lossy());
@@ -1381,7 +1394,8 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
-                    ..Default::default()
+                    #[cfg(feature = "enterprise")]
+                    remote_write: None,
                 },
             )
             .await;

@@ -44,14 +44,15 @@ pub const TOPIC_STATS_REPORT_INTERVAL_SECS: u64 = 15;
 /// The retention seconds of topic stats.
 pub const TOPIC_STATS_RETENTION_SECS: u64 = TOPIC_STATS_REPORT_INTERVAL_SECS * 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// The distributed time constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistributedTimeConstants {
     pub heartbeat_interval: Duration,
     pub frontend_heartbeat_interval: Duration,
     pub region_lease: Duration,
-    pub datanode_lease: Duration,
-    pub flownode_lease: Duration,
+    /// Validity of a Datanode or Flownode registration since its last heartbeat.
+    /// Frontend liveness uses `frontend_heartbeat_interval`.
+    pub node_lease: Duration,
 }
 
 /// The frontend heartbeat interval is 6 times of the base heartbeat interval.
@@ -60,17 +61,14 @@ pub fn frontend_heartbeat_interval(base_heartbeat_interval: Duration) -> Duratio
 }
 
 impl DistributedTimeConstants {
-    /// Create a new DistributedTimeConstants from the heartbeat interval.
+    /// Derives the timing constants from the heartbeat interval.
     pub fn from_heartbeat_interval(heartbeat_interval: Duration) -> Self {
-        let region_lease = heartbeat_interval * 3 + Duration::from_secs(1);
-        let datanode_lease = region_lease;
-        let flownode_lease = datanode_lease;
+        let node_lease = heartbeat_interval * 3 + Duration::from_secs(1);
         Self {
             heartbeat_interval,
             frontend_heartbeat_interval: frontend_heartbeat_interval(heartbeat_interval),
-            region_lease,
-            datanode_lease,
-            flownode_lease,
+            region_lease: node_lease,
+            node_lease,
         }
     }
 }
@@ -99,4 +97,20 @@ pub fn init_distributed_time_constants(base_heartbeat_interval: Duration) {
         "Initialized default distributed time constants: {:#?}",
         distributed_time_constants
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lease_durations_from_heartbeat_interval() {
+        for (interval_ms, lease_ms) in [(3000, 10000), (750, 3250)] {
+            let interval = Duration::from_millis(interval_ms);
+            let times = DistributedTimeConstants::from_heartbeat_interval(interval);
+            assert_eq!(times.node_lease, Duration::from_millis(lease_ms));
+            assert_eq!(times.region_lease, times.node_lease);
+            assert_eq!(times.frontend_heartbeat_interval, interval * 6);
+        }
+    }
 }

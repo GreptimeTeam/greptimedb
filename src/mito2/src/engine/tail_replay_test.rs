@@ -424,6 +424,12 @@ impl TestRegion {
     /// Commits `edit`, which records tails, and reopens the region as a Follower.
     async fn reopen_with_edit(&self, edit: RegionEdit) {
         commit_edit(&self.engine, self.region_id, edit).await;
+        // The close does not wait for a checkpoint the commit started, whose files the open could
+        // then read half written or miss.
+        let region = self.engine.get_region(self.region_id).unwrap();
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        manager.wait_for_pending_checkpoint().await;
+        drop(manager);
         self.reopen().await;
     }
 
@@ -1875,7 +1881,7 @@ async fn test_commit_notice_of_replaced_instance_changes_nothing() {
 fn set_busy(region: &MitoRegion, busy: LeaderState) {
     match busy {
         LeaderState::ALTERING => region.begin_alter(),
-        _ => region.begin_edit().map(|_| ()),
+        _ => region.begin_edit(false).map(|_| ()),
     }
     .unwrap();
 }

@@ -24,8 +24,8 @@ use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion_expr::Operator;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, StringArray, UInt8Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, DictionaryArray, StringArray,
+    UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -46,7 +46,7 @@ use crate::access_layer::AccessLayer;
 use crate::cache::columnar::NarthexCache;
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::series_index::format::SeriesReadRequest;
-use crate::series_index::format::{FormatReader, FormatWriter};
+use crate::series_index::format::{FormatReader, FormatWriter, TableIdSelection};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
 use crate::sst::narthex;
@@ -254,7 +254,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
     assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some("z"), Some("")]
     );
 
@@ -264,7 +264,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
-    assert_eq!(decoded.values().collect::<Vec<_>>(), [None, Some("a")]);
+    assert_eq!(decoded.values.iter().collect::<Vec<_>>(), [None, Some("a")]);
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn integer_and_dictionary_wire() {
     let decoded = codec::decode_dictionary(&codec::encode_dictionary(&values).unwrap(), 5).unwrap();
     assert_eq!(decoded.codes, [0, 1, 2, 0, 2]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some(""), Some("a")]
     );
     let mut bytes = codec::encode_dictionary(&values).unwrap();
@@ -1251,7 +1251,7 @@ async fn selective_io_and_pinned_stream_retirement() {
     }
     reads.clear();
     let mut req = request(&["tag_0"]);
-    req.table_id = Some(9);
+    req.table_ids = TableIdSelection::Singleton(9);
     let stream = reader.read(req).unwrap();
 
     drop(handle);
@@ -1266,6 +1266,150 @@ async fn selective_io_and_pinned_stream_retirement() {
         reads.iter().filter(|(p, _)| p.ends_with(".series")).count(),
         3
     );
+}
+
+async fn table_tag_rows(
+    reader: &dyn FormatReader,
+    request: SeriesReadRequest,
+) -> Vec<(u32, String)> {
+    let batches = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in batches {
+        let table = batch
+            .column_by_name(TABLE_ID_COLUMN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let tag = batch
+            .column_by_name("tag_0")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        rows.extend((0..batch.num_rows()).map(|row| (table.value(row), tag.value(row).to_owned())));
+    }
+    rows
+}
+
+#[tokio::test]
+async fn table_id_in_list_prunes_unrelated_blocks_and_keeps_output() {
+    use super::metadata::Page;
+
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        page_bytes: 64,
+        ..Default::default()
+    };
+    let keys = [
+        new_sparse_primary_key(&["a", "x"], &meta, 7, 1),
+        new_sparse_primary_key(&["b", "x"], &meta, 9, 1),
+        new_sparse_primary_key(&["c", "x"], &meta, 11, 1),
+    ];
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let manifest = manifest(&store, &handle).await;
+    assert_eq!(1, manifest.files.len());
+    let path = part_path(&handle, 0);
+    let bytes = store.read(&path).await.unwrap().to_bytes();
+    let trailer = Trailer::decode(
+        &bytes[bytes.len() - super::metadata::TRAILER_SIZE as usize..],
+        bytes.len() as u64,
+    )
+    .unwrap();
+    let root_bytes = trailer
+        .root
+        .payload
+        .unpack(
+            &bytes[trailer.root.payload.offset as usize..trailer.catalog_start().unwrap() as usize],
+        )
+        .unwrap();
+    let Page::Internal(children) = Page::decode(
+        &root_bytes,
+        &trailer.root,
+        trailer.depth,
+        trailer.payload_end,
+        &manifest.tags,
+        manifest.time_bounds.is_some(),
+    )
+    .unwrap() else {
+        panic!("expected internal series root");
+    };
+    assert_eq!(3, children.len());
+    let foreign = children
+        .iter()
+        .find(|child| child.first.table_id == 9)
+        .unwrap();
+    assert_eq!(9, foreign.last.table_id);
+    let foreign_page = Page::decode(
+        &foreign
+            .payload
+            .unpack(
+                &bytes[foreign.payload.offset as usize..foreign.payload.end().unwrap() as usize],
+            )
+            .unwrap(),
+        foreign,
+        1,
+        trailer.payload_end,
+        &manifest.tags,
+        manifest.time_bounds.is_some(),
+    )
+    .unwrap();
+    let Page::Leaf(blocks) = foreign_page else {
+        panic!("expected leaf series page");
+    };
+    let mut foreign_ranges = vec![(foreign.payload.offset, foreign.payload.end().unwrap())];
+    for block in &blocks {
+        assert_eq!(9, block.table_id);
+        foreign_ranges.extend(
+            block
+                .columns
+                .iter()
+                .map(|column| (column.payload.offset, column.payload.end().unwrap())),
+        );
+    }
+
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    let all = table_tag_rows(reader.as_ref(), request(&[TABLE_ID_COLUMN, "tag_0"])).await;
+    assert_eq!(3, all.len());
+    let expected: Vec<_> = all
+        .into_iter()
+        .filter(|(table_id, _)| *table_id == 7 || *table_id == 11)
+        .collect();
+
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    reads.clear();
+    let mut restricted = request(&[TABLE_ID_COLUMN, "tag_0"]);
+    restricted.table_ids = TableIdSelection::only([11, 7]);
+    let actual = table_tag_rows(&reader, restricted).await;
+    assert_eq!(expected, actual);
+    let reads = reads.take();
+    assert!(
+        reads.iter().any(|(read_path, _)| read_path == &path),
+        "expected reads from the series part"
+    );
+    for (read_path, range) in reads.iter() {
+        if read_path != &path {
+            continue;
+        }
+        let start = range.offset();
+        let end = start + range.size().unwrap();
+        for &(first, last) in &foreign_ranges {
+            assert!(
+                !(start < last && end > first),
+                "read {start}..{end} overlapped unrelated table 9 range {first}..{last}"
+            );
+        }
+    }
 }
 
 struct FailedOutput {
@@ -1835,6 +1979,117 @@ async fn paused_stream_does_not_stall_other_readers() {
     .expect("a paused stream must not block another reader")
     .unwrap();
     assert_eq!(4, batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+}
+
+#[tokio::test]
+async fn repeated_tag_projection_counts_each_copy_toward_batch_size() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 5000,
+        ..Default::default()
+    };
+    let label = "x".repeat(1024);
+    let keys: Vec<_> = (0..5000)
+        .map(|tsid| new_sparse_primary_key(&[&label, ""], &meta, 1, tsid))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    // Each projected string costs its bytes plus an offset and a validity byte.
+    let split = 8 * 1024 * 1024 / (2 * (label.len() + 5));
+    for (projection, sizes) in [
+        (vec!["tag_0"], vec![5000]),
+        (vec!["tag_0", "tag_0"], vec![split, 5000 - split]),
+    ] {
+        let mut batches = reader.read(request(&projection)).unwrap();
+        for size in sizes {
+            let batch = batches.try_next().await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), size);
+            assert_eq!(batch.num_columns(), projection.len());
+            for column in batch.columns() {
+                let tags = column.as_any().downcast_ref::<StringArray>().unwrap();
+                assert!(tags.iter().all(|tag| tag == Some(label.as_str())));
+            }
+        }
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn filtered_label_reads_share_dictionary_buffers() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let keys = [
+        new_sparse_primary_key(&["a"], &meta, 1, 0),
+        new_sparse_primary_key(&["a", ""], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "other"], &meta, 1, 2),
+        new_sparse_primary_key(&["a", "last"], &meta, 1, 3),
+    ];
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle,
+        &region_dir(),
+        strategy.narthex_cache(),
+    )
+    .await
+    .unwrap();
+    let mut req = request(&["tag_1"]);
+    let plain = reader
+        .read(req.clone())
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.column(0).data_type(), &DataType::Utf8);
+    req.dictionary_labels = true;
+    let read = async |req| {
+        let batch = reader.read(req).unwrap().try_next().await.unwrap().unwrap();
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap()
+            .clone()
+    };
+    let full = read(req.clone()).await;
+    let mut prefix = req.clone();
+    prefix.ids = Some(
+        (0..2)
+            .map(|tsid| MetricSeriesId { table_id: 1, tsid })
+            .collect(),
+    );
+    let prefix = read(prefix).await;
+    assert_eq!(
+        full.keys().values().as_ptr(),
+        prefix.keys().values().as_ptr()
+    );
+    assert_eq!(prefix.len(), 2);
+    assert!(prefix.is_null(0));
+    assert!(prefix.is_valid(1));
+    req.filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "a", Operator::Eq).unwrap());
+    let gathered = read(req).await;
+    assert!(Arc::ptr_eq(full.values(), gathered.values()));
+    let values = gathered
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        gathered
+            .keys_iter()
+            .map(|key| key.map(|k| values.value(k)))
+            .collect::<Vec<_>>(),
+        [None, Some(""), Some("last")]
+    );
 }
 
 #[tokio::test]
@@ -2677,6 +2932,18 @@ async fn series_merge_combines_equal_ids_across_parts() {
             (key(5, &["b", "x"]), 12, minute(-3), minute(2)),
         ]
     );
+}
+
+#[tokio::test]
+async fn wide_series_merge_combines_all_equal_heads() {
+    let meta = metadata();
+    let key = new_sparse_primary_key(&["x", "y"], &meta, 1, 7);
+    let time = Timestamp::new_millisecond(0);
+    let inputs = (1..=6).map(|count| (meta.clone(), vec![(key.clone(), count, time, time)]));
+    let rows = merged_rows(&meta, &ColumnarSeriesFormat::default(), inputs)
+        .await
+        .unwrap();
+    assert_eq!(rows, [(key, 21, time, time)]);
 }
 
 #[tokio::test]

@@ -91,7 +91,7 @@ use store_api::region_request::{
     self as store_region_request, AffectedRows, BatchRegionDdlRequest, RegionCatchupRequest,
     RegionCloseRequest, RegionOpenRequest, RegionRequest,
 };
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, ReplicaRequirement};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, timeout};
 use tonic::{Request, Response, Result as TonicResult};
@@ -307,6 +307,7 @@ impl RegionServer {
         &self,
         region_id: RegionId,
         ctx: Option<QueryContextRef>,
+        replica_requirement: ReplicaRequirement,
     ) -> Result<Arc<dyn TableProvider>> {
         let status = self
             .inner
@@ -322,7 +323,7 @@ impl RegionServer {
         let provider = self
             .inner
             .table_provider_factory
-            .create(region_id, status.into_engine(), ctx)
+            .create(region_id, status.into_engine(), ctx, replica_requirement)
             .await
             .context(ExecuteLogicalPlanSnafu)?;
 
@@ -4814,7 +4815,7 @@ mod tests {
             assert_eq!(response.failures[0].0, failed_index);
             assert_eq!(
                 response.failures[0].1.status_code(),
-                StatusCode::InvalidArguments
+                StatusCode::RequestOutdated
             );
             let engine = server
                 .inner

@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
+use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
@@ -41,6 +42,7 @@ pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::RegionMetadataRef;
 use store_api::metrics::{
@@ -59,10 +61,11 @@ pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
+use crate::compaction::progress;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
-    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    FlushableRegionStateSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
     PartitionExprVersionMismatchSnafu, RegionBusySnafu, RegionLeaseExpiredSnafu,
     RegionLeaseNotReceivedSnafu, RegionNotFoundSnafu, RegionStateSnafu, RegionStoppedSnafu,
     RegionTruncatedSnafu, Result, SeriesIndexMergeExpiredSnafu,
@@ -77,6 +80,7 @@ use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
+use crate::region::options::RegionOptions;
 use crate::region::state::{AtomicRegionState, RoleTransition};
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
@@ -326,10 +330,106 @@ impl MitoRegion {
         }
     }
 
+    /// Grants gauge publication when this instance enters the live map.
+    pub(crate) fn activate_sst_layout_metrics(&self) {
+        if self.compaction_progress_enabled() {
+            self.version_control.activate_sst_layout_metrics();
+        }
+    }
+
+    /// Revokes gauge publication before removal or replacement of this instance.
+    pub(crate) fn deactivate_sst_layout_metrics(&self) {
+        self.version_control.deactivate_sst_layout_metrics();
+    }
+
+    /// Whether this region takes part in the progress views.
+    ///
+    /// Metric engine metadata regions store region bookkeeping rows rather than
+    /// samples and inherit different options from their data region, so they
+    /// stay out of every observation path.
+    fn compaction_progress_enabled(&self) -> bool {
+        self.path_type() != PathType::Metadata
+    }
+
+    /// Returns the layout progress of every sample window for inspection.
+    ///
+    /// The scan reads the installed version only, so it changes neither the
+    /// heartbeat value nor the gauge. The window width follows the picker: the
+    /// installed width, the effective options, the inferred level-0 span. Only
+    /// a region whose installed version carries no usable width asks the
+    /// metadata for the options it inherits from its database.
+    pub(crate) async fn compaction_progress_entries(
+        self: &Arc<Self>,
+        node_id: Option<u64>,
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Vec<CompactionProgressEntry>> {
+        if !self.compaction_progress_enabled() {
+            return Ok(Vec::new());
+        }
+        // Sample the installed version and the role next to each other.
+        let region_role: Arc<str> = self.region_role().to_string().into();
+        let version = self.version();
+        let ssts = version.ssts.clone();
+        let options = version.options.clone();
+        let persisted_window = version.compaction_time_window;
+        drop(version);
+        if ssts.levels().iter().all(|level| level.files.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let window_seconds = match progress::window_seconds(persisted_window) {
+            Some(window_seconds) => window_seconds,
+            None => {
+                let configured = self
+                    .effective_window_seconds(&options, schema_metadata_manager)
+                    .await?;
+                configured.unwrap_or_else(|| progress::inferred_window_seconds(&ssts))
+            }
+        };
+
+        let region_id = self.region_id;
+        common_runtime::spawn_blocking_compact(move || {
+            progress::window_entries(region_id, &ssts, node_id, window_seconds, &region_role)
+        })
+        .await
+        .context(JoinSnafu)
+    }
+
+    /// Returns the window width of the effective compaction options.
+    ///
+    /// A region that inherits its compaction options from its database resolves
+    /// them as the compaction scheduler does. A table the metadata does not
+    /// know keeps its own options; any other failure is reported.
+    async fn effective_window_seconds(
+        &self,
+        options: &RegionOptions,
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Option<i64>> {
+        let local = progress::window_seconds(options.compaction.time_window());
+        if options.compaction_override {
+            return Ok(local);
+        }
+        match crate::compaction::find_dynamic_options(
+            self.region_id,
+            options,
+            schema_metadata_manager,
+        )
+        .await
+        {
+            Ok((compaction, _)) => Ok(progress::window_seconds(compaction.time_window())),
+            Err(Error::GetSchemaMetadata {
+                source: common_meta::error::Error::TableInfoNotFound { .. },
+                ..
+            }) => Ok(local),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Remove metrics when the worker stops serving this region ID. An old
     /// instance may outlive a reopen and must not clear the new counters on drop.
     pub(crate) fn deactivate_region_metrics(&self) {
         self.deactivate_region_manifest_size_metric();
+        self.deactivate_sst_layout_metrics();
 
         let region_id = region_query_load_label(self.region_id);
         let labels = &[region_id.as_str()];
@@ -634,8 +734,9 @@ impl MitoRegion {
     }
 
     /// Captures the mode that selects the manifest for this edit.
-    pub(crate) fn begin_edit(&self) -> Result<LeaderState> {
-        let (expected, editing) = if self.is_staging() {
+    pub(crate) fn begin_edit(&self, require_staging: bool) -> Result<LeaderState> {
+        let staging = require_staging || self.is_staging();
+        let (expected, editing) = if staging {
             (LeaderState::STAGING, LeaderState::EDITING_IN_STAGING)
         } else {
             (LeaderState::NORMAL, LeaderState::EDITING)
@@ -1151,7 +1252,17 @@ impl MitoRegion {
             min_timestamp: stats.time_range.map(|(min, _)| min),
             max_timestamp: stats.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
+            compaction_progress: self.compaction_progress_value(version),
         }
+    }
+
+    /// Share of the region's visible sample bytes already at level 1.
+    ///
+    /// The value comes from the installed version, so it follows a version
+    /// install. Metadata regions of the metric engine report nothing.
+    fn compaction_progress_value(&self, version: &VersionRef) -> Option<f64> {
+        self.compaction_progress_enabled()
+            .then(|| progress::region_progress(&version.ssts))
     }
 
     /// Sets the state of the region to given state if the current state equals to
@@ -3791,7 +3902,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::edit(MitoRegion::begin_edit, RegionOperation::Edit)]
+    #[case::edit(|region: &MitoRegion| region.begin_edit(false), RegionOperation::Edit)]
     #[case::drop(MitoRegion::begin_drop, RegionOperation::Drop)]
     #[tokio::test]
     async fn test_operation_completion_preserves_mode_and_demotion(
@@ -4389,7 +4500,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        let editing = region.begin_edit().unwrap();
+        let editing = region.begin_edit(false).unwrap();
         let add_file = |file_id| {
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                 files_to_add: vec![
@@ -4442,7 +4553,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(source));
-        let stale = region.begin_edit().unwrap();
+        let stale = region.begin_edit(false).unwrap();
         let current = RegionState::Leader(current);
         ctx.store_state_for_test(current);
         let actions =
@@ -4463,7 +4574,7 @@ mod tests {
     async fn test_compaction_update_manifest_allows_editing_state() {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let file_id = FileId::random();
         let edit = RegionEdit {
@@ -4534,7 +4645,7 @@ mod tests {
         let (input_meta, metadata) = seed_series_index_input(&region).await;
         let input = FileHandle::new(input_meta.clone(), crate::test_util::new_noop_file_purger());
         let input_id = input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
         assert!(region.can_run_series_index_maintenance());
         assert!(!region.in_staging_session());
@@ -4600,7 +4711,7 @@ mod tests {
         region
             .manifest_ctx
             .store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(
             region.state(),
             RegionState::Leader(LeaderState::EDITING_IN_STAGING)
@@ -4663,7 +4774,7 @@ mod tests {
         stale_meta.file_size += 1;
         let stale_input = FileHandle::new(stale_meta, crate::test_util::new_noop_file_purger());
         let input_id = stale_input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let output = FileMeta {
             region_id: region.region_id,

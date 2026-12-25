@@ -1696,23 +1696,14 @@ struct VectorRuntime {
 impl VectorRuntime {
     /// Validates the operation's grouping against `schema`.
     fn try_new(op: BoundVectorOp, schema: Arc<SeriesSchema>) -> Result<Self> {
-        // These operations group by labels only; a `by` naming a value field would wrongly merge
-        // groups.
-        let bound_grouping = match &op {
-            BoundVectorOp::TopK { group, .. }
-            | BoundVectorOp::LimitK { group, .. }
-            | BoundVectorOp::CountValues { group, .. } => Some(group),
-            _ => None,
-        };
-        if let Some(group) = bound_grouping {
-            let names = group.names();
-            let grouping = group.kernel(&names);
-            match &op {
-                BoundVectorOp::CountValues { label, .. } => {
-                    aggregate::validate_count_values(&schema, label, grouping)?
-                }
-                _ => aggregate::validate_vector_grouping(&schema, grouping)?,
+        match &op {
+            BoundVectorOp::CountValues { label, .. } => {
+                aggregate::validate_count_values(&schema, label)?
             }
+            BoundVectorOp::TopK { .. } | BoundVectorOp::LimitK { .. } => {
+                aggregate::validate_vector_grouping(&schema)?
+            }
+            _ => {}
         }
         Ok(Self {
             op,
@@ -2322,7 +2313,9 @@ fn histogram_output_bytes(series: &Series) -> usize {
 const HISTOGRAM_ROW_HEADER_BYTES: usize =
     7 * std::mem::size_of::<i64>() + 7 * std::mem::size_of::<u32>();
 
-/// The last (inclusive) timestamp of `spec`. [`GridSpec::try_new`] guarantees it fits `i64`.
+/// The last (inclusive) timestamp of `spec`, which must name at least one point.
+///
+/// A grid of no points has no last timestamp; callers never pass one here.
 fn grid_end_ms(spec: GridSpec) -> i64 {
     (i128::from(spec.start_ms) + i128::from(spec.step_ms) * (i128::from(spec.len) - 1)) as i64
 }

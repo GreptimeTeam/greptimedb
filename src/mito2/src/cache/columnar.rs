@@ -28,8 +28,8 @@ use crate::cache::index::result_cache::{IndexResultCache, SeriesIndexKey};
 use crate::cache::sst_page::{PageReadMode, SstPageCache};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
-    CacheManagerRef, CacheStrategy, MetaValue, NarthexPrefilterBlock, PrefilterKey,
-    SstDecodedMetaCache, SstDecodedMetaKey,
+    CacheManagerRef, CacheStrategy, DecodedMeta, MetaValue, NarthexPrefilterBlock, PrefilterKey,
+    SstDecodedMetaCache, SstDecodedMetaKey, UsageRegistration,
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
@@ -70,6 +70,21 @@ pub(crate) enum MetadataIdentity {
     },
 }
 
+impl MetadataIdentity {
+    /// Returns the file that holds the metadata.
+    pub(crate) fn file_id(&self) -> FileId {
+        match self {
+            Self::SeriesCatalog(file_id) => *file_id,
+            Self::SamplesTails(file_id) => file_id.file_id(),
+            Self::SeriesTrailer(part)
+            | Self::SamplesDirectory(part)
+            | Self::SamplesKeyFrame { part, .. }
+            | Self::SeriesPage { part, .. }
+            | Self::SamplesPage { part, .. } => part.generation,
+        }
+    }
+}
+
 pub(crate) const COLUMNAR_META: &str = "columnar_metadata";
 const SAMPLE_KEY_FRAME: &str = "columnar_sample_key_frame";
 
@@ -81,7 +96,7 @@ pub(crate) enum NarthexMetadata {
     SamplesDirectory(Arc<Vec<samples::Group>>),
     SamplesKeyFrame(bytes::Bytes),
     SeriesPage(Arc<series::Page>),
-    SamplesPage(Arc<samples::Page>),
+    SamplesPage(Arc<samples::CachedPage>),
 }
 
 pub(crate) trait MetadataValue: Sized {
@@ -109,12 +124,22 @@ metadata_value!(samples::reader::SamplesDescriptor, SamplesTails);
 metadata_value!(series::Trailer, SeriesTrailer);
 metadata_value!(Vec<samples::Group>, SamplesDirectory);
 metadata_value!(series::Page, SeriesPage);
-metadata_value!(samples::Page, SamplesPage);
+metadata_value!(samples::CachedPage, SamplesPage);
 
 #[derive(Clone)]
 pub(crate) struct DecodedValue {
     value: NarthexMetadata,
     pub(crate) weight: u32,
+}
+
+#[cfg(test)]
+impl DecodedValue {
+    pub(crate) fn empty_directory(weight: u32) -> Self {
+        Self {
+            value: NarthexMetadata::SamplesDirectory(Arc::default()),
+            weight,
+        }
+    }
 }
 
 /// Selects the caches a Narthex reader may access for a given operation.
@@ -192,6 +217,12 @@ impl NarthexCache {
             disk: manager.write_cache().cloned(),
             download_on_miss: false,
         })
+    }
+
+    /// Whether decoded metadata is retained after a read.
+    pub(crate) fn retains_metadata(&self) -> bool {
+        self.metadata_manager()
+            .is_some_and(|manager| manager.sst_decoded_meta_cache.is_some())
     }
 
     fn metadata_manager(&self) -> Option<&CacheManagerRef> {
@@ -438,7 +469,8 @@ impl PartArea {
             range,
             decoded,
         });
-        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
+        if let Some(value) = cache.get(&key).await
+            && let DecodedMeta::Narthex(entry) = value.metadata
             && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
         {
             CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
@@ -450,10 +482,11 @@ impl PartArea {
         cache
             .insert(
                 key,
-                MetaValue::Narthex(DecodedValue {
+                DecodedMeta::Narthex(DecodedValue {
                     value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
                     weight,
-                }),
+                })
+                .into(),
             )
             .await;
         Ok(bytes)
@@ -705,7 +738,9 @@ async fn lookup<T: MetadataValue>(
     cache: &SstDecodedMetaCache,
     key: &SstDecodedMetaKey,
 ) -> Option<Arc<T>> {
-    if let Some(MetaValue::Narthex(hit)) = cache.get(key).await {
+    if let Some(value) = cache.get(key).await
+        && let DecodedMeta::Narthex(hit) = value.metadata
+    {
         CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
         Some(T::extract(hit.value))
     } else {
@@ -715,7 +750,11 @@ async fn lookup<T: MetadataValue>(
 }
 
 fn decoded_metadata_weight(cache: &SstDecodedMetaCache, bytes: usize) -> Option<u32> {
-    let overhead = size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    // The usage registration holds another copy of the key.
+    let overhead = 2 * size_of::<SstDecodedMetaKey>()
+        + size_of::<MetaValue>()
+        + size_of::<UsageRegistration>()
+        + 2 * size_of::<usize>();
     u32::try_from(bytes.saturating_add(overhead))
         .ok()
         .filter(|&weight| u64::from(weight) <= cache.capacity())
@@ -741,18 +780,18 @@ where
                     .map_err(|e| Uncached::Error(Arc::new(e)))?,
             );
             if let Some(weight) = decoded_metadata_weight(cache, weight(&value)) {
-                Ok(MetaValue::Narthex(DecodedValue {
+                Ok(MetaValue::from(DecodedMeta::Narthex(DecodedValue {
                     value: T::wrap(value),
                     weight,
-                }))
+                })))
             } else {
                 Err(Uncached::Value(value))
             }
         })
         .await;
-    match result {
-        Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
-        Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
+    match result.map(|value| value.metadata) {
+        Ok(DecodedMeta::Narthex(entry)) => Ok(T::extract(entry.value)),
+        Ok(DecodedMeta::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
         Err(result) => match result.as_ref() {
             Uncached::Value(value) => Ok(value.clone()),
             Uncached::Error(error) => Err(crate::error::LoadSstMetaSnafu.into_error(error.clone())),
@@ -941,7 +980,7 @@ mod tests {
     #[tokio::test]
     async fn lost_worker_reply_retries_metadata_without_caching() {
         let manager = CacheManager::builder().sst_meta_cache_size(8192).build();
-        // The second load must succeed on the same worker that ran the panicking job.
+        // The second load needs the only slot back from the panicking job.
         manager
             .narthex_load_pool
             .get_or_init(|| LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn));

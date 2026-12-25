@@ -98,7 +98,7 @@ async fn test_engine_new_stop_with_format(flat_format: bool) {
         .await
         .unwrap_err();
     assert!(
-        matches!(err.status_code(), StatusCode::Internal),
+        matches!(err.status_code(), StatusCode::StorageUnavailable),
         "unexpected err: {err}"
     );
 }
@@ -1380,13 +1380,13 @@ async fn test_all_index_metas_list_all_types() {
     test_all_index_metas_list_all_types_with_format(false, r#"
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_native", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
+PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
     test_all_index_metas_list_all_types_with_format(true, r#"
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "bloom_filter", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 751, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":640,\"row_count\":20,\"rows_per_segment\":2,\"segment_count\":10}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_bloom", target_type: "column", target_key: "4", target_json: "{\"column\":4}", blob_size: 89, meta_json: Some("{\"bloom\":{\"bloom_filter_size\":64,\"row_count\":20,\"rows_per_segment\":4,\"segment_count\":5},\"fulltext\":{\"analyzer\":\"English\",\"bloom_version\":2,\"case_sensitive\":false}}"), node_id: None }
-PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_native", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
+PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "fulltext_inverted", target_type: "column", target_key: "5", target_json: "{\"column\":5}", blob_size: 120, meta_json: Some("{\"fulltext\":{\"analyzer\":\"Chinese\",\"case_sensitive\":true}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "1", target_json: "{\"column\":1}", blob_size: 518, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":150,\"inverted_index_size\":518,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }
 PuffinIndexMetaEntry { table_dir: "test/", index_file_path: "test/11_0000000001/index/<file_id>.puffin", region_id: 47244640257(11, 1), table_id: 11, region_number: 1, region_group: 0, region_sequence: 1, file_id: "<file_id>", index_file_size: Some(2000), index_type: "inverted", target_type: "column", target_key: "2", target_json: "{\"column\":2}", blob_size: 515, meta_json: Some("{\"inverted\":{\"base_offset\":0,\"bitmap_type\":\"Roaring\",\"fst_size\":147,\"inverted_index_size\":515,\"null_bitmap_size\":8,\"relative_fst_offset\":368,\"relative_null_bitmap_offset\":0,\"segment_row_count\":1024,\"total_row_count\":20}}"), node_id: None }"#).await;
 }
@@ -1537,9 +1537,6 @@ async fn test_all_index_metas_list_all_types_with_format(flat_format: bool, expe
         entry.index_file_path = entry.index_file_path.replace(&entry.file_id, "<file_id>");
         entry.file_id = "<file_id>".to_string();
         entry.index_file_size = entry.index_file_size.map(bucket_size);
-        if entry.index_type == "fulltext_tantivy" {
-            entry.blob_size = bucket_size(entry.blob_size);
-        }
         if let Some(meta_json) = entry.meta_json.as_mut()
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(meta_json)
         {
@@ -3052,4 +3049,178 @@ async fn test_cancel_compaction_task(#[case] commit_gate: bool) {
         0
     );
     engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_compaction_progress_follows_the_installed_files() {
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
+    use store_api::region_request::RegionTruncateRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 13);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // An empty region is converged, and the gauge carries the same value.
+    let progress = |engine: &MitoEngine| {
+        engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress)
+    };
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("a", 0, 10, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // One visible level-0 file is pending even below the merge trigger.
+    assert_eq!(Some(0.0), progress(&engine));
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    // The raw levels behind the ratio are published beside it.
+    let (l0_files, l0_bytes) = layout_metric_sample(region_id, 0).unwrap();
+    assert!(l0_files >= 1.0);
+    assert!(l0_bytes > 0.0);
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+
+    // A second flush keeps the ratio at zero.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("b", 10, 20, 1),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress(&engine));
+
+    // Truncating every file converges without waiting for a background task.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Truncate(RegionTruncateRequest::All),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 1));
+}
+
+#[tokio::test]
+async fn test_sst_layout_metric_lifecycle() {
+    use crate::metrics::compaction_progress::remove_region_sst_layout_metrics;
+    use crate::metrics::compaction_progress::tests::{
+        layout_metric_sample, progress_metric_sample,
+    };
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("compaction-progress-metric").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 14);
+    remove_region_sst_layout_metrics(region_id);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
+    // Releasing an instance that already released its series is harmless.
+    old_region.deactivate_sst_layout_metrics();
+    assert_eq!(None, progress_metric_sample(region_id));
+    assert_eq!(None, layout_metric_sample(region_id, 0));
+
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    // The closed instance can no longer remove the reopened instance's series.
+    old_region.deactivate_sst_layout_metrics();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    assert_eq!(Some((0.0, 0.0)), layout_metric_sample(region_id, 0));
+
+    // A layout install of the live instance publishes its new value.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+    assert!(
+        layout_metric_sample(region_id, 0)
+            .is_some_and(|(files, bytes)| files >= 1.0 && bytes > 0.0)
+    );
+
+    let drop_id = RegionId::new(u32::MAX, 15);
+    remove_region_sst_layout_metrics(drop_id);
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(drop_id));
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(drop_id));
+    assert_eq!(None, layout_metric_sample(drop_id, 0));
+
+    let stop_id = RegionId::new(u32::MAX, 16);
+    remove_region_sst_layout_metrics(stop_id);
+    engine
+        .handle_request(
+            stop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(stop_id));
+    engine.stop().await.unwrap();
+    assert_eq!(None, progress_metric_sample(stop_id));
+    assert_eq!(None, layout_metric_sample(stop_id, 0));
 }

@@ -29,8 +29,8 @@ use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::timestamp::TimestampMillisecond;
 use datatypes::value::Value;
 use datatypes::vectors::{
-    StringVectorBuilder, TimestampMillisecondVectorBuilder, UInt32VectorBuilder,
-    UInt64VectorBuilder,
+    Float64VectorBuilder, StringVectorBuilder, TimestampMillisecondVectorBuilder,
+    UInt32VectorBuilder, UInt64VectorBuilder,
 };
 use snafu::ResultExt;
 use store_api::storage::{ScanRequest, TableId};
@@ -61,6 +61,7 @@ const ENGINE: &str = "engine";
 const REGION_ROLE: &str = "region_role";
 const MIN_TIMESTAMP: &str = "min_timestamp";
 const MAX_TIMESTAMP: &str = "max_timestamp";
+const COMPACTION_PROGRESS: &str = "compaction_progress";
 
 const INIT_CAPACITY: usize = 42;
 
@@ -85,6 +86,12 @@ const INIT_CAPACITY: usize = 42;
 /// - `index_size`: The sst index files size in bytes.
 /// - `engine`: The engine type.
 /// - `region_role`: The region role.
+/// - `min_timestamp`: Earliest timestamp of the region's data.
+/// - `max_timestamp`: Latest timestamp of the region's data.
+/// - `compaction_progress`: Share of the region's visible sample SST bytes that
+///   already sit in level 1, in `[0.0, 1.0]`. It describes the installed layout,
+///   so it can stay below 1.0 while no compaction is runnable. `NULL` for
+///   engines that do not report progress.
 #[derive(Debug)]
 pub(super) struct InformationSchemaRegionStatistics {
     schema: SchemaRef,
@@ -132,6 +139,11 @@ impl InformationSchemaRegionStatistics {
             ColumnSchema::new(
                 MAX_TIMESTAMP,
                 ConcreteDataType::timestamp_millisecond_datatype(),
+                true,
+            ),
+            ColumnSchema::new(
+                COMPACTION_PROGRESS,
+                ConcreteDataType::float64_datatype(),
                 true,
             ),
         ]))
@@ -208,6 +220,7 @@ struct InformationSchemaRegionStatisticsBuilder {
     region_roles: StringVectorBuilder,
     min_timestamps: TimestampMillisecondVectorBuilder,
     max_timestamps: TimestampMillisecondVectorBuilder,
+    compaction_progress: Float64VectorBuilder,
 }
 
 impl InformationSchemaRegionStatisticsBuilder {
@@ -232,6 +245,7 @@ impl InformationSchemaRegionStatisticsBuilder {
             region_roles: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             min_timestamps: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
             max_timestamps: TimestampMillisecondVectorBuilder::with_capacity(INIT_CAPACITY),
+            compaction_progress: Float64VectorBuilder::with_capacity(INIT_CAPACITY),
         }
     }
 
@@ -310,6 +324,11 @@ impl InformationSchemaRegionStatisticsBuilder {
                 .and_then(|ts| ts.convert_to_ceil(TimeUnit::Millisecond))
                 .map(TimestampMillisecond),
         );
+        self.compaction_progress.push(
+            region_stat
+                .compaction_progress
+                .map(|progress| progress.into_inner()),
+        );
     }
 
     fn finish(&mut self) -> Result<RecordBatch> {
@@ -331,6 +350,7 @@ impl InformationSchemaRegionStatisticsBuilder {
             Arc::new(self.region_roles.finish()),
             Arc::new(self.min_timestamps.finish()),
             Arc::new(self.max_timestamps.finish()),
+            Arc::new(self.compaction_progress.finish()),
         ];
 
         RecordBatch::new(self.schema.clone(), columns).context(CreateRecordBatchSnafu)
