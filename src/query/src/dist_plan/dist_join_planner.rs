@@ -41,15 +41,22 @@ use store_api::storage::RegionId;
 use table::metadata::{TableId, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, PredicateExtractor, RouteLayout};
 
-/// Region count and total disk size of a table, as the cost heuristic compares them.
+/// Region count and disk usage for one side of a broadcast candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DistJoinTableStats {
-    /// Total approximate disk bytes of all regions of the table.
+    /// Total approximate disk bytes of the priced regions.
     pub total_bytes: u64,
-    /// Number of regions of the table.
+    /// Number of regions included in this price.
     pub region_count: usize,
+}
+
+/// The sorted region selection and route layout that selected-region costing priced for one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PricedJoinRegions {
+    pub regions: Vec<RegionId>,
+    pub route_layout: RouteLayout,
 }
 
 /// Per-table statistics fetched for the cost heuristic of one query.
@@ -63,6 +70,8 @@ pub(crate) struct DistJoinStats {
     /// Statistics per table id of the candidate tables of the query. A table is only usable as
     /// a probe or build side when its statistics are present here.
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
+    /// Region selection and route layout per table when selected-region costing was used.
+    pub selected: Option<BTreeMap<TableId, PricedJoinRegions>>,
 }
 
 /// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
@@ -89,7 +98,7 @@ impl DistJoinStats {
     /// traffic.
     ///
     /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
-    /// here: a table with a zero-sized region has no statistics at all.
+    /// here: every region in the price needs a nonzero report.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -218,6 +227,115 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
             .and_then(|merge_scan| side_base_table_id(merge_scan.input())),
         _ => None,
     }
+}
+
+/// Returns the two scan inputs of a single partition-filtered inner equijoin over distinct
+/// physical tables. An outer filter, a repeated relation or a second join keeps whole-table
+/// prices because [`DistJoinStats`] records one price per table ID.
+pub(crate) fn partition_join_scans(mut plan: &LogicalPlan) -> Option<[&LogicalPlan; 2]> {
+    let join = loop {
+        plan = match plan {
+            LogicalPlan::Analyze(node) => &node.input,
+            LogicalPlan::Projection(node) => &node.input,
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Aggregate(node) => &node.input,
+            LogicalPlan::Sort(node) if node.fetch.is_none() => &node.input,
+            LogicalPlan::Join(join) => break join,
+            _ => return None,
+        };
+    };
+    if join.join_type != JoinType::Inner
+        || join.on.is_empty()
+        || join.filter.is_some()
+        || join.null_aware
+        || join.null_equality != datafusion_common::NullEquality::NullEqualsNothing
+    {
+        return None;
+    }
+
+    let (left, left_filtered) = partition_scan(&join.left, join.on.iter().map(|(key, _)| key))?;
+    let (right, right_filtered) = partition_scan(&join.right, join.on.iter().map(|(_, key)| key))?;
+    if (!left_filtered && !right_filtered)
+        || side_base_table_id(left)? == side_base_table_id(right)?
+    {
+        return None;
+    }
+    Some([left, right])
+}
+
+fn partition_scan<'a>(
+    mut side: &'a LogicalPlan,
+    keys: impl Iterator<Item = &'a Expr>,
+) -> Option<(&'a LogicalPlan, bool)> {
+    // A filter outside the boundary can name a computed or renamed column.
+    let scan = loop {
+        side = match side {
+            LogicalPlan::Projection(node)
+                if node.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                &node.input
+            }
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Extension(ext) => {
+                break ext.node.as_any().downcast_ref::<MergeScanLogicalPlan>()?;
+            }
+            _ => return None,
+        };
+    };
+    if scan.is_placeholder() {
+        return None;
+    }
+    let mut plan = scan.input();
+    let mut filters = Vec::new();
+    let source = loop {
+        plan = match plan {
+            LogicalPlan::Projection(node)
+                if filters.is_empty() && node.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                &node.input
+            }
+            LogicalPlan::SubqueryAlias(node) => &node.input,
+            LogicalPlan::Filter(node) => {
+                filters.push(&node.predicate);
+                &node.input
+            }
+            LogicalPlan::TableScan(node) if node.fetch.is_none() => {
+                filters.extend(&node.filters);
+                break node.source.downcast_ref::<DefaultTableSource>()?;
+            }
+            _ => return None,
+        };
+    };
+    if filters.is_empty() {
+        return Some((scan.input(), false));
+    }
+    let provider = source
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()?;
+    let info = provider.table().table_info();
+    let columns = info.meta.partition_column_names().cloned().collect();
+    // FilterNullJoinKeys adds redundant IS NOT NULL predicates for nullable
+    // equijoin columns before MergeScan wrapping. Only ignore those keys.
+    let keys = keys
+        .filter_map(|expr| match expr {
+            Expr::Column(col) => Some(col.name.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut filtered = false;
+    for expr in filters.into_iter().flat_map(split_conjunction) {
+        if let Expr::IsNotNull(inner) = expr
+            && let Expr::Column(col) = inner.as_ref()
+            && keys.contains(&col.name.as_str())
+        {
+            continue;
+        }
+        if !PredicateExtractor::is_partition_predicate(expr, &columns) {
+            return None;
+        }
+        filtered = true;
+    }
+    Some((scan.input(), filtered))
 }
 
 /// The table id of a scan of a physical base table, the only tables the cost heuristic prices.
@@ -552,6 +670,7 @@ mod tests {
     fn stats(tables: &[(TableId, DistJoinTableStats)]) -> DistJoinStats {
         DistJoinStats {
             tables: tables.iter().copied().collect(),
+            selected: None,
         }
     }
 
@@ -609,7 +728,11 @@ mod tests {
 
             assert_eq!(
                 expected,
-                DistJoinStats { tables }.favors_right_build(1, 2),
+                DistJoinStats {
+                    tables,
+                    selected: None,
+                }
+                .favors_right_build(1, 2),
                 "probe: {probe:?}, build: {build:?}"
             );
         }
@@ -990,5 +1113,198 @@ mod tests {
         );
 
         assert!(candidate_joins(&using).is_empty());
+    }
+
+    fn partitioned_scan(alias: &str, table_id: TableId, filters: Vec<Expr>) -> LogicalPlan {
+        let mut info = test_table_info(
+            table_id,
+            alias,
+            DEFAULT_SCHEMA_NAME,
+            DEFAULT_CATALOG_NAME,
+            test_schema(),
+        );
+        info.meta.partition_key_indices = vec![1]; // `host`
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
+        )));
+        LogicalPlanBuilder::scan_with_filters(alias, source, None, filters)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn partition_join_scans_accepts_partition_only_filters_and_null_join_key_guards() {
+        let probe = merge_scan(partitioned_scan(
+            "probe",
+            1,
+            vec![
+                col("probe.host").eq(lit("z")),
+                col("probe.number").is_not_null(),
+            ],
+        ));
+        let build = merge_scan(table_scan("build", 2, "build"));
+        let join = inner_join(probe, build, col("probe.number"), col("build.number"));
+        let wrapped = LogicalPlanBuilder::from(join)
+            .project(vec![col("probe.number"), col("build.host")])
+            .unwrap()
+            .sort(vec![col("probe.number").sort(true, true)])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let scans = partition_join_scans(&wrapped).expect("expected eligible partition join");
+        assert_eq!(side_base_table_id(scans[0]), Some(1));
+        assert_eq!(side_base_table_id(scans[1]), Some(2));
+
+        // Composite partition key `(number, host)` where only `host` is constrained via `IN` / `OR`.
+        let composite_schema = Arc::new(
+            SchemaBuilder::try_from_columns(vec![
+                ColumnSchema::new("number", ConcreteDataType::uint32_datatype(), true),
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new("payload", ConcreteDataType::uint32_datatype(), true),
+            ])
+            .unwrap()
+            .build()
+            .unwrap(),
+        );
+        let composite_scan = |filters: Vec<Expr>| {
+            let mut info = test_table_info(
+                1,
+                "probe",
+                DEFAULT_SCHEMA_NAME,
+                DEFAULT_CATALOG_NAME,
+                composite_schema.clone(),
+            );
+            info.meta.partition_key_indices = vec![0, 1]; // `(number, host)`
+            let source = Arc::new(DefaultTableSource::new(Arc::new(
+                DfTableProviderAdapter::new(EmptyTable::from_table_info(&info)),
+            )));
+            merge_scan(
+                LogicalPlanBuilder::scan_with_filters("probe", source, None, filters)
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            )
+        };
+        for pred in [
+            col("probe.host").in_list(vec![lit("a"), lit("z")], false),
+            col("probe.host")
+                .eq(lit("a"))
+                .or(col("probe.host").eq(lit("z"))),
+        ] {
+            let join = inner_join(
+                composite_scan(vec![pred.clone()]),
+                merge_scan(table_scan("build", 2, "build")),
+                col("probe.number"),
+                col("build.number"),
+            );
+            assert!(
+                partition_join_scans(&join).is_some(),
+                "composite partition filter `{pred}` should be eligible"
+            );
+        }
+
+        // Disjunction mixing a partition column and a non-partition column must be rejected.
+        let mixed_or = inner_join(
+            composite_scan(vec![
+                col("probe.host")
+                    .eq(lit("z"))
+                    .or(col("probe.payload").gt(lit(5_u32))),
+            ]),
+            merge_scan(table_scan("build", 2, "build")),
+            col("probe.number"),
+            col("build.number"),
+        );
+        assert!(partition_join_scans(&mixed_or).is_none());
+    }
+
+    #[test]
+    fn partition_join_scans_rejects_non_partition_filters_and_disallowed_shapes() {
+        let partition_pred = col("probe.host").eq(lit("z"));
+        let valid_probe = || merge_scan(partitioned_scan("probe", 1, vec![partition_pred.clone()]));
+        let valid_build = || merge_scan(table_scan("build", 2, "build"));
+
+        // Non-partition conjunct alongside partition filter.
+        let mixed_filter = inner_join(
+            merge_scan(partitioned_scan(
+                "probe",
+                1,
+                vec![partition_pred.clone(), col("probe.number").gt(lit(5_u32))],
+            )),
+            valid_build(),
+            col("probe.number"),
+            col("build.number"),
+        );
+        // `IS NOT NULL` on a non-join-key, non-partition column must not be ignored.
+        let non_key_not_null = inner_join(
+            merge_scan(partitioned_scan(
+                "probe",
+                1,
+                vec![partition_pred.clone(), col("probe.number").is_not_null()],
+            )),
+            merge_scan(partitioned_scan("build", 2, vec![])),
+            col("probe.host"),
+            col("build.host"),
+        );
+        // Unfiltered on both sides.
+        let unfiltered = inner_join(
+            merge_scan(partitioned_scan("probe", 1, vec![])),
+            valid_build(),
+            col("probe.number"),
+            col("build.number"),
+        );
+        // Self-join on the same physical table ID.
+        let self_join = inner_join(
+            valid_probe(),
+            merge_scan(partitioned_scan("other", 1, vec![])),
+            col("probe.number"),
+            col("other.number"),
+        );
+        // Outer filter above the join.
+        let outer_filter = LogicalPlanBuilder::from(inner_join(
+            valid_probe(),
+            valid_build(),
+            col("probe.number"),
+            col("build.number"),
+        ))
+        .filter(col("build.number").gt(lit(1_u32)))
+        .unwrap()
+        .build()
+        .unwrap();
+        // Outer limit / TopK sort above the join.
+        let outer_topk = LogicalPlanBuilder::from(inner_join(
+            valid_probe(),
+            valid_build(),
+            col("probe.number"),
+            col("build.number"),
+        ))
+        .sort_with_limit(vec![col("probe.number").sort(true, true)], Some(5))
+        .unwrap()
+        .build()
+        .unwrap();
+        // Placeholder MergeScan.
+        let placeholder = inner_join(
+            MergeScanLogicalPlan::new(partitioned_scan("probe", 1, vec![partition_pred]), true)
+                .into_logical_plan(),
+            valid_build(),
+            col("probe.number"),
+            col("build.number"),
+        );
+
+        for (name, plan) in [
+            ("mixed filter", mixed_filter),
+            ("non-key IS NOT NULL", non_key_not_null),
+            ("unfiltered", unfiltered),
+            ("self-join", self_join),
+            ("outer filter", outer_filter),
+            ("outer topk", outer_topk),
+            ("placeholder merge scan", placeholder),
+        ] {
+            assert!(
+                partition_join_scans(&plan).is_none(),
+                "case `{name}` should fall back to whole-table pricing"
+            );
+        }
     }
 }

@@ -29,6 +29,12 @@ use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 pub struct PredicateExtractor;
 
 impl PredicateExtractor {
+    /// Pricing needs every conjunct to concern partition columns. Ordinary pruning
+    /// can salvage one useful conjunct from a mixed predicate and ignore the rest.
+    pub(crate) fn is_partition_predicate(expr: &Expr, columns: &HashSet<String>) -> bool {
+        !columns.is_empty() && DataFusionExprConverter::is_partition_expr(expr, columns)
+    }
+
     /// Extracts partition constraints that apply to the underlying table scan.
     pub fn extract_partition_expressions(
         plan: &LogicalPlan,
@@ -386,18 +392,20 @@ impl DataFusionExprConverter {
                     ));
                 }
 
-                // Chain expressions with OR/AND
-                let mut expr_iter = expressions.into_iter();
-                let mut result = expr_iter.next().unwrap();
-                for expr in expr_iter {
-                    result = PartitionExpr::new(
-                        Operand::Expr(result),
-                        connector_op.clone(),
-                        Operand::Expr(expr),
-                    );
-                }
-
-                Ok(result)
+                // Chain already-canonicalized leaf comparisons directly to avoid quadratic
+                // re-canonicalization across large IN lists.
+                expressions
+                    .into_iter()
+                    .reduce(|lhs, rhs| PartitionExpr {
+                        lhs: Box::new(Operand::Expr(lhs)),
+                        op: connector_op.clone(),
+                        rhs: Box::new(Operand::Expr(rhs)),
+                    })
+                    .ok_or_else(|| {
+                        datafusion_common::DataFusionError::Plan(
+                            "InList with empty list is not supported".to_string(),
+                        )
+                    })
             }
             Expr::Between(between_expr) => {
                 // Convert col BETWEEN low AND high to col >= low AND col <= high
@@ -545,6 +553,62 @@ impl DataFusionExprConverter {
                 let partition_expr = Self::convert(other)?;
                 Ok(Operand::Expr(partition_expr))
             }
+        }
+    }
+
+    /// Checks whether `expr` converts to a [`PartitionExpr`] referencing only `columns`,
+    /// without allocating or expanding large `IN` lists into `PartitionExpr` trees.
+    fn is_partition_expr(expr: &Expr, columns: &HashSet<String>) -> bool {
+        match expr {
+            Expr::BinaryExpr(binary_expr) => {
+                Self::convert_operator(&binary_expr.op).is_ok()
+                    && Self::is_partition_operand(&binary_expr.left, columns)
+                    && Self::is_partition_operand(&binary_expr.right, columns)
+            }
+            Expr::InList(inlist_expr) => {
+                !inlist_expr.list.is_empty()
+                    && Self::is_partition_operand(&inlist_expr.expr, columns)
+                    && inlist_expr
+                        .list
+                        .iter()
+                        .all(|value| Self::is_partition_operand(value, columns))
+            }
+            Expr::Between(between_expr) => {
+                Self::is_partition_operand(&between_expr.expr, columns)
+                    && Self::is_partition_operand(&between_expr.low, columns)
+                    && Self::is_partition_operand(&between_expr.high, columns)
+            }
+            Expr::IsNull(expr) | Expr::IsNotNull(expr) => Self::is_partition_operand(expr, columns),
+            Expr::Not(expr) => match expr.as_ref() {
+                Expr::BinaryExpr(binary_expr) => {
+                    Self::invert_operator(&binary_expr.op).is_ok()
+                        && Self::is_partition_operand(&binary_expr.left, columns)
+                        && Self::is_partition_operand(&binary_expr.right, columns)
+                }
+                Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+                    Self::is_partition_operand(inner, columns)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_partition_operand(expr: &Expr, columns: &HashSet<String>) -> bool {
+        match expr {
+            Expr::Column(col) => columns.contains(&col.name),
+            Expr::Literal(scalar_value, _) => Value::try_from(scalar_value.clone()).is_ok(),
+            Expr::Alias(alias_expr) => Self::is_partition_operand(&alias_expr.expr, columns),
+            Expr::Cast(cast_expr) => {
+                matches!(
+                    cast_expr.expr.as_ref(),
+                    Expr::Literal(value, _)
+                        if value
+                            .cast_to(cast_expr.field.data_type())
+                            .is_ok_and(|casted| Value::try_from(casted).is_ok())
+                )
+            }
+            other => Self::is_partition_expr(other, columns),
         }
     }
 
@@ -1685,5 +1749,78 @@ mod tests {
             ),
         ];
         check_partition_expressions(cases);
+    }
+
+    #[test]
+    fn test_is_partition_predicate_checks_columns_without_inlist_expansion() {
+        let columns = HashSet::from(["user_id".to_string()]);
+        let large_list = (0..1024).map(lit).collect::<Vec<_>>();
+
+        // Non-partition column with a large IN list short-circuits immediately.
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &col("value").in_list(large_list.clone(), false),
+            &columns,
+        ));
+        assert!(PredicateExtractor::is_partition_predicate(
+            &col("user_id").in_list(large_list.clone(), false),
+            &columns,
+        ));
+        assert!(
+            DataFusionExprConverter::convert(&col("user_id").in_list(large_list, false)).is_ok()
+        );
+
+        let unsupported_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(lit(1i64)),
+            DataType::Decimal256(10, 2),
+        ));
+        let valid_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(lit("12")),
+            DataType::Int64,
+        ));
+        let column_cast = Expr::Cast(datafusion_expr::Cast::new(
+            Box::new(col("user_id")),
+            DataType::Int64,
+        ));
+        let cases = [
+            (col("user_id").in_list(vec![], false), false),
+            (
+                col("user_id").in_list(vec![lit(1i64), col("value")], false),
+                false,
+            ),
+            (
+                col("user_id").in_list(vec![lit(1i64), unsupported_cast], false),
+                false,
+            ),
+            (col("user_id").eq(valid_cast), true),
+            (column_cast.eq(lit(1i64)), false),
+            (col("user_id").between(lit(1i64), lit(10i64)), true),
+            (col("user_id").between(lit(1i64), col("value")), false),
+            (!col("user_id").is_null(), true),
+            (
+                !col("user_id").in_list(vec![lit(1i64), lit(2i64)], false),
+                true,
+            ),
+            (
+                Expr::Not(Box::new(
+                    col("user_id").in_list(vec![lit(1i64), lit(2i64)], false),
+                )),
+                false,
+            ),
+        ];
+        for (expr, expected) in cases {
+            let reference = DataFusionExprConverter::convert(&expr).is_ok_and(|converted| {
+                ExpressionChecker::expr_only_involves_partition_columns(&converted, &columns)
+            });
+            assert_eq!(expected, reference, "reference mismatch for {expr}");
+            assert_eq!(
+                expected,
+                PredicateExtractor::is_partition_predicate(&expr, &columns),
+                "predicate mismatch for {expr}"
+            );
+        }
+        assert!(!PredicateExtractor::is_partition_predicate(
+            &col("user_id").eq(lit(1i64)),
+            &HashSet::new(),
+        ));
     }
 }
