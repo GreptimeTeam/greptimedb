@@ -24317,15 +24317,13 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
 /// A physical metric table hash-partitioned on `iceberg_hash(__table_id)` alone: each logical
 /// metric lives in one hash bucket, so a point query reads that region alone.
 ///
-/// `metric_table_partitions = '2'` stores the `iceberg_hash(__table_id) < 0` and
-/// `iceberg_hash(__table_id) >= 0` rules as region 0 and region 1. Logical metrics are created
-/// until one routes to region 0 and one to a non-zero region, so the fixture does not depend on
-/// which bucket consecutive table ids hash to. A point query is evaluated for each metric: the
-/// native TQL rewrite scans the physical table with `__table_id = <logical id>`, and the frontend
-/// `MergeScanExec` must select only the queried metric's region. Both metrics must still answer
-/// from their own series.
+/// Logical metrics are created until one routes to region 0 and one to another of the four regions,
+/// so the fixture does not depend on which bucket consecutive table ids hash to. The native TQL
+/// rewrite scans the physical table by `__table_id`: a point query must select only the queried
+/// metric's region, and a `__name__` regex matching both metrics must select those two regions.
+/// Every metric must still answer from its own series.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_region() {
+async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_regions() {
     use std::collections::BTreeSet;
 
     use datatypes::value::Value;
@@ -24350,7 +24348,7 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
         &format!(
             "CREATE TABLE {PHYSICAL} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
              PRIMARY KEY(host)) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '2')"
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '4')"
         ),
         QueryContext::arc(),
     )
@@ -24431,11 +24429,15 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
     )
     .await;
 
-    for (name, expected_regions, value) in [
-        (&hit_name, BTreeSet::from([hit_region]), 42.0),
-        (&zero_name, BTreeSet::from([0]), 7.0),
+    let both = format!("{{__name__=~\"{hit_name}|{zero_name}\"}}");
+    let hit = (&hit_name, 42.0);
+    let zero = (&zero_name, 7.0);
+    for (selector, expected_regions, series) in [
+        (&hit_name, BTreeSet::from([hit_region]), vec![hit]),
+        (&zero_name, BTreeSet::from([0]), vec![zero]),
+        (&both, BTreeSet::from([0, hit_region]), vec![hit, zero]),
     ] {
-        let sql = format!("TQL EVAL (600, 600, '1s') {name}");
+        let sql = format!("TQL EVAL (600, 600, '1s') {selector}");
         let output = instance
             .do_query(&sql, native_query_context(true, 2))
             .await
@@ -24449,16 +24451,20 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
         let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
             .indent(true)
             .to_string();
-        let (_, rows) = native_labelled_rows(output).await;
-        let expected_labels = BTreeMap::from([
-            ("__name__".to_string(), name.clone()),
-            ("host".to_string(), "shared".to_string()),
-        ]);
-        assert_eq!(
-            rows,
-            vec![(600_000, expected_labels, value)],
-            "{sql}: {plan_text}"
-        );
+        let (_, mut rows) = native_labelled_rows(output).await;
+        rows.sort_by(|lhs, rhs| lhs.1.cmp(&rhs.1));
+        let mut expected = series
+            .into_iter()
+            .map(|(name, value)| {
+                let labels = BTreeMap::from([
+                    ("__name__".to_string(), name.clone()),
+                    ("host".to_string(), "shared".to_string()),
+                ]);
+                (600_000, labels, value)
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|lhs, rhs| lhs.1.cmp(&rhs.1));
+        assert_eq!(rows, expected, "{sql}: {plan_text}");
 
         let scans = native_plan_nodes(&plan)
             .into_iter()
@@ -24472,8 +24478,7 @@ async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_
             let remote = format!("{merge:?}");
             assert!(
                 remote.contains(PHYSICAL) && remote.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
-                "{sql}: the native scan reads the physical table through the __table_id \
-                     equality:\n{remote}"
+                "{sql}: the native scan reads the physical table by __table_id:\n{remote}"
             );
         }
         assert_eq!(regions, expected_regions, "{sql}: {plan_text}");
