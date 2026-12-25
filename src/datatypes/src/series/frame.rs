@@ -940,9 +940,14 @@ impl SeriesFrameBuilder {
         &self.frame_schema
     }
 
+    /// Whether no rows are currently buffered.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
     /// Emits the accumulated rows as one batch, or `None` when nothing is buffered.
     pub fn flush(&mut self) -> Result<Option<RecordBatch>> {
-        if self.rows.is_empty() {
+        if self.is_empty() {
             return Ok(None);
         }
         let batch = encode_rows(&self.frame_schema, self.shape, &self.rows)?;
