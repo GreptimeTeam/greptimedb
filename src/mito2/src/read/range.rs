@@ -1250,6 +1250,115 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn test_seq_scan_ranges_last_non_null_splits_only_trusted_files() {
+        use std::sync::Arc;
+
+        use store_api::storage::FileId;
+
+        use crate::read::flat_projection::FlatProjectionMapper;
+        use crate::sst::file::FileMeta;
+        use crate::test_util::memtable_util::metadata_with_primary_key;
+        use crate::test_util::new_noop_file_purger;
+        use crate::test_util::scheduler_util::SchedulerEnv;
+
+        let env = SchedulerEnv::new().await;
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+
+        let untrusted = FileHandle::new(
+            FileMeta {
+                region_id: metadata.region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_second(0), Timestamp::new_second(1000)),
+                num_rows: 4,
+                num_row_groups: 2,
+                dedup_marker_trusted: false,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+        let trusted = FileHandle::new(
+            FileMeta {
+                region_id: metadata.region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_second(2000), Timestamp::new_second(3000)),
+                num_rows: 4,
+                num_row_groups: 2,
+                dedup_marker_trusted: true,
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        );
+
+        let last_non_null_mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let last_non_null_input =
+            ScanInput::builder(env.access_layer.clone(), last_non_null_mapper)
+                .with_files(vec![untrusted.clone(), trusted.clone()])
+                .with_merge_mode(MergeMode::LastNonNull)
+                .build();
+        let ranges = RangeMeta::seq_scan_ranges(&last_non_null_input);
+        assert_eq!(
+            ranges,
+            vec![
+                RangeMeta {
+                    time_range: (Timestamp::new_second(0), Timestamp::new_second(1000)),
+                    indices: smallvec![SourceIndex {
+                        index: 0,
+                        num_row_groups: 2,
+                    }],
+                    row_group_indices: smallvec![RowGroupIndex {
+                        index: 0,
+                        row_group_index: ALL_ROW_GROUPS,
+                    }],
+                    num_rows: 4,
+                    num_rows_unknown: false,
+                },
+                RangeMeta {
+                    time_range: (Timestamp::new_second(2000), Timestamp::new_second(3000)),
+                    indices: smallvec![SourceIndex {
+                        index: 1,
+                        num_row_groups: 2,
+                    }],
+                    row_group_indices: smallvec![RowGroupIndex {
+                        index: 1,
+                        row_group_index: 0,
+                    }],
+                    num_rows: 2,
+                    num_rows_unknown: false,
+                },
+                RangeMeta {
+                    time_range: (Timestamp::new_second(2000), Timestamp::new_second(3000)),
+                    indices: smallvec![SourceIndex {
+                        index: 1,
+                        num_row_groups: 2,
+                    }],
+                    row_group_indices: smallvec![RowGroupIndex {
+                        index: 1,
+                        row_group_index: 1,
+                    }],
+                    num_rows: 2,
+                    num_rows_unknown: false,
+                },
+            ]
+        );
+
+        let last_row_mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let last_row_input = ScanInput::builder(env.access_layer.clone(), last_row_mapper)
+            .with_files(vec![untrusted, trusted])
+            .with_merge_mode(MergeMode::LastRow)
+            .build();
+        let last_row_ranges = RangeMeta::seq_scan_ranges(&last_row_input);
+        let row_group_layout: Vec<(usize, i64)> = last_row_ranges
+            .iter()
+            .map(|range| {
+                assert_eq!(range.row_group_indices.len(), 1);
+                let rg = range.row_group_indices[0];
+                (rg.index, rg.row_group_index)
+            })
+            .collect();
+        assert_eq!(row_group_layout, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
+    }
+
     #[test]
     fn test_unknown_rows_propagation_across_merge_and_split() {
         let mut unknown_legacy = RangeMeta {
