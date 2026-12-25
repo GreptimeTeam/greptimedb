@@ -286,6 +286,18 @@ The routine default set also includes
 Mito prefilter all-match path, a mixed integer/float filter, and integer and
 float selective controls over a 262144-row direct SST fixture.
 
+The automated nightly set also includes
+`tests/perf/query_cases/promql_discovery_shared_narthex/case.toml`. It places
+32 logical metric tables on one explicit Narthex physical metric table and
+compares broad regex discovery, grouped discovery, narrow three-of-32 regex
+discovery, and a literal-selector control on the native fused-series route.
+`prepare-remote` runs the setup SQL, the remote write, and
+`ADMIN FLUSH_TABLE('<physical_table>')` before `measure`, so every timed query
+reads flushed Narthex SSTs and their series index. The case is selected by the
+automated `nightly` group rather than `all`. Manual `/query-regression` and
+release validation keep the routine default cases. Release validation compares
+against the previous release, which may predate the native PromQL route.
+
 ### Rollup cache case
 
 `tests/perf/query_cases/prom_rollup_cache_warm_range/case.toml` measures the
@@ -442,6 +454,42 @@ Two latency thresholds are supported, both on the candidate median:
 Any other key in a query's `thresholds` table fails the case as an unsupported
 threshold rather than being ignored.
 
+A direct-SST case sizes its tables with the shared `[scenario.layout]` and can
+override `sst_count` and `rows_per_sst` per table, so a case can join a large fact
+table with a small dimension table. Setting `require_region_statistics = true` in
+`[scenario]` makes **both** direct-SST targets wait once for every case table's
+leader reports with a non-zero SST size in `information_schema.region_statistics`.
+This untimed wait precedes all measurements of every query; a timeout (60s for the
+whole wait, polled once per second) or a failed request aborts that target with no
+timed samples. The flag applies to both targets, because either build may carry
+the rewrite that reads the statistics. Cases without it do not wait.
+
+A query can list `candidate_session_sql` statements that only the candidate
+target runs, or `base_session_sql` statements that only the base target runs; the
+runner sends them in the same `/v1/sql` request as the query itself (validation,
+warmup and measurement), because every request gets its own session context and a
+`SET` statement only affects the statements of its own request. A target that
+does not run the statements measures the query without them, so
+`candidate_session_sql` alone leaves the base on the default behavior; listing the
+statement on both targets through `base_session_sql` and `candidate_session_sql`
+compares two implementations behind the same opt-in. A `/v1/sql` request that runs
+a `SET` the session does not know fails with `NotSupported` rather than ignoring
+it, so a target that runs such a prefix has to support the setting; a case that
+only needs the mechanism should use a setting both builds accept, such as
+`SET time_zone = 'UTC'`.
+
+`candidate_require_plan_contains` lists plan node names the candidate's plan of
+the query must have. Before its first timed sample, the runner explains the query
+with the candidate's session statements in the same request (`EXPLAIN ANALYZE
+<query>`) and reads the stage-0 plan, the plan the frontend runs. A plan that
+names no such node fails the candidate, records a `validation_errors` entry naming
+the case, query, and target, and reports no benchmark measurement for the query. A
+name only counts as the first word of a plan line, so a filter or label value that
+spells it does not. Only the candidate is asserted: the base usually receives no
+opt-in and is expected to run the un-rewritten plan. A plan requirement on a
+`prom_http` or `require_native` query is a configuration error, because neither
+statement can be explained with `EXPLAIN ANALYZE`.
+
 ## Native PromQL route enforcement
 
 The native fused-series PromQL route is off by default
@@ -488,7 +536,12 @@ JSON (...)` form — `kind = "prom_http"`, a plain `TQL EVAL`, `TQL ANALYZE` wit
 contacts either target, with a message naming the case and the query. Only that
 statement answers the plan tree of the statement being timed, so nothing else
 could prove the route. The statement is parsed, so a keyword that only appears in
-a comment does not qualify.
+a comment does not qualify. The same holds for a `require_native` query that lists
+`base_session_sql` or `candidate_session_sql`: a request that carries statements
+ahead of the query is answered in the default multi-statement format without the
+request hints, so the assertion would read a response that can prove nothing. A
+`prom_http` query with session statements is rejected as well, because the
+Prometheus range request carries none and would silently ignore them.
 
 An unknown `query.*` option is a hard HTTP error, so a target whose binary
 predates `query.experimental_native_promql` fails the assertion instead of being
@@ -708,12 +761,14 @@ The workflow runs when an allowlisted repository admin comments
 `/query-regression` on a non-draft PR. It does not rerun on pushes,
 ready-for-review, or reopen events. `/query-regression` runs the nine routine
 default cases, including `sst_float_bss`, `promql_instant_last_row_9034`, and
-`mito_prefilter_all_match`; `/query-regression heavy` runs the heavy set: the
+`mito_prefilter_all_match`; the automated Query Regression Nightly selects the
+`nightly` group, which adds `promql_discovery_shared_narthex` to the routine
+default cases. `/query-regression heavy` runs the heavy set: the
 high-cardinality remote-write #7913 case, the two constant-tag concat cases, and
 `many_short_series`. PR runs build base/candidate once and
 use `--allow-large-fixture`. Manual `workflow_dispatch` runs can pass `all`,
-`heavy`, one case path, or a comma/whitespace-separated list of case paths, and
-can override refs.
+`nightly`, `heavy`, one case path, or a comma/whitespace-separated list of case
+paths, and can override refs.
 
 Comment admission is two workflows. `slash-command-dispatch.yml` uses
 [peter-evans/slash-command-dispatch](https://github.com/peter-evans/slash-command-dispatch)
@@ -766,6 +821,24 @@ Additional SQL optimizer cases:
   `LIMIT`.
 - `sql_join_filter_order`: two direct-SST tables joined on a shared tag with
   time filters, aggregate ordering, and `LIMIT`.
+- `sql_join_dist_broadcast`: a 32-SST fact table joined with a 16-row dimension
+  table, comparing the frontend join with the materialized broadcast join of
+  the experimental `experimental_dist_join` opt-in. Only the candidate target
+  sends the opt-in, through `candidate_session_sql`; the base sends
+  `SET time_zone = 'UTC'` through `base_session_sql`, so both targets are timed on
+  the same multi-statement request shape instead of the candidate paying for an
+  extra statement and another response format. The scenario sets
+  `require_region_statistics = true`, so both targets wait for every table's
+  leader report with a non-zero SST size before they measure anything, and
+  `candidate_require_plan_contains = ["MaterializeExec"]` makes the candidate
+  prove that its untimed `EXPLAIN ANALYZE` plan materialized the build side. A
+  candidate build without the rewrite fails the opt-in with `NotSupported` and
+  then the plan assertion, instead of measuring the frontend join twice. The
+  volatile build side of the rewrite, which this case cannot observe with one
+  probe region, is covered by `tests/cases/distributed/explain/dist_join.sql`.
+
+These cases are not part of the routine default case group; run them by path, for
+example `--cases tests/perf/query_cases/sql_join_dist_broadcast/case.toml`.
 
 ### Precompiled query-regression helpers
 

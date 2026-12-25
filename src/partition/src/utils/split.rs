@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashSet};
 use datatypes::value::Value;
 use snafu::ensure;
 
-use crate::collider::Collider;
+use crate::collider::{Collider, PartitionDim};
 use crate::error::{self, Result};
 use crate::expr::{Operand, PartitionExpr, RestrictedOp};
 
@@ -48,8 +48,8 @@ pub enum ExprSplitDegradeReason {
 ///
 /// Supported shape:
 /// - `split_expr` must be a single atomic range predicate (`<`, `<=`, `>`, `>=`).
-/// - `base_expr` must be a pure `AND` tree of atomic range predicates, possibly
-///   across unrelated columns.
+/// - `base_expr` must be a pure `AND` tree of atomic range or equality predicates,
+///   on columns or their signed Iceberg hashes.
 ///
 /// Returns [`ExprSplitDegradeReason`] when this cannot safely process the shape/type.
 pub fn split_partition_expr(
@@ -102,22 +102,18 @@ pub fn split_partition_expr(
 /// - If any `OR` is present, it returns `false` (unknown / not handled here).
 ///
 /// Strategy:
-/// - For each column, keep only the tightest lower bound (`>` / `>=`) and
+/// - For each dimension, keep only the tightest lower bound (`>` / `>=`) and
 ///   tightest upper bound (`<` / `<=`).
 /// - `=` is treated as both lower and upper bound at the same value.
-/// - `!=` is tracked per column to catch direct conflicts with `=`.
-/// - After bounds are collected, the conjunction is empty iff for any column:
-///   - lower value is greater than upper value, or
-///   - lower value equals upper value but at least one bound is exclusive.
+/// - `!=` is tracked per dimension to catch direct conflicts with `=`.
+/// - Bounds conflict when the lower value exceeds the upper value or the
+///   values are equal and either bound is exclusive.
 /// - For discrete domains (`Int*`, `UInt*`), adjacent open bounds with no
 ///   representable value in between are also treated as empty.
 ///
 /// Notes:
 /// - This is still a conservative fast path focused on conjunction emptiness
 ///   detection for split degradation.
-/// - `split_partition_expr` currently restricts its main path to range-only
-///   conjunctions, but this helper remains slightly more general so shared
-///   bound collection and direct conflict checks stay reusable.
 fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
     let Some(collected) = collect_conjunction_bounds(expr) else {
         return false;
@@ -135,16 +131,15 @@ fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
         has_conflict: _,
     } = collected;
 
-    if lowers
-        .iter()
-        .any(|(col, lower)| !uppers.contains_key(col) && is_strictly_greater_than_domain_max(lower))
-    {
+    if lowers.iter().any(|(dimension, lower)| {
+        !uppers.contains_key(dimension) && is_strictly_greater_than_domain_max(lower)
+    }) {
         return true;
     }
 
-    // Check for contradiction between collected lower/upper bounds per column.
-    lowers.into_iter().any(|(col, lower)| {
-        let Some(upper) = uppers.get(&col) else {
+    // Check for contradictory lower and upper bounds on the same dimension.
+    lowers.into_iter().any(|(dimension, lower)| {
+        let Some(upper) = uppers.get(&dimension) else {
             return false;
         };
 
@@ -155,7 +150,7 @@ fn is_empty_and_conjunction(expr: &PartitionExpr) -> bool {
                     true
                 } else {
                     not_equals
-                        .get(&col)
+                        .get(&dimension)
                         .is_some_and(|excluded| excluded.contains(&lower.value))
                 }
             }
@@ -341,6 +336,8 @@ pub fn validate_supported_expr(expr: &PartitionExpr) -> Result<()> {
 fn validate_atomic(expr: &PartitionExpr) -> Result<()> {
     let (lhs, rhs) = (expr.lhs(), expr.rhs());
     match (lhs, rhs) {
+        (Operand::IcebergHash(_), Operand::Value(Value::Int32(_)))
+        | (Operand::Value(Value::Int32(_)), Operand::IcebergHash(_)) => Ok(()),
         (Operand::Column(_), Operand::Value(v)) | (Operand::Value(v), Operand::Column(_)) => {
             ensure!(
                 is_supported_value(v),
@@ -355,12 +352,7 @@ fn validate_atomic(expr: &PartitionExpr) -> Result<()> {
     }
 }
 
-/// Validates that `base_expr` stays within the range-only split contract.
-///
-/// Scope and intent:
-/// - The split utility only handles interval-style partition predicates.
-/// - `base_expr` may mention multiple columns, but it must remain a pure `AND`
-///   tree of atomic range predicates.
+/// A base partition can fix some dimensions by equality while splitting another.
 fn validate_base_expr_shape(expr: &PartitionExpr) -> bool {
     let mut atoms = Vec::new();
     if !collect_and_atoms(expr, &mut atoms) {
@@ -369,7 +361,7 @@ fn validate_base_expr_shape(expr: &PartitionExpr) -> bool {
 
     atoms
         .into_iter()
-        .all(|atom| is_atomic_range_expr(&atom.canonicalize()))
+        .all(|atom| matches!(atom.op(), RestrictedOp::Eq) || is_atomic_range_expr(&atom))
 }
 
 /// Validates that `split_expr` is a single atomic range predicate.
@@ -380,11 +372,11 @@ fn validate_split_expr_shape(expr: &PartitionExpr) -> bool {
     is_atomic_range_expr(expr)
 }
 
-/// Returns whether `expr` is an atomic `column op value` range predicate.
+/// Returns whether `expr` is an atomic `dimension op value` range predicate.
 ///
 /// Supported operators are limited to `<`, `<=`, `>`, and `>=`.
 fn is_atomic_range_expr(expr: &PartitionExpr) -> bool {
-    atom_col_op_val(expr).is_some_and(|(_, op, _)| {
+    atom_dim_op_val(expr).is_some_and(|(_, op, _)| {
         matches!(
             op,
             RestrictedOp::Lt | RestrictedOp::LtEq | RestrictedOp::Gt | RestrictedOp::GtEq
@@ -438,24 +430,25 @@ struct UpperBound {
 }
 
 struct CollectedConjunction {
-    lowers: BTreeMap<String, LowerBound>,
-    uppers: BTreeMap<String, UpperBound>,
-    not_equals: BTreeMap<String, HashSet<Value>>,
+    lowers: BTreeMap<PartitionDim, LowerBound>,
+    uppers: BTreeMap<PartitionDim, UpperBound>,
+    not_equals: BTreeMap<PartitionDim, HashSet<Value>>,
     passthrough: Vec<PartitionExpr>,
     has_conflict: bool,
 }
 
-/// Simplifies conjunction-only range predicates by keeping the tightest bounds per column.
+/// Keeps the tightest bounds per dimension. A column and its hash are independent.
 ///
 /// This pass is intentionally conservative and only runs when the whole expression
 /// can be flattened into `atom1 AND atom2 AND ...` without any `OR` node.
 ///
 /// Behavior:
-/// - For each column, collect all lower-bound predicates (`>` / `>=`) and keep the
+/// - For each dimension, collect all lower-bound predicates (`>` / `>=`) and keep the
 ///   tightest one.
-/// - For each column, collect all upper-bound predicates (`<` / `<=`) and keep the
+/// - For each dimension, collect all upper-bound predicates (`<` / `<=`) and keep the
 ///   tightest one.
-/// - Non-range predicates (for example `=` / `!=`) are preserved as-is.
+/// - Matching inclusive bounds become one equality. Other predicates such as
+///   `!=` are preserved as-is.
 /// - If the expression contains `OR`, this function returns the original expression.
 ///
 /// Tightness rules:
@@ -473,27 +466,30 @@ fn simplify_and_bounds(expr: PartitionExpr) -> PartitionExpr {
 
     let CollectedConjunction {
         lowers,
-        uppers,
+        mut uppers,
         not_equals: _,
         passthrough,
         has_conflict: _,
     } = collected;
 
     let mut out = passthrough;
-    out.extend(lowers.into_iter().map(|(col, lower)| {
-        PartitionExpr::new(
-            Operand::Column(col),
-            if lower.inclusive {
-                RestrictedOp::GtEq
-            } else {
-                RestrictedOp::Gt
-            },
-            Operand::Value(lower.value),
-        )
+    out.extend(lowers.into_iter().map(|(dimension, lower)| {
+        let op = if !lower.inclusive {
+            RestrictedOp::Gt
+        } else if uppers
+            .get(&dimension)
+            .is_some_and(|upper| upper.inclusive && upper.value == lower.value)
+        {
+            uppers.remove(&dimension);
+            RestrictedOp::Eq
+        } else {
+            RestrictedOp::GtEq
+        };
+        PartitionExpr::new(dimension.to_operand(), op, Operand::Value(lower.value))
     }));
-    out.extend(uppers.into_iter().map(|(col, upper)| {
+    out.extend(uppers.into_iter().map(|(dimension, upper)| {
         PartitionExpr::new(
-            Operand::Column(col),
+            dimension.to_operand(),
             if upper.inclusive {
                 RestrictedOp::LtEq
             } else {
@@ -531,19 +527,19 @@ fn collect_and_atoms(expr: &PartitionExpr, out: &mut Vec<PartitionExpr>) -> bool
     }
 }
 
-/// Extracts `(column, op, value)` from a canonicalized atomic expression.
-fn atom_col_op_val(expr: &PartitionExpr) -> Option<(String, RestrictedOp, Value)> {
-    let lhs = expr.lhs();
-    let rhs = expr.rhs();
-    match (lhs, rhs) {
-        (Operand::Column(col), Operand::Value(v)) => {
-            Some((col.clone(), expr.op().clone(), v.clone()))
-        }
-        _ => None,
-    }
+/// Extracts the dimension and bound from a canonicalized atomic expression.
+fn atom_dim_op_val(expr: &PartitionExpr) -> Option<(PartitionDim, RestrictedOp, Value)> {
+    let Operand::Value(value) = expr.rhs() else {
+        return None;
+    };
+    Some((
+        PartitionDim::from_operand(expr.lhs())?,
+        expr.op().clone(),
+        value.clone(),
+    ))
 }
 
-/// Collects per-column bounds and passthrough atoms from a pure `AND` tree.
+/// Collects per-dimension bounds and passthrough atoms from a pure `AND` tree.
 ///
 /// Scope and intent:
 /// - This helper is shared by [`is_empty_and_conjunction`] and
@@ -553,17 +549,12 @@ fn atom_col_op_val(expr: &PartitionExpr) -> Option<(String, RestrictedOp, Value)
 ///   returns `None` and lets callers keep their conservative fallback behavior.
 ///
 /// Behavior:
-/// - Tightest lower/upper bounds are recorded per column.
+/// - Tightest lower/upper bounds are recorded per dimension.
 /// - `=` contributes both a lower and an upper bound at the same value.
-/// - `!=` and non-range atoms are preserved in `passthrough` for callers that
+/// - `!=` and unrecognized atoms are preserved in `passthrough` for callers that
 ///   need to rebuild the conjunction.
 /// - `has_conflict` is set when atomic constraints already contradict each
 ///   other (for example `a = 1 AND a <> 1`).
-///
-/// Notes:
-/// - This helper is intentionally a bit more general than the current
-///   `split_partition_expr` contract, which now only feeds range-only
-///   conjunctions into the main split path.
 fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjunction> {
     let mut atoms = Vec::new();
     if !collect_and_atoms(expr, &mut atoms) {
@@ -573,14 +564,14 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
     let mut lowers = BTreeMap::new();
     let mut uppers = BTreeMap::new();
     let mut equals = BTreeMap::new();
-    let mut not_equals: BTreeMap<String, HashSet<Value>> = BTreeMap::new();
+    let mut not_equals: BTreeMap<PartitionDim, HashSet<Value>> = BTreeMap::new();
     let mut passthrough = Vec::new();
     let mut seen = HashSet::new();
     let mut has_conflict = false;
 
     for atom in atoms {
         let atom = atom.canonicalize();
-        let Some((col, op, val)) = atom_col_op_val(&atom) else {
+        let Some((dimension, op, val)) = atom_dim_op_val(&atom) else {
             push_unique_expr(&mut passthrough, &mut seen, atom);
             continue;
         };
@@ -588,7 +579,7 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
         match op {
             RestrictedOp::Lt | RestrictedOp::LtEq => update_upper_bound(
                 &mut uppers,
-                col,
+                dimension,
                 UpperBound {
                     value: val,
                     inclusive: matches!(op, RestrictedOp::LtEq),
@@ -596,28 +587,28 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
             ),
             RestrictedOp::Gt | RestrictedOp::GtEq => update_lower_bound(
                 &mut lowers,
-                col,
+                dimension,
                 LowerBound {
                     value: val,
                     inclusive: matches!(op, RestrictedOp::GtEq),
                 },
             ),
             RestrictedOp::Eq => {
-                if let Some(existing) = equals.get(&col)
+                if let Some(existing) = equals.get(&dimension)
                     && existing != &val
                 {
                     has_conflict = true;
                 }
                 if not_equals
-                    .get(&col)
+                    .get(&dimension)
                     .is_some_and(|excluded| excluded.contains(&val))
                 {
                     has_conflict = true;
                 }
-                equals.insert(col.clone(), val.clone());
+                equals.insert(dimension.clone(), val.clone());
                 update_lower_bound(
                     &mut lowers,
-                    col.clone(),
+                    dimension.clone(),
                     LowerBound {
                         value: val.clone(),
                         inclusive: true,
@@ -625,19 +616,18 @@ fn collect_conjunction_bounds(expr: &PartitionExpr) -> Option<CollectedConjuncti
                 );
                 update_upper_bound(
                     &mut uppers,
-                    col,
+                    dimension,
                     UpperBound {
                         value: val,
                         inclusive: true,
                     },
                 );
-                push_unique_expr(&mut passthrough, &mut seen, atom);
             }
             RestrictedOp::NotEq => {
-                if equals.get(&col).is_some_and(|eq| eq == &val) {
+                if equals.get(&dimension).is_some_and(|eq| eq == &val) {
                     has_conflict = true;
                 }
-                not_equals.entry(col).or_default().insert(val);
+                not_equals.entry(dimension).or_default().insert(val);
                 push_unique_expr(&mut passthrough, &mut seen, atom);
             }
             RestrictedOp::And | RestrictedOp::Or => {
@@ -663,35 +653,35 @@ fn push_unique_expr(out: &mut Vec<PartitionExpr>, seen: &mut HashSet<String>, ex
 }
 
 fn update_upper_bound(
-    uppers: &mut BTreeMap<String, UpperBound>,
-    col: String,
+    uppers: &mut BTreeMap<PartitionDim, UpperBound>,
+    dimension: PartitionDim,
     candidate: UpperBound,
 ) {
-    match uppers.get_mut(&col) {
+    match uppers.get_mut(&dimension) {
         Some(current) => {
             if prefer_upper(&candidate, current) {
                 *current = candidate;
             }
         }
         None => {
-            uppers.insert(col, candidate);
+            uppers.insert(dimension, candidate);
         }
     }
 }
 
 fn update_lower_bound(
-    lowers: &mut BTreeMap<String, LowerBound>,
-    col: String,
+    lowers: &mut BTreeMap<PartitionDim, LowerBound>,
+    dimension: PartitionDim,
     candidate: LowerBound,
 ) {
-    match lowers.get_mut(&col) {
+    match lowers.get_mut(&dimension) {
         Some(current) => {
             if prefer_lower(&candidate, current) {
                 *current = candidate;
             }
         }
         None => {
-            lowers.insert(col, candidate);
+            lowers.insert(dimension, candidate);
         }
     }
 }
@@ -728,6 +718,7 @@ mod tests {
     use super::*;
     use crate::checker::PartitionChecker;
     use crate::expr::col;
+    use crate::function::IcebergHash;
     use crate::multi_dim::MultiDimPartitionRule;
 
     fn validate_cut_result_with_checker(
@@ -770,6 +761,50 @@ mod tests {
         let checker = PartitionChecker::try_new(&rule)?;
         checker.check()?;
         Ok(())
+    }
+
+    #[test]
+    fn test_split_hash_range_preserves_the_dimension_and_rejects_empty_children() {
+        let hash = || Operand::IcebergHash(IcebergHash::new("host"));
+        let base = hash().lt(Value::Int32(0));
+        let first = hash().lt(Value::Int32(-20));
+        let second = Operand::Value(Value::Int32(-10)).gt(hash());
+        let (left, rest) = split_partition_expr(base.clone(), first.clone()).unwrap();
+        assert_eq!(left, first);
+        assert_eq!(
+            split_partition_expr(left.clone(), second.clone()),
+            Err(ExprSplitDegradeReason::EmptyBranch)
+        );
+        assert_eq!(
+            split_partition_expr(hash().gt(Value::Int32(-11)), second.clone()),
+            Err(ExprSplitDegradeReason::EmptyBranch)
+        );
+        let (mid, right) = split_partition_expr(rest, second.clone()).unwrap();
+        assert_eq!(mid, hash().gt_eq(Value::Int32(-20)).and(second));
+        assert_eq!(right, hash().gt_eq(Value::Int32(-10)).and(base.clone()));
+        MultiDimPartitionRule::try_new(
+            vec!["host".into()],
+            vec![0, 1, 2, 3],
+            vec![left, mid, right, hash().gt_eq(Value::Int32(0))],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            split_partition_expr(base, hash().lt(Value::Int64(-1))),
+            Err(ExprSplitDegradeReason::UnsupportedType)
+        );
+    }
+
+    #[test]
+    fn test_split_column_and_its_hash_are_independent() {
+        let hash = || Operand::IcebergHash(IcebergHash::new("host"));
+        let raw = col("host").gt_eq(Value::Int32(0));
+        let upper = hash().lt(Value::Int32(0));
+        let cut = hash().lt(Value::Int32(-1));
+        let (left, right) =
+            split_partition_expr(raw.clone().and(upper.clone()), cut.clone()).unwrap();
+        assert_eq!(left, raw.clone().and(cut));
+        assert_eq!(right, raw.and(hash().gt_eq(Value::Int32(-1))).and(upper));
     }
 
     #[test]
@@ -882,14 +917,69 @@ mod tests {
     }
 
     #[test]
-    fn test_split_rejects_eq_in_base_expr() {
-        // R: a = 5 falls outside the range-only base_expr contract.
-        let base = col("a").eq(Value::Int64(5));
-        // S: a < 6 remains a valid range split.
-        let split = col("a").lt(Value::Int64(6));
+    fn test_split_closed_point_then_split_another_column() {
+        let base = col("host")
+            .gt_eq(Value::from("a"))
+            .and(col("host").lt(Value::from("b")));
+        let (point, rest) =
+            split_partition_expr(base, col("host").lt_eq(Value::from("a"))).unwrap();
+        assert_eq!(point, col("host").eq(Value::from("a")));
+        assert_eq!(
+            rest,
+            col("host")
+                .gt(Value::from("a"))
+                .and(col("host").lt(Value::from("b")))
+        );
 
-        let result = split_partition_expr(base, split);
-        assert_eq!(result.unwrap_err(), ExprSplitDegradeReason::UnsupportedType);
+        let (left, right) =
+            split_partition_expr(point.clone(), col("tsid").lt(Value::UInt64(100))).unwrap();
+        assert_eq!(left, point.clone().and(col("tsid").lt(Value::UInt64(100))));
+        assert_eq!(
+            right,
+            point.clone().and(col("tsid").gt_eq(Value::UInt64(100)))
+        );
+
+        let original = [
+            col("host").lt(Value::from("a")),
+            point,
+            rest,
+            col("host").gt_eq(Value::from("b")),
+        ];
+        validate_cut_result_with_checker(
+            &original,
+            1,
+            &Some(left),
+            &Some(right),
+            vec!["host".to_string(), "tsid".to_string()],
+            vec![1, 2, 3, 4, 5],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_split_preserves_eq_in_base_conjunction() {
+        let point = col("a").eq(Value::Int64(5));
+        let base = point.clone().and(col("b").lt(Value::Int64(10)));
+        let (left, right) = split_partition_expr(base, col("b").lt(Value::Int64(4))).unwrap();
+        assert_eq!(left, point.clone().and(col("b").lt(Value::Int64(4))));
+        assert_eq!(
+            right,
+            point
+                .and(col("b").gt_eq(Value::Int64(4)))
+                .and(col("b").lt(Value::Int64(10)))
+        );
+    }
+
+    #[test]
+    fn test_split_fixed_column_has_empty_branch() {
+        let base = col("a").eq(Value::Int64(5));
+        for split in [
+            col("a").lt(Value::Int64(5)),
+            col("a").lt_eq(Value::Int64(5)),
+        ] {
+            let result = split_partition_expr(base.clone(), split);
+            assert_eq!(result.unwrap_err(), ExprSplitDegradeReason::EmptyBranch);
+        }
     }
 
     #[test]
@@ -1214,13 +1304,13 @@ mod tests {
         );
         assert!(!collect_and_atoms(&or_expr, &mut out));
 
-        // value-value atom has no (column, op, value) projection.
+        // value-value atom has no (dimension, op, value) projection.
         let value_value = PartitionExpr::new(
             Operand::Value(Value::Int64(1)),
             RestrictedOp::Eq,
             Operand::Value(Value::Int64(2)),
         );
-        assert!(atom_col_op_val(&value_value).is_none());
+        assert!(atom_dim_op_val(&value_value).is_none());
     }
 
     #[test]

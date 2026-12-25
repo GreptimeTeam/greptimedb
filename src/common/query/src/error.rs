@@ -276,6 +276,7 @@ impl ErrorExt for Error {
     fn retry_hint(&self) -> RetryHint {
         match self {
             Error::StorageWrite { source, .. } => source.retry_hint(),
+            Error::DecodePlan { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
         }
     }
@@ -287,33 +288,51 @@ impl From<Error> for DataFusionError {
     }
 }
 
-/// Try to get the proper [`StatusCode`] of [`DataFusionError].
-pub fn datafusion_status_code<T: ErrorExt + 'static>(
-    e: &DataFusionError,
-    default_status: Option<StatusCode>,
-) -> StatusCode {
+fn unwrap_datafusion_error(e: &DataFusionError) -> &DataFusionError {
     let mut error = e;
     loop {
         error = match error {
             DataFusionError::Shared(inner) => inner,
             DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
-            _ => break,
+            _ => return error,
         };
     }
+}
 
-    match error {
+/// Returns the typed external error carried through DataFusion's context wrappers.
+pub fn datafusion_external_error<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+) -> Option<&dyn ErrorExt> {
+    let DataFusionError::External(error) = unwrap_datafusion_error(e) else {
+        return None;
+    };
+    if let Some(ext) = error.downcast_ref::<T>() {
+        Some(ext)
+    } else {
+        error
+            .downcast_ref::<BoxedError>()
+            .map(|ext| ext as &dyn ErrorExt)
+    }
+}
+
+/// The [`RetryHint`] of the error a [`DataFusionError`] carries; other errors are not retryable.
+pub fn datafusion_retry_hint<T: ErrorExt + 'static>(e: &DataFusionError) -> RetryHint {
+    datafusion_external_error::<T>(e).map_or(RetryHint::NonRetryable, ErrorExt::retry_hint)
+}
+
+/// Try to get the proper [`StatusCode`] of [`DataFusionError].
+pub fn datafusion_status_code<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+    default_status: Option<StatusCode>,
+) -> StatusCode {
+    match unwrap_datafusion_error(e) {
         DataFusionError::Internal(_) => StatusCode::Internal,
         DataFusionError::NotImplemented(_) => StatusCode::Unsupported,
         DataFusionError::Plan(_) => StatusCode::PlanQuery,
-        DataFusionError::External(error) => {
-            if let Some(ext) = (*error).downcast_ref::<T>() {
-                ext.status_code()
-            } else if let Some(ext) = (*error).downcast_ref::<BoxedError>() {
-                ext.status_code()
-            } else {
-                default_status.unwrap_or(StatusCode::EngineExecuteQuery)
-            }
-        }
+        DataFusionError::External(_) => datafusion_external_error::<T>(e).map_or_else(
+            || default_status.unwrap_or(StatusCode::EngineExecuteQuery),
+            ErrorExt::status_code,
+        ),
         _ => default_status.unwrap_or(StatusCode::EngineExecuteQuery),
     }
 }

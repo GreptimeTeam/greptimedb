@@ -17,9 +17,10 @@ pub mod builder;
 use std::fmt::{self, Display};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use api::v1::meta::{HeartbeatConfig, Role};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use clap::ValueEnum;
 use common_base::Plugins;
 use common_base::readable_size::ReadableSize;
@@ -66,6 +67,7 @@ use servers::tls::TlsOption;
 use snafu::ensure;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::RegionId;
+use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::cluster::MetaPeerClientRef;
@@ -486,6 +488,31 @@ impl fmt::Debug for MetasrvOptions {
 
 const DEFAULT_METASRV_ADDR_PORT: &str = "3002";
 
+/// Retry delay for the background election loops after a failed attempt.
+const ELECTION_RETRY_MIN_DELAY: Duration = Duration::from_millis(100);
+const ELECTION_RETRY_MAX_DELAY: Duration =
+    Duration::from_secs(distributed_time_constants::META_LEASE_SECS);
+
+fn election_retry_backoff() -> ExponentialBuilder {
+    ExponentialBuilder::default()
+        .with_min_delay(ELECTION_RETRY_MIN_DELAY)
+        // backon adds jitter of up to one base delay after applying this cap.
+        .with_max_delay(ELECTION_RETRY_MAX_DELAY / 2)
+        .with_jitter()
+        .without_max_times()
+}
+
+/// An attempt lasting at least one lease starts a fresh retry sequence.
+fn next_election_retry_delay(
+    backoff: &mut ExponentialBackoff,
+    attempt_elapsed: Duration,
+) -> Duration {
+    if attempt_elapsed >= ELECTION_RETRY_MAX_DELAY {
+        *backoff = election_retry_backoff().build();
+    }
+    backoff.next().unwrap_or(ELECTION_RETRY_MAX_DELAY)
+}
+
 impl Default for MetasrvOptions {
     fn default() -> Self {
         Self {
@@ -606,6 +633,7 @@ pub struct Context {
     pub meta_peer_client: MetaPeerClientRef,
     pub mailbox: MailboxRef,
     pub election: Option<ElectionRef>,
+    pub state: StateRef,
     pub is_infancy: bool,
     pub table_metadata_manager: TableMetadataManagerRef,
     pub cache_invalidator: CacheInvalidatorRef,
@@ -617,11 +645,6 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn reset_in_memory(&self) {
-        self.in_memory.reset();
-        self.leader_region_registry.reset();
-    }
-
     pub fn with_handshake(mut self, is_handshake: bool) -> Self {
         self.is_handshake = is_handshake;
         self
@@ -707,24 +730,78 @@ pub struct MetaStateHandler {
 }
 
 impl MetaStateHandler {
-    pub async fn on_leader_start(&self) {
-        self.state.write().unwrap().next_state(become_leader(false));
+    async fn run(self, mut rx: Receiver<LeaderChangeMessage>, in_memory: ResettableKvBackendRef) {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    in_memory.reset();
+                    self.leader_cached_kv_backend.reset();
+                    info!("Cleared leader state on leader change: {msg}");
+                    match msg {
+                        LeaderChangeMessage::Elected(_) => {
+                            self.on_leader_start(&rx).await;
+                        }
+                        LeaderChangeMessage::StepDown(leader) => {
+                            error!("Leader {leader:?} stepped down");
+                            self.on_leader_stop().await;
+                        }
+                    }
+                }
+                Err(RecvError::Closed) => {
+                    error!("Not expected, is leader election loop still running?");
+                    break;
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    warn!("Missed {skipped} leader changes, resuming from retained events");
+                    self.on_leader_stop().await;
+                }
+            }
+        }
 
-        if let Err(e) = self.leader_cached_kv_backend.load().await {
+        self.on_leader_stop().await;
+    }
+
+    async fn on_leader_start(&self, changes: &Receiver<LeaderChangeMessage>) {
+        // A separate receiver leaves the next event queued for the election loop.
+        let mut next = changes.resubscribe();
+        let is_current = || changes.is_empty() && !changes.is_closed();
+        if !is_current() {
+            return;
+        }
+        self.state.write().unwrap().start_leader_term(changes);
+
+        let result = tokio::select! {
+            biased;
+            _ = next.recv() => return,
+            result = self.leader_cached_kv_backend.load() => result,
+        };
+        if !is_current() {
+            return;
+        }
+        if let Err(e) = result {
             error!(e; "Failed to load kv into leader cache kv store");
         } else {
             self.state.write().unwrap().next_state(become_leader(true));
         }
 
         self.leadership_change_notifier
-            .notify_on_leader_start()
+            .notify_on_leader_start_while(is_current)
             .await;
 
-        self.greptimedb_telemetry_task.should_report(true);
+        if is_current() {
+            self.greptimedb_telemetry_task.should_report(true);
+        }
     }
 
     pub async fn on_leader_stop(&self) {
-        self.state.write().unwrap().next_state(become_follower());
+        // Lag recovery and the next retained StepDown can stop the same term.
+        {
+            let mut state = self.state.write().unwrap();
+            if !state.is_leader() {
+                return;
+            }
+            state.next_state(become_follower());
+        }
 
         self.leadership_change_notifier
             .notify_on_leader_stop()
@@ -831,9 +908,8 @@ impl Metasrv {
         if let Some(election) = self.election() {
             let procedure_manager = self.procedure_manager.clone();
             let in_memory = self.in_memory.clone();
-            let leader_cached_kv_backend = self.leader_cached_kv_backend.clone();
             let subscribe_manager = self.subscription_manager();
-            let mut rx = election.subscribe_leader_change();
+            let rx = election.subscribe_leader_change();
             let greptimedb_telemetry_task = self.greptimedb_telemetry_task.clone();
             greptimedb_telemetry_task
                 .start()
@@ -851,39 +927,10 @@ impl Metasrv {
                 greptimedb_telemetry_task,
                 subscribe_manager,
                 state: self.state.clone(),
-                leader_cached_kv_backend: leader_cached_kv_backend.clone(),
+                leader_cached_kv_backend: self.leader_cached_kv_backend.clone(),
                 leadership_change_notifier,
             };
-            let _handle = common_runtime::spawn_global(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(msg) => {
-                            in_memory.reset();
-                            leader_cached_kv_backend.reset();
-                            info!("Leader's cache has bean cleared on leader change: {msg}");
-                            match msg {
-                                LeaderChangeMessage::Elected(_) => {
-                                    state_handler.on_leader_start().await;
-                                }
-                                LeaderChangeMessage::StepDown(leader) => {
-                                    error!("Leader :{:?} step down", leader);
-
-                                    state_handler.on_leader_stop().await;
-                                }
-                            }
-                        }
-                        Err(RecvError::Closed) => {
-                            error!("Not expected, is leader election loop still running?");
-                            break;
-                        }
-                        Err(RecvError::Lagged(_)) => {
-                            break;
-                        }
-                    }
-                }
-
-                state_handler.on_leader_stop().await;
-            });
+            let _handle = common_runtime::spawn_global(state_handler.run(rx, in_memory));
 
             // Register candidate and keep lease in background.
             {
@@ -891,10 +938,16 @@ impl Metasrv {
                 let started = self.started.clone();
                 let node_info = self.node_info();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.register_candidate(&node_info).await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        if let Err(e) = election.register_candidate(&node_info).await {
+                            let delay =
+                                next_election_retry_delay(&mut backoff, attempt_started.elapsed());
                             warn!(e; "Metasrv register candidate error");
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            backoff = election_retry_backoff().build();
                         }
                     }
                 });
@@ -905,12 +958,17 @@ impl Metasrv {
                 let election = election.clone();
                 let started = self.started.clone();
                 let _handle = common_runtime::spawn_global(async move {
+                    let mut backoff = election_retry_backoff().build();
                     while started.load(Ordering::Acquire) {
-                        let res = election.campaign().await;
-                        if let Err(e) = res {
+                        let attempt_started = Instant::now();
+                        let result = election.campaign().await;
+                        let delay =
+                            next_election_retry_delay(&mut backoff, attempt_started.elapsed());
+                        if let Err(e) = result {
                             warn!(e; "Metasrv election error");
                         }
                         election.reset_campaign().await;
+                        tokio::time::sleep(delay).await;
                         info!("Metasrv re-initiate election");
                     }
                     info!("Metasrv stopped");
@@ -1023,7 +1081,7 @@ impl Metasrv {
             &DefaultSystemTimer,
             self.meta_peer_client.as_ref(),
             peer_id,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
         )
         .await
     }
@@ -1072,6 +1130,13 @@ impl Metasrv {
 
     pub fn election(&self) -> Option<&ElectionRef> {
         self.election.as_ref()
+    }
+
+    /// Returns when the elected leader reset its local store and began accepting heartbeats.
+    /// Consumers can wait a full lease interval from this point before relying on node reports.
+    /// Returns `None` without an election or while no elected term is current.
+    pub fn leader_since(&self) -> Option<tokio::time::Instant> {
+        crate::state::leader_since(&self.state, self.election()?)
     }
 
     pub fn mailbox(&self) -> &MailboxRef {
@@ -1165,6 +1230,7 @@ impl Metasrv {
             meta_peer_client,
             mailbox,
             election,
+            state: self.state.clone(),
             is_infancy: false,
             table_metadata_manager,
             cache_invalidator,
@@ -1179,10 +1245,36 @@ impl Metasrv {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use common_event_recorder::EventTypeFilter;
+    use common_meta::leadership_notifier::LeadershipChangeListener;
 
     use super::*;
     use crate::metasrv::MetasrvNodeInfo;
+
+    #[test]
+    fn test_election_retry_delay() {
+        let mut backoff = election_retry_backoff().with_jitter_seed(42).build();
+        let first_retry = ELECTION_RETRY_MIN_DELAY..=ELECTION_RETRY_MIN_DELAY * 2;
+        assert!(first_retry.contains(&next_election_retry_delay(&mut backoff, Duration::ZERO)));
+        let second = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!((ELECTION_RETRY_MIN_DELAY * 2..=ELECTION_RETRY_MIN_DELAY * 4).contains(&second));
+
+        for _ in 0..8 {
+            let delay = next_election_retry_delay(&mut backoff, Duration::ZERO);
+            assert!(delay <= ELECTION_RETRY_MAX_DELAY);
+        }
+        let saturated = next_election_retry_delay(&mut backoff, Duration::ZERO);
+        assert!(saturated > ELECTION_RETRY_MAX_DELAY / 2 && saturated <= ELECTION_RETRY_MAX_DELAY);
+        assert_ne!(
+            saturated,
+            next_election_retry_delay(&mut backoff, Duration::ZERO)
+        );
+
+        let reset = next_election_retry_delay(&mut backoff, ELECTION_RETRY_MAX_DELAY);
+        assert!(first_retry.contains(&reset));
+    }
 
     #[test]
     fn test_admin_provider_configuration_redaction() {
@@ -1366,40 +1458,94 @@ mod tests {
         assert!(!selected.event_types.allows("drop_database"));
     }
 
+    #[derive(Default)]
+    struct RecordingListener {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LeadershipChangeListener for RecordingListener {
+        fn name(&self) -> &str {
+            "RecordingListener"
+        }
+
+        async fn on_leader_start(&self) -> common_meta::error::Result<()> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_re_election_interrupts_cache_load() {
+        use common_meta::kv_backend::test_util::MockKvBackendBuilder;
+
+        use crate::metasrv::builder::MetasrvBuilder;
+
+        let metasrv = MetasrvBuilder::new().build().await.unwrap();
+        // Lag can discard StepDown or retain it after the recovery stop.
+        for (capacity, rounds) in [(2, 1), (1, 1), (2, 2)] {
+            let (tx, rx) = tokio::sync::broadcast::channel(capacity);
+            let loads = Arc::new(AtomicUsize::new(0));
+            let backend = MockKvBackendBuilder::default()
+                .range_async_fn(Arc::new({
+                    let loads = loads.clone();
+                    move |_| {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(std::future::pending())
+                    }
+                }))
+                .build()
+                .unwrap();
+            let listener = Arc::new(RecordingListener::default());
+            let mut leadership_change_notifier = LeadershipChangeNotifier::default();
+            leadership_change_notifier.add_listener(listener.clone());
+            let handler = MetaStateHandler {
+                subscribe_manager: None,
+                greptimedb_telemetry_task: metasrv.greptimedb_telemetry_task.clone(),
+                state: metasrv.state.clone(),
+                leader_cached_kv_backend: Arc::new(LeaderCachedKvBackend::with_always_leader(
+                    Arc::new(backend),
+                )),
+                leadership_change_notifier,
+            };
+            let key = Arc::new(etcd_client::LeaderKey::default());
+            let mut run = std::pin::pin!(handler.run(rx, metasrv.in_memory.clone()));
+            tx.send(LeaderChangeMessage::Elected(key.clone())).unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(loads.load(Ordering::Relaxed), 1);
+            let first = metasrv.state.read().unwrap().leader_since().unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+
+            for _ in 0..rounds {
+                tx.send(LeaderChangeMessage::StepDown(key.clone())).unwrap();
+                tx.send(LeaderChangeMessage::Elected(key.clone())).unwrap();
+            }
+            assert!(metasrv.state.read().unwrap().leader_since().is_none());
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(loads.load(Ordering::Relaxed), 2);
+            assert_eq!(listener.stops.load(Ordering::SeqCst), 1);
+            let second = metasrv.state.read().unwrap().leader_since().unwrap();
+            assert!(second > first);
+
+            drop(tx);
+            run.await;
+            assert!(!metasrv.state.read().unwrap().is_leader());
+        }
+    }
+
     #[tokio::test]
     async fn test_metasrv_starts_and_stops_leadership_listeners_without_election() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use common_meta::leadership_notifier::{
-            DefaultLeadershipChangeNotifierCustomizer, LeadershipChangeListener,
-        };
+        use common_meta::leadership_notifier::DefaultLeadershipChangeNotifierCustomizer;
 
         use crate::metasrv::builder::MetasrvBuilder;
         use crate::procedure::wal_prune::manager::WalPruneTicker;
         use crate::region::flush_trigger::RegionFlushTicker;
-
-        #[derive(Default)]
-        struct RecordingListener {
-            starts: AtomicUsize,
-            stops: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl LeadershipChangeListener for RecordingListener {
-            fn name(&self) -> &str {
-                "RecordingListener"
-            }
-
-            async fn on_leader_start(&self) -> common_meta::error::Result<()> {
-                self.starts.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-
-            async fn on_leader_stop(&self) -> common_meta::error::Result<()> {
-                self.stops.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
 
         let mut options = MetasrvOptions {
             enable_region_failover: true,

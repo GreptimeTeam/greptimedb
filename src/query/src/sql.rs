@@ -18,11 +18,14 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use catalog::CatalogManagerRef;
-use catalog::information_schema::{
-    CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
-    STATISTICS, TABLES, VIEWS, columns, flow_statistics, flows, process_list, region_peers,
-    schemata, statistics, tables,
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::{
+    columns, flow_statistics, flows, process_list, region_peers, schemata, statistics,
+    table_names::{
+        CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
+        STATISTICS, TABLES, VIEWS,
+    },
+    tables,
 };
 use common_catalog::consts::{
     INFORMATION_SCHEMA_NAME, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_PRIMARY_KEY,
@@ -72,6 +75,7 @@ use store_api::metric_engine_consts::{is_metric_engine, is_metric_engine_interna
 use table::TableRef;
 use table::metadata::TableInfoRef;
 use table::requests::{FILE_TABLE_LOCATION_KEY, FILE_TABLE_PATTERN_KEY};
+use table::table::adapter::DfTableProviderAdapter;
 
 use crate::QueryEngineRef;
 use crate::error::{self, Result, UnsupportedVariableSnafu};
@@ -322,7 +326,13 @@ async fn query_from_information_schema_dataframe(
             ),
         })?;
 
-    let dataframe = query_engine.read_table(table)?;
+    let session = SessionContext::new_with_state(
+        query_engine
+            .engine_context(query_ctx.clone())?
+            .state()
+            .clone(),
+    );
+    let dataframe = session.read_table(Arc::new(DfTableProviderAdapter::new(table)))?;
 
     // Apply filters
     let dataframe = filters.into_iter().try_fold(dataframe, |df, expr| {
@@ -377,13 +387,7 @@ async fn query_from_information_schema_dataframe(
             // Cast the results into VIEW for `where` clause,
             // which is evaluated against the column names displayed by the SHOW statement.
             let view = dataframe.into_view();
-            let dataframe = SessionContext::new_with_state(
-                query_engine
-                    .engine_context(query_ctx.clone())?
-                    .state()
-                    .clone(),
-            )
-            .read_table(view)?;
+            let dataframe = session.read_table(view)?;
 
             let planner = query_engine.planner();
             let planner = planner
@@ -422,7 +426,7 @@ pub async fn show_columns_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -453,7 +457,7 @@ pub async fn show_columns_dataframe(
     };
 
     let filters = vec![
-        col(columns::TABLE_NAME).eq(lit(&stmt.table)),
+        col(columns::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(columns::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(columns::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -494,7 +498,7 @@ pub async fn show_index_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -536,7 +540,7 @@ pub async fn show_index_dataframe(
     ];
 
     let filters = vec![
-        col(statistics::TABLE_NAME).eq(lit(&stmt.table)),
+        col(statistics::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(statistics::TABLE_SCHEMA).eq(lit(schema_name.clone())),
     ];
     let like_field = None;
@@ -579,13 +583,13 @@ pub async fn show_region_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
 
     let filters = vec![
-        col(region_peers::TABLE_NAME).eq(lit(&stmt.table)),
+        col(region_peers::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(region_peers::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(region_peers::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -636,7 +640,7 @@ pub async fn show_tables_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -704,7 +708,7 @@ pub async fn show_table_status_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -847,19 +851,23 @@ pub async fn show_charsets_dataframe(
     .await
 }
 
-/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
-pub fn show_query_option(
-    stmt: ShowVariables,
+/// Resolves the value `SHOW <name>` would report for a supported query option.
+///
+/// Returns `Ok(None)` when `name` is not a query option at all, so callers can
+/// fall through to the legacy `SHOW` handling. The value comes from the
+/// engine's effective configuration, so an option the session never set reports
+/// the engine default rather than nothing.
+pub fn effective_query_option_value(
+    name: &str,
     query_ctx: QueryContextRef,
     engine: &dyn crate::QueryEngine,
-) -> Result<Option<Output>> {
-    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
-    let Some(canonical) = session::query_options::canonical_query_option_name(&name) else {
+) -> Result<Option<String>> {
+    let Some(canonical) = session::query_options::canonical_query_option_name(name) else {
         if name.to_ascii_lowercase().starts_with("query.")
             || name.to_ascii_lowercase().starts_with("datafusion.")
         {
             session::query_options::parse_query_option(
-                &name,
+                name,
                 "",
                 session::query_options::MAX_PUBLIC_PARALLELISM,
             )
@@ -872,8 +880,25 @@ pub fn show_query_option(
         }
         return Ok(None);
     };
-    let context = engine.engine_context(query_ctx.clone())?;
-    let value = match canonical.as_str() {
+    let context = engine.engine_context(query_ctx)?;
+    query_option_value(&context, &canonical).map(Some)
+}
+
+/// Resolves every option `information_schema.session_variables` reports, in
+/// report order, sharing one engine context.
+pub fn reported_query_option_values(
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Vec<(&'static str, String)>> {
+    let context = engine.engine_context(query_ctx)?;
+    session::query_options::reported_query_options()
+        .map(|name| Ok((name, query_option_value(&context, name)?)))
+        .collect()
+}
+
+/// Reads a canonical query option's effective value from `context`.
+fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> Result<String> {
+    let value = match canonical {
         "query.allow_query_fallback" => context
             .state()
             .config_options()
@@ -941,8 +966,21 @@ pub fn show_query_option(
                 .build()
             })?,
     };
+    Ok(value)
+}
+
+/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
+pub fn show_query_option(
+    stmt: ShowVariables,
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Option<Output>> {
+    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
+    let Some(value) = effective_query_option_value(&name, query_ctx, engine)? else {
+        return Ok(None);
+    };
     let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        name.clone(),
+        name,
         ConcreteDataType::string_datatype(),
         false,
     )]));
@@ -1187,7 +1225,7 @@ pub async fn show_views_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -1323,7 +1361,7 @@ pub async fn show_triggers_dataframe(
         query_engine,
         catalog_manager,
         query_ctx,
-        catalog::information_schema::TRIGGERS,
+        catalog_api::information_schema::table_names::TRIGGERS,
         vec![],
         projects,
         vec![],
@@ -1335,18 +1373,10 @@ pub async fn show_triggers_dataframe(
 }
 
 pub fn show_create_flow(flow_val: FlowInfoValue, query_ctx: QueryContextRef) -> Result<Output> {
-    let mut parser_ctx =
-        ParserContext::new(query_ctx.sql_dialect(), flow_val.raw_sql()).context(error::SqlSnafu)?;
-
-    let query = parser_ctx.parse_statement().context(error::SqlSnafu)?;
-
-    // since prom ql will parse `now()` to a fixed time, we need to not use it for generating raw query
-    let raw_query = match &query {
-        Statement::Tql(_) => flow_val.raw_sql().clone(),
-        _ => query.to_string(),
-    };
-
-    let query = Box::new(SqlOrTql::try_from_statement(query, &raw_query).context(error::SqlSnafu)?);
+    let query = Box::new(
+        SqlOrTql::parse_for_display(query_ctx.sql_dialect(), flow_val.raw_sql())
+            .context(error::SqlSnafu)?,
+    );
 
     let comment = if flow_val.comment().is_empty() {
         None

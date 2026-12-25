@@ -14,7 +14,7 @@
 
 //! Reader and writer interfaces for native series and samples files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use api::v1::SemanticType;
 use async_trait::async_trait;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datatypes::arrow::buffer::ScalarBuffer;
-use datatypes::arrow::datatypes::{Field, SchemaRef};
+use datatypes::arrow::datatypes::{Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use futures::{TryStreamExt, stream::BoxStream};
 use store_api::metadata::RegionMetadata;
@@ -40,23 +40,87 @@ use crate::sst::PARQUET_FIELD_ID_KEY;
 pub(crate) trait FormatWriter: Send {
     type Output;
 
+    /// Standalone fixtures feed each writer separately. Production shares ID runs.
+    #[cfg(test)]
     async fn write(&mut self, batch: &RecordBatch) -> Result<()>;
     async fn finish(self: Box<Self>) -> Result<Self::Output>;
     async fn abort(self: Box<Self>) -> Result<()>;
 }
 
+/// Exact table IDs admitted by a `__table_id` restriction (`=`, positive `IN`, or an
+/// equality disjunction). The selection is derived from a single conjunct; readers
+/// still evaluate every pushed filter exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum TableIdSelection {
+    #[default]
+    Unrestricted,
+    Singleton(u32),
+    /// Sorted, distinct IDs; at least two.
+    Multiple(Arc<[u32]>),
+}
+
+impl TableIdSelection {
+    pub(crate) fn only(ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        match ids.len() {
+            0 => Self::Unrestricted,
+            1 => Self::Singleton(ids[0]),
+            _ => Self::Multiple(ids.into()),
+        }
+    }
+
+    pub(crate) fn is_unrestricted(&self) -> bool {
+        matches!(self, Self::Unrestricted)
+    }
+
+    pub(crate) fn as_singleton(&self) -> Option<u32> {
+        match self {
+            Self::Singleton(table_id) => Some(*table_id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn contains(&self, table_id: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Singleton(id) => *id == table_id,
+            Self::Multiple(ids) => ids.binary_search(&table_id).is_ok(),
+        }
+    }
+
+    /// Whether the inclusive table-ID span covers at least one admitted ID.
+    pub(crate) fn intersects(&self, first: u32, last: u32) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Singleton(id) => first <= *id && *id <= last,
+            Self::Multiple(ids) => {
+                let index = ids.partition_point(|&id| id < first);
+                ids.get(index).is_some_and(|&id| id <= last)
+            }
+        }
+    }
+}
+
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
-    pub(crate) table_id: Option<u32>,
+    /// Direct-label discovery accepts dictionary-encoded UTF-8 tags as well as plain strings.
+    pub(crate) dictionary_labels: bool,
+    pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
-    /// Already selected keys in exact key order. Sample fallback can skip their label decoding.
-    pub(crate) discovered_keys: Option<Arc<[ExactSeriesKey]>>,
+    /// Already selected IDs in numeric order. Memtable discovery can skip their label decoding.
+    pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
     /// Original expressions in filter order, used for structural mask-cache identity.
     pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
+    /// Scan range `[start, end)`. Readers with per-series time bounds skip series that
+    /// have no sample in it; others ignore it.
+    pub(crate) time_range: Option<common_time::range::TimestampRange>,
 }
 
 pub(crate) trait FormatReader: Send + Sync {
@@ -67,53 +131,64 @@ pub(crate) trait FormatReader: Send + Sync {
 /// Selection in the stored timestamp unit. No visibility filtering is implicit.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SamplesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     /// Native scans account transient read buffers against their query pool.
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
-    /// Allow the reader to return multiple series with an Arrow key dictionary.
+    /// Allow the reader to return multiple series with an Arrow identity column.
     pub(crate) page_batches: bool,
-    /// Exact selection. A block whose key is absent here is never read, even when its
-    /// coarse `(table_id, tsid)` is present.
-    pub(crate) keys: Option<Arc<SampleKeySelection>>,
+    pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
 }
 
-/// The exact and coarse keys a query shares among its sample readers.
-#[derive(Debug)]
-pub(crate) struct SampleKeySelection {
-    keys: BTreeSet<ExactSeriesKey>,
-    /// Sorted, distinct series IDs for probing the bounds of sample files and pages.
-    ids: Box<[MetricSeriesId]>,
+impl SamplesReadRequest {
+    pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
+        self.table_id.is_none_or(|table| id.table_id == table) && self.selection.includes(id)
+    }
 }
 
-impl FromIterator<ExactSeriesKey> for SampleKeySelection {
-    fn from_iter<T: IntoIterator<Item = ExactSeriesKey>>(keys: T) -> Self {
-        let keys: BTreeSet<_> = keys.into_iter().collect();
-        let mut ids: Vec<_> = keys.iter().map(ExactSeriesKey::id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        Self {
-            keys,
-            ids: ids.into_boxed_slice(),
+#[derive(Debug, Clone, Default)]
+pub(crate) enum SampleSelection {
+    /// Return sparse keys for raw memtable discovery and legacy reader tests.
+    LegacyKeys,
+    #[default]
+    AllIds,
+    SelectedIds(Arc<[MetricSeriesId]>),
+}
+
+impl SampleSelection {
+    pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
+        self.ids().is_none_or(|ids| ids.binary_search(&id).is_ok())
+    }
+
+    pub(crate) fn from_sorted_ids(ids: impl IntoIterator<Item = MetricSeriesId>) -> Self {
+        let ids: Arc<[_]> = ids.into_iter().collect();
+        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        Self::SelectedIds(ids)
+    }
+
+    pub(crate) fn ids(&self) -> Option<&[MetricSeriesId]> {
+        match self {
+            Self::SelectedIds(ids) => Some(ids),
+            _ => None,
         }
     }
-}
 
-impl SampleKeySelection {
-    pub(crate) fn keys(&self) -> &BTreeSet<ExactSeriesKey> {
-        &self.keys
-    }
-
-    pub(crate) fn ids(&self) -> &[MetricSeriesId] {
-        &self.ids
+    pub(crate) fn by_id(&self) -> bool {
+        !matches!(self, Self::LegacyKeys)
     }
 }
 
-/// Series blocks carry a key once. Page batches carry keys in the Arrow dictionary.
+/// A single series carries its identity once. Flat pages use a dictionary of sparse ID prefixes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
+    Metric {
+        batch: RecordBatch,
+        id: MetricSeriesId,
+    },
+    /// Sparse keys from raw memtables or legacy reader tests.
     Series {
         batch: RecordBatch,
         key: ExactSeriesKey,
@@ -124,14 +199,14 @@ pub(crate) enum SamplesBatch {
 impl SamplesBatch {
     pub(crate) fn batch_mut(&mut self) -> &mut RecordBatch {
         match self {
-            Self::Series { batch, .. } | Self::Page(batch) => batch,
+            Self::Metric { batch, .. } | Self::Series { batch, .. } | Self::Page(batch) => batch,
         }
     }
 
     pub(crate) fn into_key(self) -> Option<ExactSeriesKey> {
         match self {
             Self::Series { key, .. } => Some(key),
-            Self::Page(_) => None,
+            Self::Page(_) | Self::Metric { .. } => None,
         }
     }
 
@@ -139,7 +214,7 @@ impl SamplesBatch {
     pub(crate) fn key(&self) -> &ExactSeriesKey {
         match self {
             Self::Series { key, .. } => key,
-            Self::Page(_) => panic!("expected a series sample batch"),
+            Self::Page(_) | Self::Metric { .. } => panic!("expected a series sample batch"),
         }
     }
 }
@@ -149,7 +224,7 @@ impl std::ops::Deref for SamplesBatch {
 
     fn deref(&self) -> &RecordBatch {
         match self {
-            Self::Series { batch, .. } | Self::Page(batch) => batch,
+            Self::Metric { batch, .. } | Self::Series { batch, .. } | Self::Page(batch) => batch,
         }
     }
 }
@@ -300,14 +375,22 @@ pub(crate) struct FloatPutBlock {
     pub(crate) sequence: PutSequence,
 }
 
-/// Sample batches, typed Put blocks, or keys from a discovery scan.
+/// Sample batches or typed Put blocks.
 pub(crate) enum MergeSamples {
-    Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
-        key: ExactSeriesKey,
+        id: MetricSeriesId,
         block: FloatPutBlock,
     },
+}
+
+impl MergeSamples {
+    pub(crate) fn into_batch(self) -> Result<SamplesBatch> {
+        match self {
+            Self::Batch(batch) => Ok(batch),
+            Self::FloatPut { .. } => Err(invalid("expected Arrow samples")),
+        }
+    }
 }
 
 pub(crate) trait SamplesFormatReader: Send + Sync {
@@ -319,24 +402,6 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
 
-    /// Reads candidate series keys without applying sample row visibility.
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        let stream = self.read(SamplesReadRequest {
-            table_id,
-            memory_pool,
-            ..Default::default()
-        })?;
-        Ok(Box::pin(stream.and_then(|batch| async move {
-            batch
-                .into_key()
-                .ok_or_else(|| invalid("expected a series discovery key"))
-        })))
-    }
-
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
     fn read_for_merge(
         &self,
@@ -345,6 +410,15 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
         Ok(Box::pin(self.read(request)?.map_ok(MergeSamples::Batch)))
     }
+}
+
+/// Keeps the first position per name to avoid quadratic schema lookups.
+pub(crate) fn column_positions(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(index);
+    }
+    positions
 }
 
 /// Reads a column ID from an artifact schema field.
@@ -356,18 +430,22 @@ pub(crate) fn field_id(field: &Field) -> Result<u32> {
         .ok_or_else(|| invalid(format!("missing column ID for {}", field.name())))
 }
 
-/// Checks whether a series index contains exactly the current non-reserved tags.
+/// Checks whether a series index contains exactly the current non-reserved tags, each once.
+///
+/// Discovery binds projected labels by column ID and name.
 pub(crate) fn validate_series_schema(schema: &SchemaRef, metadata: &RegionMetadata) -> Result<()> {
     let mut ids = HashSet::new();
     for field in schema.fields().iter().skip(3) {
         let id = field_id(field)?;
+        if ReservedColumnId::is_reserved(id) || !ids.insert(id) {
+            return Err(invalid("duplicate or reserved series tag"));
+        }
         let column = metadata
             .column_by_id(id)
             .ok_or_else(|| invalid("series tag absent from scan schema"))?;
         if column.semantic_type != SemanticType::Tag || column.column_schema.name != *field.name() {
             return Err(invalid("series tag schema changed; rebuild series indexes"));
         }
-        ids.insert(id);
     }
     if metadata
         .primary_key_columns()
@@ -392,9 +470,32 @@ mod tests {
     use datatypes::arrow::datatypes::{DataType, Schema};
     use datatypes::prelude::DataType as _;
     use store_api::codec::PrimaryKeyEncoding;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
 
     use super::*;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+    #[test]
+    fn column_positions_keep_first_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DataType::UInt32, false),
+            Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
+            Field::new("tag_b", DataType::Utf8, true),
+            Field::new("tag_a", DataType::Utf8, true),
+            Field::new("tag_b", DataType::Utf8, true),
+        ]));
+        let positions = column_positions(&schema);
+        for field in schema.fields() {
+            assert_eq!(
+                positions.get(field.name().as_str()),
+                schema.index_of(field.name()).ok().as_ref(),
+                "{}",
+                field.name()
+            );
+        }
+    }
 
     #[test]
     fn series_schema_requires_current_tags() {
@@ -439,5 +540,9 @@ mod tests {
         let mut reordered = fields.clone();
         reordered[index..].reverse();
         validate(reordered).unwrap();
+        // Discovery encodes keys from these fields without validating them again.
+        let mut duplicated = fields.clone();
+        duplicated.push(fields[index].clone());
+        assert!(validate(duplicated).is_err());
     }
 }

@@ -14,6 +14,11 @@
 
 use std::sync::{Arc, Weak};
 
+pub use catalog_api::information_schema::flows::{
+    COMMENT, CREATED_TIME, EXPIRE_AFTER, FLOW_DEFINITION, FLOW_ID, FLOW_NAME, FLOWNODE_ADDRS,
+    FLOWNODE_IDS, LAST_EXECUTION_TIME, OPTIONS, SINK_TABLE_NAME, SOURCE_TABLE_IDS,
+    SOURCE_TABLE_NAMES, STATE_SIZE, TABLE_CATALOG, UPDATED_TIME,
+};
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_info};
@@ -38,9 +43,7 @@ use datatypes::vectors::{
 use futures::{StreamExt, TryStreamExt};
 use snafu::{OptionExt, ResultExt};
 use sql::dialect::GreptimeDbDialect;
-use sql::parser::ParserContext;
 use sql::statements::create::{CreateFlow, SqlOrTql};
-use sql::statements::statement::Statement;
 use store_api::storage::{ScanRequest, TableId};
 
 use crate::CatalogManager;
@@ -57,25 +60,6 @@ use crate::system_schema::information_schema::{InformationSchemaTableScope, Info
 use crate::system_schema::utils;
 
 const INIT_CAPACITY: usize = 42;
-
-// rows of information_schema.flows
-// pk is (flow_name, flow_id, table_catalog)
-pub const FLOW_NAME: &str = "flow_name";
-pub const FLOW_ID: &str = "flow_id";
-pub const STATE_SIZE: &str = "state_size";
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const FLOW_DEFINITION: &str = "flow_definition";
-pub const COMMENT: &str = "comment";
-pub const EXPIRE_AFTER: &str = "expire_after";
-pub const SOURCE_TABLE_IDS: &str = "source_table_ids";
-pub const SINK_TABLE_NAME: &str = "sink_table_name";
-pub const FLOWNODE_IDS: &str = "flownode_ids";
-pub const OPTIONS: &str = "options";
-pub const CREATED_TIME: &str = "created_time";
-pub const UPDATED_TIME: &str = "updated_time";
-pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
-pub const SOURCE_TABLE_NAMES: &str = "source_table_names";
-pub const FLOWNODE_ADDRS: &str = "flownode_addrs";
 
 /// The `information_schema.flows` to provides information about flows in databases.
 #[derive(Debug)]
@@ -135,22 +119,8 @@ impl InformationSchemaFlows {
 
     /// Generates the CREATE FLOW statement for the flow_definition column
     pub(crate) fn generate_show_create_flow(flow_info: &FlowInfoValue) -> Result<String> {
-        let mut parser_ctx = ParserContext::new(&GreptimeDbDialect {}, flow_info.raw_sql())
-            .map_err(BoxedError::new)
-            .context(InternalSnafu)?;
-
-        let query = parser_ctx
-            .parse_statement()
-            .map_err(BoxedError::new)
-            .context(InternalSnafu)?;
-
-        let raw_query = match &query {
-            Statement::Tql(_) => flow_info.raw_sql().clone(),
-            _ => query.to_string(),
-        };
-
         let query = Box::new(
-            SqlOrTql::try_from_statement(query, &raw_query)
+            SqlOrTql::parse_for_display(&GreptimeDbDialect {}, flow_info.raw_sql())
                 .map_err(BoxedError::new)
                 .context(InternalSnafu)?,
         );
@@ -470,7 +440,8 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use common_meta::key::flow::flow_info::{FlowMissedTickPolicy, FlowScheduleConfig, FlowStatus};
-    use sql::parser::ParseOptions;
+    use sql::parser::{ParseOptions, ParserContext};
+    use sql::statements::statement::Statement;
     use table::table_name::TableName;
 
     use super::*;

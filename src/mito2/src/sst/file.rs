@@ -14,7 +14,7 @@
 
 //! Structures to describe metadata of files.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
@@ -27,7 +27,7 @@ use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, error, warn};
-use common_time::Timestamp;
+use common_time::{TimeToLive, Timestamp};
 use datatypes::extension::json::Json2ExtensionType;
 use datatypes::schema::{FulltextBackend, FulltextOptions};
 use partition::expr::PartitionExpr;
@@ -36,16 +36,16 @@ use smallvec::SmallVec;
 use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
-use tokio::time::Instant;
 
-use crate::access_layer::AccessLayerRef;
+use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
-use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::{FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION};
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
@@ -241,7 +241,7 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    fn is_parquet(&self) -> bool {
+    pub(crate) fn is_parquet(&self) -> bool {
         matches!(self, Self::Parquet)
     }
 }
@@ -270,85 +270,13 @@ pub struct NarthexSamplesMeta {
     pub parts: SmallVec<[NarthexSamplePartMeta; 1]>,
 }
 
-/// Sequence summary of a half-open time window in Unix seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowSequence {
-    pub start: i64,
-    pub end: i64,
-    pub max_sequence: u64,
-}
-
-impl WindowSequence {
-    /// Every fixed window touched by the inclusive SST bounds, including pre-epoch timestamps.
-    pub(crate) fn starts(range: FileTimeRange, width: i64) -> impl Iterator<Item = i64> {
-        Self::starts_rotated(range, width, None)
-    }
-
-    /// Visits the windows after the cursor first, then wraps to the start of the range.
-    pub(crate) fn starts_rotated(
-        range: FileTimeRange,
-        width: i64,
-        after: Option<i64>,
-    ) -> impl Iterator<Item = i64> {
-        let first = range.0.split().0.div_euclid(width);
-        let last = range.1.split().0.div_euclid(width);
-        let after = after.map(|start| start.div_euclid(width));
-        let (suffix, prefix) = match after {
-            Some(cursor) => (
-                cursor.checked_add(1).map(|next| first.max(next)..=last),
-                Some(first..=last.min(cursor)),
-            ),
-            None => (Some(first..=last), None),
-        };
-        suffix
-            .into_iter()
-            .flatten()
-            .chain(prefix.into_iter().flatten())
-            .filter_map(move |n| {
-                n.checked_mul(width)
-                    .filter(|s| s.checked_add(width).is_some())
-            })
-    }
-
-    pub(crate) fn intersects(&self, range: FileTimeRange) -> bool {
-        self.start <= range.1.split().0 && range.0.split().0 < self.end
-    }
-}
-
-/// Checks the collective watermark across every window spanned by a sample SST.
-pub(crate) fn series_windows_cover(
-    windows: &BTreeMap<i64, WindowSequence>,
-    file: &FileMeta,
-) -> bool {
-    let Some(seq) = file.sequence else {
-        return false;
-    };
-    let (first, last) = file.time_range;
-    let mut cursor = first.split().0;
-    let Some((&start, _)) = windows.range(..=cursor).next_back() else {
-        return false;
-    };
-    for (_, w) in windows.range(start..) {
-        if w.start > cursor || w.end <= cursor || w.max_sequence < seq.get() {
-            return false;
-        }
-        if last.split().0 < w.end {
-            return true;
-        }
-        cursor = w.end;
-    }
-    false
-}
-
-/// Immutable narthex series index. Coverage identifies samples; it does not own them.
+/// Immutable Narthex series file, stored independently of sample SSTs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NarthexSeriesIndexMeta {
     /// Bytes from the start of the final part catalog to EOF.
     pub catalog_tail_size: u64,
     /// Parts in part-ID order, starting at zero.
     pub parts: SmallVec<[NarthexPartMeta; 1]>,
-    /// Fixed time window and sequence watermark covered by this index.
-    pub window: WindowSequence,
 }
 
 /// Provenance of the physical `__sequence` column of an immutable SST.
@@ -492,6 +420,11 @@ pub struct FileMeta {
     /// read guarantee rather than a statement about the encoded bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Sequence that every row of a copied Narthex file had in the source region, if it was
+    /// not the encoded one. It only orders row versions: unlike [`Self::sequence`], it says
+    /// nothing about when this region admitted the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_row_sequence: Option<NonZeroU64>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -579,6 +512,9 @@ impl Debug for FileMeta {
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
         }
+        if let Some(sequence) = &self.copied_row_sequence {
+            debug_struct.field("copied_row_sequence", sequence);
+        }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct
                 .field(
@@ -632,14 +568,18 @@ pub struct ColumnIndexMetadata {
     pub json_path: Option<Vec<String>>,
     /// Index types successfully created for this target.
     pub created_indexes: IndexTypes,
-    /// Version of the column's fulltext bloom index. `0` means not recorded: the column
-    /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
-    /// reports as version 1.
+    /// Format version of the column's fulltext index: [`FULLTEXT_NATIVE_VERSION`] for
+    /// native postings, [`FULLTEXT_BLOOM_VERSION`] or above for Bloom. `0` means not
+    /// recorded: the column has no fulltext index, or its index is a Tantivy or legacy
+    /// Bloom index, which `ssts_index_meta` reports as Bloom version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
 }
 
 /// A configured JSON path index that could not be built for this SST.
+///
+/// An empty `path` marks a whole-column native full-text index skipped because the
+/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -652,11 +592,19 @@ fn is_zero(version: &u8) -> bool {
 }
 
 impl FileMeta {
-    pub(crate) fn series_window(&self) -> Option<WindowSequence> {
-        match &self.format {
-            FileFormat::NarthexSeriesIndex(meta) => Some(meta.window),
-            _ => None,
+    /// Checks whether two manifest entries describe the same compaction input.
+    /// Index generations may change after a unit picks its samples.
+    pub(crate) fn same_compaction_data(&self, other: &Self) -> bool {
+        let mut picked = self.clone();
+        let mut current = other.clone();
+        for meta in [&mut picked, &mut current] {
+            meta.available_indexes = Default::default();
+            meta.indexes = Default::default();
+            meta.json_path_index_skips.clear();
+            meta.index_file_size = 0;
+            meta.index_version = 0;
         }
+        picked == current
     }
 
     /// Returns the authoritative object path, using the first part for Narthex files.
@@ -840,8 +788,9 @@ impl FileMeta {
     /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
     /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
     ///   for the same column, path, and index type.
-    /// - When the configuration requires Bloom full-text indexing, a built index must meet the
-    ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A built full-text index must meet the minimum Bloom format version, or be native
+    ///   postings for other backends, even if the SST also records a skip for that target.
+    /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -876,11 +825,13 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
                     } else {
-                        0
+                        FULLTEXT_NATIVE_VERSION
                     }
                 });
                 for (kind, required) in [
@@ -898,9 +849,21 @@ impl FileMeta {
                             .filter(|index| index.created_indexes.contains(&kind))
                             .map(|index| index.fulltext_bloom_version),
                     };
+                    // Native and Bloom versions share one field, and every Bloom
+                    // version is above the native one.
+                    let exact = native && kind == IndexType::FulltextIndex;
                     match version {
-                        Some(version) if version >= required => continue,
+                        Some(version) if version == required || (!exact && version > required) => {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        None if path.is_none()
+                            && native
+                            && kind == IndexType::FulltextIndex
+                            && skipped.contains(&(id, &[], kind)) =>
+                        {
                             continue;
                         }
                         _ => {}
@@ -1094,11 +1057,6 @@ impl FileHandle {
         self.inner.compacting.load(Ordering::Relaxed)
     }
 
-    /// Returns when this logical reference to a sample SST became visible.
-    pub(crate) fn samples_opened_at(&self) -> Option<Instant> {
-        self.inner.lifetime.samples_opened_at
-    }
-
     pub fn set_compacting(&self, compacting: bool) {
         self.inner.compacting.store(compacting, Ordering::Relaxed);
     }
@@ -1122,6 +1080,17 @@ impl FileHandle {
 
     pub fn size(&self) -> u64 {
         self.inner.meta.file_size
+    }
+
+    /// Checks whether the whole file is expired.
+    pub(crate) fn is_expired(&self, now: &Timestamp, ttl: &TimeToLive) -> bool {
+        match ttl.is_expired(&self.time_range().1, now) {
+            Ok(expired) => expired,
+            Err(error) => {
+                common_telemetry::error!(error; "Failed to calculate region TTL expire time");
+                false
+            }
+        }
     }
 
     pub fn index_size(&self) -> u64 {
@@ -1279,8 +1248,6 @@ impl FileHandleInner {
         // Normalize expressions while metadata is still exclusively owned.
         let meta = Self::register_metadata(meta, file_ref_manager.as_deref());
         let lifetime = Arc::new(SstLifetime {
-            samples_opened_at: matches!(meta.format, FileFormat::NarthexSamples(_))
-                .then(Instant::now),
             meta: Mutex::new(meta.clone()),
             deleted: AtomicBool::new(false),
             file_purger,
@@ -1331,8 +1298,6 @@ impl FileHandleInner {
 /// Physical deletion must wait for readers of every index metadata version.
 /// Independent logical references (for example, copied regions) do not share this guard.
 struct SstLifetime {
-    /// Runtime age of this reference, preserved across index metadata updates.
-    samples_opened_at: Option<Instant>,
     /// Latest metadata ensures final purge includes indexes newer than the last reader's view.
     meta: Mutex<FileMetaRef>,
     deleted: AtomicBool,
@@ -1421,14 +1386,8 @@ pub async fn delete_files(
 
 #[derive(Clone, Copy)]
 enum UncommittedFile {
-    Parquet {
-        index_version: u64,
-        has_index: bool,
-    },
-    Narthex {
-        kind: NarthexFileKind,
-        samples_parts: Option<usize>,
-    },
+    Parquet { index_version: u64, has_index: bool },
+    Narthex { kind: NarthexFileKind, parts: usize },
 }
 
 /// The type of Narthex output registered before its manifest metadata is available.
@@ -1446,6 +1405,11 @@ pub(crate) enum NarthexFileKind {
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
+    /// Reuse records of the encoded parts this job wrote, keyed by every file they name.
+    ///
+    /// A record is dropped when one of its files is deleted and when the edit that references
+    /// them is published, so it never outlives what it names.
+    series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
 }
@@ -1459,12 +1423,13 @@ impl SstWriteGuard for UncommittedSsts {
     ) -> crate::error::Result<()> {
         self.files.lock().unwrap().insert(
             file_id.file_id(),
-            UncommittedFile::Narthex {
-                kind,
-                samples_parts: None,
-            },
+            UncommittedFile::Narthex { kind, parts: 0 },
         );
         Ok(())
+    }
+
+    fn narthex_samples_written(&self, info: &SstInfo) {
+        self.track(std::slice::from_ref(info));
     }
 
     async fn before_create(&self, file_id: RegionFileId) -> crate::error::Result<()> {
@@ -1483,6 +1448,7 @@ impl UncommittedSsts {
         Self {
             region_id,
             files: Arc::new(Mutex::new(HashMap::new())),
+            series_index_records: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
         }
@@ -1501,15 +1467,40 @@ impl UncommittedSsts {
                     },
                     FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
                         kind: NarthexFileKind::Samples,
-                        samples_parts: Some(samples.parts.len()),
+                        parts: samples.parts.len(),
                     },
-                    FileFormat::NarthexSeriesIndex(_) => UncommittedFile::Narthex {
+                    FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
                         kind: NarthexFileKind::SeriesIndex,
-                        samples_parts: None,
+                        parts: index.parts.len(),
                     },
                 },
             );
         }
+    }
+
+    /// Records the parts of a finalized series index before publication.
+    pub(crate) fn track_series_index(&self, file: &FileMeta) {
+        if let FileFormat::NarthexSeriesIndex(index) = &file.format {
+            self.files.lock().unwrap().insert(
+                file.file_id,
+                UncommittedFile::Narthex {
+                    parts: index.parts.len(),
+                    kind: NarthexFileKind::SeriesIndex,
+                },
+            );
+        }
+    }
+
+    /// Ties the retry record of `file` to the file itself.
+    pub(crate) fn track_series_index_record(
+        &self,
+        file_id: FileId,
+        record: NarthexFlushOutputsHandle,
+    ) {
+        self.series_index_records
+            .lock()
+            .unwrap()
+            .insert(file_id, record);
     }
 
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
@@ -1529,6 +1520,17 @@ impl UncommittedSsts {
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
         self.files.lock().unwrap().clear();
+    }
+
+    /// Drops the retry records of the series indexes a published edit references.
+    ///
+    /// A published index is committed and applied, so no retry reuses it. Dropping the record
+    /// also releases the rows it kept and the reservation they still held.
+    pub(crate) fn release_series_index_records(&self) {
+        let records = std::mem::take(&mut *self.series_index_records.lock().unwrap());
+        for record in records.into_values() {
+            record.clear();
+        }
     }
 
     #[cfg(test)]
@@ -1564,26 +1566,48 @@ impl UncommittedSsts {
                     delete_index |= has_index;
                     continue;
                 }
-                UncommittedFile::Narthex {
-                    kind: NarthexFileKind::Samples,
-                    samples_parts,
-                } => {
-                    if let Some(parts) = samples_parts
-                        && let Some(cache) =
-                            self.cache_manager.as_ref().and_then(|c| c.write_cache())
-                    {
+                UncommittedFile::Narthex { kind, parts } => {
+                    if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
                         for part in 0..parts as u32 {
+                            let file_type = match kind {
+                                NarthexFileKind::Samples => FileType::Samples(part),
+                                NarthexFileKind::SeriesIndex => FileType::Series(part),
+                            };
                             cache
-                                .remove(IndexKey::new(self.region_id, id, FileType::Samples(part)))
+                                .remove(IndexKey::new(self.region_id, id, file_type))
                                 .await;
                         }
                     }
-                    location::narthex_samples_dir(&region_dir, id)
+                    match kind {
+                        NarthexFileKind::Samples => {
+                            // The samples writer may have created its sidecar before the
+                            // index metadata reached the caller, so cleanup always covers
+                            // the initial Puffin of an uncommitted samples file.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_samples_dir(&region_dir, id)
+                        }
+                        NarthexFileKind::SeriesIndex => {
+                            // A record that outlived the file it names would let a retry publish
+                            // a missing object.
+                            if let Some(record) =
+                                self.series_index_records.lock().unwrap().remove(&id)
+                            {
+                                record.clear();
+                            }
+                            // Cancellation can leave the initial Puffin before its metadata is returned.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_series_index_dir(&region_dir, id)
+                        }
+                    }
                 }
-                UncommittedFile::Narthex {
-                    kind: NarthexFileKind::SeriesIndex,
-                    ..
-                } => location::narthex_series_index_dir(&region_dir, id),
             };
             if let Err(error) = self.access_layer.delete_narthex_dir(&dir).await {
                 debug!(
@@ -1592,6 +1616,18 @@ impl UncommittedSsts {
                 );
                 failure = Some(error);
             }
+        }
+        if !file_ids.is_empty() {
+            // An aborted write leaves its temporary file behind.
+            let store = self
+                .cache_manager
+                .as_ref()
+                .and_then(|c| c.write_cache())
+                .map(|c| c.file_cache().local_store())
+                .unwrap_or_else(|| self.access_layer.object_store().clone());
+            TempFileCleaner::new(self.region_id, store)
+                .clean_uncommitted(file_ids.iter().map(|(id, _)| *id))
+                .await;
         }
         delete_files(
             self.region_id,
@@ -1608,16 +1644,6 @@ impl UncommittedSsts {
     pub(crate) async fn cleanup_for_test(&self) -> crate::error::Result<()> {
         self.try_cleanup().await
     }
-}
-
-pub async fn delete_index(
-    region_index_id: RegionIndexId,
-    access_layer: &AccessLayerRef,
-    cache_manager: &Option<CacheManagerRef>,
-) -> crate::error::Result<()> {
-    delete_index_and_purge(region_index_id, access_layer, cache_manager).await?;
-
-    Ok(())
 }
 
 pub async fn delete_indexes(
@@ -1734,35 +1760,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fixed_windows_cover_spanning_samples() {
-        let file = FileMeta {
-            time_range: (Timestamp::new_millisecond(-1), Timestamp::new_second(10)),
-            sequence: NonZeroU64::new(8),
-            ..Default::default()
-        };
-        let starts = WindowSequence::starts(file.time_range, 10).collect::<Vec<_>>();
-        assert_eq!(starts, [-10, 0, 10]);
-        let mut windows = starts
-            .into_iter()
-            .map(|start| {
-                (
-                    start,
-                    WindowSequence {
-                        start,
-                        end: start + 10,
-                        max_sequence: 8,
-                    },
-                )
-            })
-            .collect();
-        assert!(series_windows_cover(&windows, &file));
-        windows.get_mut(&0).unwrap().max_sequence = 7;
-        assert!(!series_windows_cover(&windows, &file));
-        windows.remove(&0);
-        assert!(!series_windows_cover(&windows, &file));
-    }
-
-    #[test]
     fn test_narthex_part_paths_follow_inventory_order() {
         let samples = FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
             parts: smallvec::smallvec![
@@ -1777,11 +1774,6 @@ mod tests {
             ],
         }));
         let series = FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-            window: WindowSequence {
-                start: 0,
-                end: 10,
-                max_sequence: 7,
-            },
             catalog_tail_size: 150,
             parts: smallvec::smallvec![
                 NarthexPartMeta { file_size: 200 },
@@ -2499,8 +2491,37 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
-        // Tantivy indexes carry no bloom version.
+        // A newer Bloom blob still serves the Bloom backend; native requires an exact match.
+        assert!(
+            file_meta(FULLTEXT_BLOOM_VERSION + 1)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
+        // Tantivy blobs record 0 and must be rebuilt.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
-        assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(
+            file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+        // Switching the backend either way rebuilds the index.
+        assert!(
+            !file_meta(FULLTEXT_NATIVE_VERSION)
+                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
+        );
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+
+        let skipped = FileMeta {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 1,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
     }
 }

@@ -27,6 +27,7 @@ use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
+use crate::series_index::samples::{NarthexFlushOutputs, NarthexFlushOutputsHandle};
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -36,7 +37,7 @@ pub(crate) struct NarthexBulkPart(pub(super) Arc<MemoryArtifact>, usize);
 impl NarthexBulkPart {
     pub(super) fn new(artifact: MemoryArtifact) -> Self {
         let retained_bytes = size_of::<MemoryArtifact>()
-            + artifact.keys.len()
+            + artifact.series.size_bytes()
             + artifact.parts.capacity() * size_of::<MemorySamplePart>()
             + artifact
                 .parts
@@ -58,12 +59,43 @@ impl NarthexBulkPart {
         Self(Arc::new(artifact), retained_bytes)
     }
 
+    /// Artifacts of a previous attempt at this encoded part.
+    ///
+    /// Reading it leaves the record in place, so every retry reuses the same files instead of
+    /// leaving the earlier ones behind.
+    pub(crate) fn flush_outputs(&self) -> Option<NarthexFlushOutputs> {
+        self.0
+            .flush_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Handle that clears the record of the last attempt at this part.
+    pub(crate) fn flush_outputs_handle(&self) -> NarthexFlushOutputsHandle {
+        NarthexFlushOutputsHandle::new(self.0.clone())
+    }
+
+    /// Drops the record of an attempt whose files were removed.
+    pub(crate) fn clear_flush_outputs(&self) {
+        self.flush_outputs_handle().clear();
+    }
+
+    pub(crate) fn set_flush_outputs(&self, outputs: NarthexFlushOutputs) {
+        *self
+            .0
+            .flush_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outputs);
+    }
+
     pub(crate) async fn upload(
         &self,
         store: &ObjectStore,
         prefix: &str,
         region_id: RegionId,
         cache: Option<&WriteCache>,
+        preserve_existing: bool,
     ) -> Result<()> {
         for (index, sample_part) in self.parts().iter().enumerate() {
             let bytes = &sample_part.bytes;
@@ -91,7 +123,9 @@ impl NarthexBulkPart {
                     )
                     .await?;
             } else if let Err(error) = write_object(store, &path, bytes.clone()).await {
-                if let Err(err) = store.delete_with(prefix).recursive(true).await {
+                if !preserve_existing
+                    && let Err(err) = store.delete_with(prefix).recursive(true).await
+                {
                     common_telemetry::warn!(err; "Cleaning failed Narthex upload {prefix}");
                 }
                 return Err(error).context(OpenDalSnafu);
@@ -111,6 +145,7 @@ impl NarthexBulkPart {
     pub(crate) fn file_id(&self) -> FileId {
         self.0.file_id
     }
+
     pub(crate) fn parts(&self) -> &[MemorySamplePart] {
         &self.0.parts
     }
@@ -118,17 +153,8 @@ impl NarthexBulkPart {
         self.1
     }
 
-    pub(super) fn key(&self, block: &Block) -> Bytes {
-        let start = block.key.offset as usize;
-        self.0.keys.slice(start..start + block.key.length as usize)
-    }
-
-    pub(crate) fn primary_keys(&self) -> crate::memtable::BoxedPrimaryKeyIterator {
-        let part = self.clone();
-        Box::new((0..part.0.blocks.len()).map(move |index| {
-            let (_, block) = &part.0.blocks[index];
-            part.key(block)
-        }))
+    pub(crate) fn series(&self) -> &crate::series_index::columnar::writer::EncodedSeries {
+        &self.0.series
     }
 }
 

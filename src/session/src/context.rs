@@ -36,6 +36,7 @@ use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
+use crate::hints::PROMQL_SERIES_FRAME;
 pub use crate::hints::{
     LIVE_ANALYZE_METRICS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY, SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -159,12 +160,20 @@ pub struct QueryContext {
     /// The configuration parameter are used to store the parameters that are set by the user
     #[builder(default)]
     configuration_parameter: Arc<ConfigurationVariables>,
+    /// Local to a PromQL request. Never forwarded to region reads.
+    #[builder(default)]
+    promql_series_frame: bool,
     /// Local-only write batching selection; never transported in protobuf extensions.
     #[builder(default)]
     batching_enabled: bool,
     /// Local-only opt-in for logical metric writes, independent of ordinary-table batching.
     #[builder(default)]
     logical_batching_enabled: bool,
+    /// Local-only switch of the broadcast fallback: the retry replans the query without the
+    /// broadcast materialization. Never transported in protobuf extensions, as no datanode reads
+    /// it.
+    #[builder(default)]
+    disable_broadcast_materialize: bool,
     /// Track which protocol the query comes from.
     #[builder(default)]
     channel: Channel,
@@ -209,6 +218,44 @@ impl QueryContext {
     pub fn set_metric_discovery_scope(&mut self, scope: MetricDiscoveryScope) {
         self.metric_discovery_scope = scope;
     }
+
+    /// Marks whether an omitted database selector on this request may resolve
+    /// [`DEFAULT_SCHEMA_NAME`] before interception.
+    ///
+    /// Kept opt-in per stateless request rather than inferred from `current_schema == ""`
+    /// so stateful MySQL unselected-DB sessions and PostgreSQL empty `search_path`
+    /// sessions never auto-bind `public`.
+    pub fn set_allow_default_schema_fallback(&self, allow: bool) {
+        self.mutable_query_context_data
+            .write()
+            .unwrap()
+            .allow_default_schema_fallback = allow;
+    }
+
+    /// Consumes and returns whether [`DEFAULT_SCHEMA_NAME`] fallback is enabled.
+    pub fn take_allow_default_schema_fallback(&self) -> bool {
+        std::mem::take(
+            &mut self
+                .mutable_query_context_data
+                .write()
+                .unwrap()
+                .allow_default_schema_fallback,
+        )
+    }
+
+    /// Records the effective database for HTTP metrics after schema admission.
+    pub fn set_metrics_db(&self, db: String) {
+        self.mutable_query_context_data.write().unwrap().metrics_db = Some(db);
+    }
+
+    /// Returns the admitted database label shared by clones of this request.
+    pub fn metrics_db(&self) -> Option<String> {
+        self.mutable_query_context_data
+            .read()
+            .unwrap()
+            .metrics_db
+            .clone()
+    }
 }
 
 /// This fields hold data that is only valid to current query context
@@ -219,6 +266,15 @@ pub struct QueryContextMutableFields {
     explain_format: Option<String>,
     /// Explain options to control the verbose analyze output.
     explain_options: Option<ExplainOptions>,
+    /// Process-local authorization for frontend::Instance to resolve DEFAULT_SCHEMA_NAME
+    /// via cached schema_exists before GrpcQueryInterceptor::pre_execute and
+    /// SqlQueryInterceptor::pre_parsing. Never serialized over the wire.
+    #[builder(default)]
+    allow_default_schema_fallback: bool,
+    /// Process-local HTTP metrics label, set only after Stage 2 schema admission.
+    /// Never serialized over the wire.
+    #[builder(default)]
+    metrics_db: Option<String>,
 }
 
 impl Display for QueryContext {
@@ -650,6 +706,19 @@ impl QueryContext {
             .is_some_and(|(remote_query_id, value)| value == remote_query_id)
     }
 
+    /// Turns off the broadcast materialization of the distributed join rewrite for this query.
+    ///
+    /// The query level fallback of a failed broadcast materialization replans with this switch, so
+    /// the second plan is the frontend join the default planner produces.
+    pub fn set_disable_broadcast_materialize(&mut self) {
+        self.disable_broadcast_materialize = true;
+    }
+
+    /// Whether this query must keep the frontend join instead of materializing a broadcast side.
+    pub fn disable_broadcast_materialize(&self) -> bool {
+        self.disable_broadcast_materialize
+    }
+
     pub fn extensions(&self) -> HashMap<String, String> {
         self.extensions.clone()
     }
@@ -732,6 +801,18 @@ impl QueryContext {
 
     pub fn configuration_parameter(&self) -> &ConfigurationVariables {
         &self.configuration_parameter
+    }
+
+    /// Requests evaluated series instead of tabular rows from the native PromQL planner.
+    pub fn request_promql_series_frame(&mut self) {
+        // Consume the transport hint locally so region requests cannot inherit it.
+        self.extensions.remove(PROMQL_SERIES_FRAME);
+        self.promql_series_frame = true;
+    }
+
+    /// Whether this request asks for evaluated PromQL frames.
+    pub fn promql_series_frame(&self) -> bool {
+        self.promql_series_frame
     }
 
     /// Whether the local HTTP entry point selected logical-table batching.
@@ -919,6 +1000,7 @@ impl QueryContextBuilder {
                 .configuration_parameter
                 .unwrap_or_else(|| Arc::new(ConfigurationVariables::default())),
             channel,
+            promql_series_frame: self.promql_series_frame.unwrap_or_default(),
             batching_enabled: self.batching_enabled.unwrap_or_default(),
             admitted_write: None,
             metric_discovery_scope: MetricDiscoveryScope::default(),
@@ -927,6 +1009,7 @@ impl QueryContextBuilder {
             confirmed_writes: false,
             memory_scope: self.memory_scope.unwrap_or_default(),
             logical_batching_enabled: self.logical_batching_enabled.unwrap_or_default(),
+            disable_broadcast_materialize: self.disable_broadcast_materialize.unwrap_or_default(),
             process_id: self.process_id.unwrap_or_default(),
             conn_info: self.conn_info.unwrap_or_default(),
             protocol_ctx: self.protocol_ctx.unwrap_or_default(),
@@ -1069,8 +1152,8 @@ impl ConfigurationVariables {
         self.query_options.read().unwrap().clone()
     }
 
-    /// Whether the session opted into the cost heuristic of the distributed broadcast join
-    /// (`SET experimental_dist_join = true`).
+    /// Whether the session opted into the cost heuristic of the materialized broadcast join
+    /// rewrite (`SET experimental_dist_join = true`).
     pub fn experimental_dist_join(&self) -> bool {
         **self.experimental_dist_join.load()
     }
@@ -1182,6 +1265,17 @@ mod test {
         fork.set_skip_wal(true);
         assert!(!context.skip_wal());
         assert!(fork.skip_wal());
+    }
+
+    #[test]
+    fn test_metrics_db_is_shared_locally_only() {
+        let ctx = QueryContext::with("greptime", "requested");
+        assert_eq!(ctx.metrics_db(), None);
+        ctx.clone().set_metrics_db("custom-analytics".to_string());
+        assert_eq!(ctx.metrics_db().as_deref(), Some("custom-analytics"));
+
+        let wire: api::v1::QueryContext = ctx.into();
+        assert_eq!(QueryContext::try_from(wire).unwrap().metrics_db(), None);
     }
 
     #[test]
@@ -1367,6 +1461,17 @@ mod test {
                 .extensions
                 .contains_key(READ_PREFERENCE_EXTENSION_KEY)
         );
+    }
+
+    #[test]
+    fn promql_frame_selection_stays_local() {
+        let mut context = QueryContext::with("greptime", "public");
+        context.set_extension(PROMQL_SERIES_FRAME, "v1");
+        assert!(!context.promql_series_frame());
+        context.request_promql_series_frame();
+        assert!(context.promql_series_frame());
+        let wire: api::v1::QueryContext = context.into();
+        assert!(!wire.extensions.contains_key(PROMQL_SERIES_FRAME));
     }
 
     #[test]

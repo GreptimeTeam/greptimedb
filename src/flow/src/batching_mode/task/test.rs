@@ -3680,6 +3680,69 @@ async fn test_incremental_delta_applies_expire_after_retention_filter() {
 }
 
 #[tokio::test]
+async fn test_incremental_delta_with_where_and_expire_after_stays_incremental() {
+    let TestTaskParts {
+        mut task,
+        query_engine,
+        ..
+    } = new_time_window_test_task_with_query(
+        "SELECT max(src.number) AS number, date_bin(INTERVAL '5 second', src.ts) AS time_window FROM numbers_with_ts AS src WHERE src.number = 42 GROUP BY time_window",
+    )
+    .await;
+    register_twe_sink(&query_engine, "missing_sink", 9201);
+    Arc::get_mut(&mut task.config)
+        .expect("test task config should be uniquely owned")
+        .expire_after = Some(expire_after_for_retention_filter_test());
+    {
+        let mut state = task.state.write().unwrap();
+        state.advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+        state
+            .dirty_time_windows
+            .add_window(Timestamp::new_second(0), Some(Timestamp::new_second(5)));
+    }
+
+    let plan_info = task
+        .gen_insert_plan_unlocked(&query_engine, Some(1))
+        .await
+        .unwrap()
+        .expect("a dirty incremental flow must generate a plan");
+    assert!(matches!(
+        plan_info.coverage,
+        QueryCoverage::IncrementalDelta
+    ));
+
+    // The user's WHERE and the retention predicate each become their own
+    // Filter layer above the scan.
+    let plan_text = plan_info.plan.to_string();
+    assert!(
+        plan_text.contains("src.number = Int64(42)"),
+        "user WHERE filter missing:\n{plan_text}"
+    );
+    assert!(
+        plan_text.contains("ts >= TimestampMillisecond("),
+        "expire_after retention filter missing:\n{plan_text}"
+    );
+    assert_eq!(
+        plan_text.matches("Filter:").count(),
+        2,
+        "expected one Filter layer per predicate:\n{plan_text}"
+    );
+
+    let incremental_plan = task
+        .prepare_plan_for_incremental(&query_engine, &plan_info.plan)
+        .await
+        .expect("WHERE plus expire_after must not fail the incremental plan preparation");
+    assert!(
+        incremental_plan.is_some(),
+        "WHERE plus expire_after must stay incremental:\n{plan_text}"
+    );
+    assert!(
+        !task.state.read().unwrap().is_incremental_disabled(),
+        "incremental mode must not be disabled for a supported aggregate input shape:\n{plan_text}"
+    );
+}
+
+#[tokio::test]
 async fn test_exact_required_executed_failure_selects_full_snapshot_repair() {
     let TestTaskParts {
         mut task,

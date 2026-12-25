@@ -30,14 +30,16 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    MetadataAggrStats, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
+    ScannerProperties, StatisticsSplit,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
 use crate::read::pruner::{PartitionPruner, Pruner};
+use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{StatisticsSplitPlan, StreamContext, residual_properties};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
@@ -48,7 +50,21 @@ use crate::read::{ScannerMetrics, scan_util};
 /// Scans a region without providing any output ordering guarantee.
 ///
 /// Only an append only table should use this scanner.
+///
+/// Batches from different sources in one scan don't share a schema. Memtable batches
+/// keep the full flat layout, ending with the time index, `__primary_key`,
+/// `__sequence`, and `__op_type`. With [ScanInput::skip_fixed_columns] set, SST batches
+/// of flat files with dense primary keys that need no schema compatibility hold only
+/// the projected columns; other SST batches keep the full layout, and
+/// `FlatReadFormat::has_fixed_columns` tells which. The projected columns keep their
+/// positions in both, and
+/// [FlatProjectionMapper](crate::read::flat_projection::FlatProjectionMapper) gives every
+/// batch the same output schema, so stages before it must not read the trailing columns
+/// by position. `MitoEngine::scan_batch` keeps the full layout through
+/// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
+    /// Exact and residual sources prepared for a term COUNT, if any.
+    statistics_split: Option<StatisticsSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -64,7 +80,8 @@ pub struct UnorderedScan {
 
 impl UnorderedScan {
     /// Creates a new [UnorderedScan].
-    pub(crate) fn new(stream_ctx: StreamContext) -> Self {
+    pub(crate) fn new(mut stream_ctx: StreamContext) -> Self {
+        let statistics_split = stream_ctx.input.statistics_split.take();
         let input = &stream_ctx.input;
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
@@ -75,6 +92,7 @@ impl UnorderedScan {
         let pruner = Arc::new(Pruner::new(stream_ctx.clone(), num_workers));
 
         Self {
+            statistics_split,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -271,7 +289,11 @@ impl UnorderedScan {
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&part_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &part_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &part_ranges);
+        if read_ahead_enabled(&stream_ctx.input) {
+            partition_pruner = partition_pruner.with_read_ahead(true);
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -332,8 +354,32 @@ impl RegionScanner for UnorderedScan {
         self.stream_ctx.input.mapper.metadata().clone()
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        self.statistics_split.as_ref().map(|plan| &plan.stats)
+    }
+
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        let plan = self.statistics_split.as_ref()?;
+        let mut residual = Self::new(self.stream_ctx.residual(&plan.remaining_file_indices)?);
+        residual.properties = residual_properties(residual.properties, &self.properties);
+        let plan = self.statistics_split.take()?;
+        Some(StatisticsSplit {
+            stats: plan.stats,
+            residual: Box::new(residual) as RegionScannerRef,
+        })
+    }
+
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.ranges_narrowed |= !self.properties.prepare(request);
+        if !self.properties.prepare(request) {
+            self.statistics_split = None;
+            self.ranges_narrowed = true;
+        }
 
         Ok(())
     }
@@ -372,11 +418,17 @@ impl RegionScanner for UnorderedScan {
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
     ) -> Vec<bool> {
-        self.properties.clear_exact_num_rows();
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+            // Prepared counts did not see the dynamic predicate.
+            self.statistics_split = None;
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));

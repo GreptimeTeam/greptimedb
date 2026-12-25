@@ -45,13 +45,14 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
     PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
     ScannerProperties, SendableRawSeriesStream,
 };
+use store_api::storage::TimeSeriesRowSelector;
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use table::predicate::Predicate;
 use tokio::sync::Semaphore;
@@ -220,6 +221,10 @@ impl SeriesScan {
         &self,
         label_source: &RawLabelSource,
     ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         if let Some(cached) = self.cached_preflight(label_source) {
             return Ok(cached);
         }
@@ -362,7 +367,14 @@ impl SeriesScan {
                 name: Arc::from(output.name.as_str()),
             });
         }
-        if fields.is_empty() || input.series_row_selector.is_some() {
+        let last_row_selector = match input.series_row_selector {
+            None => true,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) if input.filter_deleted => {
+                Self::raw_scan_filters_preserve_last_row(input)
+            }
+            Some(_) => false,
+        };
+        if fields.is_empty() || !last_row_selector {
             debug!(
                 "Raw series scan preflight rejected scan options: region_id={}, selected_fields={}, append_mode={}, row_selector={}",
                 metadata.region_id,
@@ -436,12 +448,49 @@ impl SeriesScan {
         }))
     }
 
+    /// Whether every residual predicate is applied before or implied by the scan window.
+    ///
+    /// Raw series reads evaluate residual predicates after the scan merge. The scan window
+    /// must imply any residual time predicate, or it could reject the only row `LastRow` kept.
+    fn raw_scan_filters_preserve_last_row(input: &ScanInput) -> bool {
+        let metadata = input.region_metadata();
+        let time_index = metadata.time_index_column();
+        let time_name = &time_index.column_schema.name;
+        let mut time_conjuncts = Vec::new();
+        for conjunct in
+            prepared::predicate_conjuncts(input.predicate_group().predicate_without_region())
+        {
+            let columns = conjunct.column_refs();
+            if columns.is_empty() {
+                return false;
+            }
+            if columns.iter().all(|column| {
+                metadata
+                    .column_by_name(&column.name)
+                    .is_some_and(|column| column.semantic_type == SemanticType::Tag)
+            }) {
+                continue;
+            }
+            if columns
+                .iter()
+                .all(|column| column.name.as_str() == time_name.as_str())
+            {
+                time_conjuncts.push(conjunct);
+                continue;
+            }
+            return false;
+        }
+        time_conjuncts.is_empty()
+            || prepared::scan_range_implies_time_conjuncts(input, &time_conjuncts)
+    }
+
     /// Starts scanner-wide preparation from the preflight already performed by the caller.
     fn prepare_series_with_raw(
         &self,
         ctx: &QueryScanContext,
         metrics_set: &ExecutionPlanMetricsSet,
         label_source: &RawLabelSource,
+        partition: usize,
         preparation: Result<Option<RawScanPreparation>, BoxedError>,
     ) -> futures::future::BoxFuture<
         'static,
@@ -462,7 +511,7 @@ impl SeriesScan {
             &self.stream_ctx,
             ctx.explain_verbose,
             metrics_set,
-            0,
+            partition,
             &self.metrics_list,
         );
         Box::pin(async move {
@@ -496,6 +545,41 @@ impl SeriesScan {
             partition,
             &self.metrics_list,
         );
+
+        if let Some(hint) = self.stream_ctx.input.metadata_tag_scan.as_ref() {
+            ensure!(
+                partition < self.properties.num_partitions(),
+                PartitionOutOfRangeSnafu {
+                    given: partition,
+                    all: self.properties.num_partitions(),
+                }
+            );
+            let ranges = self
+                .properties
+                .partitions
+                .get(partition)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let output_schema = self.stream_ctx.input.mapper.output_schema();
+            let plan = prepared::narthex::MetadataTagPlan::new(
+                self.stream_ctx.clone(),
+                hint,
+                ranges,
+                partition,
+                self.properties.num_partitions(),
+                self.ranges_narrowed,
+                self.properties.is_logical_region(),
+            )?;
+            let stream = plan
+                .into_stream(ctx.memory_pool.clone(), metrics)
+                .map_err(|error| {
+                    common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(error))
+                });
+            return Ok(Box::pin(RecordBatchStreamWrapper::new(
+                output_schema,
+                stream,
+            )));
+        }
 
         let batch_stream =
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
@@ -658,6 +742,7 @@ impl SeriesScan {
 
     /// Scan [`Batch`] in all partitions one by one.
     pub(crate) fn scan_all_partitions(&self) -> Result<ScanBatchStream> {
+        self.stream_ctx.input.reject_metadata_tag_scan()?;
         let metrics_set = ExecutionPlanMetricsSet::new();
 
         let ctx = QueryScanContext::default();
@@ -766,6 +851,10 @@ impl RegionScanner for SeriesScan {
     }
 
     fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         // Both prepared-columnar and ordinary scans guarantee key/time order.
         Ok(SeriesOrdering::KeyThenTime)
     }
@@ -779,14 +868,16 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        if self.mode == SeriesScanMode::Prepared {
+            datatypes::series::frame::SeriesIdentityEncoding::MetricId
+        } else {
+            Default::default()
+        }
+    }
+
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
-        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
-            return Ok(false);
-        };
-        Ok(self.mode == SeriesScanMode::Prepared
-            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
-                .map_err(BoxedError::new)?
-                .is_some())
+        Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }
 
     fn scan_series_partition(
@@ -810,18 +901,18 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            // Preflight needs the declaration before the stream is polled, while preparation
-            // needs the original field indices and predicates to derive its own merge schema.
-            let explicit_labels =
-                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
-                    .map_err(BoxedError::new)?
-                    .is_some();
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()
                 .map_err(BoxedError::new)
                 .map(|_| Some(preparation));
-            let future = self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation);
+            let future = self.prepare_series_with_raw(
+                ctx,
+                metrics_set,
+                label_source,
+                partition,
+                preparation,
+            );
             let labels = label_source.clone();
             let stream = async_stream::try_stream! {
                 let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
@@ -835,7 +926,6 @@ impl RegionScanner for SeriesScan {
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                explicit_labels,
                 Box::pin(stream),
             )));
         }
@@ -855,7 +945,7 @@ impl RegionScanner for SeriesScan {
             preparation.schema,
             label_source.clone(),
             preparation.fields,
-            metrics,
+            move |cost| metrics.inc_convert_batch_cost(cost),
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
             self.stream_ctx.input.append_mode,
@@ -878,7 +968,7 @@ impl RegionScanner for SeriesScan {
             .check_scan_limit()
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
-        self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+        self.prepare_series_with_raw(ctx, metrics_set, label_source, 0, preparation)
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
@@ -917,14 +1007,17 @@ impl RegionScanner for SeriesScan {
         if self.stream_ctx.input.requires_narthex_preparation() {
             return vec![false; filter_exprs.len()];
         }
-        self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+            // The added filters change the predicate group the preflight inspects.
+            self.clear_preflight_cache();
+        }
         matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
         self.stream_ctx.input.predicate.clear_dyn_filters();
@@ -1105,6 +1198,9 @@ impl SeriesDistributor {
             channel_size,
         )
         .await?;
+        let split_selected_batches = self.stream_ctx.input.series_row_selector.is_some();
+        let num_partitions = self.partitions.len().max(1);
+        let split_threshold_rows = (self.stream_ctx.input.batch_size() / num_partitions).max(1);
         let mut metrics = SeriesDistributorMetrics::default();
 
         let mut divider = FlatSeriesBatchDivider::default();
@@ -1119,16 +1215,28 @@ impl SeriesDistributor {
                 continue;
             }
 
+            // Slice wide selected batches so complete series packages can spread across partitions.
+            let pieces = if split_selected_batches && record_batch.num_rows() > split_threshold_rows
+            {
+                let target_rows = record_batch.num_rows().div_ceil(num_partitions);
+                split_selected_batch(record_batch, target_rows)
+            } else {
+                let mut pieces: SmallVec<[RecordBatch; 4]> = SmallVec::new();
+                pieces.push(record_batch);
+                pieces
+            };
             // Use divider to split series
-            let divider_start = Instant::now();
-            let series_batch = divider.push(record_batch);
-            metrics.divider_cost += divider_start.elapsed();
-            if let Some(series_batch) = series_batch {
-                let yield_start = Instant::now();
-                self.senders
-                    .send_batch(SeriesBatch::Flat(series_batch))
-                    .await?;
-                metrics.yield_cost += yield_start.elapsed();
+            for piece in pieces {
+                let divider_start = Instant::now();
+                let series_batch = divider.push(piece);
+                metrics.divider_cost += divider_start.elapsed();
+                if let Some(series_batch) = series_batch {
+                    let yield_start = Instant::now();
+                    self.senders
+                        .send_batch(SeriesBatch::Flat(series_batch))
+                        .await?;
+                    metrics.yield_cost += yield_start.elapsed();
+                }
             }
             fetch_start = Instant::now();
         }
@@ -1423,6 +1531,46 @@ fn primary_key_at<'a>(
     primary_key_values.value(key as usize)
 }
 
+/// Slices selected rows at complete series boundaries.
+///
+/// A piece can exceed `target_rows` to keep its last series whole.
+fn split_selected_batch(batch: RecordBatch, target_rows: usize) -> SmallVec<[RecordBatch; 4]> {
+    let num_rows = batch.num_rows();
+    let mut pieces = SmallVec::new();
+    if target_rows == 0 || num_rows <= target_rows {
+        pieces.push(batch);
+        return pieces;
+    }
+    let pk_column_idx = primary_key_column_index(batch.num_columns());
+    let pk_array = batch
+        .column(pk_column_idx)
+        .as_any()
+        .downcast_ref::<PrimaryKeyArray>()
+        .unwrap();
+    let pk_values = pk_array
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    let mut start = 0;
+    while num_rows - start > target_rows {
+        let mut end = start + target_rows;
+        let boundary_key = primary_key_at(pk_array, pk_values, end - 1);
+        while end < num_rows && primary_key_at(pk_array, pk_values, end) == boundary_key {
+            end += 1;
+        }
+        if end == num_rows {
+            break;
+        }
+        pieces.push(batch.slice(start, end - start));
+        start = end;
+    }
+    if start < num_rows {
+        pieces.push(batch.slice(start, num_rows - start));
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1613,6 +1761,79 @@ mod tests {
             Field::new("__op_type", DataType::UInt8, false),
         ];
         Arc::new(Schema::new(fields))
+    }
+
+    #[test]
+    fn test_distributor_slices_selected_batch_at_series_boundaries() {
+        let batch = new_test_record_batch(
+            &[b"s1", b"s1", b"s2", b"s3", b"s3", b"s4", b"s5"],
+            &[1000, 2000, 1000, 1000, 2000, 1000, 1000],
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[
+                OpType::Put,
+                OpType::Put,
+                OpType::Put,
+                OpType::Put,
+                OpType::Put,
+                OpType::Put,
+                OpType::Put,
+            ],
+            &[10, 20, 30, 40, 50, 60, 70],
+        );
+        let pieces = split_selected_batch(batch, 2);
+        assert_eq!(3, pieces.len());
+
+        let mut divider = FlatSeriesBatchDivider::default();
+        let mut packages = Vec::new();
+        for piece in pieces {
+            if let Some(package) = divider.push(piece) {
+                packages.push(package);
+            }
+        }
+        if let Some(package) = divider.finish() {
+            packages.push(package);
+        }
+        assert_eq!(3, packages.len());
+        let fields = packages
+            .iter()
+            .map(|package| {
+                package
+                    .batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(vec![vec![10, 20], vec![30, 40, 50], vec![60, 70]], fields);
+    }
+
+    #[test]
+    fn test_distributor_keeps_narrow_selected_batch_whole() {
+        let batch = new_test_record_batch(
+            &[b"s1", b"s1", b"s2"],
+            &[1000, 2000, 1000],
+            &[1, 2, 3],
+            &[OpType::Put, OpType::Put, OpType::Put],
+            &[10, 20, 30],
+        );
+        let mut pieces = split_selected_batch(batch, 3).into_iter();
+        let piece = pieces.next().unwrap();
+        assert!(pieces.next().is_none());
+        assert_eq!(3, piece.num_rows());
+
+        let mut divider = FlatSeriesBatchDivider::default();
+        assert!(divider.push(piece).is_none());
+        let package = divider.finish().unwrap();
+        assert_eq!(1, package.batches.len());
+        assert_eq!(3, package.batches[0].num_rows());
     }
 
     #[test]

@@ -15,7 +15,7 @@
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
-use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion_common::arrow::datatypes::DataType as ArrowDataType;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::Expr;
 use datafusion_expr::{Operator, and, binary_expr};
@@ -47,6 +47,24 @@ pub fn is_lossless_substrait_type(data_type: &ArrowDataType) -> bool {
             | ArrowDataType::Date32
             | ArrowDataType::Timestamp(_, None)
             | ArrowDataType::Decimal128(_, _)
+    )
+}
+
+/// Whether the Substrait producer can encode this filter expression.
+///
+/// The producer rejects these variants with an unconditional error, so a remote
+/// scan that carries one fails while encoding instead of returning rows. Types
+/// are a separate constraint, see [`is_lossless_substrait_type`].
+///
+/// The remaining rejected variants cannot appear in a filter: they belong to
+/// projections, aggregates or grouping sets.
+pub fn is_substrait_encodable_expr(expr: &Expr) -> bool {
+    !matches!(
+        expr,
+        Expr::SimilarTo(_)
+            | Expr::ScalarVariable(_, _)
+            | Expr::OuterReferenceColumn(_, _)
+            | Expr::Unnest(_)
     )
 }
 
@@ -123,6 +141,32 @@ mod tests {
     use datafusion_expr::Literal;
 
     use super::*;
+
+    #[test]
+    fn test_substrait_encodable_expr() {
+        use datafusion_expr::expr::{Cast, Like, Unnest};
+        use datafusion_expr::{col, lit};
+
+        assert!(is_substrait_encodable_expr(
+            &col("region_id").eq(lit(1_u64))
+        ));
+        assert!(is_substrait_encodable_expr(&Expr::Cast(Cast::new(
+            Box::new(col("table_id")),
+            ArrowDataType::Int64
+        ))));
+
+        let similar_to = Expr::SimilarTo(Like::new(
+            false,
+            Box::new(col("region_role")),
+            Box::new(lit("a%")),
+            None,
+            false,
+        ));
+        assert!(!is_substrait_encodable_expr(&similar_to));
+        assert!(!is_substrait_encodable_expr(&Expr::Unnest(Unnest::new(
+            col("region_role")
+        ))));
+    }
 
     #[test]
     fn test_timestamp_to_literal() {

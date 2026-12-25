@@ -16,23 +16,33 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
+use common_telemetry::error;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
+use datatypes::arrow::array::{AsArray, UInt64Array};
+use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
-use snafu::OptionExt;
+use snafu::{OptionExt, ResultExt};
 use store_api::metadata::RegionMetadataRef;
+use store_api::storage::SequenceNumber;
 
 use crate::access_layer::AccessLayerRef;
 use crate::batch_size::{estimate_batch_size, row_group_statistics};
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
     Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
 };
-use crate::error::{InvalidRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu};
+use crate::error::{
+    InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu,
+};
 use crate::read::FlatSource;
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::read_columns::ReadColumns;
@@ -40,7 +50,8 @@ use crate::read::scan_region::{PredicateGroup, ScanInput};
 use crate::read::seq_scan::SeqScan;
 use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, FileTimeRange};
+use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
@@ -58,6 +69,15 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) merge_mode: MergeMode,
     /// Max number of inputs decoded concurrently ahead of the merge.
     pub(crate) read_parallelism: usize,
+    /// Remote-cache settings of the merge, absent when the inputs stay local.
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
+    /// Reads a missing input as an empty range instead of failing the merge.
+    ///
+    /// The edit a successful merge publishes removes every input from the manifest, so enabling
+    /// this drops the rows of the missing input. It mirrors the emergency switch the query path
+    /// honors and exists to keep a datanode usable until the object is restored.
+    pub(crate) ignore_file_not_found: bool,
 }
 
 impl CompactionSstReaderBuilder<'_> {
@@ -127,19 +147,24 @@ impl CompactionSstReaderBuilder<'_> {
             &targets,
         )?;
 
-        let mut scan_input = ScanInput::builder(self.sst_layer, mapper)
+        let scan_input = ScanInput::builder(self.sst_layer, mapper)
             .with_json2_rewrite_targets(targets)
             .with_files(self.inputs.to_vec())
             .with_compaction(true)
             .with_narthex_format(self.narthex_format)
             .with_compaction_read_parallelism(self.read_parallelism)
             .with_batch_size(batch_size)
-            .with_append_mode(self.append_mode)
-            // We use special cache strategy for compaction.
-            .with_cache(CacheStrategy::Compaction(self.cache))
+            .with_append_mode(self.append_mode);
+        // We use special cache strategy for compaction.
+        let scan_input = scan_input.with_cache(CacheStrategy::Compaction(self.cache));
+        #[cfg(feature = "enterprise")]
+        let scan_input = scan_input.with_remote_read(self.remote_read.clone());
+        let mut scan_input = scan_input
             .with_filter_deleted(self.filter_deleted)
-            // We ignore file not found error during compaction.
-            .with_ignore_file_not_found(true)
+            // A missing input fails the merge by default: the published edit removes every
+            // input, so reading it as an empty range would delete its rows. The emergency
+            // switch shared with the query path makes that loss an explicit operator choice.
+            .with_ignore_file_not_found(self.ignore_file_not_found)
             .with_merge_mode(self.merge_mode);
 
         // Narthex prepared reads take sample time bounds from ScanInput::time_range;
@@ -160,6 +185,11 @@ impl CompactionSstReaderBuilder<'_> {
     }
 
     /// Reads the footers of all inputs concurrently, keeping the input order.
+    ///
+    /// A file that cannot be read fails the whole merge: footers not only size the output row
+    /// groups and drive JSON2 schema planning, the published edit removes every input regardless,
+    /// so skipping an unreadable file drops its rows. Only an operator who enables
+    /// [`CompactionSstReaderBuilder::ignore_file_not_found`] accepts that loss.
     async fn collect_parquet_metadata(&self) -> Result<Vec<Arc<ParquetMetaData>>> {
         if self.narthex_format {
             return Ok(Vec::new());
@@ -169,14 +199,15 @@ impl CompactionSstReaderBuilder<'_> {
             .iter()
             .map(|file_handle| self.read_parquet_metadata(file_handle))
             .collect();
-        let metadata: Vec<_> = futures::stream::iter(reads)
+        let metadata: Vec<Option<_>> = futures::stream::iter(reads)
             .buffered(MAX_CONCURRENT_METADATA_READS)
             .try_collect()
             .await?;
         Ok(metadata.into_iter().flatten().collect())
     }
 
-    /// Reads the parquet metadata of `file_handle`, or `None` if the file is gone.
+    /// Reads the parquet metadata of `file_handle`, or `None` when the object is gone and
+    /// skipping is enabled.
     async fn read_parquet_metadata(
         &self,
         file_handle: &FileHandle,
@@ -184,7 +215,7 @@ impl CompactionSstReaderBuilder<'_> {
         let file_path =
             file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
         let file_size = file_handle.meta_ref().file_size;
-        match self
+        let metadata = self
             .sst_layer
             .read_sst(file_handle.clone())
             .cache(CacheStrategy::Compaction(self.cache.clone()))
@@ -194,11 +225,17 @@ impl CompactionSstReaderBuilder<'_> {
                 &mut MetadataCacheMetrics::default(),
                 PageIndexPolicy::default(),
             )
-            .await
-        {
+            .await;
+        match metadata {
             Ok(metadata) => Ok(Some(metadata.0.parquet_metadata())),
-            Err(e) if e.is_object_not_found() => Ok(None),
-            Err(e) => Err(e),
+            Err(error) if self.ignore_file_not_found && error.is_object_not_found() => {
+                error!(
+                    error; "Compaction input is missing and is read as empty; its rows are lost when the edit commits, file: {}",
+                    file_handle.file_id().file_id()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -244,6 +281,65 @@ pub(crate) fn spawn_merge(source: FlatSource) -> FlatSource {
     let schema = source.schema().clone();
     let stream = spawn_compact_stream(source.into_stream(), MERGED_BATCH_CHANNEL_SIZE, None);
     FlatSource::new_stream(schema, stream)
+}
+
+/// Sets the sequence of every row outside `ranges` to `sequence`. The ranges are sorted, disjoint
+/// and inclusive. `unit` is the unit of the time index column.
+pub(crate) fn replace_sequences_outside(
+    source: FlatSource,
+    unit: TimeUnit,
+    sequence: SequenceNumber,
+    ranges: &[FileTimeRange],
+) -> FlatSource {
+    let schema = source.schema().clone();
+    // Rounds outwards. A bound that does not fit the unit extends its range.
+    let ranges = ranges
+        .iter()
+        .map(|(start, end)| {
+            (
+                start.convert_to(unit).map_or(i64::MIN, |ts| ts.value()),
+                end.convert_to_ceil(unit).map_or(i64::MAX, |ts| ts.value()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let stream = source.into_stream().map(move |batch| {
+        let batch = batch?;
+        replace_batch_sequences_outside(&batch, sequence, &ranges)
+    });
+    FlatSource::new_stream(schema, stream.boxed())
+}
+
+/// `ranges` are in the unit of the time index column.
+fn replace_batch_sequences_outside(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+    ranges: &[(i64, i64)],
+) -> Result<RecordBatch> {
+    let (timestamps, _) =
+        timestamp_array_to_primitive(batch.column(time_index_column_index(batch.num_columns())))
+            .context(InvalidRecordBatchSnafu {
+                reason: "invalid time index column",
+            })?;
+    let sequence_index = sequence_column_index(batch.num_columns());
+    let sequences = batch
+        .column(sequence_index)
+        .as_primitive_opt::<UInt64Type>()
+        .context(InvalidRecordBatchSnafu {
+            reason: "invalid sequence column",
+        })?;
+    let replaced =
+        UInt64Array::from_iter_values(timestamps.values().iter().zip(sequences.values()).map(
+            |(ts, original)| {
+                let next = ranges.partition_point(|(_, end)| end < ts);
+                match ranges.get(next) {
+                    Some((start, _)) if start <= ts => *original,
+                    _ => sequence,
+                }
+            },
+        ));
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_index] = Arc::new(replaced);
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Converts time range to predicates so that rows outside the range will be filtered.
@@ -315,7 +411,7 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 mod tests {
     use api::v1::Rows;
     use common_recordbatch::RecordBatches;
-    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::array::{ArrayRef, AsArray, TimestampMillisecondArray};
     use datatypes::arrow::datatypes::TimestampMillisecondType;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
@@ -398,6 +494,8 @@ mod tests {
 
         for (window, expected) in [((0, 3_600), vec![3_599]), ((3_600, 7_200), vec![3_600])] {
             let mut source = CompactionSstReaderBuilder {
+                #[cfg(feature = "enterprise")]
+                remote_read: None,
                 metadata: version.metadata.clone(),
                 sst_layer: region.access_layer.clone(),
                 cache: engine.cache_manager(),
@@ -411,6 +509,7 @@ mod tests {
                 merge_mode: MergeMode::LastRow,
                 read_parallelism: 1,
                 narthex_format: false,
+                ignore_file_not_found: false,
             }
             .build_flat_sst_reader()
             .await
@@ -583,6 +682,8 @@ mod tests {
         assert_eq!(2, inputs.len());
 
         let mut source = CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: engine.cache_manager(),
@@ -593,6 +694,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
         .await
@@ -674,6 +776,8 @@ mod tests {
         assert!(encoded < 1024 * 1024, "{encoded}");
 
         let (_, row_group_size) = CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: engine.cache_manager(),
@@ -684,6 +788,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader_and_row_group_size(102_400)
         .await
@@ -718,6 +823,226 @@ mod tests {
         assert!(
             output.max_row_group_decoded_size >= 512 * 64 * 1024,
             "{output:?}"
+        );
+    }
+
+    /// An input that disappears after its footer was read must fail the stream. The compaction
+    /// edit removes every input, so returning the remaining rows would delete this file's rows.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_reader_fails_when_input_disappears(#[case] flat_format: bool) {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&[1_000, 2_000]),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(1, inputs.len());
+        let built = CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: engine.cache_manager(),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: false,
+        }
+        .build_flat_sst_reader()
+        .await;
+
+        // Remove the object once the footers are resolved; only the data ranges remain.
+        let path = inputs[0].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        let err = match built {
+            Err(e) => e,
+            Ok(mut source) => loop {
+                match source.next_batch().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("reader finished without reporting the missing input"),
+                    Err(e) => break e,
+                }
+            },
+        };
+        assert!(err.is_object_not_found(), "{err:?}");
+    }
+
+    /// The emergency switch shared with the query path also applies to compaction: a missing
+    /// input is read as an empty range and the merge keeps going. The edit it then publishes
+    /// removes that input, so this is an accepted loss, not a repair.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_skips_missing_input_when_configured(#[case] flat_format: bool) {
+        use datatypes::arrow::array::AsArray;
+        use datatypes::arrow::datatypes::TimestampMillisecondType;
+
+        use crate::cache::CacheManager;
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        for ts in [1_000, 3_000] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: rows_at(&[ts]),
+                },
+            )
+            .await;
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let mut inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(2, inputs.len());
+        inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
+        let path = inputs[1].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        // A fresh cache reads the footer from the store instead of the one flush cached.
+        let mut source = CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
+            remote_read: None,
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: true,
+        }
+        .build_flat_sst_reader()
+        .await
+        .unwrap();
+
+        let mut timestamps = Vec::new();
+        while let Some(batch) = source.next_batch().await.unwrap() {
+            timestamps.extend_from_slice(
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values(),
+            );
+        }
+        assert_eq!(vec![1_000], timestamps);
+    }
+
+    #[tokio::test]
+    async fn test_replace_sequences_outside_several_ranges() {
+        let times = [1999, 2000, 2500, 3000, 3001, 4000, 5500, 5501, 5502];
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+            ("key", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+            (
+                "sequence",
+                Arc::new(UInt64Array::from_iter_values(1..=times.len() as u64)),
+            ),
+            ("op", Arc::new(UInt64Array::from(vec![0; times.len()]))),
+        ])
+        .unwrap();
+        // The bounds have other units than the column; the last one rounds up to 5501 ms.
+        let ranges = [
+            (Timestamp::new_second(2), Timestamp::new_second(3)),
+            (
+                Timestamp::new_millisecond(5500),
+                Timestamp::new_microsecond(5_500_001),
+            ),
+        ];
+        let source = FlatSource::new_iter(batch.schema(), Box::new([Ok(batch)].into_iter()));
+        let replaced = replace_sequences_outside(source, TimeUnit::Millisecond, 100, &ranges)
+            .next_batch()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [100, 2, 3, 4, 100, 100, 7, 8, 100],
+            replaced.column(2).as_primitive::<UInt64Type>().values()[..]
         );
     }
 }

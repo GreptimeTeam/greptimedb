@@ -276,14 +276,13 @@ fn hec_event_to_map(
 
 /// Retags `Field` columns to `Tag` per table (identity makes everything a Field) so the
 /// insert path adds them to the primary key. Tags are scoped by table name so a batch
-/// targeting multiple tables can't cross-promote a same-named field. Identity-only:
-/// rebuilds under the default opt.
+/// targeting multiple tables can't cross-promote a same-named field. Identity-only.
+/// Requests stay under their own ContextOpt so per-event hints (ttl, skip_wal, ...) survive.
 fn apply_tag_columns(
-    ctx_req: ContextReq,
+    mut ctx_req: ContextReq,
     tag_columns: &HashMap<String, HashSet<String>>,
 ) -> ContextReq {
-    let mut reqs = ctx_req.all_req().collect::<Vec<_>>();
-    for req in &mut reqs {
+    for req in ctx_req.all_req_mut() {
         let Some(rows) = req.rows.as_mut() else {
             continue;
         };
@@ -296,7 +295,7 @@ fn apply_tag_columns(
             }
         }
     }
-    ContextReq::default_opt_with_reqs(reqs)
+    ctx_req
 }
 
 /// Coerces a Splunk `index` into a valid table name (`NAME_PATTERN`); `None` if empty.
@@ -332,8 +331,14 @@ fn sanitize_index(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn is_splunk_request<B>(req: &axum::extract::Request<B>) -> bool {
-    // Match only `/v1/splunk/<subpath>`
-    req.uri().path().starts_with("/v1/splunk/")
+    // Match only `/v1/splunk/<subpath>`, including inside nested routers where
+    // `req.uri().path()` has the `/v1/splunk` prefix stripped.
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|uri| uri.0.path())
+        .unwrap_or_else(|| req.uri().path());
+    path.starts_with("/v1/splunk/")
 }
 /// Like `ingest_logs_inner`, but retags metadata columns (identity default) before insert.
 async fn ingest_events(
@@ -574,7 +579,7 @@ async fn resolve_pipeline_and_ingest(
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(headers));
 
-    match ingest_events(
+    let result = ingest_events(
         log_state.log_handler,
         pipeline,
         requests,
@@ -583,24 +588,54 @@ async fn resolve_pipeline_and_ingest(
         tag_columns,
         apply_tags,
     )
-    .await
-    {
+    .await;
+    hec_ingest_response(result)
+}
+
+/// Insert failures come back as `Ok(HttpResponse::Error)`, so they are matched
+/// before the success arm.
+fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
+    let (status_code, msg) = match result {
+        Ok(HttpResponse::Error(resp)) => (
+            common_error::status_code::StatusCode::from_u32(resp.code())
+                .unwrap_or(common_error::status_code::StatusCode::Unknown),
+            resp.into_message(),
+        ),
         // HEC code 0 == "Success".
-        Ok(_) => hec_response(StatusCode::OK, 0, "Success"),
+        Ok(_) => return hec_response(StatusCode::OK, 0, "Success"),
         Err(e) => {
             error!(e; "failed to ingest splunk hec events");
-            // client errors -> HEC code 6, else 8.
-            let status = status_code_to_http_status(&e.status_code());
-            let code = if status.is_client_error() { 6 } else { 8 };
-            let msg = e.to_string();
-            hec_response(status, code, &msg)
+            (e.status_code(), e.to_string())
         }
-    }
+    };
+    // client errors -> HEC code 6, else 8.
+    let status = status_code_to_http_status(&status_code);
+    let code = if status.is_client_error() { 6 } else { 8 };
+    hec_response(status, code, &msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::result::error_result::ErrorResponse;
+
+    #[tokio::test]
+    async fn failed_insert_is_not_acknowledged_as_success() {
+        let result = Ok(HttpResponse::Error(ErrorResponse::from_error_message(
+            common_error::status_code::StatusCode::TableNotFound,
+            "Table not found: missing_idx".to_string(),
+        )));
+
+        let resp = hec_ingest_response(result);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"text": "Table not found: missing_idx", "code": 6})
+        );
+    }
 
     fn events_for(body: &[u8]) -> Vec<VrlValue> {
         parse_hec_events(body).unwrap()
@@ -1104,6 +1139,49 @@ mod tests {
             Some(VrlValue::Timestamp(dt)) if dt.timestamp() == 1781714234
         ));
         assert!(matches!(m.get("event"), Some(VrlValue::Bytes(_)))); // event is a string
+    }
+
+    #[test]
+    fn tag_promotion_keeps_per_request_hints() {
+        use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequest, Rows};
+        use pipeline::ContextOpt;
+        use table::requests::TTL_KEY;
+
+        // Identity turns a `greptime_ttl` event key into a non-default ContextOpt.
+        let mut hints = VrlValue::Object(BTreeMap::from([(
+            KeyString::from("greptime_ttl"),
+            VrlValue::Bytes("7d".into()),
+        )]));
+        let opt = ContextOpt::from_pipeline_map_to_opt(&mut hints).unwrap();
+        let mut ctx_req = ContextReq::default();
+        ctx_req.add_row(
+            &opt,
+            RowInsertRequest {
+                table_name: "a".to_string(),
+                rows: Some(Rows {
+                    schema: vec![ColumnSchema {
+                        column_name: "host".to_string(),
+                        datatype: ColumnDataType::String as i32,
+                        semantic_type: SemanticType::Field as i32,
+                        datatype_extension: None,
+                        options: None,
+                    }],
+                    rows: vec![],
+                }),
+            },
+        );
+        let tags = HashMap::from([("a".to_string(), HashSet::from(["host".to_string()]))]);
+
+        let out = apply_tag_columns(ctx_req, &tags);
+
+        let batches = out
+            .as_req_iter(Arc::new(QueryContext::with("greptime", "public")))
+            .collect::<Vec<_>>();
+        assert_eq!(batches.len(), 1);
+        let (ctx, reqs) = &batches[0];
+        assert_eq!(ctx.extension(TTL_KEY), Some("7d"));
+        let host = &reqs.inserts[0].rows.as_ref().unwrap().schema[0];
+        assert_eq!(host.semantic_type, SemanticType::Tag as i32);
     }
 
     #[test]

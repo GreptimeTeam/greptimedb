@@ -156,15 +156,24 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
 }
 
 /// Appends a null-free block as eight consecutive byte planes in little-endian order.
-pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
-    out.reserve(values.len() * 8);
-    for byte in 0..8 {
-        out.extend(
-            values
-                .iter()
-                .flatten()
-                .map(|value| value.to_le_bytes()[byte]),
-        );
+pub(crate) fn append_shuffled_float(values: &[f64], out: &mut Vec<u8>) {
+    let start = out.len();
+    let rows = values.len();
+    out.resize(start + rows * 8, 0);
+    let planes = &mut out[start..];
+    let (groups, tail) = values.as_chunks::<8>();
+    for (i, group) in groups.iter().enumerate() {
+        // Transposing an 8x8 byte matrix is its own inverse.
+        let words = transpose_byte_planes(group.map(f64::to_bits));
+        for (byte, word) in words.iter().enumerate() {
+            let at = byte * rows + i * 8;
+            planes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for (row, value) in (rows - tail.len()..).zip(tail) {
+        for (byte, bits) in value.to_le_bytes().into_iter().enumerate() {
+            planes[byte * rows + row] = bits;
+        }
     }
 }
 

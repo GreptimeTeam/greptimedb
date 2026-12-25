@@ -14,7 +14,8 @@
 
 //! Memtable test utilities.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use api::helper::ColumnDataTypeWrapper;
 use api::v1::value::ValueData;
@@ -25,12 +26,13 @@ use datatypes::scalars::ScalarVector;
 use datatypes::schema::ColumnSchema;
 use datatypes::vectors::TimestampMillisecondVector;
 use mito_codec::key_values::KeyValue;
+use snafu::ensure;
 use store_api::metadata::{
     ColumnMetadata, RegionMetadata, RegionMetadataBuilder, RegionMetadataRef,
 };
 use store_api::storage::{ColumnId, RegionId, SequenceNumber};
 
-use crate::error::Result;
+use crate::error::{Result, UnexpectedSnafu};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::{
     BoxedBatchIterator, KeyValues, Memtable, MemtableBuilder, MemtableId, MemtableRanges,
@@ -44,6 +46,9 @@ pub struct EmptyMemtable {
     id: MemtableId,
     /// Time range to return.
     time_range: Option<(Timestamp, Timestamp)>,
+    possibly_flushed: AtomicBool,
+    /// Sequences of the parts that `write_bulk` got, if the first one must fail.
+    bulk_writes: Option<Mutex<Vec<SequenceNumber>>>,
 }
 
 impl EmptyMemtable {
@@ -52,7 +57,19 @@ impl EmptyMemtable {
         EmptyMemtable {
             id,
             time_range: None,
+            possibly_flushed: AtomicBool::new(false),
+            bulk_writes: None,
         }
+    }
+
+    pub(crate) fn fail_first_bulk_write(mut self) -> EmptyMemtable {
+        self.bulk_writes = Some(Mutex::default());
+        self
+    }
+
+    /// Returns the sequences of the parts that `write_bulk` got, including the failed one.
+    pub(crate) fn bulk_writes(&self) -> Vec<SequenceNumber> {
+        self.bulk_writes.as_ref().unwrap().lock().unwrap().clone()
     }
 
     /// Attaches the time range to the memtable.
@@ -67,6 +84,14 @@ impl Memtable for EmptyMemtable {
         self.id
     }
 
+    fn mark_possibly_flushed(&self) {
+        self.possibly_flushed.store(true, Ordering::Relaxed);
+    }
+
+    fn is_possibly_flushed(&self) -> bool {
+        self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
     fn write(&self, _kvs: &KeyValues) -> Result<()> {
         Ok(())
     }
@@ -75,7 +100,18 @@ impl Memtable for EmptyMemtable {
         Ok(())
     }
 
-    fn write_bulk(&self, _part: BulkPart) -> Result<()> {
+    fn write_bulk(&self, part: BulkPart) -> Result<()> {
+        let Some(bulk_writes) = &self.bulk_writes else {
+            return Ok(());
+        };
+        let mut bulk_writes = bulk_writes.lock().unwrap();
+        bulk_writes.push(part.sequence);
+        ensure!(
+            bulk_writes.len() > 1,
+            UnexpectedSnafu {
+                reason: "injected bulk write failure"
+            }
+        );
         Ok(())
     }
 
@@ -115,6 +151,20 @@ pub(crate) struct EmptyMemtableBuilder {}
 impl MemtableBuilder for EmptyMemtableBuilder {
     fn build(&self, id: MemtableId, _metadata: &RegionMetadataRef) -> MemtableRef {
         Arc::new(EmptyMemtable::new(id))
+    }
+
+    fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
+        true
+    }
+}
+
+/// Memtable builder that always returns the same memtable.
+#[derive(Debug)]
+pub(crate) struct SingleMemtableBuilder(pub(crate) Arc<EmptyMemtable>);
+
+impl MemtableBuilder for SingleMemtableBuilder {
+    fn build(&self, _id: MemtableId, _metadata: &RegionMetadataRef) -> MemtableRef {
+        self.0.clone()
     }
 
     fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {

@@ -243,12 +243,6 @@ pub enum Error {
         server: String,
     },
 
-    #[snafu(display("Empty key is not allowed"))]
-    EmptyKey {
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to connect to Etcd"))]
     ConnectEtcd {
         #[snafu(source)]
@@ -1083,8 +1077,8 @@ impl ErrorExt for Error {
             | Error::CreateChannel { .. }
             | Error::BatchGet { .. }
             | Error::Range { .. }
-            | Error::ResponseHeaderNotFound { .. }
             | Error::InvalidHttpBody { .. }
+            | Error::ResponseHeaderNotFound { .. }
             | Error::ExceededRetryLimit { .. }
             | Error::SendShutdownSignal { .. }
             | Error::PushMessage { .. }
@@ -1109,27 +1103,28 @@ impl ErrorExt for Error {
             Error::PruneTaskAlreadyRunning { .. }
             | Error::DrainDatanodeRunning { .. }
             | Error::RetryLater { .. }
-            | Error::MailboxChannelClosed { .. }
-            | Error::IsNotLeader { .. } => StatusCode::IllegalState,
+            | Error::MailboxChannelClosed { .. } => StatusCode::IllegalState,
+            // A transient rejection from an HA follower; clients should retry
+            // against the current leader instead of treating it as a conflict.
+            Error::IsNotLeader { .. } => StatusCode::NotLeader,
             Error::RetryLaterWithSource { source, .. } => source.status_code(),
             Error::SerializePartitionExpr { source, .. }
             | Error::DeserializePartitionExpr { source, .. } => source.status_code(),
 
             Error::Unsupported { .. } => StatusCode::Unsupported,
+            Error::ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
 
-            Error::EmptyKey { .. }
-            | Error::MissingRequiredParameter { .. }
+            Error::MissingRequiredParameter { .. }
             | Error::MissingRequestHeader { .. }
             | Error::InvalidLeaseKey { .. }
             | Error::InvalidInactiveRegionKey { .. }
             | Error::InvalidNodeSchedulingKey { .. }
-            | Error::ParseNum { .. }
             | Error::ParseBool { .. }
+            | Error::ParseNum { .. }
             | Error::ParseAddr { .. }
             | Error::UnsupportedSelectorType { .. }
             | Error::InvalidArguments { .. }
             | Error::ManualGcRejectedByMaintenanceMode { .. }
-            | Error::ProcedureNotFound { .. }
             | Error::TooManyPartitions { .. }
             | Error::TomlFormat { .. }
             | Error::HandlerNotFound { .. }
@@ -1226,6 +1221,7 @@ impl ErrorExt for Error {
             | Error::MailboxTimeout { .. }
             | Error::NoEnoughAvailableNode { .. }
             | Error::NoLeader { .. }
+            | Error::IsNotLeader { .. }
             | Error::PeerUnavailable { .. } => RetryHint::Retryable,
 
             Error::ConnectEtcd { error, .. } => {
@@ -1329,7 +1325,7 @@ pub(crate) fn match_for_io_error(err_status: &tonic::Status) -> Option<&std::io:
 mod tests {
     use std::time::Duration;
 
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{ErrorExt, RetryHint};
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
     use rskafka::BackoffError;
@@ -1337,8 +1333,25 @@ mod tests {
     use snafu::ResultExt;
 
     use super::{
-        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu, GetOffsetSnafu,
+        BuildPartitionClientSnafu, DeallocateRegionsSnafu, DeleteRecordsSnafu,
+        DrainDatanodeRunningSnafu, GetOffsetSnafu, RetryLaterSnafu,
     };
+
+    #[test]
+    fn test_drain_errors_retry_hint() {
+        // The transient RetryLater and the business DrainDatanodeRunning both use
+        // IllegalState (1006) and are distinguished by their retry hint.
+        let retry_later = RetryLaterSnafu {
+            reason: "procedure manager has not completed recovery",
+        }
+        .build();
+        assert_eq!(RetryHint::Retryable, retry_later.retry_hint());
+        assert!(retry_later.is_retryable());
+
+        let drain_running = DrainDatanodeRunningSnafu { node_id: 7_u64 }.build();
+        assert_eq!(RetryHint::NonRetryable, drain_running.retry_hint());
+        assert!(!drain_running.is_retryable());
+    }
 
     fn retry_failed_kafka_error() -> KafkaClientError {
         KafkaClientError::RetryFailed(BackoffError::DeadlineExceded {

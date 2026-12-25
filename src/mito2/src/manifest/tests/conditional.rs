@@ -36,6 +36,7 @@ use store_api::storage::FileId;
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{Error, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::manager::ManifestTarget;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
     LAST_CHECKPOINT_FILE, ManifestObjectStore, checkpoint_file, delta_file, gen_path,
@@ -43,7 +44,7 @@ use crate::manifest::storage::{
 };
 use crate::manifest::tests::utils::{basic_region_metadata, fail_manifest_reads_layer};
 use crate::sst::FormatType;
-use crate::sst::file::FileMeta;
+use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::test_util::{DeltaFaults, encode_delta, nop_action};
 
 fn temp_store() -> (TempDir, ObjectStore) {
@@ -96,7 +97,7 @@ async fn open_manager(options: RegionManifestOptions) -> RegionManifestManager {
 
 async fn commit(manager: &mut RegionManifestManager) -> Result<ManifestVersion> {
     manager
-        .update_with_verification(nop_action(), false, true, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
         .await
 }
 
@@ -157,10 +158,13 @@ fn assert_conflict(error: &Error) {
 
 fn import(file_id: FileId) -> RegionMetaActionList {
     RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-        files_to_add: vec![FileMeta {
-            file_id,
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                file_id,
+                ..Default::default()
+            }
+            .into(),
+        ],
         ..Default::default()
     }))
 }
@@ -175,7 +179,9 @@ async fn test_ordinary_commit_writes_once_without_listing(#[case] conditional: b
     writes.store(0, Ordering::Relaxed);
 
     manager
-        .update_with_verification(nop_action(), false, true, || !conditional)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || {
+            !conditional
+        })
         .await
         .unwrap();
 
@@ -206,7 +212,7 @@ async fn test_list_error_during_verification_conflicts(
     let mut manager = create_manager(options(&store, CompressionType::Gzip, 1, true)).await;
 
     let error = manager
-        .update_with_verification(nop_action(), false, true, || true)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || true)
         .await
         .unwrap_err();
 
@@ -236,17 +242,17 @@ async fn test_compression_settings_share_one_name() {
     let mut compressed = conditional_store(&store, CompressionType::Gzip);
     let data = vec![b'a'; 1024];
 
-    stored.save(1, &data).await.unwrap();
+    stored.save(1, data.as_slice()).await.unwrap();
     let stored_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert!(stored_object.len() > data.len());
 
     // A retry by a writer with the other setting succeeds and leaves the object alone.
-    compressed.save(1, &data).await.unwrap();
+    compressed.save(1, data.as_slice()).await.unwrap();
     let retried_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert_eq!(stored_object, retried_object);
     assert_eq!(stored_object.len() as u64, compressed.total_manifest_size());
 
-    compressed.save(2, &data).await.unwrap();
+    compressed.save(2, data.as_slice()).await.unwrap();
     assert!(store.read(&delta_key(2)).await.unwrap().len() < data.len());
     assert_eq!(
         vec![(1, data.clone()), (2, data)],
@@ -277,7 +283,7 @@ async fn test_existing_delta_conflicts(#[case] undecodable: bool, #[case] unread
     };
 
     let error = conditional_store(&writer_store, CompressionType::Gzip)
-        .save(1, b"mine")
+        .save(1, b"mine".as_slice())
         .await
         .unwrap_err();
 
@@ -315,7 +321,7 @@ async fn test_stale_checkpoint_pointer_does_not_hide_newer_edits() {
         manager.wait_for_pending_checkpoint().await;
     }
     manager
-        .update_with_verification(nop_action(), false, false, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, false, || false)
         .await
         .unwrap();
     store.write(&pointer, stale_pointer).await.unwrap();
@@ -364,7 +370,12 @@ async fn test_recovery_with_a_legacy_gap(
     let mut manager = create_manager(legacy.clone()).await;
     for allow_checkpoint in [checkpoint, false, false, false] {
         manager
-            .update_with_verification(nop_action(), false, allow_checkpoint, || false)
+            .update_with_verification(
+                nop_action(),
+                ManifestTarget::Committed,
+                allow_checkpoint,
+                || false,
+            )
             .await
             .unwrap();
         manager.wait_for_pending_checkpoint().await;
@@ -549,9 +560,8 @@ async fn test_backend_without_conditional_create_is_refused_at_open() {
     let (_dir, store) = temp_store();
     let compress_type = CompressionType::Gzip;
     create_manager(options(&store, compress_type, 0, false)).await;
-    let unsupported = store.layer(CapabilityOverrideLayer::new(|mut capability| {
-        capability.write_with_if_not_exists = false;
-        capability
+    let unsupported = store.layer(CapabilityOverrideLayer::new(|capability| {
+        capability.with_write_with_if_not_exists(false)
     }));
 
     let conditional = options(&unsupported, compress_type, 0, true);
@@ -589,6 +599,72 @@ async fn test_deltas_are_readable_across_modes(
 
     assert_eq!(1, reader.last_version());
     assert_eq!(2, commit(&mut reader).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_staged_edit_shares_decoded_file_metadata() {
+    let (_dir, store) = temp_store();
+    let mut manager = create_manager(options(&store, CompressionType::Uncompressed, 0, true)).await;
+    let actions = RegionMetaActionList::decode(include_bytes!(
+        "../../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected a file edit");
+    };
+    let file = edit.files_to_add[0].clone();
+    let index = edit.series_indexes_to_add[0].clone();
+    manager.update(actions, true).await.unwrap();
+    let staged = manager.staging_manifest().unwrap();
+    let (_, committed) = manager.commit_staged(|| false).await.unwrap();
+    let (_, _, applied) = committed.split_region_change_and_edit();
+    for manifest in [staged, manager.manifest()] {
+        assert!(FileMetaRef::ptr_eq(&file, &manifest.files[&file.file_id]));
+        assert!(FileMetaRef::ptr_eq(
+            &index,
+            &manifest.series_indexes[&index.file_id]
+        ));
+    }
+    assert!(FileMetaRef::ptr_eq(&file, &applied.files_to_add[0]));
+    assert!(FileMetaRef::ptr_eq(
+        &index,
+        &applied.series_indexes_to_add[0]
+    ));
+}
+
+#[tokio::test]
+async fn test_uncompressed_staged_retry_preserves_delta_bytes() {
+    let (_dir, store) = temp_store();
+    let faults = DeltaFaults::default();
+    let store = store.layer(faults.layer());
+    let mut manager =
+        create_manager(options(&store, CompressionType::Uncompressed, 0, false)).await;
+    let imported = FileId::random();
+    let actions = import(imported);
+    let expected = actions.encode().unwrap();
+    manager.update(actions, true).await.unwrap();
+
+    faults.lose_next_response();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(error.may_have_persisted_manifest_update());
+    let landed = store.read(&delta_file(1)).await.unwrap().to_vec();
+    assert_eq!(expected, landed);
+
+    // A refused retry cannot rule out the earlier write. The staged content stays sealed.
+    faults.reject_next_write();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(!error.may_have_persisted_manifest_update());
+    assert!(matches!(
+        manager.update(import(FileId::random()), true).await,
+        Err(Error::EndStagingPending { .. })
+    ));
+
+    let (version, _) = manager.commit_staged(|| false).await.unwrap();
+    assert_eq!(
+        landed,
+        store.read(&delta_file(version)).await.unwrap().to_vec()
+    );
+    assert!(manager.manifest().files.contains_key(&imported));
 }
 
 #[tokio::test]

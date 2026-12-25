@@ -83,7 +83,6 @@ mod tests {
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType as ArrowDataType, Field};
     use async_trait::async_trait;
-    use catalog::CatalogManagerRef;
     use common_macro::admin_fn;
     use common_meta::rpc::procedure::{
         GcRegionsRequest, GcResponse, GcTableRequest, ManageRegionFollowerRequest,
@@ -162,9 +161,6 @@ mod tests {
             _query_ctx: QueryContextRef,
             _request: ManageRegionFollowerRequest,
         ) -> Result<()> {
-            unreachable!()
-        }
-        fn catalog_manager(&self) -> &CatalogManagerRef {
             unreachable!()
         }
         async fn gc_regions(&self, _: QueryContextRef, _: GcRegionsRequest) -> Result<GcResponse> {

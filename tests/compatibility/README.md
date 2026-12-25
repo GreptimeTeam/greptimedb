@@ -32,7 +32,7 @@ checks the sampled encoder against independent Prometheus protobuf values,
 including exact integer counts, custom bounds, and NaN payloads:
 
 ```shell
-cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
 ```
 
 The [legacy region lease fixture](wire/candidate_lease_id/README.md) checks that a
@@ -41,6 +41,13 @@ as before the field existed:
 
 ```shell
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
+```
+
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
 ```
 
 The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
@@ -66,6 +73,22 @@ layout before them:
 cargo nextest run -p common-meta -E 'test(test_downgrade_region_reply_flags_wire)'
 ```
 
+The [table watermark fixture](wire/table_watermark/README.md) checks that the metrics of a
+record batch stream without a table watermark decode and encode as before the field existed,
+and that a watermark only adds its own key:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in
@@ -73,11 +96,19 @@ The status encoder test checks that a schema mismatch sends code 1011 in
 1011 and the column diagnostic after reading the first result batch.
 
 ```shell
-cargo nextest run -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
+cargo nextest run -p servers-api -p servers -E 'test(collect_recordbatch_preserves_poll_stream_status_in_tonic_status) | test(test_flight_schema_type_mismatch_after_batch)'
 ```
 
 During a rolling upgrade, an older metasrv that does not recognize code 1011
 can forward the error as Internal (1003) and mask the column diagnostic.
+
+### Procedure lookup status metadata
+
+During a rolling upgrade, a new metasrv returns gRPC `NotFound` with Greptime
+code `1013` when it has no state for a valid procedure ID. An older frontend
+running `procedure_state` does not recognize `1013` and reports
+`Internal error: 1003` instead of the procedure-not-found message. This does
+not affect HTTP clients querying the upgraded metasrv directly.
 
 ## Region option fixtures
 
@@ -115,6 +146,15 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
+verifies that neither layout writes key frames, and reads legacy samples after
+corrupting only their key frames.
+`legacy_narthex_sample_tail_keeps_physical_sequences` opens a sample SST with the
+frozen legacy descriptor. Without an explicit `use_file_sequence` opt-in, local
+reads retain the physical sequences even when they are all zero.
+`version_1_index_reads_unpruned_and_merges_into_version_2` opens a frozen series
+index of file version 1, which has no per-series time bounds, and merges it into
+the current version.
 
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).

@@ -19,7 +19,6 @@ use common_telemetry::warn;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{Like, ScalarFunction};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
-use datatypes::schema::FulltextBackend;
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -35,10 +34,9 @@ use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
 /// A request for fulltext index.
 ///
-/// It contains all the queries and terms for a column.
+/// It contains all the terms and patterns for a column.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FulltextRequest {
-    pub queries: Vec<FulltextQuery>,
     pub terms: Vec<FulltextTerm>,
     pub likes: Vec<FulltextLike>,
     pub regexes: Vec<FulltextRegex>,
@@ -48,12 +46,6 @@ pub struct FulltextRequest {
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
 }
-
-/// A query to be matched in fulltext index.
-///
-/// `query` is the query to be matched, e.g. "+foo -bar" in `SELECT * FROM t WHERE matches(text, "+foo -bar")`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FulltextQuery(pub String);
 
 /// A term to be matched in fulltext index.
 ///
@@ -110,6 +102,7 @@ pub struct FulltextIndexApplierBuilder<'a> {
     puffin_manager_factory: PuffinManagerFactory,
     metadata: &'a RegionMetadata,
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
     puffin_metadata_cache: Option<PuffinMetadataCacheRef>,
     bloom_filter_cache: Option<BloomFilterIndexCacheRef>,
 }
@@ -130,14 +123,20 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             puffin_manager_factory,
             metadata,
             file_cache: None,
+            download_on_miss: false,
             puffin_metadata_cache: None,
             bloom_filter_cache: None,
         }
     }
 
     /// Sets the file cache to be used by the `FulltextIndexApplier`.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -175,7 +174,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 self.puffin_manager_factory,
                 self.metadata,
             )
-            .with_file_cache(self.file_cache)
+            .with_file_cache(self.file_cache, self.download_on_miss)
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_bloom_filter_cache(self.bloom_filter_cache)
         }))
@@ -207,10 +206,12 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         }
     }
 
-    /// Extracts an `OR` chain of `matches_term`/`LIKE`/`~` branches as one group of probes.
+    /// Extracts an `OR` chain of `matches_term`/`LIKE`/`~` branches as one group per
+    /// index target present in every branch.
     ///
-    /// A chain with any branch this cannot probe yields no group: pruning on the
-    /// remaining branches could drop matching rows.
+    /// A branch's `AND` leaves are split by target, and a target missing from any
+    /// branch yields no group: pruning on the remaining branches could drop matching
+    /// rows.
     fn extract_or_request(
         expr: &Expr,
         metadata: &RegionMetadata,
@@ -220,31 +221,30 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         if !Self::flatten_or_branches(metadata, expr, &mut branches)? {
             return Ok(());
         }
-        let Some((target, _)) = branches.first().cloned() else {
+        let mut branches = branches.into_iter();
+        let Some(first) = branches.next() else {
             return Ok(());
         };
-        if branches
-            .iter()
-            .any(|(branch_target, _)| *branch_target != target)
-        {
-            return Ok(());
+        let remaining = branches.as_mut_slice();
+        for (target, first_branch) in first {
+            if let Some(group) = std::iter::once(Some(first_branch))
+                .chain(remaining.iter_mut().map(|branch| branch.remove(&target)))
+                .collect::<Option<Vec<_>>>()
+            {
+                requests.entry(target).or_default().or_groups.push(group);
+            }
         }
-
-        requests
-            .entry(target)
-            .or_default()
-            .or_groups
-            .push(branches.into_iter().map(|(_, branch)| branch).collect());
         Ok(())
     }
 
-    /// Collects the branches of an `OR` chain in order.
+    /// Collects the branches of an `OR` chain in order, with each branch's leaves
+    /// grouped by index target.
     ///
     /// Returns `false` if any operand is neither a probeable leaf nor a chain of them.
     fn flatten_or_branches(
         metadata: &RegionMetadata,
         expr: &Expr,
-        branches: &mut Vec<(IndexTarget, OrBranch)>,
+        branches: &mut Vec<BTreeMap<IndexTarget, OrBranch>>,
     ) -> Result<bool> {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
@@ -256,50 +256,38 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             let right_ok = Self::flatten_or_branches(metadata, right, branches)?;
             return Ok(left_ok && right_ok);
         }
-        let Some(branch) = Self::expr_to_or_branch(metadata, expr)? else {
+        let mut branch = BTreeMap::new();
+        if !Self::collect_or_branch_leaves(metadata, expr, &mut branch)? {
             return Ok(false);
-        };
+        }
         branches.push(branch);
         Ok(true)
     }
 
-    /// Collects the leaves of one operand of an `OR` chain on their index target.
+    /// Collects the leaves of one operand of an `OR` chain into `branch`, grouped by
+    /// index target.
     ///
-    /// A leaf contributes itself; a chain of `AND` contributes the leaves of its
-    /// children, since a branch matches only if every one of them does. A conjunct
-    /// this cannot probe is skipped instead of fatal: it only narrows the branch, so
+    /// A leaf contributes itself; a chain of `AND` accumulates into the same map,
+    /// since a branch matches only if every one of its leaves does. A conjunct this
+    /// cannot probe is skipped instead of fatal: it only narrows the branch, so
     /// pruning on the leaves that remain stays sound.
     ///
-    /// `None` means the operand holds no evidence at all, which drops the chain when
-    /// the operand stands for a whole branch. `OR` groups only feed the bloom coarse
-    /// pass, so a leaf on another backend never contributes evidence either.
-    fn expr_to_or_branch(
+    /// Returns `false` when the operand holds no evidence at all, which drops the
+    /// chain when the operand stands for a whole branch.
+    fn collect_or_branch_leaves(
         metadata: &RegionMetadata,
         expr: &Expr,
-    ) -> Result<Option<(IndexTarget, OrBranch)>> {
+        branch: &mut BTreeMap<IndexTarget, OrBranch>,
+    ) -> Result<bool> {
         if let Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::And,
             right,
         }) = expr
         {
-            let left = Self::expr_to_or_branch(metadata, left)?;
-            let right = Self::expr_to_or_branch(metadata, right)?;
-            return Ok(match (left, right) {
-                (Some((left_target, mut branch)), Some((right_target, right_branch))) => {
-                    if left_target != right_target {
-                        return Ok(None);
-                    }
-                    // Repeating a leaf is harmless: a branch's probes are deduplicated
-                    // before they become clauses.
-                    branch.leaves.extend(right_branch.leaves);
-                    Some((left_target, branch))
-                }
-                // An unprobeable conjunct only narrows the branch, so pruning on the
-                // operand that does have leaves stays sound.
-                (Some(branch), None) | (None, Some(branch)) => Some(branch),
-                (None, None) => None,
-            });
+            let left = Self::collect_or_branch_leaves(metadata, left, branch)?;
+            let right = Self::collect_or_branch_leaves(metadata, right, branch)?;
+            return Ok(left || right);
         }
 
         let leaf = match expr {
@@ -316,15 +304,14 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
             _ => None,
         };
         let Some((target, leaf)) = leaf else {
-            return Ok(None);
+            return Ok(false);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
-            return Ok(None);
-        }
-        Ok(Some((target, OrBranch { leaves: vec![leaf] })))
+        branch
+            .entry(target)
+            .or_insert_with(|| OrBranch { leaves: Vec::new() })
+            .leaves
+            .push(leaf);
+        Ok(true)
     }
 
     fn extract_request(
@@ -350,43 +337,13 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 }
             }
             Expr::ScalarFunction(func) => {
-                if let Some((target, query)) = Self::expr_to_query(metadata, func)? {
-                    requests.entry(target).or_default().queries.push(query);
-                } else if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
+                if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
                     requests.entry(target).or_default().terms.push(term);
                 }
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn expr_to_query(
-        metadata: &RegionMetadata,
-        f: &ScalarFunction,
-    ) -> Result<Option<(IndexTarget, FulltextQuery)>> {
-        if f.name() != "matches" {
-            return Ok(None);
-        }
-        if f.args.len() != 2 {
-            return Ok(None);
-        }
-
-        let Some(target) = Self::index_target_from_expr(metadata, &f.args[0])? else {
-            return Ok(None);
-        };
-
-        let Expr::Literal(
-            ScalarValue::Utf8(Some(query))
-            | ScalarValue::LargeUtf8(Some(query))
-            | ScalarValue::Utf8View(Some(query)),
-            _,
-        ) = &f.args[1]
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some((target, FulltextQuery(query.clone()))))
     }
 
     fn expr_to_term(
@@ -404,6 +361,9 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
+        if fulltext_target_options(metadata, &target)?.is_none() {
+            return Ok(None);
+        }
 
         let Expr::Literal(
             ScalarValue::Utf8(Some(term))
@@ -442,10 +402,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
+        if fulltext_target_options(metadata, &target)?.is_none() {
             return Ok(None);
         }
 
@@ -471,7 +428,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         )))
     }
 
-    /// Resolves `col ~ pattern` to a bloom fulltext index target and its pattern.
+    /// Resolves `col ~ pattern` to a fulltext index target and its pattern.
     ///
     /// Returns `None` when the pattern yields no probe: a request without probes
     /// only costs an index read.
@@ -484,10 +441,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
+        if fulltext_target_options(metadata, &target)?.is_none() {
             return Ok(None);
         }
 
@@ -566,6 +520,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    use datatypes::schema::FulltextBackend;
     use std::sync::Arc;
 
     use common_function::function::FunctionRef;
@@ -599,14 +554,6 @@ mod tests {
             ScalarValue::Utf8View(Some("error timeout".into())),
         ] {
             let expr = json_expr("$.message", Some(ScalarValue::Utf8View(None)));
-            let query = ScalarFunction::new_udf(
-                matches_func(),
-                vec![expr.clone(), Expr::Literal(literal.clone(), None)],
-            );
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_query(&metadata, &query).unwrap(),
-                Some((target.clone(), FulltextQuery("error timeout".into())))
-            );
             for lowered in [false, true] {
                 let expr = if lowered {
                     lower().call(vec![expr.clone()])
@@ -782,15 +729,15 @@ mod tests {
             assert!(requests.is_empty(), "{expr}");
         }
 
-        // Another backend or no index at all has no bloom tokens to probe.
-        for metadata in [
-            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
-            mock_metadata_without_fulltext(),
+        // Both backends are probed; a column without an index is not.
+        for (metadata, indexed) in [
+            (mock_metadata_with_fulltext(FulltextBackend::Tantivy), true),
+            (mock_metadata_without_fulltext(), false),
         ] {
             let expr = regex_expr(datafusion_expr::col("text"), pattern.lit());
             let mut requests = BTreeMap::new();
             FulltextIndexApplierBuilder::extract_requests(&expr, &metadata, &mut requests);
-            assert!(requests.is_empty(), "{expr}");
+            assert_eq!(!requests.is_empty(), indexed, "{expr}");
         }
 
         // A JSON path resolves through its fulltext hint.
@@ -824,9 +771,6 @@ mod tests {
             }),
         ] {
             let enabled = options.as_ref().is_some_and(|options| options.enable);
-            let bloom_enabled = options
-                .as_ref()
-                .is_some_and(|options| options.enable && options.backend == FulltextBackend::Bloom);
             let mut metadata = mock_metadata_without_fulltext();
             if let Some(options) = options {
                 metadata.column_metadatas[0]
@@ -836,9 +780,11 @@ mod tests {
             }
             let column = datafusion_expr::col("text");
             let expressions = [
+                // `matches` reaches the index only after it is simplified into
+                // `matches_term` predicates.
                 (
                     matches_func().call(vec![column.clone(), "error".lit()]),
-                    enabled,
+                    false,
                 ),
                 (
                     matches_term_func().call(vec![column.clone(), "error".lit()]),
@@ -849,7 +795,7 @@ mod tests {
                         .call(vec![lower().call(vec![column.clone()]), "error".lit()]),
                     enabled,
                 ),
-                (column.like("%error timeout retry%".lit()), bloom_enabled),
+                (column.like("%error timeout retry%".lit()), enabled),
             ];
             for (expr, expected) in expressions {
                 let mut requests = BTreeMap::new();
@@ -857,89 +803,6 @@ mod tests {
                 assert_eq!(!requests.is_empty(), expected, "{expr}");
             }
         }
-    }
-
-    #[test]
-    fn test_expr_to_query_basic() {
-        let metadata = mock_metadata();
-        for literal in [
-            ScalarValue::Utf8(Some("foo".into())),
-            ScalarValue::LargeUtf8(Some("foo".into())),
-            ScalarValue::Utf8View(Some("foo".into())),
-        ] {
-            let func = ScalarFunction::new_udf(
-                matches_func(),
-                vec![datafusion_expr::col("text"), Expr::Literal(literal, None)],
-            );
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_query(&metadata, &func).unwrap(),
-                Some((IndexTarget::ColumnId(1), FulltextQuery("foo".into())))
-            );
-        }
-    }
-
-    #[test]
-    fn test_expr_to_query_wrong_num_args() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text"))],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_not_found_column() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("not_found")), "foo".lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_column_wrong_data_type() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("ts")), "foo".lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_pattern_not_string() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), 42.lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
@@ -1053,26 +916,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_requests() {
-        let metadata = mock_metadata();
-
-        // Create a matches expression
-        let matches_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "foo".lit()],
-            func: matches_func(),
-        });
-
-        let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(&matches_expr, &metadata, &mut requests);
-
-        assert_eq!(requests.len(), 1);
-        let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
-        assert_eq!(request.queries.len(), 1);
-        assert_eq!(request.terms.len(), 0);
-        assert_eq!(request.queries[0], FulltextQuery("foo".to_string()));
-    }
-
-    #[test]
     fn test_expr_to_like() {
         let like = |negated, case_insensitive, escape_char, pattern: &str| Like {
             negated,
@@ -1129,19 +972,17 @@ mod tests {
                 None
             );
         }
-        // Only columns with a bloom fulltext index.
-        for metadata in [
-            mock_metadata_without_fulltext(),
-            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+        // Both backends are probed; a column without an index is not.
+        for (metadata, indexed) in [
+            (mock_metadata_with_fulltext(FulltextBackend::Tantivy), true),
+            (mock_metadata_without_fulltext(), false),
         ] {
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_like(
-                    &metadata,
-                    &like(false, false, None, "%foo bar baz%")
-                )
-                .unwrap(),
-                None
-            );
+            let request = FulltextIndexApplierBuilder::expr_to_like(
+                &metadata,
+                &like(false, false, None, "%foo bar baz%"),
+            )
+            .unwrap();
+            assert_eq!(request.is_some(), indexed);
         }
     }
 
@@ -1151,7 +992,7 @@ mod tests {
             enable: true,
             ..Default::default()
         }));
-        let ordinary = matches_func().call(vec![datafusion_expr::col("text"), "error".lit()]);
+        let ordinary = matches_term_func().call(vec![datafusion_expr::col("text"), "error".lit()]);
         let json = matches_term_func().call(vec![json_expr("$.message", None), "error".lit()]);
         let ordinary_target = IndexTarget::ColumnId(1);
         let json_target = IndexTarget::new_json_path(3, vec!["message".into()]).unwrap();
@@ -1203,7 +1044,6 @@ mod tests {
             },
         )]);
         for invalid in [
-            matches_func().call(vec![column.clone(), "error".lit()]),
             matches_term_func().call(vec![column.clone(), "error".lit()]),
             column.like("%error timeout%".lit()),
         ] {
@@ -1222,46 +1062,6 @@ mod tests {
                 requests.clear();
             }
         }
-    }
-
-    #[test]
-    fn test_extract_multiple_requests() {
-        let metadata = mock_metadata();
-
-        // Create a matches expression
-        let matches_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "foo".lit()],
-            func: matches_func(),
-        });
-
-        // Create a matches_term expression
-        let matches_term_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "bar".lit()],
-            func: matches_term_func(),
-        });
-
-        // Create a binary expression combining both
-        let binary_expr = Expr::BinaryExpr(BinaryExpr {
-            left: Box::new(matches_expr),
-            op: Operator::And,
-            right: Box::new(matches_term_expr),
-        });
-
-        let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(&binary_expr, &metadata, &mut requests);
-
-        assert_eq!(requests.len(), 1);
-        let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
-        assert_eq!(request.queries.len(), 1);
-        assert_eq!(request.terms.len(), 1);
-        assert_eq!(request.queries[0], FulltextQuery("foo".to_string()));
-        assert_eq!(
-            request.terms[0],
-            FulltextTerm {
-                col_lowered: false,
-                term: "bar".to_string(),
-            }
-        );
     }
 
     fn term(text: &str, col_lowered: bool) -> Expr {
@@ -1363,20 +1163,20 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_requests_or_requires_bloom_target() {
+    fn test_extract_requests_or_on_either_backend() {
         let chain = term("alpha", false).or(term("beta", false).and(term("gamma", false)));
-
-        let tantivy = mock_metadata_with_fulltext(FulltextBackend::Tantivy);
-        assert!(extract(&chain, &tantivy).is_empty(), "{chain}");
-
-        let bloom = mock_metadata();
-        assert_eq!(
-            or_branches(&extract(&chain, &bloom)),
-            vec![vec![
-                branch(vec![term_leaf("alpha", false)]),
-                branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
-            ]]
-        );
+        for metadata in [
+            mock_metadata(),
+            mock_metadata_with_fulltext(FulltextBackend::Tantivy),
+        ] {
+            assert_eq!(
+                or_branches(&extract(&chain, &metadata)),
+                vec![vec![
+                    branch(vec![term_leaf("alpha", false)]),
+                    branch(vec![term_leaf("beta", false), term_leaf("gamma", false)]),
+                ]]
+            );
+        }
     }
 
     #[test]
@@ -1627,19 +1427,18 @@ mod tests {
     fn test_extract_requests_or_rejects_different_targets() {
         let metadata = json_metadata(Some(FulltextOptions {
             enable: true,
+            backend: FulltextBackend::Bloom,
             ..Default::default()
         }));
         let ordinary = term("error", false);
         let json = matches_term_func().call(vec![json_expr("$.message", None), "error".lit()]);
+        let error_branch = branch(vec![term_leaf("error", false)]);
         for expr in [
             ordinary.clone().or(json.clone()),
             json.clone().or(ordinary.clone()),
-            // A third leaf on the other target rejects the whole chain.
+            // A third leaf on the other target drops every group.
             ordinary.clone().or(ordinary.clone()).or(json.clone()),
             ordinary.clone().or(json.clone().or(term("error", false))),
-            // A conjunction mixing the two targets rejects the whole chain too.
-            ordinary.clone().or(ordinary.clone().and(json.clone())),
-            ordinary.clone().or(json.clone().and(ordinary.clone())),
             ordinary
                 .clone()
                 .or(json.clone().or(ordinary.clone().and(json.clone()))),
@@ -1647,5 +1446,89 @@ mod tests {
             let requests = extract(&expr, &metadata);
             assert!(requests.is_empty(), "{expr}");
         }
+        // A target present in every branch keeps its leaves even when a branch
+        // also holds a conjunction on another target.
+        for expr in [
+            ordinary.clone().or(ordinary.clone().and(json.clone())),
+            ordinary.clone().or(json.clone().and(ordinary.clone())),
+            ordinary.clone().and(json.clone()).or(ordinary.clone()),
+        ] {
+            let requests = extract(&expr, &metadata);
+            assert_eq!(
+                or_branches(&requests),
+                vec![vec![error_branch.clone(), error_branch.clone()]],
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_requests_or_same_target_with_other_target_conjunct() {
+        let metadata = json_metadata(Some(FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            ..Default::default()
+        }));
+        let regex_b = Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(json_expr("$.message", None)),
+            op: Operator::RegexMatch,
+            right: Box::new("code=beta st.tus".lit()),
+        });
+        // `alpha(a) OR (beta(a) AND regex(b))` emits only target `a`'s group;
+        // `regex(b)` has no branch to join on `b` and only narrows its own branch.
+        let requests = extract(
+            &term("alpha", false).or(term("beta", false).and(regex_b)),
+            &metadata,
+        );
+        assert_eq!(
+            or_branches(&requests),
+            vec![vec![
+                branch(vec![term_leaf("alpha", false)]),
+                branch(vec![term_leaf("beta", false)]),
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_extract_requests_or_common_targets_with_like() {
+        let metadata = json_metadata(Some(FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Bloom,
+            ..Default::default()
+        }));
+        let ordinary = IndexTarget::ColumnId(1);
+        let json_target = IndexTarget::new_json_path(3, vec!["message".into()]).unwrap();
+        let json_term =
+            |term: &str| matches_term_func().call(vec![json_expr("$.message", None), term.lit()]);
+        let like = datafusion_expr::col("text").like("% gamma theta%".lit());
+        let expr = term("alpha", false)
+            .and(json_term("beta"))
+            .or(like.and(json_term("delta")));
+        let requests = extract(&expr, &metadata);
+        assert_eq!(
+            requests,
+            BTreeMap::from([
+                (
+                    ordinary,
+                    FulltextRequest {
+                        or_groups: vec![vec![
+                            branch(vec![term_leaf("alpha", false)]),
+                            branch(vec![like_leaf("% gamma theta%")]),
+                        ]],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    json_target,
+                    FulltextRequest {
+                        or_groups: vec![vec![
+                            branch(vec![term_leaf("beta", false)]),
+                            branch(vec![term_leaf("delta", false)]),
+                        ]],
+                        ..Default::default()
+                    },
+                ),
+            ])
+        );
     }
 }

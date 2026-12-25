@@ -29,7 +29,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
 | `read` | `src/mito2/src/read/` | `ScanRegion`, merge, dedup, projection, streaming |
 | `manifest` | `src/mito2/src/manifest/` | `RegionManifestManager`, manifest actions/edits |
-| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches |
+| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches, and the optional [`RemoteCache`](src/cache/remote_cache.rs) hook |
 | `gc` | `src/mito2/src/gc.rs`, `src/mito2/src/gc/` | Dropped-file cleanup worker |
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
@@ -47,14 +47,32 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
+its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
+those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
+memtable writes finish.
+Every region state or schema change the worker makes drains the writes in flight first
+(`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
+flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
+worker and may change the partition expression meanwhile, but not the columns. The Leader lease may
+expire while a write is in flight; applying the write checks it. Until it is applied, a write's
+estimated size counts toward the engine's rejection limit, its region's stall and rejection limits
+and, for a staging region, the staging limit.
+
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID
 and TSID first, then non-null labels in label-name order.
 
 ## Read path
 
-`MitoEngine::handle_query` (`engine.rs`) → `read/scan_region.rs` takes an
-immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
+`MitoEngine::handle_query` → `MitoEngine::read_snapshot` (`engine.rs`) pins
+the region version and samples its role under the version read lock.
+`RegionReadSnapshot::scan_region` checks the request's replica requirement
+against that role. Callers that check the role before collecting statistics
+or scanning must use the same snapshot for that operation.
+
+`read/scan_region.rs` scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
@@ -82,6 +100,32 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 ## When you change X, also touch Y
 
+- **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
+  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
+  write cache misses, each range-read batch querying the cache once for one
+  physical object, and fall back to the object store for the ranges it cannot
+  answer. A merge output is shared only when the picker authorized a window:
+  `PickerOutput.cache_window_start` reaches `CompactionUnit` and
+  `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
+  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
+  cache. Local unit execution, including a fallback after a rejected remote
+  submission, authorizes nothing. Read routing may report an unknown window as
+  `0`, but a write authorization only matches a successfully aligned window.
+  The writer checks the bypass budget before splitting the upload into chunks.
+  If one encoded row group exceeds the budget, the writer skips caching for
+  the entire SST and continues the upload.
+  A bypass cancels its forwarding task on every unsuccessful end, including a
+  queue that cannot take the Finish frame; only a queued Finish hands the
+  stream to the consumer. Without the feature the engine has no cache module,
+  no bypass, and no read or write hook; `PickerOutput.cache_window_start`
+  remains as inert plan metadata.
+  `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
+  Without an installed plugin nothing changes.
+- **Local file cache** (`cache/local.rs`, `cache/file_cache.rs`): the directory lock must
+  cover every live reader and the initialization cleanup. A `Lease` must cover the open
+  descriptor and each blocking read that still uses it. An invalidation holds the name
+  reservation until its file and index entry are gone, so no replacement is published in
+  between.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
@@ -91,7 +135,7 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 - **SST layout** (`sst/`): readers must stay compatible with existing files.
 - **Narthex metadata**: the [samples](../../docs/formats/mito-samples.md) and
   [series](../../docs/formats/mito-series.md) descriptors live in part tails.
-  The region manifest owns the inventory and certified series window. Verify
+  The region manifest owns the file inventory and time bounds. Verify
   reader, writer, and byte-copy behavior when changing descriptors.
   [Narthex samples](../../docs/formats/mito-samples.md) use series blocks or
   Arrow IPC with a shared part tail. The region manifest records each part and
@@ -103,15 +147,16 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   SST also needs `FileMeta::dedup_marker_trusted`. Old manifests default this
   field to false. External imports cannot establish trust, and internal file
   transfers preserve it.
+- **Sketch reads** (`engine/sketch.rs`): each query pins one `RegionIndexSnapshot`.
+  All columns and operations share the same file selection.
 - **Index extensions**: shared contracts and provider validation live in `sst/index/registry.rs`;
   typed sketch options are enterprise-gated. Lifecycle and failure tests live in
   `engine/index_build_test.rs` and `compaction/`. A background rebuild must not replace a file
   that carries extension indexes (`worker/handle_rebuild_index.rs::needs_background_indexes`).
-- **Narthex series maintenance** (`series_index/task.rs`) streams exact keys from pinned
-  Narthex files and publishes index replacements through a region manifest edit.
-  The last numbered series part holds the inline catalog. The region manifest
-  owns part sizes and certified coverage. Reader handles pin retired files.
-- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks the sequence domain,
+- **Narthex series maintenance** (`series_index/task.rs`) merges and expires
+  series files independently of sample SSTs. The last numbered series part holds
+  the inline catalog. Reader handles pin retired files.
+- **Series discovery** (`read/series_scan/prepared/narthex.rs`) checks time bounds,
   schema and required artifacts before skipping sample keys. Samples and live memtables
   determine visibility. The series and sample wire formats are documented in
   `docs/formats/mito-series.md` and `docs/formats/mito-samples.md`.
@@ -138,21 +183,46 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   publication. Readers and compaction select storage from region options, not
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
-- Narthex series-index maintenance and scans share fixed-window sequence watermarks over manifest-tracked index files. The coverage contract lives in `docs/formats/mito-series.md`. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+- Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- A Narthex flush may omit an index row when a published index already covers it
+  (`series_index/cache.rs`). Readers discover persisted series only through the
+  index, so this is safe only while three rules hold: entries are installed after
+  the edit that publishes the row is applied (`commit_written`), every path that
+  deletes or replaces an index invalidates the owning window (`invalidate_owner`,
+  `invalidate_buckets`, and `register_region` / `handle_region_sync` for a replaced
+  region instance), and a part's retry record (`UncommittedSsts::track_series_index_record`)
+  never outlives the file it names. Cache entries are scoped by the routing version,
+  so a partition change retires them without an explicit invalidation.
+
+- Flat batches end with the time index, `__primary_key`, `__sequence`, and
+  `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
+  An unordered scan's SST batches leave them out when the scan is not
+  `scan_batch`, has no series row selector or `sequence_range`, and doesn't read
+  the time index (`ScanRegion::unordered_scan`), and the file is flat with dense
+  primary keys and needs no `FlatCompatBatch`
+  (`ParquetReaderBuilder::build_reader_input_inner`).
+  `FlatReadFormat::has_fixed_columns` tells which; memtable batches always keep
+  them. A reader added on that path must check it before reading a fixed column.
 - Parquet row groups have uniform row counts except for the final group
   (`sst/parquet/row_selection.rs`). Memory-pressure flushing must not create
   arbitrary partial groups: readers and index row IDs rely on this layout.
 - Encoded Narthex bulk parts already contain the final samples manifest and part
   objects. Their file ID is embedded in the manifest. A direct flush retry reuses that ID,
   so cleanup for a rejected upload must finish before the retry.
+- Narthex producers choose `use_file_sequence` once per file, not from row values.
+  Local reads use the admission sequence only if every part opts in and row
+  sequences aren't preserved. A copied file is read at `copied_row_sequence` when it is set.
 - Append-mode Narthex raw-series reads apply LastRow dedup after merging;
   non-append reads use the configured merge mode, and batch reads retain append
-  semantics. Physical COPY follows Parquet's
-  untrusted source-sequence semantics; repartition still assigns admission sequences.
+  semantics. Physical COPY clears the untrusted source `sequence` like Parquet, but keeps the
+  source's row order in `copied_row_sequence` and raises the target's committed sequence.
+  Repartition still assigns admission sequences.
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
+- Regions that share a `WalEntryDistributor` get no WAL entry until each has called `read` or
+  dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
@@ -244,9 +314,35 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
+- Compaction progress (`compaction/progress.rs`, `region.rs`) measures the
+  visible sample SST bytes: the reported share is
+  `l1_bytes / (l0_bytes + l1_bytes)`, and 1 for a region without a visible
+  sample byte. `LevelMeta` keeps its byte total in step with its file map, so the
+  heartbeat path and the gauges read two counters and never scan or sum files;
+  file counts are published beside the bytes because a merge reshards the same
+  data into a different number of files. Per-window detail exists only for the
+  inspection table; it groups files by their maximum timestamp, sums both levels'
+  bytes and counts, and resolves the window width from the installed width, then
+  the effective options, then the inferred level-0 span. Metadata regions
+  (`PathType::Metadata`) stay out of the statistic, the gauges and the inspection
+  scan. The progress gauge and the per-level file/byte gauges are written when
+  the region enters the live map and after an install that changes sample files,
+  a truncate, or a follower overwrite; close, drop and stop remove them.
+  Publication state lives on the region instance, so a replaced instance can
+  neither publish a stale value nor remove its successor's series. Any new path
+  that mutates `LevelMeta.files` must keep its byte total correct. Do not add
+  periodic sweeps or background recomputation for these metrics.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.
+- Compaction fails closed on an unreadable input. Reading a missing SST as an
+  empty range and then removing it would lose its rows, so `compaction/reader.rs`
+  propagates every input read error, and a unit publishes only after all of its
+  outputs merged. A whole-plan `merge_ssts` returns an error instead of the
+  outputs that did succeed, since slices may share an input SST. Compaction
+  honors `GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND` (`read/scan_region.rs`), the
+  emergency switch the query path introduced: enabling it skips a missing input
+  and accepts that the published edit drops that input's rows.
 - Manifest and runtime file views share immutable `FileMetaRef` values. The engine-local
   metadata interner compares complete metadata before sharing; file identity alone is insufficient.
   Partition expressions are shared by table and complete expression content, so historical
@@ -329,3 +425,6 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+
+Independent Narthex sample and index writers are exported from `access_layer`.
+`MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

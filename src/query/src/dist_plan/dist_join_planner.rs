@@ -12,22 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Statistics of the candidate tables of a distributed broadcast join.
+//! Materialized broadcast join rewrite for `INNER`, `LEFT` and `RIGHT` joins of two distributed
+//! scans.
 //!
-//! The cost heuristic is enabled per query when the session sets `experimental_dist_join`:
-//! [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) then fetches the
-//! approximate disk sizes of the candidate tables of the analyzed plan as [`DistJoinStats`],
-//! returns them to the rewrite layer, and [`DistJoinStats::favors_right_build`] compares a
-//! candidate pair of tables.
+//! The rewrite itself lives in
+//! [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine),
+//! which runs it on the optimized plan when the session sets `experimental_dist_join`. This module
+//! collects the candidate joins of a plan ([`candidate_joins`]), prices them from the region
+//! statistics of the query ([`DistJoinStats`]) and decides whether those statistics favor a
+//! broadcast build side ([`DistJoinStats::favors_right_build`]) of at most
+//! `MAX_BROADCAST_BUILD_BYTES`. The plan it runs on already carries the `MergeScan` boundaries
+//! `DistPlannerAnalyzer` assigns; the broadcast stage the rewrite builds publishes no remote
+//! dynamic filter producer id.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair, split_conjunction};
 use datafusion_expr::{
-    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, TableScan,
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, Operator, Projection,
+    TableScan,
 };
 use store_api::region_engine::RegionRole;
 use store_api::storage::RegionId;
@@ -47,10 +54,10 @@ pub(crate) struct DistJoinTableStats {
 
 /// Per-table statistics fetched for the cost heuristic of one query.
 ///
-/// Built by
-/// [`DatafusionQueryEngine`](crate::datafusion::DatafusionQueryEngine) from its `dist_join_stats`
-/// when the session opted in (`SET experimental_dist_join = true`) and the plan has a candidate
-/// join, then handed to the materialized broadcast join rewrite.
+/// Built when
+/// [`DatafusionQueryEngine::create_physical_plan`](crate::datafusion::DatafusionQueryEngine)
+/// sees the session opt-in (`SET experimental_dist_join = true`) on a plausible candidate join,
+/// and passed to the rewrite of the same call.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistJoinStats {
     /// Statistics per table id of the candidate tables of the query. A table is only usable as
@@ -58,20 +65,31 @@ pub(crate) struct DistJoinStats {
     pub tables: BTreeMap<TableId, DistJoinTableStats>,
 }
 
+/// Upper bound on the disk bytes of a broadcast build table, checked while the rewrite is
+/// planned.
+///
+/// The build side is materialized in the frontend's memory, so the rewrite is only planned when
+/// the statistics of the build table stay at or below this bound; a larger build table keeps the
+/// frontend join. This is the planning bound on the on-disk bytes of the build table, not the
+/// limit of the running query: the materialized rows travel as one encoded region request, whose
+/// 512 MiB cap (`MAX_BROADCAST_PAYLOAD_BYTES`) fails the query with `ResourcesExhausted` above it.
+/// The layer that adds the fallback also charges the build batches to the query memory pool, which
+/// can reject them and undo the rewrite once.
+pub(crate) const MAX_BROADCAST_BUILD_BYTES: u64 = 64 * 1024 * 1024;
+
 impl DistJoinStats {
-    /// Whether `build` should be the broadcast build side of a join whose probe side is `probe`.
+    /// Whether `build` should be the build side of a materialized broadcast join whose probe side
+    /// is `probe`.
     ///
     /// The probe side selects the regions the join runs on, and the build side is read from
     /// every one of them. The heuristic compares the disk bytes of the build table per probe
     /// region, `N_probe * B_build`, with the disk bytes of the probe table itself, `P_probe`, and
-    /// only favors the right build side when the product is strictly smaller. Those sizes are the
+    /// only takes the rewrite when the product is strictly smaller. Those sizes are the
     /// approximate disk sizes the regions report, not a measured or predicted amount of network
     /// traffic.
     ///
-    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets here:
-    /// a table with a zero-sized region has no statistics at all.
-    // Consumed by the materialized broadcast join in the next PR.
-    #[allow(dead_code)]
+    /// A missing table or an overflowing product means "no". A zero `total_bytes` never gets
+    /// here: a table with a zero-sized region has no statistics at all.
     pub fn favors_right_build(&self, probe: TableId, build: TableId) -> bool {
         let (Some(probe), Some(build)) = (self.tables.get(&probe), self.tables.get(&build)) else {
             return false;
@@ -86,18 +104,18 @@ impl DistJoinStats {
     }
 }
 
-/// The base tables of one plausible candidate join of the cost heuristic.
+/// The two base tables of one plausible candidate join of the cost heuristic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CandidateJoin {
-    /// The base table of the left side, used as the candidate region-driving side.
-    pub probe: TableId,
-    /// The base table of the right side, considered as the candidate small build side.
-    pub build: TableId,
+    /// The base table of the left side of the join.
+    pub left: TableId,
+    /// The base table of the right side of the join.
+    pub right: TableId,
 }
 
-/// Returns the candidate joins of the analyzed `plan`: the `INNER` joins whose condition
-/// compares two sides that each resolve to a single physical base table, with two different
-/// tables on the two sides.
+/// Returns the candidate joins of the analyzed `plan`, i.e. of its `EXPLAIN`/`EXPLAIN ANALYZE`
+/// input: the `INNER`, `LEFT` and `RIGHT` joins whose condition compares two sides that each
+/// resolve to a single physical base table, with two different tables on the two sides.
 ///
 /// A join of one table with itself, e.g. under two aliases, can never satisfy `N * B < B`, so it
 /// is left out and its statistics are never fetched.
@@ -106,20 +124,24 @@ pub(crate) struct CandidateJoin {
 /// tree, so the joins they carry are part of the traversal, and the condition of a comma join or
 /// of an `ON` clause is pushed into the join, so it is in `on` or in `filter`. Both shapes count.
 /// A `USING` join is left out, because the rewrite only accepts `JoinConstraint::On`. This only
-/// decides whose statistics are worth fetching.
+/// decides whose statistics are worth fetching; the rewrite still requires the distributed
+/// `MergeScan` shape and usable statistics for the two tables.
 pub(crate) fn candidate_joins(plan: &LogicalPlan) -> Vec<CandidateJoin> {
     fn collect(plan: &LogicalPlan, candidates: &mut Vec<CandidateJoin>) {
         if let LogicalPlan::Join(join) = plan
-            && join.join_type == JoinType::Inner
+            && matches!(
+                join.join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right
+            )
             && join.join_constraint != JoinConstraint::Using
             && has_join_equality(join)
-            && let (Some(probe), Some(build)) = (
+            && let (Some(left), Some(right)) = (
                 side_base_table_id(&join.left),
                 side_base_table_id(&join.right),
             )
-            && probe != build
+            && left != right
         {
-            candidates.push(CandidateJoin { probe, build });
+            candidates.push(CandidateJoin { left, right });
         }
 
         for input in plan.inputs() {
@@ -198,7 +220,7 @@ pub(crate) fn side_base_table_id(plan: &LogicalPlan) -> Option<TableId> {
     }
 }
 
-/// The table id of a scan of a physical base table, the only tables the statistics describe.
+/// The table id of a scan of a physical base table, the only tables the cost heuristic prices.
 fn physical_base_table_id(scan: &TableScan) -> Option<TableId> {
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source
@@ -269,6 +291,42 @@ pub(crate) fn expected_region_ids(routes: &[RegionRoute]) -> Option<Vec<RegionId
     (!regions.is_empty()).then_some(regions)
 }
 
+pub(crate) fn restore_join_schema(
+    join: Join,
+    schema: datafusion_common::DFSchemaRef,
+) -> Option<LogicalPlan> {
+    let left_len = join.right.schema().fields().len();
+    let right_len = join.left.schema().fields().len();
+    if schema.fields().len() != left_len + right_len {
+        return None;
+    }
+
+    let columns = schema.columns();
+    for (index, column) in columns.iter().enumerate() {
+        let intended_index = if index < left_len {
+            right_len + index
+        } else {
+            index - left_len
+        };
+        if join
+            .schema
+            .columns()
+            .iter()
+            .filter(|candidate| *candidate == column)
+            .count()
+            != 1
+            || join.schema.maybe_index_of_column(column) != Some(intended_index)
+        {
+            return None;
+        }
+    }
+
+    Some(LogicalPlan::Projection(Projection::new_from_schema(
+        Arc::new(LogicalPlan::Join(join)),
+        schema,
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -277,7 +335,7 @@ mod tests {
     use common_meta::datanode::RegionManifestInfo;
     use common_meta::rpc::router::Region;
     use datafusion::datasource::DefaultTableSource;
-    use datafusion_common::{Column, DFSchemaRef, NullEquality};
+    use datafusion_common::{Column, DFSchemaRef, NullEquality, TableReference};
     use datafusion_expr::JoinConstraint;
     use datafusion_expr::{Expr, LogicalPlanBuilder, build_join_schema, col, lit};
     use datatypes::data_type::ConcreteDataType;
@@ -366,6 +424,89 @@ mod tests {
         })
     }
 
+    /// Original output columns with the same basename but distinct qualifiers remain
+    /// addressable in the reversed join and preserve their source positions.
+    #[test]
+    fn restore_join_schema_supports_same_basename_under_distinct_qualifiers() {
+        let left = table_scan("large", 1, "large");
+        let right = table_scan("small", 2, "small");
+        let original_schema = DFSchemaRef::new(
+            build_join_schema(left.schema(), right.schema(), &JoinType::Inner).unwrap(),
+        );
+        let swapped = LogicalPlan::Join(
+            Join::try_new(
+                Arc::new(right),
+                Arc::new(left),
+                vec![(col("small.number"), col("large.number"))],
+                None,
+                JoinType::Inner,
+                JoinConstraint::On,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        );
+
+        let LogicalPlan::Join(swapped_join) = swapped else {
+            unreachable!("the schema restoration test constructs a join");
+        };
+        let restored = restore_join_schema(swapped_join, original_schema.clone()).unwrap();
+
+        assert_eq!(&original_schema, restored.schema());
+        let LogicalPlan::Projection(projection) = restored else {
+            panic!("expected output-order restoration projection");
+        };
+        assert_eq!(
+            original_schema.columns(),
+            projection
+                .expr
+                .iter()
+                .map(|expr| {
+                    match expr {
+                        Expr::Column(column) => column.clone(),
+                        other => panic!("expected column projection, got {other}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Bare and partial references with the same table name are distinct for DFSchema's
+    /// exact-name uniqueness check, but `resolved_eq` treats them as the same qualifier.
+    /// The first matching swapped position is wrong for one original field, so restoration
+    /// must decline.
+    #[test]
+    fn restore_join_schema_rejects_resolved_qualifier_ambiguity() {
+        let left = table_scan("same", 1, "large");
+        let source = Arc::new(DefaultTableSource::new(Arc::new(
+            DfTableProviderAdapter::new(test_table(2, "small")),
+        )));
+        let right = LogicalPlanBuilder::scan(
+            TableReference::partial(DEFAULT_SCHEMA_NAME, "same"),
+            source,
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let original_schema = DFSchemaRef::new(
+            build_join_schema(left.schema(), right.schema(), &JoinType::Inner).unwrap(),
+        );
+        let swapped = Join::try_new(
+            Arc::new(right),
+            Arc::new(left),
+            vec![],
+            None,
+            JoinType::Inner,
+            JoinConstraint::On,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+
+        assert!(restore_join_schema(swapped, original_schema).is_none());
+    }
+
     /// A region report of the tests: one ordinary leader with `bytes` approximate disk bytes.
     fn region_stat(region_id: RegionId, bytes: u64, role: RegionRole) -> RegionStat {
         RegionStat {
@@ -395,6 +536,7 @@ mod tests {
             min_timestamp: None,
             max_timestamp: None,
             has_pending_tails: false,
+            compaction_progress: None,
         }
     }
 
@@ -591,7 +733,7 @@ mod tests {
             "expected the equality in `on`, got: {on_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&on_shape)
         );
 
@@ -603,7 +745,7 @@ mod tests {
             "expected the join to carry its condition in `filter`, got: {filter_shape}"
         );
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&filter_shape)
         );
 
@@ -627,20 +769,50 @@ mod tests {
             .unwrap();
         assert!(candidate_joins(&cross).is_empty());
 
-        // Only `INNER` joins are candidates.
-        let left = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
-            .join_on(
-                table_scan("t2", 2, "t2"),
-                JoinType::Left,
-                vec![col("t1.number").eq(col("t2.number"))],
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(candidate_joins(&left).is_empty());
+        // `LEFT` and `RIGHT` joins are candidates too: the rewrite materializes the side
+        // opposite to the one the join keeps, so both tables of the pair are priced.
+        for join_type in [JoinType::Left, JoinType::Right] {
+            let outer = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(
+                vec![CandidateJoin { left: 1, right: 2 }],
+                candidate_joins(&outer),
+                "case: {join_type:?}"
+            );
+        }
+
+        // The joins a broadcast cannot serve are no candidates either.
+        for join_type in [
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ] {
+            let unsupported = LogicalPlanBuilder::from(table_scan("t1", 1, "t1"))
+                .join_on(
+                    table_scan("t2", 2, "t2"),
+                    join_type,
+                    vec![col("t1.number").eq(col("t2.number"))],
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(
+                candidate_joins(&unsupported).is_empty(),
+                "case: {join_type:?}"
+            );
+        }
 
         // The join of two joins is no candidate itself (its sides are not base tables), while the
-        // candidates of its inputs are collected: every join node is inspected.
+        // candidates of its inputs are collected: the rewrite applies at every join node.
         let other = inner_join(
             table_scan("t3", 3, "t3"),
             table_scan("t4", 4, "t4"),
@@ -655,8 +827,8 @@ mod tests {
         );
         assert_eq!(
             vec![
-                CandidateJoin { probe: 1, build: 2 },
-                CandidateJoin { probe: 3, build: 4 }
+                CandidateJoin { left: 1, right: 2 },
+                CandidateJoin { left: 3, right: 4 }
             ],
             candidate_joins(&nested)
         );
@@ -681,7 +853,7 @@ mod tests {
         );
 
         assert_eq!(
-            vec![CandidateJoin { probe: 1, build: 2 }],
+            vec![CandidateJoin { left: 1, right: 2 }],
             candidate_joins(&analyzed)
         );
     }
@@ -739,7 +911,7 @@ mod tests {
 
         for (name, on, expected) in cases {
             let expected = if expected {
-                vec![CandidateJoin { probe: 1, build: 2 }]
+                vec![CandidateJoin { left: 1, right: 2 }]
             } else {
                 Vec::new()
             };
@@ -783,12 +955,12 @@ mod tests {
             (
                 "aliased different tables",
                 aliased_tables,
-                vec![CandidateJoin { probe: 7, build: 8 }],
+                vec![CandidateJoin { left: 7, right: 8 }],
             ),
             (
                 "self-join next to a legitimate join",
                 mixed,
-                vec![CandidateJoin { probe: 1, build: 2 }],
+                vec![CandidateJoin { left: 1, right: 2 }],
             ),
         ];
 

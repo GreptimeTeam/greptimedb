@@ -54,7 +54,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let _manager = region.manifest_ctx.manifest_manager.write().await;
             region.abort_staging();
             // Edits queued behind a staged edit belong to the staging that has just ended.
-            self.reject_region_edits_as_not_found(region_id);
+            self.pending_requests.reject_edits_as_not_found(region_id);
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
@@ -105,7 +105,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        let pending_closes = self.take_pending_closes(region_id);
+        let pending_closes = self.pending_requests.take_closes(region_id);
         self.close_region(region_id).await;
         for ddl in pending_closes {
             ddl.sender.send(Ok(0));
@@ -148,15 +148,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Before the removal, so no catchup promotes an unregistered instance.
         region.stop().await;
         self.regions.remove_region(region_id);
-        if let Some(state) = &self.series_index_task_state {
-            state.forget_wake(region_id);
-        }
+        self.series_index_task_state.cancel_instance(&region);
+        self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
-        region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_metrics();
         self.cancel_tail_replay(region_id);
-        self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);
+        // A later instance of this region reads the same directories, so its flush path must
+        // not inherit windows that the previous instance filled.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         // Clean flush status.
         self.flush_scheduler.on_region_closed(region_id);
         // Clean compaction status.
@@ -176,13 +179,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Gives closes accepted during an edit the same terminal flush result.
     fn attach_pending_closes_to_flush(&mut self, region_id: RegionId) {
-        for ddl in self.take_pending_closes(region_id) {
+        for ddl in self.pending_requests.take_closes(region_id) {
             self.flush_scheduler.add_ddl_request_to_pending(ddl);
         }
-    }
-
-    fn take_pending_closes(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
-        self.pending_ddls.take_closes(region_id)
     }
 }
 

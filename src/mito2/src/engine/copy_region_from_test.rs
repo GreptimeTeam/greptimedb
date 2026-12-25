@@ -181,7 +181,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![source_file.clone()],
+                files_to_add: vec![source_file.clone().into()],
                 ..Default::default()
             },
         )
@@ -215,7 +215,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![copy.clone()],
+                files_to_add: vec![copy.clone().into()],
                 ..Default::default()
             },
         )
@@ -701,16 +701,12 @@ async fn test_copy_region_from_clears_preserve_row_sequence_marker() {
 }
 
 #[rstest::rstest]
-#[case::samples_only(false, false, false)]
-#[case::physical_copy(false, true, false)]
-#[case::remap_references(true, true, false)]
-#[case::copy_retry(false, true, true)]
+#[case::physical_copy(false, false)]
+#[case::remap_references(true, false)]
+#[case::copy_retry(false, true)]
 #[tokio::test]
-async fn test_narthex_copy_and_remap(
-    #[case] remap: bool,
-    #[case] with_index: bool,
-    #[case] fail_copy: bool,
-) {
+async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: bool) {
+    use crate::manifest::action::RegionEdit;
     use crate::sst::file::FileFormat;
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
     use crate::test_util::{flush_region, reopen_region};
@@ -724,14 +720,27 @@ async fn test_narthex_copy_and_remap(
         StagingPartitionDirective,
     };
 
-    let mut env = TestEnv::new().await.with_file_ref_manager(Arc::new(
-        crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
-    ));
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = reads.clone();
+    let layer = object_store::layers::mock::MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".series") {
+                captured.lock().unwrap().push(path.to_owned());
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new()
+        .await
+        .with_mock_layer(layer)
+        .with_file_ref_manager(Arc::new(
+            crate::sst::file_ref::FileReferenceManager::with_gc_enabled(None, true),
+        ));
     let engine = env
         .create_engine(MitoConfig {
-            experimental_enable_series_index: with_index,
-            experimental_series_index_min_files: 1,
             schedule_compaction_after_edit: false,
+            sst_meta_cache_size: common_base::readable_size::ReadableSize(0),
             gc: crate::gc::GcConfig {
                 enable: true,
                 ..Default::default()
@@ -741,6 +750,7 @@ async fn test_narthex_copy_and_remap(
         .await;
     let source = RegionId::new(2, 1);
     let target = RegionId::new(2, u32::MAX);
+    let peer = RegionId::new(2, 2);
     let mut request = CreateRequestBuilder::new()
         .tag_num(1)
         .field_num(1)
@@ -775,57 +785,12 @@ async fn test_narthex_copy_and_remap(
         flush_region(&engine, source, None).await;
     }
     let owner = engine.get_region(source).unwrap();
-    if with_index {
-        engine
-            .handle_request(source, crate::test_util::build_series_index_request())
-            .await
-            .unwrap();
-    }
     let source_dir = owner.access_layer.build_region_dir(source);
     let before = owner.manifest_ctx.manifest().await;
-    assert_eq!(before.series_indexes.len(), usize::from(with_index));
-    if with_index && !remap && !fail_copy {
-        use crate::region::{FileDescriptor, RegionFileCopier};
-        use crate::series_index::columnar::reader::ColumnarReader;
-        use futures::TryStreamExt;
-        let source_meta = before.series_indexes.values().next().unwrap().as_ref();
-        let mut copied_meta = source_meta.clone();
-        copied_meta.region_id = target;
-        let target_dir = owner.access_layer.build_region_dir(target);
-        let sources = source_meta.narthex_objects(&source_dir).unwrap();
-        let targets = copied_meta.narthex_objects(&target_dir).unwrap();
-        let descriptors = sources
-            .iter()
-            .zip(&targets)
-            .map(
-                |((source, _), (target, size))| FileDescriptor::NarthexObject {
-                    source: source.clone(),
-                    target: target.clone(),
-                    size: *size,
-                },
-            )
-            .collect();
-        RegionFileCopier::new(owner.access_layer.clone())
-            .copy_files(source, target, descriptors, 2)
-            .await
-            .unwrap();
-        let store = owner.access_layer.object_store();
-        let handle = crate::sst::file::FileHandle::new(
-            copied_meta,
-            crate::test_util::new_noop_file_purger(),
-        );
-        let reader = ColumnarReader::open(store.clone(), handle, &target_dir)
-            .await
-            .unwrap();
-        let keys: Vec<_> = reader.read_full_keys().try_collect().await.unwrap();
-        assert_eq!(keys.len(), 2);
-        for (target, _) in targets {
-            store.delete(&target).await.unwrap();
-        }
-    }
+    assert_eq!(before.series_indexes.len(), 2);
     if fail_copy {
         let missing = before
-            .files
+            .series_indexes
             .values()
             .next()
             .unwrap()
@@ -878,42 +843,52 @@ async fn test_narthex_copy_and_remap(
             .set_region_role_state_gracefully(source, SettableRegionRoleState::StagingLeader)
             .await
             .unwrap();
-        let partition_expr = col("tag_0")
-            .eq(Value::String("api".into()))
-            .as_json_str()
+        engine
+            .handle_request(peer, RegionRequest::Create(request.clone()))
+            .await
             .unwrap();
+        let partitions = [(target, 7), (peer, 8)].map(|(id, tsid)| {
+            let expression = col(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                .eq(Value::UInt64(tsid))
+                .as_json_str()
+                .unwrap();
+            (id, expression)
+        });
         let result = engine
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
+                use_remap_staging_blob: false,
                 region_id: source,
                 input_regions: vec![source],
-                region_mapping: HashMap::from([(source, vec![target])]),
-                new_partition_exprs: HashMap::from([(target, partition_expr.clone())]),
+                region_mapping: HashMap::from([(source, vec![target, peer])]),
+                new_partition_exprs: HashMap::from(partitions.clone()),
             })
             .await
             .unwrap();
-        engine
-            .handle_request(
-                target,
-                RegionRequest::EnterStaging(EnterStagingRequest {
-                    partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
-                        partition_expr.clone(),
-                    ),
-                }),
-            )
-            .await
-            .unwrap();
-        engine
-            .handle_request(
-                target,
-                RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
-                    partition_expr,
-                    central_region_id: source,
-                    manifest_path: result.manifest_paths[&target].clone(),
-                }),
-            )
-            .await
-            .unwrap();
+        for (dest, partition_expr) in partitions {
+            engine
+                .handle_request(
+                    dest,
+                    RegionRequest::EnterStaging(EnterStagingRequest {
+                        partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                            partition_expr.clone(),
+                        ),
+                    }),
+                )
+                .await
+                .unwrap();
+            engine
+                .handle_request(
+                    dest,
+                    RegionRequest::ApplyStagingManifest(ApplyStagingManifestRequest {
+                        partition_expr,
+                        central_region_id: source,
+                        manifest_path: result.manifest_paths[&dest].clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+        }
     } else {
         let results = futures::future::join_all((0..2).map(|_| {
             engine.copy_region_from(
@@ -932,7 +907,7 @@ async fn test_narthex_copy_and_remap(
     let destination = engine.get_region(target).unwrap();
     let after = destination.manifest_ctx.manifest().await;
     assert_eq!(after.files.len(), 2);
-    assert_eq!(after.committed_sequence, if remap { Some(1) } else { None });
+    assert_eq!(after.committed_sequence, Some(if remap { 1 } else { 2 }));
     for file in after.files.values() {
         assert_eq!(
             file.sequence.map(|s| s.get()),
@@ -943,14 +918,63 @@ async fn test_narthex_copy_and_remap(
         assert_eq!(file.is_effective_target_sequence_trusted(target), remap);
     }
 
-    assert!(after.series_indexes.is_empty());
+    assert_eq!(
+        before
+            .series_indexes
+            .keys()
+            .collect::<std::collections::HashSet<_>>(),
+        after.series_indexes.keys().collect()
+    );
+    if !remap {
+        let store = destination.access_layer.object_store();
+        let target_dir = destination.access_layer.build_region_dir(target);
+        for (id, index) in &before.series_indexes {
+            let origins = index.narthex_objects(&source_dir).unwrap();
+            let copies = after.series_indexes[id]
+                .narthex_objects(&target_dir)
+                .unwrap();
+            for ((origin, _), (copy, _)) in origins.iter().zip(copies) {
+                assert_eq!(
+                    store.read(origin).await.unwrap().to_bytes(),
+                    store.read(&copy).await.unwrap().to_bytes()
+                );
+            }
+        }
+    }
+    if !remap && !fail_copy {
+        let index = before.series_indexes.values().next().unwrap();
+        let copy = &after.series_indexes[&index.file_id];
+        let pinned = destination.version();
+        // Reimport the source-owned object, then restore the copy before dropping the source.
+        for (incoming, previous) in [(index, copy), (copy, index)] {
+            engine
+                .edit_region(
+                    target,
+                    RegionEdit {
+                        series_indexes_to_add: vec![incoming.clone()],
+                        series_indexes_to_remove: vec![previous.file_id()],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let manifest = destination.manifest_ctx.manifest().await;
+            assert_eq!(manifest.series_indexes[&index.file_id], *incoming);
+            assert_eq!(
+                destination.version().ssts.series_indexes()[&index.file_id].file_id(),
+                incoming.file_id()
+            );
+        }
+        assert_eq!(
+            pinned.ssts.series_indexes()[&index.file_id].file_id(),
+            copy.file_id()
+        );
+    }
     let physical_owner = if remap { source } else { target };
     for meta in after.all_files() {
         assert_eq!(meta.region_id, physical_owner);
-        let prefix = crate::sst::location::narthex_samples_dir(
-            &destination.access_layer.build_region_dir(physical_owner),
-            meta.file_id,
-        );
+        let region_dir = destination.access_layer.build_region_dir(physical_owner);
+        let prefix = meta.narthex_dir(&region_dir).unwrap();
         assert!(
             meta.narthex_objects(&destination.access_layer.build_region_dir(physical_owner))
                 .unwrap()
@@ -1018,17 +1042,14 @@ async fn test_narthex_copy_and_remap(
         request.options.clone(),
     )
     .await;
-    let exact = engine
-        .scan_to_stream(
-            target,
-            ScanRequest {
-                memtable_min_sequence: Some(0),
-                memtable_max_sequence: Some(1),
-                exact_sequence_range: true,
-                ..Default::default()
-            },
-        )
-        .await;
+    reads.lock().unwrap().clear();
+    let exact_request = ScanRequest {
+        memtable_min_sequence: Some(0),
+        memtable_max_sequence: Some(1),
+        exact_sequence_range: true,
+        ..Default::default()
+    };
+    let exact = engine.scan_to_stream(target, exact_request).await;
     let stream = if remap {
         exact.unwrap()
     } else {
@@ -1046,18 +1067,58 @@ async fn test_narthex_copy_and_remap(
     let text = batches.pretty_print().unwrap();
     assert!(text.contains("api"));
     assert_eq!(text.contains("worker"), !remap);
-    // Reopening wakes maintenance, which may already have built fresh target indexes.
-    // Neither reopen nor sample compaction may restore a source index reference.
+    if remap {
+        let source_index_dir = format!("{source_dir}index/");
+        assert!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| { path.trim_start_matches('/').starts_with(&source_index_dir) })
+        );
+    }
+    if !remap {
+        use futures::TryStreamExt;
+        let region = engine.get_region(target).unwrap();
+        let version = region.version();
+        let mut keys = Vec::new();
+        for index in version.ssts.series_indexes().values() {
+            let reader = crate::series_index::columnar::reader::ColumnarReader::open(
+                region.access_layer.object_store().clone(),
+                index.clone(),
+                &region.access_layer.build_region_dir(target),
+            )
+            .await
+            .unwrap();
+            keys.extend(
+                reader
+                    .read_full_keys(index.time_range())
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(keys.len(), 2);
+    }
     let assert_target_indexes = || {
-        let version = engine.get_region(target).unwrap().version();
+        let region = engine.get_region(target).unwrap();
+        let version = region.version();
+        assert_eq!(
+            version.ssts.series_indexes().len(),
+            before.series_indexes.len()
+        );
         for (id, file) in version.ssts.series_indexes() {
-            assert!(remap && with_index);
-            assert_eq!(file.region_id(), target);
-            assert!(!before.series_indexes.contains_key(id));
+            assert_eq!(file.region_id(), physical_owner);
+            assert!(before.series_indexes.contains_key(id));
         }
     };
     assert_target_indexes();
+    reads.lock().unwrap().clear();
     crate::engine::compaction_test::compact(&engine, target).await;
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "sample compaction read a series file"
+    );
     assert_target_indexes();
     let compacted = engine.get_region(target).unwrap();
     assert!(
@@ -1087,23 +1148,23 @@ async fn test_narthex_copy_and_remap(
     .await
     .unwrap();
     assert_eq!(result.pretty_print().unwrap(), text);
-    if with_index && !remap && !fail_copy {
+    if !remap && !fail_copy {
         // A second copy uses the compacted samples.
         let next = RegionId::new(2, 3);
         engine
             .handle_request(next, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        engine
-            .copy_region_from(
+        let copy = || {
+            engine.copy_region_from(
                 next,
                 MitoCopyRegionFromRequest {
                     source_region_id: target,
                     parallelism: 2,
                 },
             )
-            .await
-            .unwrap();
+        };
+        copy().await.unwrap();
         let stream = engine
             .scan_to_stream(next, ScanRequest::default())
             .await
@@ -1116,6 +1177,49 @@ async fn test_narthex_copy_and_remap(
                 .unwrap(),
             text
         );
+
+        // An index published after COPY can be picked up by itself on the next COPY.
+        let version = compacted.version();
+        let sample = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .next()
+            .unwrap();
+        let index = crate::sst::narthex::write_series(
+            &compacted.access_layer,
+            None,
+            version.metadata.clone(),
+            &version
+                .ssts
+                .series_indexes()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let index_id = index.file_id;
+        engine
+            .edit_region(
+                target,
+                RegionEdit {
+                    series_indexes_to_add: vec![index.into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = copy().await.unwrap();
+        assert!(result.copied_file_ids.contains(&sample.file_id().file_id()));
+        let copied = engine
+            .get_region(next)
+            .unwrap()
+            .manifest_ctx
+            .manifest()
+            .await;
+        assert_eq!(copied.series_indexes[&index_id].region_id, next);
     }
     if remap {
         // Repartition admission remains target-local: a subsequent write wins
@@ -1136,7 +1240,34 @@ async fn test_narthex_copy_and_remap(
         );
         for compact in [false, true] {
             if compact {
+                // The two split targets still share the original indexes. A new overlap
+                // in the first target must not force COPY to relabel those shared files.
+                let first = engine.get_region(target).unwrap();
+                let first_before = first.manifest_ctx.manifest().await;
                 flush_region(&engine, target, None).await;
+                let first_after = first.manifest_ctx.manifest().await;
+                let new_sample = first_after
+                    .files
+                    .values()
+                    .find(|file| !first_before.files.contains_key(&file.file_id))
+                    .unwrap();
+
+                engine
+                    .copy_region_from(
+                        peer,
+                        MitoCopyRegionFromRequest {
+                            source_region_id: target,
+                            parallelism: 2,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let other = engine.get_region(peer).unwrap();
+                let copied = other.manifest_ctx.manifest().await;
+                assert!(copied.files.contains_key(&new_sample.file_id));
+                for (id, index) in &before.series_indexes {
+                    assert_eq!(copied.series_indexes[id], *index);
+                }
                 crate::engine::compaction_test::compact(&engine, target).await;
             }
             let scan = engine
@@ -1288,11 +1419,14 @@ async fn test_region_storage_format_admission(
         .edit_region(
             target,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: foreign_format,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: foreign_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -1312,22 +1446,20 @@ async fn test_region_storage_format_admission(
         FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
             catalog_tail_size: 1,
             parts: Default::default(),
-            window: crate::sst::file::WindowSequence {
-                start: 0,
-                end: 10,
-                max_sequence: 7,
-            },
         }))
     };
     let error = engine
         .edit_region(
             target,
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: invalid_index_format,
-                    ..Default::default()
-                }],
+                series_indexes_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: invalid_index_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -1345,4 +1477,70 @@ async fn test_region_storage_format_admission(
     assert!(after.files.is_empty());
     assert!(after.series_indexes.is_empty());
     assert_eq!(sequence, region.version_control.current().last_sequence);
+}
+
+/// The target numbers its writes from its own start, below the sequences stored in copied rows.
+#[tokio::test]
+async fn test_narthex_copy_keeps_later_writes_above_copied_rows() {
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{flush_region, sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let request = sparse_metric_create_request("narthex");
+    for region in [source, target] {
+        engine
+            .handle_request(region, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let metadata = engine.get_region(source).unwrap().metadata();
+    let put = async |region, ts, value| {
+        let key = new_sparse_primary_key(&["a"], &metadata, 42, 7);
+        engine
+            .handle_request(region, sparse_metric_put(key, ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for (ts, value) in [(1000, 1.0), (2000, 2.0)] {
+        put(source, ts, value).await;
+        flush_region(&engine, source, None).await;
+    }
+    engine
+        .copy_region_from(
+            target,
+            MitoCopyRegionFromRequest {
+                source_region_id: source,
+                parallelism: 1,
+            },
+        )
+        .await
+        .unwrap();
+    put(target, 2000, 20.0).await;
+
+    let stream = engine
+        .scan_to_stream(target, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 20.0], values);
 }

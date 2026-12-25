@@ -33,7 +33,7 @@ use crate::manifest::action::{
 use crate::manifest::manager::RegionManifestManager;
 use crate::region::MitoRegion;
 use crate::region::opener::{check_wal_history, replay_memtable};
-use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::sst::file::UncommittedSsts;
 use crate::tail_replay::{ReplayedSource, TailReplayTask, max_sequence};
 use crate::wal::entry_distributor::WalEntryReceiver;
 use crate::wal::{EntryId, Wal};
@@ -272,10 +272,11 @@ pub(crate) async fn hand_over<S: LogStore>(
         Ok((manager, edit))
     }
     .await;
-    let (mut manager, edit) = match prepared {
+    let (mut manager, mut edit) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(discard(uncommitted, e).await),
     };
+    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
     let committed = region
         .manifest_ctx
         .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
@@ -633,12 +634,13 @@ fn replayed_handover_edit(
     manifest: &RegionManifest,
     last_sequence: SequenceNumber,
     floor: HandoffFloor,
-    files: Vec<FileMeta>,
+    files: crate::flush::FlushedSsts,
     last_entry_id: Option<EntryId>,
 ) -> RegionEdit {
-    let flushed_sequence = max_sequence(&files);
+    let flushed_sequence = max_sequence(files.samples.iter().map(AsRef::as_ref));
     RegionEdit {
-        files_to_add: files,
+        files_to_add: files.samples,
+        series_indexes_to_add: files.series_indexes,
         flushed_entry_id: last_entry_id.filter(|entry_id| *entry_id > manifest.flushed_entry_id),
         flushed_sequence,
         committed_sequence: flushed_sequence.map(|sequence| sequence.max(last_sequence)),
@@ -659,6 +661,7 @@ mod tests {
     use crate::error::Error;
     use crate::manifest::action::{RegionChange, RegionManifestBuilder};
     use crate::sst::FormatType;
+    use crate::sst::file::FileMeta;
     use crate::test_util::tail;
 
     const NODE_ID: u64 = 1;
@@ -795,8 +798,17 @@ mod tests {
             sequence: NonZeroU64::new(sequence),
             ..Default::default()
         };
-        let files = vec![file(30), file(40)];
-        let edit = replayed_handover_edit(&manifest, 12, floor(50), files.clone(), Some(20));
+        let files = vec![file(30).into(), file(40).into()];
+        let edit = replayed_handover_edit(
+            &manifest,
+            12,
+            floor(50),
+            crate::flush::FlushedSsts {
+                samples: files.clone(),
+                ..Default::default()
+            },
+            Some(20),
+        );
         assert_eq!(edit.files_to_add, files);
         assert_eq!(edit.flushed_entry_id, Some(20));
         assert_eq!(edit.flushed_sequence, Some(40));
@@ -804,11 +816,26 @@ mod tests {
         assert_eq!(edit.wal_recovery.pending_tails, None);
         assert_eq!(edit.wal_recovery.handoff_floor, Some(floor(50)));
         // Above the replayed rows, this node's sequences still count.
-        let edit = replayed_handover_edit(&manifest, 45, floor(50), files, Some(20));
+        let edit = replayed_handover_edit(
+            &manifest,
+            45,
+            floor(50),
+            crate::flush::FlushedSsts {
+                samples: files,
+                ..Default::default()
+            },
+            Some(20),
+        );
         assert_eq!(edit.committed_sequence, Some(45));
 
         // Nothing replayed above the flushed entry id, as a listed bound may name no entry.
-        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], Some(10));
+        let edit = replayed_handover_edit(
+            &manifest,
+            12,
+            floor(50),
+            crate::flush::FlushedSsts::default(),
+            Some(10),
+        );
         assert_eq!(
             (
                 edit.flushed_entry_id,
@@ -817,10 +844,22 @@ mod tests {
             ),
             (None, None, None)
         );
-        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], None);
+        let edit = replayed_handover_edit(
+            &manifest,
+            12,
+            floor(50),
+            crate::flush::FlushedSsts::default(),
+            None,
+        );
         assert_eq!(edit.flushed_entry_id, None);
         // An entry above the flushed entry id that holds no rows of the region.
-        let edit = replayed_handover_edit(&manifest, 12, floor(50), vec![], Some(20));
+        let edit = replayed_handover_edit(
+            &manifest,
+            12,
+            floor(50),
+            crate::flush::FlushedSsts::default(),
+            Some(20),
+        );
         assert_eq!(
             (
                 edit.flushed_entry_id,

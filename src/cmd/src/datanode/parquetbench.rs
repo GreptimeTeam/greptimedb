@@ -310,9 +310,7 @@ impl ParquetbenchCommand {
         let mut profiler_guard = if self.pprof_file.is_some() && !self.pprof_after_warmup {
             println!("{} Starting profiling...", "⚡".yellow());
             Some(
-                pprof::ProfilerGuardBuilder::default()
-                    .frequency(99)
-                    .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                crate::datanode::tool_util::profiler_guard_builder()
                     .build()
                     .map_err(|e| {
                         error::IllegalConfigSnafu {
@@ -361,6 +359,7 @@ impl ParquetbenchCommand {
                 preserve_row_sequence: false,
                 dedup_marker_trusted: false,
                 row_sequence_provenance: None,
+                copied_row_sequence: None,
                 format: Default::default(),
             },
             Arc::new(NoopFilePurger),
@@ -437,9 +436,7 @@ impl ParquetbenchCommand {
             if iteration == 0 && self.pprof_after_warmup && self.pprof_file.is_some() {
                 println!("{} Starting profiling after warmup...", "⚡".yellow());
                 profiler_guard = Some(
-                    pprof::ProfilerGuardBuilder::default()
-                        .frequency(99)
-                        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                    crate::datanode::tool_util::profiler_guard_builder()
                         .build()
                         .map_err(|e| {
                             error::IllegalConfigSnafu {

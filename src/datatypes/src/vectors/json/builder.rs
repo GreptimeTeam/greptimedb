@@ -34,7 +34,7 @@ use crate::json::{
 };
 use crate::prelude::{ValueRef, Vector, VectorRef};
 use crate::types::StructType;
-use crate::types::json_type::{JsonNativeType, is_include};
+use crate::types::json_type::{JsonNativeType, JsonStringEncoding, is_include};
 use crate::value::{ListValue, ListValueRef, StructValue, StructValueRef, Value};
 use crate::vectors::json::variant::{append_json_variant, append_json_variant_ref, variant_field};
 use crate::vectors::{Helper, MutableVector, NullVector, StructVectorBuilder};
@@ -49,6 +49,7 @@ type JsonObjectValue = BTreeMap<String, JsonVariant>;
 /// conflicting or unselected paths in the Variant remainder field.
 pub(crate) struct JsonVectorBuilder {
     state: JsonVectorBuilderState,
+    strings: JsonStringEncoding,
 }
 
 enum JsonVectorBuilderState {
@@ -96,12 +97,12 @@ impl JsonVectorBuilderState {
         }
     }
 
-    fn try_build(&mut self) -> Result<VectorRef> {
+    fn try_build(&mut self, strings: JsonStringEncoding) -> Result<VectorRef> {
         match self {
             Self::Legacy {
                 merged_type,
                 values,
-            } => build_legacy(values, merged_type),
+            } => build_legacy(values, merged_type, strings),
             Self::ExplicitOnly {
                 explicit,
                 remainder,
@@ -117,12 +118,12 @@ impl JsonVectorBuilderState {
             } => {
                 let expanded_type =
                     infer_expanded_type(explicit_type, *max_auto_expanded_paths, values);
-                build_with_remainder(values, &expanded_type)
+                build_with_remainder(values, &expanded_type, strings)
             }
         }
     }
 
-    fn try_build_cloned(&self) -> Result<VectorRef> {
+    fn try_build_cloned(&self, strings: JsonStringEncoding) -> Result<VectorRef> {
         let mut state = match self {
             Self::Legacy {
                 merged_type,
@@ -151,7 +152,7 @@ impl JsonVectorBuilderState {
                 .fail();
             }
         };
-        state.try_build()
+        state.try_build(strings)
     }
 
     fn try_push_value_ref(&mut self, value: &ValueRef) -> Result<()> {
@@ -224,7 +225,15 @@ impl JsonVectorBuilderState {
 
 /// Returns the fixed v2 Arrow physical type produced from `settings`.
 pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
-    let DataType::Struct(fields) = explicit_type(settings).as_arrow_type() else {
+    json2_physical_data_type_with_strings(settings, JsonStringEncoding::Utf8View)
+}
+
+/// Fixed v2 layout for a specific Arrow string representation.
+pub fn json2_physical_data_type_with_strings(
+    settings: &JsonSettings,
+    strings: JsonStringEncoding,
+) -> DataType {
+    let DataType::Struct(fields) = explicit_type(settings).arrow_type_with_strings(strings) else {
         unreachable!("JSON2 explicit type must map to Arrow Struct")
     };
     let mut fields = fields
@@ -242,19 +251,24 @@ pub fn json2_physical_data_type(settings: &JsonSettings) -> DataType {
 fn explicit_type(settings: &JsonSettings) -> JsonNativeType {
     let mut explicit_type = JsonNativeType::Object(Default::default());
     for hint in settings.type_hints() {
-        insert_dynamic_type(&mut explicit_type, &hint.path, (&hint.data_type).into());
+        insert_dynamic_type(&mut explicit_type, &hint.path, hint.native_type());
     }
     explicit_type
 }
 
 impl JsonVectorBuilder {
     /// Creates a builder that merges all observed paths into the explicit schema.
-    pub(crate) fn new(initial_native_type: JsonNativeType, capacity: usize) -> Self {
+    pub(crate) fn new(
+        initial_native_type: JsonNativeType,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> Self {
         debug_assert!(matches!(
             initial_native_type,
             JsonNativeType::Object(_) | JsonNativeType::Null
         ));
         Self {
+            strings,
             state: JsonVectorBuilderState::Legacy {
                 merged_type: initial_native_type,
                 values: Vec::with_capacity(capacity),
@@ -263,10 +277,14 @@ impl JsonVectorBuilder {
     }
 
     /// Creates a builder bounded by the JSON settings and their type hints.
-    pub(crate) fn with_settings(settings: &JsonSettings, capacity: usize) -> Self {
+    pub(crate) fn with_settings(
+        settings: &JsonSettings,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> Self {
         let explicit_type = explicit_type(settings);
         let state = if settings.max_auto_expanded_paths() == Some(0) {
-            let DataType::Struct(fields) = explicit_type.as_arrow_type() else {
+            let DataType::Struct(fields) = explicit_type.arrow_type_with_strings(strings) else {
                 unreachable!("JSON2 explicit type must map to Arrow Struct")
             };
             let struct_type = StructType::from(&fields);
@@ -288,16 +306,20 @@ impl JsonVectorBuilder {
                 values: Vec::with_capacity(capacity),
             }
         };
-        Self { state }
+        Self { state, strings }
     }
 
-    fn try_build(&mut self) -> Result<VectorRef> {
-        self.state.try_build()
+    pub(crate) fn try_build(&mut self) -> Result<VectorRef> {
+        self.state.try_build(self.strings)
     }
 }
 
-fn build_legacy(values: &mut Vec<JsonVariant>, merged_type: &JsonNativeType) -> Result<VectorRef> {
-    build_explicit(values, merged_type, false, |value| match value {
+fn build_legacy(
+    values: &mut Vec<JsonVariant>,
+    merged_type: &JsonNativeType,
+    strings: JsonStringEncoding,
+) -> Result<VectorRef> {
+    build_explicit(values, merged_type, strings, false, |value| match value {
         JsonVariant::Null => Ok(None),
         JsonVariant::Object(value) => Ok(Some(value)),
         _ => TryFromValueSnafu {
@@ -310,9 +332,10 @@ fn build_legacy(values: &mut Vec<JsonVariant>, merged_type: &JsonNativeType) -> 
 fn build_with_remainder(
     values: &mut Vec<JsonVariant>,
     expanded_type: &JsonNativeType,
+    strings: JsonStringEncoding,
 ) -> Result<VectorRef> {
     let mut remainder = VariantArrayBuilder::new(values.len());
-    let explicit = build_explicit(values, expanded_type, true, |value| {
+    let explicit = build_explicit(values, expanded_type, strings, true, |value| {
         if matches!(value, JsonVariant::Null) {
             remainder.append_null();
             return Ok(None);
@@ -328,12 +351,13 @@ fn build_with_remainder(
 fn build_explicit(
     values: &mut Vec<JsonVariant>,
     explicit_type: &JsonNativeType,
+    strings: JsonStringEncoding,
     // Temporary compatibility switch for the legacy storage layout. Once JSON2 fully switches to
     // the v2 storage layout, empty objects should always be preserved instead of treated as null.
     preserve_empty_structs: bool,
     mut project: impl FnMut(JsonVariant) -> Result<Option<JsonObjectValue>>,
 ) -> Result<VectorRef> {
-    let DataType::Struct(fields) = explicit_type.as_arrow_type() else {
+    let DataType::Struct(fields) = explicit_type.arrow_type_with_strings(strings) else {
         return UnexpectedSnafu {
             reason: "merged JSON2 type must map to Arrow Struct in JsonVectorBuilder",
         }
@@ -893,11 +917,13 @@ impl MutableVector for JsonVectorBuilder {
     }
 
     fn to_vector_cloned(&self) -> VectorRef {
-        self.state.try_build_cloned().unwrap_or_else(|e| {
-            // Just try to avoid panicking here.
-            common_telemetry::error!(e; "Unable to build JSON2 vector");
-            Arc::new(NullVector::new(self.len()))
-        })
+        self.state
+            .try_build_cloned(self.strings)
+            .unwrap_or_else(|e| {
+                // Just try to avoid panicking here.
+                common_telemetry::error!(e; "Unable to build JSON2 vector");
+                Arc::new(NullVector::new(self.len()))
+            })
     }
 
     fn try_push_value_ref(&mut self, value: &ValueRef) -> Result<()> {
@@ -938,6 +964,28 @@ mod tests {
     use crate::vectors::json::variant::variant_to_json_values;
 
     #[test]
+    fn test_inferred_strings_keep_encoding_in_snapshots() -> Result<()> {
+        let settings = JsonSettings::default();
+        let value = settings.encode(json!({"nested": {"message": "a long string value"}}))?;
+        for strings in [JsonStringEncoding::Utf8, JsonStringEncoding::Utf8View] {
+            for mut builder in [
+                JsonVectorBuilder::new(JsonNativeType::Null, 1, strings),
+                JsonVectorBuilder::with_settings(&settings, 1, strings),
+            ] {
+                builder.try_push_value_ref(&value.as_value_ref())?;
+                let snapshot = builder.to_vector_cloned().to_arrow_array();
+                let array = builder.try_build()?.to_arrow_array();
+                assert_eq!(snapshot.as_ref(), array.as_ref());
+                assert_eq!(
+                    array.as_struct()["nested"].as_struct()["message"].data_type(),
+                    &strings.arrow_type()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_json_vector_builder() -> Result<()> {
         fn parse_json_value(json: &str) -> Value {
             let value: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -950,7 +998,11 @@ mod tests {
 
         // Object inputs should merge into a superset schema, preserve null rows,
         // and project conflicting nested values into Variant payloads.
-        let mut builder = JsonVectorBuilder::new(JsonNativeType::Object(Default::default()), 3);
+        let mut builder = JsonVectorBuilder::new(
+            JsonNativeType::Object(Default::default()),
+            3,
+            JsonStringEncoding::Utf8View,
+        );
         let first = parse_json_value(r#"{"id":1,"payload":{"name":"foo"}}"#);
         let second = parse_json_value(r#"{"id":2,"extra":true,"payload":"raw"}"#);
         builder.try_push_value_ref(&first.as_value_ref())?;
@@ -999,7 +1051,8 @@ mod tests {
 
         // A Null initial type represents an unknown JSON2 runtime type. The first
         // non-null value should set the concrete type instead of aligning all rows to Null.
-        let mut inferred_builder = JsonVectorBuilder::new(JsonNativeType::Null, 2);
+        let mut inferred_builder =
+            JsonVectorBuilder::new(JsonNativeType::Null, 2, JsonStringEncoding::Utf8View);
         let inferred_value = parse_json_value(r#"{"id":3}"#);
         inferred_builder.push_null();
         inferred_builder.try_push_value_ref(&inferred_value.as_value_ref())?;
@@ -1028,12 +1081,17 @@ mod tests {
         );
 
         // Non-object initial types are rejected by the builder invariant.
-        let result = std::panic::catch_unwind(|| JsonVectorBuilder::new(JsonNativeType::Bool, 2));
+        let result = std::panic::catch_unwind(|| {
+            JsonVectorBuilder::new(JsonNativeType::Bool, 2, JsonStringEncoding::Utf8View)
+        });
         assert!(result.is_err());
 
         // Non-object root values should be rejected at push time.
-        let mut object_builder =
-            JsonVectorBuilder::new(JsonNativeType::Object(Default::default()), 2);
+        let mut object_builder = JsonVectorBuilder::new(
+            JsonNativeType::Object(Default::default()),
+            2,
+            JsonStringEncoding::Utf8View,
+        );
         let object = parse_json_value(r#"{"k":1}"#);
         let boolean = parse_json_value("true");
         let err = object_builder
@@ -1043,8 +1101,11 @@ mod tests {
         object_builder.try_push_value_ref(&object.as_value_ref())?;
 
         // Non-JSON values should be rejected at push time.
-        let mut invalid_builder =
-            JsonVectorBuilder::new(JsonNativeType::Object(Default::default()), 1);
+        let mut invalid_builder = JsonVectorBuilder::new(
+            JsonNativeType::Object(Default::default()),
+            1,
+            JsonStringEncoding::Utf8View,
+        );
         let err = invalid_builder
             .try_push_value_ref(&ValueRef::Boolean(true))
             .unwrap_err();
@@ -1081,7 +1142,8 @@ mod tests {
             ],
             Some(0),
         )?;
-        let mut builder = JsonVectorBuilder::with_settings(&settings, 2);
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 2, JsonStringEncoding::Utf8View);
         assert!(matches!(
             &builder.state,
             JsonVectorBuilderState::ExplicitOnly { .. }
@@ -1139,7 +1201,8 @@ mod tests {
         );
 
         let settings = JsonSettings::try_new(vec![], Some(0))?;
-        let mut builder = JsonVectorBuilder::with_settings(&settings, 3);
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 3, JsonStringEncoding::Utf8View);
         for value in [json!({}), json!({"x": 1})] {
             let value = settings.encode(value)?;
             builder.try_push_value_ref(&value.as_value_ref())?;
@@ -1158,7 +1221,11 @@ mod tests {
 
     #[test]
     fn test_finite_budget_selects_dynamic_paths() -> Result<()> {
-        let builder = JsonVectorBuilder::with_settings(&JsonSettings::default(), 0);
+        let builder = JsonVectorBuilder::with_settings(
+            &JsonSettings::default(),
+            0,
+            JsonStringEncoding::Utf8View,
+        );
         assert!(matches!(
             builder.state,
             JsonVectorBuilderState::AutoExpanding {
@@ -1195,7 +1262,8 @@ mod tests {
             }),
             json!({"hint": "third", "popular": "scalar"}),
         ];
-        let mut builder = JsonVectorBuilder::with_settings(&settings, values.len());
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, values.len(), JsonStringEncoding::Utf8View);
         for value in values.clone() {
             let value = settings.encode(value)?;
             builder.try_push_value_ref(&value.as_value_ref())?;
@@ -1249,7 +1317,8 @@ mod tests {
     fn test_v2_builder_preserves_explicit_null_presence() -> Result<()> {
         let settings = JsonSettings::try_new(vec![], Some(1))?;
         let values = [json!({"value": 1}), json!({"value": null}), json!({})];
-        let mut builder = JsonVectorBuilder::with_settings(&settings, values.len());
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, values.len(), JsonStringEncoding::Utf8View);
         for value in values.clone() {
             let value = settings.encode(value)?;
             builder.try_push_value_ref(&value.as_value_ref())?;
@@ -1288,7 +1357,8 @@ mod tests {
     #[test]
     fn test_v2_builder_accepts_sql_null() -> Result<()> {
         let settings = JsonSettings::try_new(vec![], Some(1))?;
-        let mut builder = JsonVectorBuilder::with_settings(&settings, 2);
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 2, JsonStringEncoding::Utf8View);
         builder.try_push_value_ref(&ValueRef::Null)?;
         let value = settings.encode(json!({}))?;
         builder.try_push_value_ref(&value.as_value_ref())?;
@@ -1310,7 +1380,8 @@ mod tests {
             json!({"a": {"hot": 2}}),
             json!({"a": {"cold": 3}}),
         ];
-        let mut builder = JsonVectorBuilder::with_settings(&settings, values.len());
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, values.len(), JsonStringEncoding::Utf8View);
         for value in values.clone() {
             let value = settings.encode(value)?;
             builder.try_push_value_ref(&value.as_value_ref())?;
@@ -1369,7 +1440,8 @@ mod tests {
                 "same": [3]
             }),
         ];
-        let mut builder = JsonVectorBuilder::with_settings(&settings, values.len());
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, values.len(), JsonStringEncoding::Utf8View);
         for value in values {
             let value = settings.encode(value)?;
             builder.try_push_value_ref(&value.as_value_ref())?;

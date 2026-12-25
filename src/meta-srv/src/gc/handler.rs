@@ -24,6 +24,7 @@ use common_telemetry::{debug, error, info, warn};
 use futures::StreamExt;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
+use snafu::OptionExt;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{GcReport, RegionId};
 use table::metadata::TableId;
@@ -35,6 +36,13 @@ use crate::gc::dropped::DroppedRegionCollector;
 use crate::gc::scheduler::{GcJobReport, GcScheduler};
 use crate::gc::tracker::RegionGcInfo;
 use crate::metrics::METRIC_META_GC_CANDIDATE_REGIONS;
+
+/// The regions the table routes can dispatch to, with each region's leader peer.
+struct DispatchableRegions {
+    table_to_region_stats: HashMap<TableId, Vec<RegionStat>>,
+    /// Leader peer of every retained region, keyed by region id.
+    region_peers: HashMap<RegionId, Peer>,
+}
 
 impl GcScheduler {
     pub(crate) async fn trigger_gc(
@@ -56,6 +64,18 @@ impl GcScheduler {
             "Fetched region stats for {} tables",
             table_to_region_stats.len()
         );
+
+        // Only regions the table routes can dispatch to may enter the candidate pool,
+        // so a region that cannot be dispatched cannot hold a candidate slot either.
+        let DispatchableRegions {
+            table_to_region_stats,
+            region_peers,
+        } = self
+            .restrict_to_dispatchable_regions(table_to_region_stats)
+            .instrument(common_telemetry::tracing::info_span!(
+                "meta_gc_filter_dispatchable_regions"
+            ))
+            .await;
 
         let per_table_candidates = self
             .select_gc_candidates(&table_to_region_stats)
@@ -92,12 +112,10 @@ impl GcScheduler {
             return Ok(Default::default());
         }
 
-        let mut datanode_to_candidates = self
-            .aggregate_candidates_by_datanode(per_table_candidates)
-            .instrument(common_telemetry::tracing::info_span!(
-                "meta_gc_aggregate_by_datanode"
-            ))
-            .await?;
+        let mut datanode_to_candidates = common_telemetry::tracing::info_span!(
+            "meta_gc_aggregate_by_datanode"
+        )
+        .in_scope(|| self.aggregate_candidates_by_datanode(per_table_candidates, &region_peers))?;
 
         self.merge_dropped_regions(&mut datanode_to_candidates, &dropped_assignment);
 
@@ -145,6 +163,66 @@ impl GcScheduler {
         Ok(report)
     }
 
+    /// Keeps only the regions the current table routes can dispatch to, i.e. those whose
+    /// route entry carries a leader peer, together with those leader peers.
+    ///
+    /// A candidate must be dispatchable: age resets only when a region is dispatched, so a
+    /// region the route cannot reach keeps the age it grew and holds a seat on every tick.
+    /// A table whose route cannot be read is skipped for this tick.
+    async fn restrict_to_dispatchable_regions(
+        &self,
+        table_to_region_stats: HashMap<TableId, Vec<RegionStat>>,
+    ) -> DispatchableRegions {
+        let mut dispatchable = HashMap::with_capacity(table_to_region_stats.len());
+        let mut region_peers = HashMap::new();
+
+        for (table_id, region_stats) in table_to_region_stats {
+            // The table may have been dropped after its regions last reported stats.
+            let (physical_table_id, table_route) = match self.ctx.get_table_route(table_id).await {
+                Ok(route) => route,
+                Err(e) => {
+                    warn!(e; "Skipping GC for table {table_id}: failed to get table route");
+                    continue;
+                }
+            };
+
+            // Skip logical tables.
+            if physical_table_id != table_id {
+                continue;
+            }
+
+            region_peers.extend(
+                table_route
+                    .region_routes
+                    .into_iter()
+                    .filter_map(|region_route| {
+                        let region_id = region_route.region.id;
+                        region_route.leader_peer.map(|peer| (region_id, peer))
+                    }),
+            );
+
+            let mut kept = Vec::with_capacity(region_stats.len());
+            for region_stat in region_stats {
+                if region_peers.contains_key(&region_stat.id) {
+                    kept.push(region_stat);
+                } else {
+                    debug!(
+                        "Skipping region {} of table {}: no leader peer in the table route",
+                        region_stat.id, table_id
+                    );
+                }
+            }
+            if !kept.is_empty() {
+                dispatchable.insert(table_id, kept);
+            }
+        }
+
+        DispatchableRegions {
+            table_to_region_stats: dispatchable,
+            region_peers,
+        }
+    }
+
     fn merge_dropped_regions(
         &self,
         datanode_to_candidates: &mut HashMap<Peer, Vec<(TableId, GcCandidate)>>,
@@ -158,47 +236,27 @@ impl GcScheduler {
         }
     }
 
-    pub(crate) async fn aggregate_candidates_by_datanode(
+    pub(crate) fn aggregate_candidates_by_datanode(
         &self,
         per_table_candidates: HashMap<TableId, Vec<GcCandidate>>,
+        region_peers: &HashMap<RegionId, Peer>,
     ) -> Result<HashMap<Peer, Vec<(TableId, GcCandidate)>>> {
         let mut datanode_to_candidates: HashMap<Peer, Vec<(TableId, GcCandidate)>> = HashMap::new();
 
         for (table_id, candidates) in per_table_candidates {
-            if candidates.is_empty() {
-                continue;
-            }
-
-            // Get table route information to map regions to peers
-            let (phy_table_id, table_peer) = self.ctx.get_table_route(table_id).await?;
-
-            if phy_table_id != table_id {
-                // Skip logical tables
-                continue;
-            }
-
-            let region_to_peer = table_peer
-                .region_routes
-                .iter()
-                .filter_map(|r| {
-                    r.leader_peer
-                        .as_ref()
-                        .map(|peer| (r.region.id, peer.clone()))
-                })
-                .collect::<HashMap<RegionId, Peer>>();
-
             for candidate in candidates {
-                if let Some(peer) = region_to_peer.get(&candidate.region_id) {
-                    datanode_to_candidates
-                        .entry(peer.clone())
-                        .or_default()
-                        .push((table_id, candidate));
-                } else {
-                    warn!(
-                        "Skipping region {} for table {}: no leader peer found",
-                        candidate.region_id, table_id
-                    );
-                }
+                let peer = region_peers.get(&candidate.region_id).with_context(|| {
+                    crate::error::UnexpectedSnafu {
+                        violated: format!(
+                            "GC candidate region {} of table {table_id} has no leader peer",
+                            candidate.region_id
+                        ),
+                    }
+                })?;
+                datanode_to_candidates
+                    .entry(peer.clone())
+                    .or_default()
+                    .push((table_id, candidate));
             }
         }
 
@@ -395,7 +453,10 @@ impl GcScheduler {
             }
             let fully_listed_regions = need_full_list_regions
                 .into_iter()
-                .filter(|r| !combined_report.need_retry_regions.contains(r))
+                .filter(|r| {
+                    combined_report.processed_regions.contains(r)
+                        && !combined_report.need_retry_regions.contains(r)
+                })
                 .collect::<HashSet<_>>();
 
             (combined_report, fully_listed_regions)
@@ -503,5 +564,133 @@ fn dropped_region_stat(region_id: RegionId) -> RegionStat {
         min_timestamp: None,
         max_timestamp: None,
         has_pending_tails: false,
+        compaction_progress: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::gc::mock::{TestEnv, new_empty_report_with};
+
+    async fn process_regions(env: &TestEnv, regions: &[RegionId]) -> GcReport {
+        env.scheduler
+            .process_datanode_gc(
+                Peer::new(1, ""),
+                regions
+                    .iter()
+                    .map(|&region| (region.table_id(), dropped_candidate(region)))
+                    .collect(),
+                HashSet::new(),
+                HashMap::new(),
+                ProcedureContext::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_gc_skipped_full_listing_does_not_reset_timer() {
+        let mut env = TestEnv::new();
+        env.scheduler.config.full_file_listing_interval = Duration::ZERO;
+        let region = RegionId::new(1, 1);
+        let old = Instant::now();
+        env.scheduler.region_gc_tracker.lock().await.insert(
+            region,
+            RegionGcInfo {
+                last_gc_time: old,
+                last_full_listing_time: Some(old),
+            },
+        );
+        // A skipped region can still have an empty deleted-files entry, but is not processed.
+        env.ctx.gc_reports.lock().unwrap().insert(
+            region,
+            GcReport {
+                deleted_files: HashMap::from([(region, vec![])]),
+                ..Default::default()
+            },
+        );
+
+        let report = process_regions(&env, &[region]).await;
+        assert!(!report.processed_regions.contains(&region));
+        assert!(!report.need_retry_regions.contains(&region));
+        let tracker = env.scheduler.region_gc_tracker.lock().await;
+        assert_eq!(tracker[&region].last_full_listing_time, Some(old));
+        assert!(tracker[&region].last_gc_time > old);
+    }
+
+    /// Only a full listing that is processed *and* does not need retry advances the
+    /// full-listing timer; fast listings never touch it.
+    #[tokio::test]
+    async fn test_gc_full_listing_timer_only_advances_when_fully_listed() {
+        let mut env = TestEnv::new();
+        env.scheduler.config.full_file_listing_interval = Duration::from_secs(3600);
+        let full = RegionId::new(1, 1);
+        let retry = RegionId::new(1, 2);
+        let fast = RegionId::new(1, 3);
+        // Past the interval, so both regions are listed fully without forcing.
+        let due = Instant::now() - Duration::from_secs(7200);
+        let recent = Instant::now();
+        {
+            let mut tracker = env.scheduler.region_gc_tracker.lock().await;
+            tracker.insert(
+                full,
+                RegionGcInfo {
+                    last_gc_time: due,
+                    last_full_listing_time: Some(due),
+                },
+            );
+            tracker.insert(
+                retry,
+                RegionGcInfo {
+                    last_gc_time: due,
+                    last_full_listing_time: Some(due),
+                },
+            );
+            // Full listed recently, so it is fast listed this round.
+            tracker.insert(
+                fast,
+                RegionGcInfo {
+                    last_gc_time: recent,
+                    last_full_listing_time: Some(recent),
+                },
+            );
+        }
+        {
+            let mut reports = env.ctx.gc_reports.lock().unwrap();
+            reports.insert(full, new_empty_report_with([full]));
+            reports.insert(
+                retry,
+                GcReport {
+                    processed_regions: HashSet::from([retry]),
+                    need_retry_regions: HashSet::from([retry]),
+                    ..Default::default()
+                },
+            );
+            reports.insert(fast, new_empty_report_with([fast]));
+        }
+
+        let report = process_regions(&env, &[full, retry, fast]).await;
+        assert_eq!(report.processed_regions, HashSet::from([full, retry, fast]));
+        assert_eq!(report.need_retry_regions, HashSet::from([retry]));
+        // One fast batch and one full batch.
+        assert_eq!(*env.ctx.gc_regions_calls.lock().unwrap(), 2);
+        {
+            let tracker = env.scheduler.region_gc_tracker.lock().await;
+            assert!(tracker[&full].last_full_listing_time.unwrap() > due);
+            assert_eq!(tracker[&retry].last_full_listing_time, Some(due));
+            assert_eq!(tracker[&fast].last_full_listing_time, Some(recent));
+        }
+
+        // The next ordinary round repeats the full listing only where it did not complete.
+        let next_full_listing = env
+            .scheduler
+            .batch_should_use_full_listing(&[full, retry, fast], &HashSet::new())
+            .await;
+        assert!(!next_full_listing[&full]);
+        assert!(next_full_listing[&retry]);
+        assert!(!next_full_listing[&fast]);
     }
 }
