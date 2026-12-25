@@ -43,6 +43,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
 
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use common_query::json_get::JsonPathSegment;
 use datatypes::arrow::array::{Array, StructArray};
 use datatypes::arrow::datatypes::SchemaRef;
@@ -270,36 +275,39 @@ impl PathStatsBuilder {
 
     /// Encodes the payload.
     fn encode(self) -> Option<String> {
-        let mut nodes = Vec::with_capacity(self.trie.nodes.len());
-        for (id, node) in self.trie.nodes.into_iter().enumerate() {
-            let id = u32::try_from(id).ok()?;
-            nodes.push(EncodedNode {
-                parent: (id != ROOT).then_some(node.parent),
-                segment: node.segment,
-                array: node.array,
-            });
-        }
-        let roots = self.roots.into_values().collect();
-        let groups = self
-            .groups
-            .into_iter()
-            .map(|group| EncodedGroup {
-                rows: group.rows as u64,
-                nodes: group.nodes,
-                opaque: group.opaque,
-            })
-            .collect();
-
-        let encoded = EncodedStats {
-            version: FORMAT_VERSION,
-            nodes,
-            roots,
-            groups,
-        };
-        // The checksum prefix covers bit flips that leave a well-formed payload behind.
-        let body = serde_json::to_string(&encoded).ok()?;
-        Some(format!("{:08x}{body}", crc32fast::hash(body.as_bytes())))
+        encode_payload(self.trie, self.roots.into_values().collect(), self.groups)
     }
+}
+
+/// Encodes the payload of one file from its trie, its root columns and its row groups.
+fn encode_payload(trie: PathTrie, roots: Vec<u32>, groups: Vec<GroupPaths>) -> Option<String> {
+    let mut nodes = Vec::with_capacity(trie.nodes.len());
+    for (id, node) in trie.nodes.into_iter().enumerate() {
+        let id = u32::try_from(id).ok()?;
+        nodes.push(EncodedNode {
+            parent: (id != ROOT).then_some(node.parent),
+            segment: node.segment,
+            array: node.array,
+        });
+    }
+    let groups = groups
+        .into_iter()
+        .map(|group| EncodedGroup {
+            rows: group.rows as u64,
+            nodes: group.nodes,
+            opaque: group.opaque,
+        })
+        .collect();
+
+    let encoded = EncodedStats {
+        version: FORMAT_VERSION,
+        nodes,
+        roots,
+        groups,
+    };
+    // The checksum prefix covers bit flips that leave a well-formed payload behind.
+    let body = serde_json::to_string(&encoded).ok()?;
+    Some(format!("{:08x}{body}", crc32fast::hash(body.as_bytes())))
 }
 
 /// One JSON2 root column of a batch and the location of its remainders.
@@ -546,6 +554,8 @@ pub(crate) struct PathStats {
     roots: HashMap<String, u32>,
     /// Described row groups, in file order.
     groups: Vec<GroupPaths>,
+    /// Whether the payload carries element markers, so paths below arrays are exact.
+    exact: bool,
 }
 
 impl PathStats {
@@ -573,6 +583,22 @@ impl PathStats {
             }
         }
         Some(stats)
+    }
+
+    /// Returns whether this file describes its paths exactly and completely.
+    ///
+    /// A payload of the legacy format has no element markers, so a path below an array is only
+    /// known to be possible, and an opaque node hides whatever its own values hold. Neither may
+    /// stand in for what the rows of this file contribute.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.exact && self.groups.iter().all(|group| group.opaque.is_empty())
+    }
+
+    /// Returns the sorted names of the JSON2 columns this file describes.
+    pub(crate) fn described_columns(&self) -> Vec<&str> {
+        let mut columns = self.roots.keys().map(String::as_str).collect::<Vec<_>>();
+        columns.sort_unstable();
+        columns
     }
 
     /// Returns whether row group `group` of `column` may hold `path` below the remainder of the
@@ -725,8 +751,193 @@ impl PathStats {
             array_children,
             roots,
             groups,
+            exact: !legacy,
         })
     }
+}
+
+/// Path statistics of source row groups whose rows a writer contributes unchanged.
+///
+/// A merge that appends whole inputs to one output row group can union their descriptions instead
+/// of walking every value again. The union is exact only while each source still describes every
+/// row it contributes, which the caller must prove: nothing here re-reads a row.
+pub(crate) struct PathStatsCarry {
+    sources: Vec<PathStats>,
+    rows: usize,
+    /// Set when a writer takes the entry of this carry.
+    #[cfg(test)]
+    adopted: Arc<AtomicBool>,
+}
+
+/// Reports whether a [`PathStatsCarry`] was adopted, for tests that cannot see the writer.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct PathStatsCarryWitness(Arc<AtomicBool>);
+
+#[cfg(test)]
+impl PathStatsCarryWitness {
+    pub(crate) fn adopted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl PathStatsCarry {
+    /// Creates a carry of `sources`, which together hold `rows` rows.
+    ///
+    /// The caller must have proven that the output row group holds exactly those rows in these
+    /// numbers, that no source row is filtered or reordered into another group, and that the
+    /// writer keeps every described column layout as it is.
+    pub(crate) fn new(sources: Vec<PathStats>, rows: usize) -> Self {
+        Self {
+            sources,
+            rows,
+            #[cfg(test)]
+            adopted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns the rows of the source row groups.
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Returns a handle that reports whether a writer took this carry's entry.
+    #[cfg(test)]
+    pub(crate) fn witness(&self) -> PathStatsCarryWitness {
+        PathStatsCarryWitness(self.adopted.clone())
+    }
+
+    /// Returns the footer entry of a file whose only row group holds `rows` rows, or nothing when
+    /// the sources cannot describe one row group together.
+    pub(crate) fn into_entry(self, rows: usize) -> Option<KeyValue> {
+        if rows != self.rows {
+            return None;
+        }
+        let entry = merge_entry(&self.sources, rows);
+        #[cfg(test)]
+        if entry.is_some() {
+            self.adopted.store(true, Ordering::Relaxed);
+        }
+        entry
+    }
+}
+
+/// Returns whether a merge of `rows` rows yields one row group that the writer never ends early.
+///
+/// Both Parquet writers buffer a row group and write it once it holds `capacity` rows, so a file
+/// sees its bytes only after a full row group. A merge of at most `capacity` rows therefore fills
+/// at most one row group, and the file size limit cannot end the file before the merge does — as
+/// long as the merge does not fill that row group to its last row, and as long as the limit is not
+/// zero, which trips on the first batch.
+pub(crate) fn fits_one_row_group(
+    rows: usize,
+    capacity: usize,
+    max_file_size: Option<usize>,
+) -> bool {
+    match max_file_size {
+        None => rows <= capacity,
+        Some(0) => false,
+        Some(_) => rows < capacity,
+    }
+}
+
+/// Returns the entry of one row group of `rows` rows that holds every row of `sources`.
+///
+/// Node ids are remapped by segment, so the sources' own tries are irrelevant: only the paths they
+/// record, their element markers and their opaque marks are carried over.
+fn merge_entry(sources: &[PathStats], rows: usize) -> Option<KeyValue> {
+    let (first, rest) = sources.split_first()?;
+    // A source without row groups describes nothing this row group could inherit.
+    if sources.iter().any(|source| source.groups.is_empty()) {
+        return None;
+    }
+    // The output describes exactly the columns of this merge, so a source describing another set
+    // would either lose precision or describe a column its rows do not hold.
+    let columns = first.described_columns();
+    if rest.iter().any(|source| {
+        source.roots.len() != columns.len()
+            || !columns
+                .iter()
+                .all(|column| source.roots.contains_key(*column))
+    }) {
+        return None;
+    }
+
+    let mut trie = PathTrie::new();
+    let mut roots = Vec::with_capacity(columns.len());
+    for column in &columns {
+        roots.push(trie.intern(ROOT, column)?);
+    }
+
+    let mut opaque = Vec::new();
+    for source in sources {
+        for source_group in &source.groups {
+            for (column, root) in columns.iter().zip(&roots) {
+                let source_root = *source.roots.get(*column)?;
+                copy_paths(
+                    &mut trie,
+                    source,
+                    source_group,
+                    &mut opaque,
+                    source_root,
+                    *root,
+                )?;
+            }
+        }
+    }
+
+    // Every node of the trie below the synthetic root occurs in the one row group.
+    let node_count = u32::try_from(trie.nodes.len()).ok()?;
+    opaque.sort_unstable();
+    opaque.dedup();
+    let group = GroupPaths {
+        rows,
+        nodes: (1..node_count).collect(),
+        opaque,
+    };
+    let payload = encode_payload(trie, roots, vec![group])?;
+    Some(KeyValue::new(
+        JSON2_REMAINDER_PATHS_KEY.to_string(),
+        payload,
+    ))
+}
+
+/// Copies the paths `source_group` records below `source_root` into `trie` and `group`.
+///
+/// A node marked opaque keeps its mark, and the paths recorded below it before it became opaque
+/// are copied as well: a query stops at the mark, so the extra nodes can never prune a row.
+fn copy_paths(
+    trie: &mut PathTrie,
+    source: &PathStats,
+    source_group: &GroupPaths,
+    opaque: &mut Vec<u32>,
+    source_root: u32,
+    root: u32,
+) -> Option<()> {
+    // A decoded source describes the column in every row group; anything else is not exact.
+    if !source_group.contains(source_root) {
+        return None;
+    }
+    // Iterative so a deeply nested value cannot exhaust the stack.
+    let mut pending = vec![(source_root, root)];
+    while let Some((node, target)) = pending.pop() {
+        if source_group.is_opaque(node) {
+            opaque.push(target);
+        }
+        if let Some(children) = source.children.get(&node) {
+            for (segment, child) in children {
+                if source_group.contains(*child) {
+                    pending.push((*child, trie.intern(target, segment)?));
+                }
+            }
+        }
+        if let Some(array) = source.array_children.get(&node)
+            && source_group.contains(*array)
+        {
+            pending.push((*array, trie.intern_array(target)?));
+        }
+    }
+    Some(())
 }
 
 /// Returns `ids` when it is strictly increasing and stays in `0..node_count`.
@@ -799,7 +1010,7 @@ mod tests {
     use parquet::variant::{VariantType, json_to_variant};
     use serde_json::json;
 
-    use super::test_util::path_stats_json;
+    use super::test_util::{path_stats_json, stats_answers};
     use super::*;
 
     /// Returns a JSON2 layout v2 root column holding `values` as its remainder.
@@ -2037,12 +2248,146 @@ mod tests {
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([999])).is_none());
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([ROOT])).is_none());
     }
+
+    /// Returns the decoded entry of a carry over `sources`, which hold `rows` rows together.
+    fn carried(sources: Vec<PathStats>, rows: usize) -> PathStats {
+        let entry = PathStatsCarry::new(sources, rows)
+            .into_entry(rows)
+            .expect("merged entry");
+        PathStats::decode(entry.value.as_deref().expect("payload")).expect("decoded entry")
+    }
+
+    #[test]
+    fn test_carry_unions_complete_sources_into_one_row_group() {
+        // Two files of one column: their rows are disjoint in the paths they hold.
+        let first = stats_of(
+            &[one_column(&[Some(r#"{"a":1}"#), Some(r#"{"a":{"b":2}}"#)])],
+            4,
+        );
+        let second = stats_of(&[one_column(&[Some(r#"{"c":1}"#)])], 4);
+        let merged = carried(vec![first, second], 3);
+
+        assert_eq!(vec!["data"], merged.described_columns());
+        assert_eq!(1, merged.groups.len());
+        assert_eq!(3, merged.groups[0].rows);
+        let probes = [path(&["a"]), path(&["a", "b"]), path(&["c"]), path(&["d"])];
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(
+            vec![vec![vec![true, true, true, false]]],
+            stats_answers(&merged, &probes)
+        );
+    }
+
+    #[test]
+    fn test_carry_answers_do_not_depend_on_source_order() {
+        let first = || stats_of(&[one_column(&[Some(r#"{"a":1}"#), None])], 4);
+        let second = || stats_of(&[one_column(&[Some(r#"{"b":1}"#)])], 4);
+        let probes = [
+            path(&["a"]),
+            path(&["b"]),
+            path(&["a", "b"]),
+            path(&["missing"]),
+        ];
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
+        let forward = carried(vec![first(), second()], 3);
+        let backward = carried(vec![second(), first()], 3);
+        assert_eq!(
+            stats_answers(&forward, &probes),
+            stats_answers(&backward, &probes),
+            "the union of the sources does not depend on their order"
+        );
+    }
+
+    #[test]
+    fn test_carry_keeps_unknown_sources_unknown() {
+        let described = stats_of(&[one_column(&[Some(r#"{"a":1}"#)])], 4);
+        // A shredded remainder is not described, so every path below its root stays possible.
+        let unknown = stats_of(&[shredded_variant_batch()], 4);
+        let merged = carried(vec![described, unknown], 2);
+
+        assert!(merged.may_contain("data", 0, &path(&["a"])));
+        assert!(merged.may_contain("data", 0, &path(&["missing"])));
+    }
+
+    #[test]
+    fn test_carry_keeps_array_element_markers() {
+        let source = stats_of(&[one_column(&[Some(r#"{"arr":[{"k":1}]}"#)])], 4);
+        let merged = carried(vec![source], 1);
+
+        let elements = |key: &str| {
+            vec![
+                JsonPathSegment::Key("arr".to_string()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key(key.to_string()),
+            ]
+        };
+        assert!(merged.may_contain("data", 0, &elements("k")));
+        assert!(!merged.may_contain("data", 0, &elements("missing")));
+    }
+
+    #[test]
+    fn test_carry_rejects_rows_it_does_not_describe() {
+        let source = stats_of(&[one_column(&[Some(r#"{"a":1}"#)])], 4);
+        assert!(PathStatsCarry::new(vec![source], 1).into_entry(2).is_none());
+    }
+
+    #[test]
+    fn test_carry_needs_room_in_one_row_group() {
+        // Without a file size limit only a merge larger than the row group can be split.
+        assert!(fits_one_row_group(8, 8, None));
+        assert!(fits_one_row_group(7, 8, None));
+        assert!(!fits_one_row_group(9, 8, None));
+        // A merge that fills its row group makes the writer see bytes, so a positive limit may
+        // end the file before the merge ends.
+        assert!(fits_one_row_group(7, 8, Some(1)));
+        assert!(!fits_one_row_group(8, 8, Some(1)));
+        // A limit of zero trips on the first batch of any size.
+        assert!(!fits_one_row_group(1, 8, Some(0)));
+        assert!(!fits_one_row_group(0, 8, Some(0)));
+    }
+
+    #[test]
+    fn test_stats_are_exact_only_without_legacy_or_unknown_paths() {
+        let batches = [one_column(&[Some(r#"{"a":1}"#)])];
+        assert!(stats_of(&batches, 4).is_exact());
+
+        // A payload without element markers keeps every path below an array possible.
+        let mut payload = payload_of(&batches, 4);
+        payload["version"] = json!(1);
+        let legacy = PathStats::decode(&with_checksum(&payload.to_string()))
+            .expect("legacy statistics decode");
+        assert!(!legacy.is_exact());
+
+        // So does a node whose own values are unknown.
+        assert!(!stats_of(&[shredded_variant_batch()], 4).is_exact());
+    }
+
+    #[test]
+    fn test_carry_rejects_sources_describing_different_columns() {
+        let one = stats_of(&[json2_batch(&[("data", &[Some(r#"{"a":1}"#)])])], 4);
+        let two = stats_of(
+            &[json2_batch(&[
+                ("data", &[Some(r#"{"a":1}"#)]),
+                ("other", &[Some(r#"{"b":1}"#)]),
+            ])],
+            4,
+        );
+        assert_eq!(vec!["data"], one.described_columns());
+        assert_eq!(vec!["data", "other"], two.described_columns());
+        assert!(
+            PathStatsCarry::new(vec![one, two], 2)
+                .into_entry(2)
+                .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod test_util {
     use std::sync::Arc;
 
+    use common_query::json_get::JsonPathSegment;
     use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
     use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
     use datatypes::arrow::record_batch::RecordBatch;
@@ -2050,6 +2395,7 @@ pub(crate) mod test_util {
     use parquet::file::metadata::ParquetMetaData;
     use store_api::metadata::RegionMetadataRef;
 
+    use super::{PathStats, PathStatsBuilder};
     use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
     use crate::test_util::sst_util::new_json2_record_batch_with_settings;
 
@@ -2173,6 +2519,71 @@ pub(crate) mod test_util {
                 "groups": [{"rows": 2, "nodes": [1, 2], "opaque": []}],
             })
         );
+    }
+
+    /// Returns the statistics recorded in the footer of `metadata`.
+    pub(crate) fn footer_stats(metadata: &ParquetMetaData) -> PathStats {
+        PathStats::from_metadata(metadata).unwrap_or_else(|| {
+            let entries = metadata
+                .file_metadata()
+                .key_value_metadata()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|kv| (kv.key.clone(), kv.value.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            panic!(
+                "no path statistics: row groups {:?}, entries {:?}",
+                metadata
+                    .row_groups()
+                    .iter()
+                    .map(|group| group.num_rows())
+                    .collect::<Vec<_>>(),
+                entries
+            )
+        })
+    }
+
+    /// Returns the statistics of `bytes` rebuilt by recording its rows, as its writer did.
+    pub(crate) fn replayed_stats(bytes: bytes::Bytes, row_group_rows: usize) -> PathStats {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .expect("parquet reader")
+            .build()
+            .expect("row reader");
+        let mut builder = PathStatsBuilder::new(row_group_rows);
+        for batch in reader {
+            builder.update(&batch.expect("row batch"));
+        }
+        let entry = builder.finish().expect("recorded statistics");
+        PathStats::decode(entry.value.as_deref().expect("statistics value"))
+            .expect("decoded statistics")
+    }
+
+    /// Returns what `stats` answers for `probes`, per described column and row group.
+    ///
+    /// Two descriptions of the same rows answer the same, whatever their node ids are.
+    pub(crate) fn stats_answers(
+        stats: &PathStats,
+        probes: &[&[JsonPathSegment]],
+    ) -> Vec<Vec<Vec<bool>>> {
+        let columns = stats.described_columns();
+        (0..stats.groups.len())
+            .map(|group| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        probes
+                            .iter()
+                            .map(|path| stats.may_contain(column, group, path))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     pub(crate) fn assert_clean_schema(schema: &Schema, expected_fields: &Fields) {

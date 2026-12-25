@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
+use arrow_schema::extension::ExtensionType;
 use common_telemetry::error;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
@@ -23,13 +24,14 @@ use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{AsArray, UInt64Array};
-use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, SchemaRef, UInt64Type};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::extension::json::{Json2ExtensionType, json2_remainder_field};
 use datatypes::timestamp::timestamp_array_to_primitive;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use snafu::{OptionExt, ResultExt};
-use store_api::metadata::RegionMetadataRef;
+use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::SequenceNumber;
 
 use crate::access_layer::AccessLayerRef;
@@ -38,7 +40,8 @@ use crate::batch_size::{estimate_batch_size, row_group_statistics};
 use crate::cache::remote_cache::RemoteReadContext;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
-    Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
+    Json2RewritePlan, Json2RewritePlans, collect_json2_rewrite_plans_from_parquet,
+    rewrite_json2_schema,
 };
 use crate::error::{
     InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result, TimeRangePredicateOverflowSnafu,
@@ -51,10 +54,28 @@ use crate::read::seq_scan::SeqScan;
 use crate::read::stream::spawn_compact_stream;
 use crate::region::options::MergeMode;
 use crate::sst::file::{FileHandle, FileTimeRange};
+use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::flat_format::{sequence_column_index, time_index_column_index};
+use crate::sst::parquet::json_path_stats::{PathStats, PathStatsCarry, fits_one_row_group};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::parquet::{Json2RewriteTargets, Json2TargetLayout};
 use crate::sst::parquet::{decoded_input_size, row_group_size_for};
+
+/// What the writer of this merge will do with carried JSON2 path statistics.
+///
+/// Only a merge of one output row group that holds every input row can inherit them, so the
+/// builder needs the writer's sizing and its file size limit before it may decode anything.
+#[derive(Clone, Copy)]
+pub(crate) struct JsonPathStatsScope {
+    /// Rows of all inputs together.
+    pub(crate) rows: u64,
+    /// Row group size the writer will use.
+    pub(crate) row_group_size: usize,
+    /// Whether this output has a writer that consumes carried statistics at all.
+    pub(crate) reuse: bool,
+    /// Size limit of the output file, which decides whether the merge may roll over.
+    pub(crate) max_file_size: Option<usize>,
+}
 
 /// Builders to create [BoxedRecordBatchStream] for compaction.
 pub(crate) struct CompactionSstReaderBuilder<'a> {
@@ -86,26 +107,58 @@ impl CompactionSstReaderBuilder<'_> {
     #[cfg(test)]
     pub(crate) async fn build_flat_sst_reader(self) -> Result<FlatSource> {
         let parquet_metadata = self.collect_parquet_metadata().await?;
-        self.build_flat_sst_reader_from(parquet_metadata).await
+        let (rows, bytes) = decoded_input_size(parquet_metadata.iter().map(Arc::as_ref));
+        let row_group_size =
+            row_group_size_for(rows, bytes, crate::sst::parquet::DEFAULT_ROW_GROUP_SIZE);
+        let scope = JsonPathStatsScope {
+            rows,
+            row_group_size,
+            reuse: false,
+            max_file_size: None,
+        };
+        self.build_flat_sst_reader_from(parquet_metadata, scope)
+            .await
+            .map(|(source, _)| source)
     }
 
     /// Like [Self::build_flat_sst_reader], and also returns the output row group size for
-    /// `configured` from the decoded value bytes that the input footers record.
+    /// `configured` from the decoded value bytes that the input footers record, together with the
+    /// path statistics the merge can carry over (see [Self::json_path_stats_carry]).
+    /// `json_path_reuse` and `max_file_size` are the writer's: only a flat merge of the region's
+    /// own partition consumes carried statistics, and the file size limit decides whether the
+    /// merge may roll over.
     pub(crate) async fn build_flat_sst_reader_and_row_group_size(
         self,
         configured: usize,
-    ) -> Result<(FlatSource, usize)> {
+        json_path_reuse: bool,
+        max_file_size: Option<usize>,
+    ) -> Result<(FlatSource, usize, Option<PathStatsCarry>)> {
         let parquet_metadata = self.collect_parquet_metadata().await?;
         let (rows, bytes) = decoded_input_size(parquet_metadata.iter().map(Arc::as_ref));
-        let source = self.build_flat_sst_reader_from(parquet_metadata).await?;
-        Ok((source, row_group_size_for(rows, bytes, configured)))
+        // The row group size comes first: a merge that fits no single row group carries nothing,
+        // so it never decodes the statistics of its inputs.
+        let row_group_size = row_group_size_for(rows, bytes, configured);
+        let scope = JsonPathStatsScope {
+            rows,
+            row_group_size,
+            reuse: json_path_reuse,
+            max_file_size,
+        };
+        let (source, json_path_stats) = self
+            .build_flat_sst_reader_from(parquet_metadata, scope)
+            .await?;
+        Ok((source, row_group_size, json_path_stats))
     }
 
     async fn build_flat_sst_reader_from(
         self,
         parquet_metadata: Vec<Arc<ParquetMetaData>>,
-    ) -> Result<FlatSource> {
-        let plans = collect_json2_rewrite_plans_from_parquet(&self.metadata, &parquet_metadata)?;
+        scope: JsonPathStatsScope,
+    ) -> Result<(FlatSource, Option<PathStatsCarry>)> {
+        let (plans, input_schemas) =
+            collect_json2_rewrite_plans_from_parquet(&self.metadata, &parquet_metadata)?;
+        let json_path_stats =
+            self.json_path_stats_carry(&parquet_metadata, &input_schemas, &plans, scope);
         let scan_input = self.build_scan_input(&parquet_metadata, &plans)?;
 
         let schema = scan_input.mapper.output_schema();
@@ -116,7 +169,95 @@ impl CompactionSstReaderBuilder<'_> {
             .build_flat_reader_for_compaction()
             .boxed()
             .await?;
-        Ok(FlatSource::new_stream(schema, stream))
+        Ok((FlatSource::new_stream(schema, stream), json_path_stats))
+    }
+
+    /// Returns the JSON2 remainder path statistics this merge can carry into its output.
+    ///
+    /// The carried statistics describe the output row group exactly only when the merge appends
+    /// every input row to it unchanged. That needs a merge that reads every row of every input
+    /// once, in the input's own column layout:
+    ///
+    /// - append mode, which reads without the dedup stage that filters deleted rows,
+    /// - an output time window that contains the whole time range of every input, so the window
+    ///   predicate of the read drops no row,
+    /// - no input whose absence the read would accept, since its rows would silently be missing,
+    /// - a JSON2 rewrite that keeps each described column's physical layout as it is, so no path
+    ///   moves between the explicit columns and the remainder of a value.
+    ///
+    /// Every input must additionally describe its own row groups exactly (see
+    /// [`PathStats::from_metadata`]). Whether the output has a single row group, and whether its
+    /// rows are exactly the inputs' rows, is checked by the writer that adopts the statistics.
+    fn json_path_stats_carry(
+        &self,
+        parquet_metadata: &[Arc<ParquetMetaData>],
+        input_schemas: &[(SchemaRef, u64)],
+        plans: &Json2RewritePlans,
+        scope: JsonPathStatsScope,
+    ) -> Option<PathStatsCarry> {
+        // Everything that makes the carried statistics unusable is settled before their footers
+        // are decoded: no consumer, or a merge that cannot be one row group, keeps nothing.
+        if !scope.reuse
+            || self.cache.write_cache().is_some()
+            || !self.append_mode
+            || self.filter_deleted
+            || self.narthex_format
+            || self.ignore_file_not_found
+            || !self.reads_every_row()
+            || parquet_metadata.len() != self.inputs.len()
+            || !fits_one_row_group(
+                usize::try_from(scope.rows).ok()?,
+                scope.row_group_size,
+                scope.max_file_size,
+            )
+        {
+            return None;
+        }
+
+        let mut sources = Vec::with_capacity(parquet_metadata.len());
+        for (footer, (schema, _)) in parquet_metadata.iter().zip(input_schemas) {
+            let stats = PathStats::from_metadata(footer)?;
+            // Rejecting the statistics here, before the writer is told it may skip its own
+            // recording, is what keeps them from being lost: an inexact description falls back.
+            if !stats.is_exact() {
+                return None;
+            }
+            let described = stats.described_columns();
+            // The output describes exactly the JSON2 columns of this region, so an input that
+            // describes another set either holds a column the output does not or leaves one
+            // unquantified.
+            if described.len() != plans.len()
+                || !described.iter().all(|column| plans.contains_key(*column))
+            {
+                return None;
+            }
+            for column in described {
+                if !keeps_column_id(footer, &self.metadata, column)
+                    || !keeps_json2_layout(schema, column, plans.get(column)?)
+                {
+                    return None;
+                }
+            }
+            sources.push(stats);
+        }
+
+        Some(PathStatsCarry::new(
+            sources,
+            usize::try_from(scope.rows).ok()?,
+        ))
+    }
+
+    /// Returns whether the read of this merge returns every row of every input.
+    ///
+    /// Only the output time window filters rows, and only by `start <= ts < end`.
+    fn reads_every_row(&self) -> bool {
+        let Some(range) = self.time_range else {
+            return true;
+        };
+        self.inputs.iter().all(|input| {
+            let (min, max) = input.meta_ref().time_range;
+            range.contains(&min) && range.contains(&max)
+        })
     }
 
     fn build_scan_input(
@@ -237,6 +378,83 @@ impl CompactionSstReaderBuilder<'_> {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+/// Returns whether the file of `footer` stores the region's `column` under its own id.
+///
+/// The statistics name their columns, and a dropped column can come back under the same name as a
+/// new column. Only the id ties the described paths to the values this merge reads.
+fn keeps_column_id(footer: &ParquetMetaData, metadata: &RegionMetadataRef, column: &str) -> bool {
+    let Some(target) = metadata
+        .column_by_name(column)
+        .map(|column| column.column_id)
+    else {
+        return false;
+    };
+    let source = footer
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|entries| entries.iter().find(|kv| kv.key == PARQUET_METADATA_KEY))
+        .and_then(|kv| kv.value.as_deref())
+        .and_then(|json| RegionMetadata::from_json(json).ok());
+    source.and_then(|source| source.column_by_name(column).map(|column| column.column_id))
+        == Some(target)
+}
+
+/// Returns whether rewriting `column` of `schema` with `plan` keeps its physical layout.
+///
+/// A rewrite rebuilds every value and splits it between the explicit columns and the remainder of
+/// the plan's target layout. Both halves then describe the same paths as before only while the
+/// input puts them there in the first place, so the column must already be the plan's output: the
+/// file must store layout v2 with a remainder, and its own settings must split values exactly
+/// where the plan does. The encoding of the explicit string leaves cannot move a path between the
+/// two halves, so it need not match.
+fn keeps_json2_layout(schema: &SchemaRef, column: &str, plan: &Json2RewritePlan) -> bool {
+    let Some((_, field)) = schema.fields().find(column) else {
+        return false;
+    };
+    let Ok(extension) = field.try_extension_type::<Json2ExtensionType>() else {
+        return false;
+    };
+    json2_remainder_field(field).ok().flatten().is_some()
+        && extension.metadata().is_version_2()
+        && same_json2_split(field.data_type(), &plan.physical_data_type())
+}
+
+/// Returns whether two physical JSON2 types put their paths in the same place.
+///
+/// Only the split between the explicit columns and the remainder decides where a path lives. The
+/// encoding of a string or binary leaf, or the exact list type of an array, moves no path between
+/// the two halves, so those are compared by family.
+fn same_json2_split(left: &ArrowDataType, right: &ArrowDataType) -> bool {
+    match (left, right) {
+        (
+            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View,
+            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View,
+        ) => true,
+        (
+            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView,
+            ArrowDataType::Binary | ArrowDataType::LargeBinary | ArrowDataType::BinaryView,
+        ) => true,
+        (ArrowDataType::Struct(left), ArrowDataType::Struct(right)) => {
+            left.len() == right.len()
+                && left.iter().zip(right.iter()).all(|(left, right)| {
+                    left.name() == right.name()
+                        && same_json2_split(left.data_type(), right.data_type())
+                })
+        }
+        (
+            ArrowDataType::List(left)
+            | ArrowDataType::LargeList(left)
+            | ArrowDataType::ListView(left)
+            | ArrowDataType::LargeListView(left),
+            ArrowDataType::List(right)
+            | ArrowDataType::LargeList(right)
+            | ArrowDataType::ListView(right)
+            | ArrowDataType::LargeListView(right),
+        ) => same_json2_split(left.data_type(), right.data_type()),
+        (left, right) => left == right,
     }
 }
 
@@ -775,7 +993,7 @@ mod tests {
             .unwrap();
         assert!(encoded < 1024 * 1024, "{encoded}");
 
-        let (_, row_group_size) = CompactionSstReaderBuilder {
+        let (_, row_group_size, _) = CompactionSstReaderBuilder {
             #[cfg(feature = "enterprise")]
             remote_read: None,
             metadata: version.metadata.clone(),
@@ -790,7 +1008,7 @@ mod tests {
             narthex_format: false,
             ignore_file_not_found: false,
         }
-        .build_flat_sst_reader_and_row_group_size(102_400)
+        .build_flat_sst_reader_and_row_group_size(102_400, false, None)
         .await
         .unwrap();
         // 128 MiB of 64 KiB rows.

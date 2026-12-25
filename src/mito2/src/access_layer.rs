@@ -54,6 +54,7 @@ use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
 use crate::sst::index::registry::IndexRegistry;
 use crate::sst::index::{IndexerBuilderImpl, build_index_from_parquet_bytes};
 use crate::sst::location::{self, region_dir_from_table_dir};
+use crate::sst::parquet::json_path_stats::PathStatsCarry;
 use crate::sst::parquet::reader::ParquetReaderBuilder;
 use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
@@ -424,7 +425,7 @@ impl AccessLayer {
         write_opts: &WriteOptions,
         metrics: &mut Metrics,
     ) -> Result<SstInfoArray> {
-        self.write_sst_inner(request, write_opts, metrics, None)
+        self.write_sst_inner(request, write_opts, metrics, None, None)
             .await
     }
 
@@ -455,7 +456,21 @@ impl AccessLayer {
         metrics: &mut Metrics,
         context: SstWriteContext,
     ) -> Result<SstInfoArray> {
-        self.write_sst_inner(request, write_opts, metrics, Some(context))
+        self.write_sst_inner(request, write_opts, metrics, Some(context), None)
+            .await
+    }
+
+    /// Like [`Self::write_sst_with_context`], and lets the writer adopt `json_path_stats` for a
+    /// file whose row groups the caller proved to be complete merges of those sources.
+    pub(crate) async fn write_sst_with_json_path_stats(
+        &self,
+        request: SstWriteRequest,
+        write_opts: &WriteOptions,
+        metrics: &mut Metrics,
+        context: SstWriteContext,
+        json_path_stats: Option<PathStatsCarry>,
+    ) -> Result<SstInfoArray> {
+        self.write_sst_inner(request, write_opts, metrics, Some(context), json_path_stats)
             .await
     }
 
@@ -465,6 +480,7 @@ impl AccessLayer {
         write_opts: &WriteOptions,
         metrics: &mut Metrics,
         context: Option<SstWriteContext>,
+        json_path_stats: Option<PathStatsCarry>,
     ) -> Result<SstInfoArray> {
         // Rollover can create multiple SSTs from this request, so no output may
         // reuse summaries covering the complete input set.
@@ -537,7 +553,8 @@ impl AccessLayer {
             .with_file_cleaner(cleaner)
             .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
-            .with_cancellation(cancellation);
+            .with_cancellation(cancellation)
+            .with_json_path_stats_carry(json_path_stats);
             #[cfg(feature = "enterprise")]
             let writer = writer.with_remote_write(remote_write);
             let mut writer = writer;

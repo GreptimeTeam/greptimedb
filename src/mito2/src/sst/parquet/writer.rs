@@ -66,7 +66,7 @@ use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
-use crate::sst::parquet::json_path_stats::PathStatsBuilder;
+use crate::sst::parquet::json_path_stats::{PathStatsBuilder, PathStatsCarry, fits_one_row_group};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
@@ -248,6 +248,11 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     row_group_value_bytes: Option<RowGroupValueBytes>,
     /// JSON2 remainder path stats per row group of the current file.
     json_path_stats: Option<PathStatsBuilder>,
+    /// Path stats of a merge whose rows this file may hold complete, adopted instead of recording
+    /// them again.
+    json_path_stats_carry: Option<PathStatsCarry>,
+    /// Whether the current file adopted [`Self::json_path_stats_carry`].
+    adopted_json_path_stats: bool,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -464,6 +469,8 @@ where
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
             json_path_stats: None,
+            json_path_stats_carry: None,
+            adopted_json_path_stats: false,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -473,6 +480,15 @@ where
 
     pub(crate) fn with_cancellation(mut self, cancellation: Option<CancellationToken>) -> Self {
         self.cancellation = cancellation;
+        self
+    }
+
+    /// Adopts `carry` for a file that holds every row of its sources in one row group.
+    ///
+    /// The caller must prove that this write appends those rows unchanged; see
+    /// [`PathStatsCarry`]. The writer still checks that the file it wrote is that row group.
+    pub(crate) fn with_json_path_stats_carry(mut self, carry: Option<PathStatsCarry>) -> Self {
+        self.json_path_stats_carry = carry;
         self
     }
 
@@ -505,12 +521,62 @@ where
         self
     }
 
+    /// Returns the footer entry describing this file's only row group with the carried sources.
+    ///
+    /// The statistics describe the row group exactly only when the file holds every carried row
+    /// and nothing else, so any other output of the merge gets none: over-describing a row group
+    /// keeps pruning worth nothing, while describing paths a row group does not hold would drop
+    /// its rows.
+    fn carried_json_path_stats_entry(
+        &mut self,
+        final_file: bool,
+        has_previous_files: bool,
+        rows: usize,
+    ) -> Option<KeyValue> {
+        // A file finished before the merge ended cannot hold the whole merge, and a file that
+        // recorded its rows row by row has its own description.
+        let adopted = mem::take(&mut self.adopted_json_path_stats);
+        let carry = self.json_path_stats_carry.take()?;
+        if !adopted {
+            return None;
+        }
+        let row_groups = self
+            .writer
+            .as_ref()
+            .map(SstArrowWriter::flushed_row_groups)
+            .unwrap_or_default();
+        let single_row_group = match (final_file, has_previous_files, row_groups) {
+            (true, false, [row_group]) => Some(row_group.num_rows()),
+            _ => None,
+        };
+        if single_row_group != i64::try_from(rows).ok() {
+            common_telemetry::warn!(
+                "Skipped carried JSON2 path statistics for file {}: {} rows in {} row group(s)",
+                self.current_file,
+                rows,
+                row_groups.len()
+            );
+            return None;
+        }
+        let entry = carry.into_entry(rows);
+        if entry.is_some() {
+            debug!(
+                "Adopted carried JSON2 path statistics for file {}, rows: {}",
+                self.current_file, rows
+            );
+        }
+        entry
+    }
+
     /// Finishes current SST file and index file.
+    ///
+    /// `final_file` is false for a file that ends because of a rollover.
     async fn finish_current_file(
         &mut self,
         ssts: &mut SstInfoArray,
         stats: &mut SourceStats,
         dedup_mode: Option<MergeMode>,
+        final_file: bool,
     ) -> Result<()> {
         self.check_cancelled()?;
         // maybe_init_writer will re-create a new file.
@@ -539,6 +605,8 @@ where
                 .await
                 .map_err(map_write_error)?;
             self.check_cancelled()?;
+            let carried =
+                self.carried_json_path_stats_entry(final_file, !ssts.is_empty(), stats.num_rows);
             // Keep the upload owned until finalization succeeds, so an error
             // still reaches the common abort path.
             let writer = self.writer.as_mut().context(UnexpectedSnafu {
@@ -556,6 +624,7 @@ where
                 .json_path_stats
                 .take()
                 .and_then(PathStatsBuilder::finish)
+                .or(carried)
             {
                 writer.append_key_value_metadata(kv);
             }
@@ -716,7 +785,7 @@ where
                 self.append_flat_batch(&batch, converter, opts, &mut stats)
                     .await?;
                 if self.exceeds_max_file_size(opts) {
-                    self.finish_current_file(&mut results, &mut stats, dedup_mode)
+                    self.finish_current_file(&mut results, &mut stats, dedup_mode, false)
                         .await?;
                 }
             } else if self.exceeds_max_file_size(opts)
@@ -742,7 +811,7 @@ where
                             self.append_flat_batch(&tail, converter, opts, &mut stats)
                                 .await?;
                         }
-                        self.finish_current_file(&mut results, &mut stats, dedup_mode)
+                        self.finish_current_file(&mut results, &mut stats, dedup_mode, false)
                             .await?;
                         self.append_flat_batch(&next_file_head, converter, opts, &mut stats)
                             .await?;
@@ -754,7 +823,7 @@ where
             }
         }
 
-        self.finish_current_file(&mut results, &mut stats, dedup_mode)
+        self.finish_current_file(&mut results, &mut stats, dedup_mode, true)
             .await?;
 
         // object_store.write will make sure all bytes are written or an error is raised.
@@ -871,7 +940,15 @@ where
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
             self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
-            self.json_path_stats = Some(PathStatsBuilder::new(opts.row_group_size));
+            // A carry describes one row group of the whole merge, so it is adopted only by a file
+            // that holds its rows in a single row group that the writer never ends early (see
+            // [`fits_one_row_group`]).
+            self.adopted_json_path_stats =
+                self.json_path_stats_carry.as_ref().is_some_and(|carry| {
+                    fits_one_row_group(carry.rows(), opts.row_group_size, opts.max_file_size)
+                });
+            self.json_path_stats =
+                (!self.adopted_json_path_stats).then(|| PathStatsBuilder::new(opts.row_group_size));
             let props_builder = apply_float_field_encoding(
                 props_builder,
                 &self.metadata,
@@ -1119,6 +1196,7 @@ mod tests {
     use std::time::Duration;
 
     use common_base::readable_size::ReadableSize;
+    use common_query::json_get::JsonPathSegment;
     use common_runtime::runtime::{BuilderBuild, RuntimeTrait};
     use object_store::layers::mock::{
         Metadata, MockLayerBuilder, ObservedWriter, WriterObservations, oio,
@@ -1141,6 +1219,10 @@ mod tests {
     use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::sst::FormatType;
+    use crate::sst::parquet::json_path_stats::test_util::{
+        footer_stats, json2_batch_with_key, replayed_stats, stats_answers,
+    };
+    use crate::sst::parquet::json_path_stats::{PathStats, PathStatsCarry};
     use crate::sst::parquet::tests::NoopIndexBuilder;
     use crate::test_util::TestEnv;
     #[cfg(feature = "enterprise")]
@@ -2225,5 +2307,240 @@ mod tests {
         assert_two_group_path_stats(&parquet_metadata);
         let embedded = embedded_arrow_schema(&parquet_metadata);
         assert_clean_schema(&embedded, &expected_fields);
+    }
+
+    fn json_path(segments: &[&str]) -> Vec<JsonPathSegment> {
+        segments
+            .iter()
+            .map(|segment| JsonPathSegment::Key(segment.to_string()))
+            .collect()
+    }
+
+    /// Returns one batch of two rows holding `key` in the JSON2 remainder, per key.
+    fn json2_key_batches(keys: &[&str]) -> Vec<RecordBatch> {
+        keys.iter()
+            .map(|key| json2_batch_with_key(key).1)
+            .collect::<Vec<_>>()
+    }
+
+    /// Writes `batches` as one SST request and returns the footer and the bytes of every file.
+    async fn write_json2_ssts(
+        metadata: RegionMetadataRef,
+        batches: Vec<RecordBatch>,
+        options: &WriteOptions,
+        carry: Option<PathStatsCarry>,
+    ) -> Vec<(Arc<ParquetMetaData>, bytes::Bytes)> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_provider = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let region_id = metadata.region_id;
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            path_provider.clone(),
+            &mut metrics,
+        )
+        .await
+        .with_json_path_stats_carry(carry);
+        let schema = batches[0].schema();
+        let source = FlatSource::new_stream(
+            schema,
+            Box::pin(async_stream::try_stream! {
+                for batch in batches {
+                    yield batch;
+                }
+            }),
+        );
+        let ssts = writer.write_all_flat(source, None, options).await.unwrap();
+        let mut files = Vec::with_capacity(ssts.len());
+        for sst in ssts {
+            let path = path_provider.build_sst_file_path(RegionFileId::new(region_id, sst.file_id));
+            let bytes = store.read(&path).await.unwrap().to_bytes();
+            let footer = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                .unwrap()
+                .metadata()
+                .clone();
+            files.push((footer, bytes));
+        }
+        files
+    }
+
+    /// Returns one file per key with its path statistics, and the region metadata of a JSON2 file.
+    async fn json2_key_files(keys: &[&str]) -> (RegionMetadataRef, Vec<PathStats>) {
+        let options = WriteOptions {
+            row_group_size: 1024,
+            ..Default::default()
+        };
+        let mut sources = Vec::with_capacity(keys.len());
+        let mut metadata = None;
+        for key in keys {
+            let (file_metadata, batch) = json2_batch_with_key(key);
+            let files = write_json2_ssts(file_metadata.clone(), vec![batch], &options, None).await;
+            assert_eq!(1, files.len());
+            sources.push(footer_stats(&files[0].0));
+            metadata = Some(file_metadata);
+        }
+        (metadata.unwrap(), sources)
+    }
+
+    #[rstest::rstest]
+    #[case::single_threaded(1)]
+    #[case::parallel(2)]
+    #[tokio::test]
+    async fn test_adopts_carried_json2_path_stats(#[case] encode_parallelism: usize) {
+        let keys = ["a", "b", "c", "d"];
+        let rows = 2 * keys.len();
+        let (metadata, sources) = json2_key_files(&keys).await;
+        let options = WriteOptions {
+            row_group_size: 1024,
+            encode_parallelism,
+            ..Default::default()
+        };
+        let probes = ["a", "b", "c", "d", "missing"]
+            .map(|key| json_path(&[key]))
+            .to_vec();
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
+        let carry = PathStatsCarry::new(sources, rows);
+        let witness = carry.witness();
+        let files =
+            write_json2_ssts(metadata, json2_key_batches(&keys), &options, Some(carry)).await;
+
+        assert!(witness.adopted(), "the write takes the carried statistics");
+        assert_eq!(1, files.len(), "one output file");
+        assert_eq!(1, files[0].0.num_row_groups());
+        let carried = footer_stats(&files[0].0);
+        let replayed = replayed_stats(files[0].1.clone(), options.row_group_size);
+        assert_eq!(
+            stats_answers(&replayed, &probes),
+            stats_answers(&carried, &probes),
+            "the carried statistics answer as a recording of the same rows"
+        );
+        // A path no input holds stays absent, so the row group is still prunable.
+        assert!(!carried.may_contain("j", 0, &json_path(&["missing"])));
+    }
+
+    #[tokio::test]
+    async fn test_carry_needs_one_row_group() {
+        let keys = ["a", "b", "c", "d"];
+        let rows = 2 * keys.len();
+        let (metadata, sources) = json2_key_files(&keys).await;
+        // A row group of four rows cannot hold the eight rows of the whole merge.
+        let options = WriteOptions {
+            row_group_size: 4,
+            ..Default::default()
+        };
+
+        let carry = PathStatsCarry::new(sources, rows);
+        let witness = carry.witness();
+        let files =
+            write_json2_ssts(metadata, json2_key_batches(&keys), &options, Some(carry)).await;
+
+        assert!(
+            !witness.adopted(),
+            "a file of several row groups records its own rows"
+        );
+        assert_eq!(1, files.len());
+        assert_eq!(2, files[0].0.num_row_groups());
+        assert_eq!(
+            stats_answers(
+                &replayed_stats(files[0].1.clone(), options.row_group_size),
+                &[&json_path(&["a"])]
+            ),
+            stats_answers(&footer_stats(&files[0].0), &[&json_path(&["a"])])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_carry_respects_the_file_size_rule() {
+        let keys = ["a", "b", "c", "d"];
+        let rows = 2 * keys.len();
+        let (metadata, sources) = json2_key_files(&keys).await;
+
+        // No row group of the merge is written before it ends, so a large limit leaves one file.
+        let large_limit = WriteOptions {
+            row_group_size: 1024,
+            max_file_size: Some(1 << 30),
+            ..Default::default()
+        };
+        let carry = PathStatsCarry::new(sources, rows);
+        let witness = carry.witness();
+        let files = write_json2_ssts(
+            metadata.clone(),
+            json2_key_batches(&keys),
+            &large_limit,
+            Some(carry),
+        )
+        .await;
+        assert!(witness.adopted());
+        assert_eq!(1, files.len());
+
+        // A limit of zero trips on the first batch, which the writer must not skip into.
+        let (_, sources) = json2_key_files(&keys).await;
+        let zero_limit = WriteOptions {
+            row_group_size: 1024,
+            max_file_size: Some(0),
+            ..Default::default()
+        };
+        let carry = PathStatsCarry::new(sources, rows);
+        let witness = carry.witness();
+        let files =
+            write_json2_ssts(metadata, json2_key_batches(&keys), &zero_limit, Some(carry)).await;
+        assert!(
+            !witness.adopted(),
+            "a file that can roll over records its own rows"
+        );
+        // A limit of zero splits the merge into one file per batch.
+        assert_eq!(keys.len(), files.len());
+        for (footer, bytes) in files {
+            let stats = footer_stats(&footer);
+            assert_eq!(
+                stats_answers(
+                    &replayed_stats(bytes, zero_limit.row_group_size),
+                    &[&json_path(&["a"])]
+                ),
+                stats_answers(&stats, &[&json_path(&["a"])])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_carry_needs_room_to_spare_with_a_file_size_limit() {
+        let keys = ["a", "b", "c", "d"];
+        let rows = 2 * keys.len();
+        let (metadata, sources) = json2_key_files(&keys).await;
+        // The last batch fills the only row group, which makes the writer see its bytes; a limit
+        // then ends the file before the merge ends, so its statistics would be lost.
+        let options = WriteOptions {
+            row_group_size: rows,
+            max_file_size: Some(1),
+            ..Default::default()
+        };
+
+        let carry = PathStatsCarry::new(sources, rows);
+        let witness = carry.witness();
+        let files =
+            write_json2_ssts(metadata, json2_key_batches(&keys), &options, Some(carry)).await;
+
+        assert!(!witness.adopted(), "a full row group may end the file");
+        assert_eq!(1, files.len());
+        assert_eq!(1, files[0].0.num_row_groups());
+        assert_eq!(
+            rows as i64,
+            files[0].0.row_groups()[0].num_rows(),
+            "every row is in the one row group"
+        );
+        assert_eq!(
+            stats_answers(
+                &replayed_stats(files[0].1.clone(), options.row_group_size),
+                &[&json_path(&["a"])]
+            ),
+            stats_answers(&footer_stats(&files[0].0), &[&json_path(&["a"])]),
+            "the file still carries its own statistics"
+        );
     }
 }

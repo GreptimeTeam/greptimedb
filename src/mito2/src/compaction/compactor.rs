@@ -1057,6 +1057,16 @@ impl DefaultSstMerger {
             .map(|f| f.file_id().to_string())
             .join(",");
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
+        // Matching file scopes need no additional region filtering. Rollover and
+        // time slicing still require output-scoped accumulation.
+        let partition_expr = match context.region_metadata.partition_expr.as_deref() {
+            None | Some("") => None,
+            Some(expr) => {
+                PartitionExpr::from_json_str(expr).with_context(|_| InvalidPartitionExprSnafu {
+                    expr: expr.to_string(),
+                })?
+            }
+        };
         #[cfg(feature = "enterprise")]
         let remote_read = context.remote_read_context();
         let builder = CompactionSstReaderBuilder {
@@ -1075,16 +1085,6 @@ impl DefaultSstMerger {
             // Shared with the query path: an operator who enables it accepts that the missing
             // input's rows are dropped by the edit this merge publishes.
             ignore_file_not_found: crate::read::scan_region::ignore_file_not_found(),
-        };
-        // Matching file scopes need no additional region filtering. Rollover and
-        // time slicing still require output-scoped accumulation.
-        let partition_expr = match context.region_metadata.partition_expr.as_deref() {
-            None | Some("") => None,
-            Some(expr) => {
-                PartitionExpr::from_json_str(expr).with_context(|_| InvalidPartitionExprSnafu {
-                    expr: expr.to_string(),
-                })?
-            }
         };
         let can_merge_inputs = !context.narthex
             && can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
@@ -1113,10 +1113,14 @@ impl DefaultSstMerger {
                 .with_puffin_metadata_cache(context.cache_manager.puffin_metadata_cache().cloned()),
             can_merge_inputs,
         });
-        let (source, row_group_size) = tokio::select! {
+        let (source, row_group_size, json_path_stats) = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return error::CompactionCancelledSnafu.fail(),
-            source = builder.build_flat_sst_reader_and_row_group_size(write_opts.row_group_size) => source?,
+            source = builder.build_flat_sst_reader_and_row_group_size(
+                write_opts.row_group_size,
+                flat_format && output_matches_partition(&output, partition_expr.as_ref()),
+                write_opts.max_file_size,
+            ) => source?,
         };
         let write_opts = WriteOptions {
             row_group_size,
@@ -1163,7 +1167,7 @@ impl DefaultSstMerger {
         };
         let sst_infos = context
             .access_layer
-            .write_sst_with_context(
+            .write_sst_with_json_path_stats(
                 write_request,
                 &write_opts,
                 &mut metrics,
@@ -1173,6 +1177,7 @@ impl DefaultSstMerger {
                     #[cfg(feature = "enterprise")]
                     remote_write: context.remote_write_context(),
                 },
+                json_path_stats,
             )
             .await?;
         let output_files = sst_infos
@@ -1545,6 +1550,7 @@ mod tests {
     use std::time::Duration;
 
     use common_error::ext::BoxedError;
+    use common_query::json_get::JsonPathSegment;
     use common_time::Timestamp;
     use common_time::range::TimestampRange;
     use datatypes::arrow::record_batch::RecordBatch;
@@ -1552,13 +1558,14 @@ mod tests {
     use object_store::layers::mock::{self, MockLayerBuilder};
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
-    use store_api::storage::{FileId, RegionId};
+    use store_api::storage::{ColumnId, FileId, RegionId};
     use tokio::sync::{Notify, mpsc, oneshot};
     use tokio::time::timeout;
 
     use super::{DefaultCompactor, *};
     use crate::compaction::memory_manager::new_compaction_memory_manager;
-    use crate::compaction::picker::PickerOutput;
+    use crate::compaction::picker::{Picker, PickerOutput};
+    use crate::compaction::window::WindowedCompactionPicker;
     use crate::error::Result;
     use crate::sst::file::{FileHandle, NarthexSamplesMeta};
     use crate::sst::file_purger::NoopFilePurger;
@@ -1566,6 +1573,7 @@ mod tests {
         BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, PlanEntry, PlannedIndex,
     };
     use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
+    use crate::test_util::scheduler_util::SchedulerEnv;
     use crate::test_util::sst_util::new_record_batch_by_range;
 
     fn dummy_file_meta() -> FileMeta {
@@ -2572,8 +2580,8 @@ mod tests {
                 unselected_ranges: None,
             }],
             time_window_size: 3600,
-            max_file_size: None,
             cache_window_start: Some(3600),
+            max_file_size: None,
         };
         let merger = RecordingAuthorizationMerger::default();
         let seen = merger.seen.clone();
@@ -2997,6 +3005,590 @@ mod tests {
             assert_eq!(expected_outputs, added);
             assert!(merged.files_to_add.iter().all(|file| file.file_size > 0));
         }
+    }
+
+    /// Returns a flat batch of `rows` rows holding `key` in the JSON2 remainder of every row.
+    ///
+    /// `settings` with a type hint for `key` writes the key into an explicit column instead.
+    fn json2_flat_batch(
+        metadata: &RegionMetadataRef,
+        key: &str,
+        settings: datatypes::json::JsonSettings,
+        first_ts: i64,
+        rows: usize,
+    ) -> RecordBatch {
+        use api::v1::OpType;
+        use datatypes::arrow::array::{
+            ArrayRef, BinaryDictionaryBuilder, Int64Array, StructArray, TimestampMillisecondArray,
+            UInt8Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::{DataType, Field, UInt32Type};
+        use datatypes::extension::json::Json2ExtensionType;
+        use datatypes::vectors::json::array::JsonArray;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows as i64));
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new(key, DataType::Int64, true)),
+            values,
+        )]);
+        let legacy: ArrayRef = Arc::new(root);
+        let field = Field::new("j", legacy.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2(&field, &settings, &settings)
+            .unwrap();
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in 0..rows {
+            keys.append(b"series").unwrap();
+        }
+        RecordBatch::try_new(
+            to_flat_sst_arrow_schema(metadata, &options),
+            vec![
+                physical,
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    first_ts..first_ts + rows as i64,
+                )),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Writes one append-mode input per entry and returns the region holding them at level 0.
+    ///
+    /// Every input holds `rows` contiguous rows of one JSON2 column, with the key of its entry
+    /// either in the remainder or, with a type hint, in an explicit column.
+    async fn json2_append_region(
+        inputs: Vec<(&str, Option<datatypes::json::JsonSettings>)>,
+        rows: usize,
+    ) -> (SchedulerEnv, CompactionRegion) {
+        use crate::access_layer::SstWriteRequest;
+        use crate::cache::CacheManager;
+        use crate::region::options::{CompactionOptions, TwcsOptions};
+        use crate::sst::FormatType;
+        use crate::test_util::sst_util::new_json2_record_batch;
+
+        let env = SchedulerEnv::new().await;
+        let (metadata, _) = new_json2_record_batch().unwrap();
+        let metadata: RegionMetadataRef = metadata;
+        let cache = Arc::new(CacheManager::builder().build());
+        let write_options = WriteOptions {
+            row_group_size: 100 * 1024,
+            ..Default::default()
+        };
+        let mut files = Vec::with_capacity(inputs.len());
+        for (index, (key, settings)) in inputs.into_iter().enumerate() {
+            // No automatic expansion keeps every path of an input in its remainder, which is the
+            // layout the merge writes when no path is shared by every input.
+            let settings = settings.unwrap_or_else(|| {
+                datatypes::json::JsonSettings::try_new(Vec::new(), Some(0)).unwrap()
+            });
+            let batch =
+                json2_flat_batch(&metadata, key, settings, index as i64 * rows as i64, rows);
+            let infos = env
+                .access_layer
+                .write_sst(
+                    SstWriteRequest {
+                        index_build_inputs: None,
+                        op_type: OperationType::Flush,
+                        metadata: metadata.clone(),
+                        source: crate::test_util::sst_util::new_flat_source_from_record_batches(
+                            vec![batch],
+                        ),
+                        cache_manager: cache.clone(),
+                        max_sequence: None,
+                        sst_write_format: FormatType::Flat,
+                        preserve_row_sequence: false,
+                        index_options: Default::default(),
+                        index_config: Default::default(),
+                        inverted_index_config: Default::default(),
+                        fulltext_index_config: Default::default(),
+                        bloom_filter_index_config: Default::default(),
+                    },
+                    &write_options,
+                    &mut Metrics::new(WriteType::Compaction),
+                )
+                .await
+                .unwrap();
+            assert_eq!(1, infos.len());
+            let info = &infos[0];
+            assert_eq!(rows, info.num_rows);
+            files.push(FileMeta {
+                region_id: metadata.region_id,
+                file_id: info.file_id,
+                time_range: info.time_range,
+                level: 0,
+                file_size: info.file_size,
+                max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
+                max_row_group_decoded_size: info.max_row_group_decoded_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                num_series: info.num_series,
+                sequence: NonZeroU64::new(index as u64 + 1),
+                ..Default::default()
+            });
+        }
+
+        let options = RegionOptions {
+            append_mode: true,
+            compaction: CompactionOptions::Twcs(TwcsOptions {
+                time_window: Some(Duration::from_secs(604_800)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut ssts = SstVersion::new(metadata.clone());
+        ssts.add_files(Arc::new(NoopFilePurger), files.into_iter());
+        let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
+        let region = CompactionRegion {
+            base: CompactionRegionBase {
+                region_id: metadata.region_id,
+                region_options: options.clone(),
+                engine_config: Arc::new(MitoConfig {
+                    default_flat_format: true,
+                    ..Default::default()
+                }),
+                region_metadata: metadata.clone(),
+                access_layer: env.access_layer.clone(),
+                manifest_ctx,
+                plugins: Plugins::new(),
+            },
+            cache_manager: cache,
+            current_version: CompactionVersion {
+                metadata,
+                options,
+                ssts: Arc::new(ssts),
+                memtable_min_sequence: None,
+                flushed_sequence: 0,
+                compaction_time_window: Some(Duration::from_secs(604_800)),
+            },
+            file_purger: None,
+            ttl: None,
+            remote_publication: None,
+            max_parallelism: 1,
+        };
+        // The environment owns the directory the inputs were written to.
+        (env, region)
+    }
+
+    /// Runs the strict-window pick of `region` and merges its outputs through the compactor.
+    async fn compact_window(region: &CompactionRegion) -> MergeOutput {
+        let picker = WindowedCompactionPicker::new(Some(604_800));
+        let picker_output = picker
+            .pick(region)
+            .await
+            .unwrap()
+            .expect("a compaction output");
+        assert_eq!(
+            1,
+            picker_output.outputs.len(),
+            "one window holds every input"
+        );
+        assert!(!picker_output.outputs[0].inputs.is_empty());
+        assert!(picker_output.outputs[0].output_time_range.is_some());
+        DefaultCompactor::with_merger(DefaultSstMerger)
+            .merge_ssts(region, picker_output)
+            .await
+            .unwrap()
+    }
+
+    /// Returns the footer and the bytes of the output `file` of `region`.
+    async fn output_file(
+        region: &CompactionRegion,
+        file: &FileMeta,
+    ) -> (Arc<parquet::file::metadata::ParquetMetaData>, bytes::Bytes) {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::access_layer::{FilePathProvider, RegionFilePathFactory};
+
+        let path = RegionFilePathFactory::new(
+            region.access_layer.table_dir().to_string(),
+            region.access_layer.path_type(),
+        )
+        .build_sst_file_path(RegionFileId::new(region.region_id, file.file_id));
+        let bytes = region
+            .access_layer
+            .object_store()
+            .read(&path)
+            .await
+            .unwrap()
+            .to_bytes();
+        let footer = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .metadata()
+            .clone();
+        (footer, bytes)
+    }
+
+    /// Adds one input whose JSON2 values are JSON nulls.
+    async fn add_json2_null_input(
+        region: &mut CompactionRegion,
+        first_ts: i64,
+        rows: usize,
+    ) -> FileMeta {
+        use api::v1::OpType;
+        use datatypes::arrow::array::{
+            ArrayRef, BinaryDictionaryBuilder, NullArray, TimestampMillisecondArray, UInt8Array,
+            UInt64Array,
+        };
+        use datatypes::arrow::datatypes::{DataType, Field, UInt32Type};
+        use datatypes::extension::json::Json2ExtensionType;
+        use datatypes::json::JsonSettings;
+        use datatypes::vectors::json::array::JsonArray;
+
+        use crate::access_layer::SstWriteRequest;
+        use crate::sst::FormatType;
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let metadata = region.region_metadata.clone();
+        let settings = JsonSettings::try_new(Vec::new(), Some(0)).unwrap();
+        let field = Field::new("j", DataType::Null, true)
+            .with_extension_type(Json2ExtensionType::default());
+        let legacy: ArrayRef = Arc::new(NullArray::new(rows));
+        let physical = JsonArray::from(&legacy)
+            .rewrite_to_v2(&field, &settings, &settings)
+            .unwrap();
+        let mut options = FlatSchemaOptions::default();
+        options
+            .concretized_json_types
+            .insert("j".to_string(), physical.data_type().clone());
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        for _ in 0..rows {
+            keys.append(b"series").unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &options),
+            vec![
+                physical,
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    first_ts..first_ts + rows as i64,
+                )),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
+            ],
+        )
+        .unwrap();
+        let infos = region
+            .access_layer
+            .write_sst(
+                SstWriteRequest {
+                    index_build_inputs: None,
+                    op_type: OperationType::Flush,
+                    metadata: metadata.clone(),
+                    source: crate::test_util::sst_util::new_flat_source_from_record_batches(vec![
+                        batch,
+                    ]),
+                    cache_manager: region.cache_manager.clone(),
+                    max_sequence: None,
+                    sst_write_format: FormatType::Flat,
+                    preserve_row_sequence: false,
+                    index_options: Default::default(),
+                    index_config: Default::default(),
+                    inverted_index_config: Default::default(),
+                    fulltext_index_config: Default::default(),
+                    bloom_filter_index_config: Default::default(),
+                },
+                &WriteOptions {
+                    row_group_size: 100 * 1024,
+                    ..Default::default()
+                },
+                &mut Metrics::new(WriteType::Compaction),
+            )
+            .await
+            .unwrap();
+        let info = &infos[0];
+        let file = FileMeta {
+            region_id: metadata.region_id,
+            file_id: info.file_id,
+            time_range: info.time_range,
+            level: 0,
+            file_size: info.file_size,
+            max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
+            max_row_group_decoded_size: info.max_row_group_decoded_size,
+            num_rows: info.num_rows as u64,
+            num_row_groups: info.num_row_groups,
+            num_series: info.num_series,
+            sequence: NonZeroU64::new(99),
+            ..Default::default()
+        };
+        let mut files: Vec<_> = region
+            .current_version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files().map(|file| file.meta_ref().clone()))
+            .collect();
+        files.push(file.clone());
+        let mut ssts = SstVersion::new(metadata.clone());
+        ssts.add_files(Arc::new(NoopFilePurger), files.into_iter());
+        region.current_version.ssts = Arc::new(ssts);
+        file
+    }
+
+    /// Returns the metadata of a region whose JSON2 columns are `columns`, plus its time index.
+    fn json2_metadata(columns: &[(&str, ColumnId)]) -> RegionMetadataRef {
+        use api::v1::SemanticType;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::JsonSettings;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::types::json_type::JsonNativeType;
+        use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+
+        let settings = JsonSettings::try_new(Vec::new(), Some(0)).unwrap();
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        for (name, column_id) in columns {
+            let mut schema = ColumnSchema::new(
+                *name,
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            schema.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                settings.clone(),
+            ))));
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: schema,
+                semantic_type: SemanticType::Field,
+                column_id: *column_id,
+            });
+        }
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 1,
+        });
+        Arc::new(builder.build().unwrap())
+    }
+
+    /// Reads `region` under `metadata`, as a region does after its metadata changed.
+    fn with_metadata(
+        mut region: CompactionRegion,
+        metadata: RegionMetadataRef,
+    ) -> CompactionRegion {
+        let files: Vec<_> = region
+            .current_version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files().map(|file| file.meta_ref().clone()))
+            .collect();
+        let mut ssts = SstVersion::new(metadata.clone());
+        ssts.add_files(Arc::new(NoopFilePurger), files.into_iter());
+        region.base.region_metadata = metadata.clone();
+        region.current_version.metadata = metadata;
+        region.current_version.ssts = Arc::new(ssts);
+        region
+    }
+
+    /// Returns the probes of `keys` as JSON2 object paths.
+    fn key_probes<'a>(keys: &'a [&'a str]) -> Vec<Vec<JsonPathSegment>> {
+        keys.iter()
+            .map(|key| vec![JsonPathSegment::Key(key.to_string())])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_carries_json2_path_stats() {
+        use crate::sst::parquet::json_path_stats::test_util::{
+            footer_stats, replayed_stats, stats_answers,
+        };
+
+        let (_env, region) = json2_append_region(
+            vec![("k0", None), ("k1", None), ("k2", None), ("k3", None)],
+            15_000,
+        )
+        .await;
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let file = &merged.files_to_add[0];
+        assert_eq!(60_000, file.num_rows);
+        assert_eq!(1, file.num_row_groups);
+        let (footer, bytes) = output_file(&region, file).await;
+        let carried = footer_stats(&footer);
+        // Every input's rows are described by the statistics of the same rows.
+        let replayed = replayed_stats(bytes, 100 * 1024);
+        let probes = key_probes(&["k0", "k1", "k2", "k3", "absent"]);
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(
+            stats_answers(&replayed, &probes),
+            stats_answers(&carried, &probes)
+        );
+        // A path that no input holds stays absent, so the row group is still prunable.
+        assert!(!carried.may_contain("j", 0, &[JsonPathSegment::Key("absent".to_string())]));
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_records_json2_path_stats_for_several_row_groups() {
+        use crate::sst::parquet::json_path_stats::test_util::{
+            footer_stats, replayed_stats, stats_answers,
+        };
+
+        let (_env, mut region) = json2_append_region(
+            vec![("k0", None), ("k1", None), ("k2", None), ("k3", None)],
+            15_000,
+        )
+        .await;
+        // Three row groups: no statistics can describe the whole output as one row group, so the
+        // merge never decodes them and the file records its own rows.
+        region.region_options.max_row_group_row_count = Some(20_000);
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let file = &merged.files_to_add[0];
+        assert_eq!(60_000, file.num_rows);
+        assert_eq!(3, file.num_row_groups);
+        let (footer, bytes) = output_file(&region, file).await;
+        let stats = footer_stats(&footer);
+        let probes = key_probes(&["k0", "k3", "absent"]);
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(
+            stats_answers(&replayed_stats(bytes, 20_000), &probes),
+            stats_answers(&stats, &probes)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_carries_json2_path_stats_with_null_values() {
+        use crate::sst::parquet::json_path_stats::PathStats;
+        use crate::sst::parquet::json_path_stats::test_util::{
+            footer_stats, replayed_stats, stats_answers,
+        };
+
+        let (_env, mut region) = json2_append_region(
+            vec![("k0", None), ("k1", None), ("k2", None), ("k3", None)],
+            500,
+        )
+        .await;
+        let null_input = add_json2_null_input(&mut region, 2_000, 500).await;
+        let (input_footer, _) = output_file(&region, &null_input).await;
+        let input_stats = PathStats::from_metadata(&input_footer).expect("input statistics");
+        assert!(input_stats.is_exact(), "a null value describes no path");
+
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let file = &merged.files_to_add[0];
+        assert_eq!(2_500, file.num_rows);
+        let (footer, bytes) = output_file(&region, file).await;
+        let stats = footer_stats(&footer);
+        let probes = key_probes(&["k0", "k3", "absent"]);
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(
+            stats_answers(&replayed_stats(bytes, 100 * 1024), &probes),
+            stats_answers(&stats, &probes)
+        );
+        // The null rows hold no path, so the output still denies one that no row holds.
+        assert!(!stats.may_contain("j", 0, &[JsonPathSegment::Key("absent".to_string())]));
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_rejects_a_changed_json2_layout() {
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+        use datatypes::prelude::ConcreteDataType;
+
+        use crate::sst::parquet::json_path_stats::test_util::{
+            footer_stats, replayed_stats, stats_answers,
+        };
+
+        // One input writes its key into an explicit column instead of the remainder, so the
+        // rewrite of the merge moves that path into the remainder of the output.
+        let hinted = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["k1".to_string()],
+                data_type: ConcreteDataType::int64_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )
+        .unwrap();
+        let (_env, region) = json2_append_region(
+            vec![
+                ("k0", None),
+                ("k1", Some(hinted)),
+                ("k2", None),
+                ("k3", None),
+            ],
+            1_000,
+        )
+        .await;
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let (footer, bytes) = output_file(&region, &merged.files_to_add[0]).await;
+        let stats = footer_stats(&footer);
+        let probes = key_probes(&["k0", "k1", "absent"]);
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        assert_eq!(
+            stats_answers(&replayed_stats(bytes, 100 * 1024), &probes),
+            stats_answers(&stats, &probes)
+        );
+        // The promoted key of the second input now lives in the output remainder.
+        assert!(stats.may_contain("j", 0, &[JsonPathSegment::Key("k1".to_string())]));
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_rejects_a_recreated_json2_column() {
+        use crate::sst::parquet::json_path_stats::test_util::footer_stats;
+
+        let (_env, region) = json2_append_region(
+            vec![("k0", None), ("k1", None), ("k2", None), ("k3", None)],
+            1_000,
+        )
+        .await;
+        // The inputs store their JSON2 column as column 0; the region dropped it and created a
+        // column of the same name again, which holds nothing in those files.
+        let region = with_metadata(region, json2_metadata(&[("j", 5)]));
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let (footer, _) = output_file(&region, &merged.files_to_add[0]).await;
+        let stats = footer_stats(&footer);
+        // The stale description of the dropped column must not stand in for the new one.
+        for key in ["k0", "k1", "k2", "k3"] {
+            assert!(
+                !stats.may_contain("j", 0, &[JsonPathSegment::Key(key.to_string())]),
+                "the recreated column holds no data, so {key} cannot be possible"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_window_compaction_rejects_an_input_without_json2_columns() {
+        use crate::sst::parquet::json_path_stats::test_util::footer_stats;
+
+        let (_env, region) = json2_append_region(
+            vec![("k0", None), ("k1", None), ("k2", None), ("k3", None)],
+            1_000,
+        )
+        .await;
+        // The region gained a JSON2 column the inputs do not hold, so the output describes one
+        // column more than they do.
+        let region = with_metadata(region, json2_metadata(&[("j", 0), ("k", 2)]));
+        let merged = compact_window(&region).await;
+
+        assert_eq!(1, merged.files_to_add.len());
+        let (footer, _) = output_file(&region, &merged.files_to_add[0]).await;
+        let stats = footer_stats(&footer);
+        assert_eq!(vec!["j", "k"], stats.described_columns());
+        assert!(stats.may_contain("j", 0, &[JsonPathSegment::Key("k0".to_string())]));
+        // The added column holds no value at all.
+        assert!(!stats.may_contain("k", 0, &[JsonPathSegment::Key("k0".to_string())]));
     }
 
     #[tokio::test]

@@ -49,6 +49,13 @@ pub(crate) struct Json2RewritePlan {
     pub(super) target_layout: JsonSettings,
 }
 
+impl Json2RewritePlan {
+    /// Returns the physical Arrow type this plan writes for its column.
+    pub(super) fn physical_data_type(&self) -> ArrowDataType {
+        json2_physical_data_type_with_strings(&self.target_layout, self.strings)
+    }
+}
+
 /// JSON2 rewrite plans keyed by logical column name.
 pub(crate) type Json2RewritePlans = HashMap<String, Json2RewritePlan>;
 
@@ -68,13 +75,15 @@ struct Json2LeafPathStats {
 /// reside in a v2 remainder are deliberately not promoted. [`rewrite_json2_batch`] decodes inputs and rewrites
 /// them according to these plans. Non-JSON2 columns are omitted from the returned map.
 ///
+/// Also returns the Arrow schema and the row count of every input, in input order.
+///
 /// Returns an error when a JSON2 column has invalid or missing extension metadata, or when its
 /// output layout is not v2. Legacy region metadata is upgraded in memory by the region opener
 /// before compaction reaches this function.
 pub(super) fn collect_json2_rewrite_plans_from_parquet(
     metadata: &RegionMetadataRef,
     parquet_metadata: &[Arc<ParquetMetaData>],
-) -> Result<Json2RewritePlans> {
+) -> Result<(Json2RewritePlans, Vec<(SchemaRef, u64)>)> {
     let schemas = parquet_metadata
         .iter()
         .map(|metadata| {
@@ -95,7 +104,8 @@ pub(super) fn collect_json2_rewrite_plans_from_parquet(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    collect_plans(metadata, &schemas, JsonStringEncoding::Utf8View)
+    let plans = collect_plans(metadata, &schemas, JsonStringEncoding::Utf8View)?;
+    Ok((plans, schemas))
 }
 
 /// Builds JSON2 rewrite plans from existing physical schemas.
