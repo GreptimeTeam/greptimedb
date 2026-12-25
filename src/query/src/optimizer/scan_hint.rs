@@ -27,7 +27,7 @@ use datafusion::datasource::DefaultTableSource;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, Result};
 use datafusion_expr::expr::{NullTreatment, Sort};
-use datafusion_expr::{Expr, LogicalPlan, utils};
+use datafusion_expr::{Expr, LogicalPlan, Operator, utils};
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
 use datatypes::schema::FulltextBackend;
@@ -73,11 +73,12 @@ impl OptimizerRule for ScanHintRule {
 }
 
 /// Returns the scan under `[empty projection] -> filter -> [projection]`
-/// when the filter is a conjunction of `[NOT] matches_term` calls with at
-/// least one positive call. The projection under the filter may only hold
-/// columns and `lower(column)`, which common subexpression elimination
-/// extracts from several calls on one column. The engine and the physical
-/// rule check the exact shape of each call.
+/// when the filter is a conjunction of `matches_term` calls, negated calls,
+/// and disjunctions of calls, with at least one conjunct not negated. The
+/// projection under the filter may only hold columns and `lower(column)`,
+/// which common subexpression elimination extracts from several calls on one
+/// column. The engine and the physical rule check the exact shape of each
+/// call.
 fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::TableScan> {
     let input = match input {
         LogicalPlan::Projection(projection) if projection.expr.is_empty() => {
@@ -88,13 +89,18 @@ fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::Table
     let LogicalPlan::Filter(filter) = input else {
         return None;
     };
-    let is_term =
-        |expr: &Expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term");
-    let leaves = utils::split_conjunction(&filter.predicate);
-    if !leaves.iter().any(|leaf| is_term(leaf))
-        || !leaves.iter().all(|leaf| match leaf {
-            Expr::Not(inner) => is_term(inner),
-            leaf => is_term(leaf),
+    let is_terms = |expr: &Expr| {
+        utils::split_binary(expr, Operator::Or)
+            .iter()
+            .all(|expr| matches!(expr, Expr::ScalarFunction(f) if f.name() == "matches_term"))
+    };
+    let conjuncts = utils::split_conjunction(&filter.predicate);
+    if !conjuncts
+        .iter()
+        .any(|expr| !matches!(expr, Expr::Not(_)) && is_terms(expr))
+        || !conjuncts.iter().all(|expr| match expr {
+            Expr::Not(inner) => is_terms(inner),
+            expr => is_terms(expr),
         })
     {
         return None;
@@ -143,7 +149,7 @@ impl ScanHintRule {
 
     /// Limits metadata preparation to ungrouped `COUNT(*)` / `COUNT(ts)` /
     /// `MIN(ts)` / `MAX(ts)` aggregates directly over a scan, and `COUNT(*)`
-    /// over a `matches_term` conjunction on the scan (see
+    /// over `matches_term` filters on the scan (see
     /// [`scan_under_term_filter`]). The cloned provider keeps the hint local
     /// to this use-site. Other residual filters, joins, limits and computed
     /// projections are deliberately excluded.
