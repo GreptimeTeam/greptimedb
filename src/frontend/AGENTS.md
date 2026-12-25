@@ -44,6 +44,9 @@ including caches owned by pipeline and protocol handlers.
 
 ## Request lifecycles
 
+- Only gRPC PromRangeQuery opts into evaluated frames via `promql-series-frame=v1`.
+  This local selection bypasses the row rollup cache and requires a native vector plan.
+
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to
   `StatementExecutor`. Distributed scans enter through `region_query.rs`.

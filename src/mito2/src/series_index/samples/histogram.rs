@@ -85,8 +85,9 @@ const HEADER_BOUND: usize = 16;
 const DECODED_VALUE_BYTES: usize = 48;
 
 /// Encodes a native histogram struct column. All rows are encoded, null rows included, and the
-/// struct validity is kept apart from the children's own validity.
-pub(super) fn encode(array: &StructArray) -> Result<Vec<u8>> {
+/// struct validity is kept apart from the children's own validity. The chunk is appended to
+/// `out`.
+pub(super) fn encode(array: &StructArray, out: &mut Vec<u8>) -> Result<()> {
     let layout = layout(array.fields())?;
     let rows = array.len();
     let mut body = Vec::new();
@@ -127,11 +128,11 @@ pub(super) fn encode(array: &StructArray) -> Result<Vec<u8>> {
             }
         }
     }
-    let mut out = vec![
-        u8::try_from(layout.len()).map_err(|_| invalid("too many native histogram children"))?,
-    ];
+    let children =
+        u8::try_from(layout.len()).map_err(|_| invalid("too many native histogram children"))?;
+    out.push(children);
     out.extend(layout.iter().map(|child| child.code()));
-    put_varint(&mut out, list_values as u64);
+    put_varint(out, list_values as u64);
     if array.null_count() > 0 {
         let start = out.len();
         out.resize(start + rows.div_ceil(8), 0);
@@ -139,8 +140,8 @@ pub(super) fn encode(array: &StructArray) -> Result<Vec<u8>> {
             out[start + i / 8] |= 1 << (i % 8);
         }
     }
-    out.extend(body);
-    Ok(out)
+    out.extend_from_slice(&body);
+    Ok(())
 }
 
 /// Memory the reader must account for before decoding a chunk of `rows` rows.
@@ -652,10 +653,16 @@ pub(crate) mod tests {
         ]
     }
 
+    fn encoded(array: &StructArray) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        encode(array, &mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn histogram_chunk_round_trips_and_names_its_type() {
         let array = histogram_array(&fixture());
-        let bytes = encode(&array).unwrap();
+        let bytes = encoded(&array);
         let decoded = decode(
             &bytes,
             array.data_type(),
@@ -669,7 +676,7 @@ pub(crate) mod tests {
         for row in [3, 1] {
             let slice = array.slice(row, 1);
             let decoded = decode(
-                &encode(&slice).unwrap(),
+                &encoded(&slice),
                 slice.data_type(),
                 1,
                 slice.null_count() as u32,
@@ -703,5 +710,44 @@ pub(crate) mod tests {
         );
         // The descriptor's struct null count must agree with the stored validity.
         assert!(decode(&bytes, array.data_type(), array.len(), 0).is_err());
+    }
+
+    #[test]
+    fn encode_appends_known_bytes_after_prefix_with_nulls() {
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let fields = Fields::from(vec![
+            Field::new("int", DataType::Int32, true),
+            Field::new("list", DataType::List(item.clone()), true),
+        ]);
+        let ints = Int32Array::from(vec![Some(1), None, None]);
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+        let list = ListArray::new(
+            item,
+            OffsetBuffer::new(vec![0i32, 1, 1, 1].into()),
+            values,
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let array = StructArray::new(
+            fields,
+            vec![Arc::new(ints) as ArrayRef, Arc::new(list) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let expected: &[u8] = &[
+            2, 2, 17, 1, 5, 2, 10, 1, 1, 2, 0, 0, 0, 0, 0, 0, 0, 1, 11, 1, 5, 1, 0, 0, 0, 0, 0, 0,
+            0, 1, 0, 9, 0, 0, 0, 0, 0, 0, 0, 248, 63,
+        ];
+        let prefix: &[u8] = &[0xA5, 0x5A, 0xFF];
+        let mut bytes = prefix.to_vec();
+        encode(&array, &mut bytes).unwrap();
+        assert_eq!(&bytes[..prefix.len()], prefix);
+        assert_eq!(&bytes[prefix.len()..], expected);
+        let decoded = decode(
+            &bytes[prefix.len()..],
+            array.data_type(),
+            array.len(),
+            array.null_count() as u32,
+        )
+        .unwrap();
+        assert_eq!(array, decoded);
     }
 }

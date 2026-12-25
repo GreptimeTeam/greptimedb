@@ -43,6 +43,13 @@ as before the field existed:
 cargo nextest run -p store-api -E 'test(test_legacy_granted_region_wire)'
 ```
 
+The [legacy sketch rank fixture](wire/sketch_rank/README.md) checks that a query
+without a transform decodes as the identity transform and re-encodes to the same bytes.
+
+```shell
+cargo nextest run -p store-api -E 'test(test_rank_transform_wire)'
+```
+
 The [pending tails discard fixture](wire/discard_pending_tails/README.md) checks that
 a region request discarding pending WAL tails stays at body field 24:
 
@@ -72,6 +79,14 @@ and that a watermark only adds its own key:
 
 ```shell
 cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
+```
+
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
 ```
 
 ### Schema mismatch status metadata

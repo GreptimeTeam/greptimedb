@@ -17,24 +17,31 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use api::region::RegionResponse;
+use api::v1::helper::row;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, Rows, SemanticType, WriteHint};
-use common_error::ext::{ErrorExt, WhateverResult};
+use common_error::ext::{BoxedError, ErrorExt, WhateverResult};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
 use datatypes::arrow::array::AsArray;
 use datatypes::arrow::datatypes::DataType;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
-use store_api::region_engine::RegionEngine;
-use store_api::region_request::{RegionOpenRequest, RegionPutRequest, RegionRequest};
+use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_request::{
+    AlterKind, PathType, RegionAlterRequest, RegionCompactRequest, RegionOpenRequest,
+    RegionPutRequest, RegionRequest, SetRegionOption,
+};
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{RegionId, ScanRequest};
 
 use crate::config::MitoConfig;
+use crate::engine::MitoEngine;
 use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, reopen_region, sparse_metric_create_request,
+    CreateRequestBuilder, TestEnv, flush_region, reopen_region, rows_schema,
+    sparse_metric_create_request,
 };
 
 /// A sparse put whose decimal column carries an out-of-range precision, or whose native JSON
@@ -122,7 +129,7 @@ async fn test_sparse_put_rejects_invalid_decimal_types() -> WhateverResult<()> {
         (
             json_of_decimal,
             None,
-            "Type Decimal(10, 2) can't be held by a native JSON type",
+            "Type Decimal(10, 2) at $ can't be held by a native JSON type",
         ),
     ] {
         let Err(error) = engine
@@ -467,4 +474,198 @@ async fn open_region_after_wal_entry(
         .expect("WAL replay must finish")
         .map(|_| ());
     Ok((env, engine, field, opened))
+}
+
+/// Creates a region with a nanosecond time index and the default time window of one day. Returns
+/// its table dir and the schema of its rows.
+async fn create_nanosecond_region(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) -> (String, Vec<api::v1::ColumnSchema>) {
+    let request = CreateRequestBuilder::new()
+        .with_ts_type(ConcreteDataType::timestamp_nanosecond_datatype())
+        .insert_option("compaction.type", "twcs")
+        .build();
+    let created = (request.table_dir.clone(), rows_schema(&request));
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    created
+}
+
+fn put(schema: &[api::v1::ColumnSchema], rows: &[(&str, i64)]) -> RegionRequest {
+    let rows = rows.iter().map(|(tag, ts)| {
+        row(vec![
+            ValueData::StringValue(tag.to_string()),
+            ValueData::F64Value(1.0),
+            ValueData::TimestampNanosecondValue(*ts),
+        ])
+    });
+    RegionRequest::Put(RegionPutRequest {
+        rows: Rows {
+            schema: schema.to_vec(),
+            rows: rows.collect(),
+        },
+        hint: None,
+        skip_wal: false,
+        partition_expr_version: None,
+    })
+}
+
+async fn open_region(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    table_dir: String,
+    options: HashMap<String, String>,
+) -> Result<RegionResponse, BoxedError> {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Open(RegionOpenRequest {
+                engine: String::new(),
+                table_dir,
+                path_type: PathType::Bare,
+                options,
+                skip_wal_replay: false,
+                checkpoint: None,
+                requirements: Default::default(),
+            }),
+        )
+        .await
+}
+
+async fn stored_tags(engine: &MitoEngine, region_id: RegionId) -> Vec<String> {
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let mut tags = batches
+        .iter()
+        .flat_map(|batch| {
+            let tags = batch.column_by_name("tag_0").unwrap();
+            let tags = datatypes::arrow::compute::cast(tags, &DataType::Utf8).unwrap();
+            tags.as_string::<i32>()
+                .iter()
+                .map(|tag| tag.unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    tags.sort();
+    tags
+}
+
+/// A replay must not lose an acknowledged row: the partition of this one fits in the time index
+/// with the window it was written with, but not with the wider window the region reopens with.
+#[tokio::test]
+async fn test_replay_keeps_acknowledged_row_after_time_window_grows() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (table_dir, schema) = create_nanosecond_region(&engine, region_id).await;
+    let acknowledged = engine
+        .handle_request(region_id, put(&schema, &[("acked", 9223200000000000000)]))
+        .await
+        .unwrap();
+    assert_eq!(1, acknowledged.affected_rows);
+    assert_eq!(vec!["acked"], stored_tags(&engine, region_id).await);
+
+    let time_window = ("compaction.twcs.time_window".to_string(), "7d".to_string());
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::SetRegionOptions {
+                    options: vec![SetRegionOption::Twsc(
+                        time_window.0.clone(),
+                        time_window.1.clone(),
+                    )],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    let options = HashMap::from([
+        ("compaction.type".to_string(), "twcs".to_string()),
+        time_window,
+    ]);
+    let engine = env.reopen_engine(engine, MitoConfig::default()).await;
+    open_region(&engine, region_id, table_dir, options)
+        .await
+        .unwrap();
+    assert_eq!(vec!["acked"], stored_tags(&engine, region_id).await);
+}
+
+/// Rows are readable up to both ends of the time index, whose partitions are cut there. The
+/// largest timestamp is refused, but its write is in the WAL already and must not stop the region
+/// from opening.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_rows_at_time_index_limits_survive_restart(#[values(false, true)] flat_format: bool) {
+    let config = || MitoConfig {
+        default_flat_format: flat_format,
+        ..Default::default()
+    };
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(config()).await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "test_table",
+            "test_catalog",
+            "test_schema",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let (table_dir, schema) = create_nanosecond_region(&engine, region_id).await;
+    let rows = [
+        ("min", i64::MIN),
+        ("min+1", i64::MIN + 1),
+        ("zero", 0),
+        ("max-1", i64::MAX - 1),
+    ];
+    let written = engine
+        .handle_request(region_id, put(&schema, &rows))
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), written.affected_rows);
+    for refused in [&[("max", i64::MAX)][..], &[("one", 1), ("max", i64::MAX)]] {
+        let error = engine
+            .handle_request(region_id, put(&schema, refused))
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, error.status_code());
+    }
+    let expected = ["max-1", "min", "min+1", "zero"];
+    assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
+
+    let engine = env.reopen_engine(engine, config()).await;
+    let options = HashMap::from([("compaction.type".to_string(), "twcs".to_string())]);
+    open_region(&engine, region_id, table_dir, options)
+        .await
+        .unwrap();
+    assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
+
+    engine
+        .set_region_role(region_id, RegionRole::Leader)
+        .unwrap();
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
+    // Overlaps the flushed rows, so the compaction merges them.
+    engine
+        .handle_request(region_id, put(&schema, &rows))
+        .await
+        .unwrap();
+    flush_region(&engine, region_id, None).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
 }

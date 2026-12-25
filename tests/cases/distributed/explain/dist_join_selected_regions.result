@@ -84,7 +84,7 @@ FROM priced_fact f JOIN priced_dim d ON f.k = d.k WHERE f.shard = 0;
 |_|_|_|
 | 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, k@0)], projection=[k@2, v@3, k@0, w@1] REDACTED
 |_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan
 |_|_|_|
 | 1_| 0_|_CooperativeExec REDACTED
