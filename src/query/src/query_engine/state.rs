@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -38,7 +37,6 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionContext, SessionState};
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-    TrackConsumersPool,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -107,6 +105,7 @@ use crate::query_engine::options::QueryOptions;
 use crate::query_engine::runtime::{
     DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider, QueryRuntimeProviderRef,
 };
+use crate::query_engine::tracked_pool::ShardedTrackConsumersPool;
 use crate::range_select::planner::RangeSelectPlanner;
 use crate::region_query::RegionQueryHandlerRef;
 
@@ -966,15 +965,15 @@ pub(crate) fn bounded_memory_pool(
     limit: usize,
     policy: QueryMemoryPoolPolicy,
 ) -> Arc<dyn MemoryPool> {
-    // `POOL_TOP_CONSUMERS` is non-zero; `MIN` keeps this panic-free.
-    let top_n = NonZeroUsize::new(POOL_TOP_CONSUMERS).unwrap_or(NonZeroUsize::MIN);
     match policy {
-        QueryMemoryPoolPolicy::Greedy => {
-            Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top_n))
-        }
-        QueryMemoryPoolPolicy::Fair => {
-            Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top_n))
-        }
+        QueryMemoryPoolPolicy::Greedy => Arc::new(ShardedTrackConsumersPool::new(
+            GreedyMemoryPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
+        QueryMemoryPoolPolicy::Fair => Arc::new(ShardedTrackConsumersPool::new(
+            FairSpillPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
     }
 }
 
