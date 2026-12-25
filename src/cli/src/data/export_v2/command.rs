@@ -31,10 +31,10 @@ use crate::Tool;
 use crate::common::ObjectStoreConfig;
 use crate::data::export_v2::coordinator::{ExportDataOptions, export_data};
 use crate::data::export_v2::error::{
-    ChunkTimeWindowRequiresBoundsSnafu, DatabaseSnafu, IoSnafu, ManifestVersionMismatchSnafu,
-    MetricExportRequiresParquetSnafu, Result, ResumeConfigMismatchSnafu,
-    SchemaOnlyArgsNotAllowedSnafu, SchemaOnlyModeMismatchSnafu, SchemaPathCollisionSnafu,
-    SnapshotVerifyFailedSnafu, UnexpectedValueTypeSnafu,
+    ChunkTimeWindowRequiresBoundsSnafu, DatabaseSnafu, IncrementalResumeUnsupportedSnafu, IoSnafu,
+    ManifestVersionMismatchSnafu, MetricExportRequiresParquetSnafu, Result,
+    ResumeConfigMismatchSnafu, SchemaOnlyArgsNotAllowedSnafu, SchemaOnlyModeMismatchSnafu,
+    SchemaPathCollisionSnafu, SnapshotVerifyFailedSnafu, UnexpectedValueTypeSnafu,
 };
 use crate::data::export_v2::extractor::SchemaExtractor;
 use crate::data::export_v2::incremental::PendingRun;
@@ -534,12 +534,15 @@ impl ExportCreate {
             let mut manifest = self.storage.read_manifest().await?;
 
             // Check version compatibility
-            if manifest.validate_layout().is_err() || manifest.is_incremental() {
+            if manifest.validate_layout().is_err() {
                 return ManifestVersionMismatchSnafu {
                     expected: MANIFEST_VERSION,
                     found: manifest.version,
                 }
                 .fail();
+            }
+            if manifest.is_incremental() {
+                return IncrementalResumeUnsupportedSnafu.fail();
             }
 
             validate_resume_config(&manifest, &self.config)?;
@@ -1026,7 +1029,7 @@ async fn scan_snapshots(storage: &OpenDalStorage) -> Result<SnapshotScanResult> 
             continue;
         };
 
-        match serde_json::from_slice::<Manifest>(&data) {
+        match Manifest::from_json(&data) {
             Ok(manifest) => result.snapshots.push(SnapshotListEntry {
                 path: format!("{}/", dir.trim_matches('/')),
                 manifest,
@@ -1697,7 +1700,7 @@ fn format_delete_chunks(manifest: &Manifest) -> String {
     }
 
     let summary = summarize_chunks(manifest);
-    if manifest.is_complete() {
+    let mut text = if manifest.is_complete() {
         format!("{} (all processed)", summary.total)
     } else {
         format!(
@@ -1709,7 +1712,15 @@ fn format_delete_chunks(manifest: &Manifest) -> String {
             summary.in_progress,
             summary.failed
         )
+    };
+    if let Some(pending) = pending_run(manifest) {
+        text.push_str(&format!(
+            ", pending run: {}/{} chunks exported",
+            pending.exported_count(),
+            pending.chunks.len()
+        ));
     }
+    text
 }
 
 fn confirm_delete(snapshot: &str) -> Result<bool> {
@@ -1763,6 +1774,7 @@ mod tests {
     use crate::data::export_v2::incremental::tests::{
         decode, sample_manifest, unpublished_manifest,
     };
+    use crate::data::export_v2::manifest::INCREMENTAL_MANIFEST_VERSION;
     use crate::data::path::ddl_path_for_schema;
 
     #[test]
@@ -2344,6 +2356,25 @@ mod tests {
         assert_eq!(result.snapshots[1].path, "older/");
     }
 
+    #[tokio::test]
+    async fn test_scan_snapshots_requires_the_files_of_incremental_chunks() {
+        let dir = tempdir().unwrap();
+        let mut value = sample_manifest();
+        for name in ["complete", "missing-files"] {
+            let snapshot = dir.path().join(name);
+            std::fs::create_dir_all(&snapshot).unwrap();
+            std::fs::write(snapshot.join(MANIFEST_FILE), value.to_string()).unwrap();
+            value["chunks"][1].as_object_mut().unwrap().remove("files");
+        }
+
+        let result = scan_snapshots(&file_storage_for_dir(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(result.snapshots.len(), 1);
+        assert_eq!(result.snapshots[0].path, "complete/");
+        assert_eq!(result.unreadable, ["missing-files/"]);
+    }
+
     #[test]
     fn test_snapshot_list_status_and_chunk_summary() {
         let schema_only = test_manifest(
@@ -2373,6 +2404,24 @@ mod tests {
         assert_eq!(
             format_delete_chunks(&incomplete),
             "2 (1 completed, 0 skipped, 1 pending, 0 in_progress, 0 failed)"
+        );
+    }
+
+    #[test]
+    fn test_delete_summary_shows_the_pending_run() {
+        let mut manifest = decode(&sample_manifest()).unwrap();
+        assert_eq!(
+            format_delete_chunks(&manifest),
+            "3 (all processed), pending run: 1/2 chunks exported"
+        );
+        manifest.incremental.as_mut().unwrap().pending = None;
+        assert_eq!(format_delete_chunks(&manifest), "3 (all processed)");
+
+        let unpublished = decode(&unpublished_manifest()).unwrap();
+        assert_eq!(
+            format_delete_chunks(&unpublished),
+            "0 (0 completed, 0 skipped, 0 pending, 0 in_progress, 0 failed), \
+             pending run: 1/2 chunks exported"
         );
     }
 
@@ -2794,7 +2843,7 @@ mod tests {
             false,
             true,
         );
-        manifest.version = MANIFEST_VERSION + 1;
+        manifest.version = INCREMENTAL_MANIFEST_VERSION + 1;
         write_root_manifest(dir.path(), manifest);
         write_snapshot_file(dir.path(), "schema/schemas.json", b"[]");
         write_default_ddl_files(dir.path());
@@ -2901,7 +2950,10 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("Manifest version mismatch"), "{error}");
+        assert_eq!(
+            error,
+            "Resuming an incremental snapshot (manifest version 3) is not supported"
+        );
         assert_eq!(
             std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap(),
             manifest

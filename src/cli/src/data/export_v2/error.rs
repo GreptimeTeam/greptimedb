@@ -228,6 +228,12 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Resuming an incremental snapshot (manifest version 3) is not supported"))]
+    IncrementalResumeUnsupported {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "Snapshot verification failed: {} error(s), {} warning(s)",
         errors,
@@ -253,6 +259,7 @@ impl ErrorExt for Error {
             | Error::SchemaOnlyModeMismatch { .. }
             | Error::ResumeConfigMismatch { .. }
             | Error::ManifestVersionMismatch { .. }
+            | Error::IncrementalResumeUnsupported { .. }
             | Error::SchemaOnlyArgsNotAllowed { .. }
             | Error::SnapshotVerifyFailed { .. } => StatusCode::InvalidArguments,
             Error::TimeParseInvalidFormat { .. }

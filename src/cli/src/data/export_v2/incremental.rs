@@ -55,6 +55,7 @@ pub struct RegionState {
     pub table: Option<String>,
     /// Watermark: files with a sequence above it are dirty.
     pub flushed_sequence: u64,
+    /// `append_mode` of the table when the region was exported.
     pub append_mode: bool,
     /// Files above the watermark that are already exported.
     pub known_files: BTreeSet<String>,
@@ -65,10 +66,13 @@ pub struct RegionState {
 pub struct PendingRun {
     /// End of the snapshot's time range once the run is published.
     pub range_end: DateTime<Utc>,
-    /// Directory of the staged schema files, `schema/<schema_id>/`.
+    /// Id of the staged schema files in `schema/<schema_id>/`.
     pub schema_id: u32,
+    /// Region state to publish with the run.
     pub regions: BTreeMap<u64, RegionState>,
+    /// Dropped columns to publish with the run.
     pub dropped_columns: DroppedColumns,
+    /// Chunks that the run exports.
     pub chunks: Vec<PendingChunk>,
 }
 
@@ -84,6 +88,7 @@ impl PendingRun {
 pub struct PendingChunk {
     /// Id of the latest export attempt.
     pub id: u32,
+    /// Time range that the chunk covers.
     pub time_range: TimeRange,
     /// Published chunks that this chunk replaces.
     pub replaces: Vec<u32>,
@@ -102,7 +107,7 @@ pub struct PendingChunk {
 }
 
 /// Validates the rules that apply to version-3 manifests only.
-pub(super) fn validate(manifest: &Manifest) -> Result<(), String> {
+pub(crate) fn validate(manifest: &Manifest) -> Result<(), String> {
     let Some(state) = &manifest.incremental else {
         return Err("version-3 manifest requires the incremental state".into());
     };
@@ -232,100 +237,24 @@ pub(crate) mod tests {
 
     use super::*;
 
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../../../../tests/compatibility/manifest/export_v2/",
+                $name
+            ))
+        };
+    }
+
     /// A published snapshot with an interrupted run on top. Chunk 2 is exported
     /// again as chunk 4 for `cpu`; chunk 5 is not exported yet.
     pub(crate) fn sample_manifest() -> Value {
-        json!({
-            "version": 3,
-            "snapshot_id": "01234567-89ab-cdef-0123-456789abcdef",
-            "catalog": "greptime",
-            "schemas": ["public"],
-            "time_range": { "start": "2026-11-01T00:00:00Z", "end": "2026-11-01T02:30:00Z" },
-            "schema_only": false,
-            "format": "parquet",
-            "chunks": [
-                {
-                    "id": 1,
-                    "time_range": { "start": "2026-11-01T00:00:00Z", "end": "2026-11-01T01:00:00Z" },
-                    "status": "skipped",
-                    "files": []
-                },
-                {
-                    "id": 2,
-                    "time_range": { "start": "2026-11-01T01:00:00Z", "end": "2026-11-01T02:00:00Z" },
-                    "status": "completed",
-                    "files": ["data/public/2/cpu.parquet", "data/public/2/memory.parquet"]
-                },
-                {
-                    "id": 3,
-                    "time_range": { "start": "2026-11-01T02:00:00Z", "end": "2026-11-01T02:30:00Z" },
-                    "status": "completed",
-                    "files": ["data/public/3/cpu.parquet"]
-                }
-            ],
-            "schema_id": 41,
-            "incremental": {
-                "chunk_time_window_secs": 3600,
-                "next_chunk_id": 6,
-                "regions": {
-                    "4398046511104": {
-                        "schema": "public",
-                        "table": "cpu",
-                        "flushed_sequence": 18234,
-                        "append_mode": true,
-                        "known_files": ["7d9b5a6e-8c1f-4b0e-9d59-6a2f6e1b0c3d"]
-                    },
-                    "4402341478400": {
-                        "flushed_sequence": 7,
-                        "append_mode": false,
-                        "known_files": []
-                    }
-                },
-                "dropped_columns": { "public": { "cpu": ["usage_steal"] } },
-                "pending": {
-                    "range_end": "2026-11-01T03:00:00Z",
-                    "schema_id": 42,
-                    "regions": {},
-                    "dropped_columns": {},
-                    "chunks": [
-                        {
-                            "id": 4,
-                            "time_range": { "start": "2026-11-01T01:00:00Z", "end": "2026-11-01T02:00:00Z" },
-                            "replaces": [2],
-                            "carry_over_from": 2,
-                            "tables": { "public": ["cpu"] },
-                            "status": "completed",
-                            "files": ["data/public/4/cpu.parquet", "data/public/4/memory.parquet"]
-                        },
-                        {
-                            "id": 5,
-                            "time_range": { "start": "2026-11-01T02:00:00Z", "end": "2026-11-01T03:00:00Z" },
-                            "replaces": [3]
-                        }
-                    ]
-                }
-            },
-            "created_at": "2026-11-01T02:31:00Z",
-            "updated_at": "2026-11-01T03:01:00Z"
-        })
+        serde_json::from_str(fixture!("v3-pending.json")).unwrap()
     }
 
-    /// The same snapshot before its first run is published.
+    /// A snapshot whose first run is not published.
     pub(crate) fn unpublished_manifest() -> Value {
-        let mut value = sample_manifest();
-        value.as_object_mut().unwrap().remove("schema_id");
-        value["time_range"].as_object_mut().unwrap().remove("end");
-        value["chunks"] = json!([]);
-        value["incremental"]["regions"] = json!({});
-        value["incremental"]["dropped_columns"] = json!({});
-        for chunk in value["incremental"]["pending"]["chunks"]
-            .as_array_mut()
-            .unwrap()
-        {
-            chunk["replaces"] = json!([]);
-            chunk.as_object_mut().unwrap().remove("carry_over_from");
-        }
-        value
+        serde_json::from_str(fixture!("v3-first-run.json")).unwrap()
     }
 
     pub(crate) fn decode(value: &Value) -> serde_json::Result<Manifest> {
@@ -337,18 +266,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn version_3_manifest_round_trips() {
-        for value in [sample_manifest(), unpublished_manifest()] {
-            let manifest = decode(&value).unwrap();
+    fn manifest_fixtures_round_trip() {
+        for fixture in [
+            fixture!("v2-packed.json"),
+            fixture!("v3-first-run.json"),
+            fixture!("v3-published.json"),
+            fixture!("v3-pending.json"),
+        ] {
+            let manifest = Manifest::from_json(fixture.as_bytes()).unwrap();
             manifest.validate_layout().unwrap();
-            assert_eq!(serde_json::to_value(&manifest).unwrap(), value);
+            assert_eq!(
+                serde_json::to_value(&manifest).unwrap(),
+                serde_json::from_str::<Value>(fixture).unwrap()
+            );
         }
-
-        let mut between_runs = sample_manifest();
-        between_runs["incremental"]["pending"] = Value::Null;
-        let manifest = decode(&between_runs).unwrap();
-        manifest.validate_layout().unwrap();
-        assert_eq!(serde_json::to_value(&manifest).unwrap(), between_runs);
     }
 
     #[test]
@@ -359,10 +290,28 @@ pub(crate) mod tests {
         check(&value).unwrap();
 
         value["data_layout"] = "metric-parquet-packs".into();
+        value["chunks"][0]["status"] = "completed".into();
         assert!(check(&value).is_err());
         value["format"] = "parquet".into();
         check(&value).unwrap();
         assert!(decode(&value).unwrap().is_packed());
+    }
+
+    #[test]
+    fn version_3_packed_chunks_cannot_be_skipped() {
+        let mut value = sample_manifest();
+        value["data_layout"] = "metric-parquet-packs".into();
+        let error = check(&value).unwrap_err();
+        assert_eq!(error, "version-3 packed chunk 1 cannot be skipped");
+
+        value["chunks"][0]["status"] = "completed".into();
+        check(&value).unwrap();
+
+        let chunk = &mut value["incremental"]["pending"]["chunks"][1];
+        chunk["status"] = "skipped".into();
+        chunk["files"] = json!([]);
+        let error = check(&value).unwrap_err();
+        assert_eq!(error, "version-3 packed chunk 5 cannot be skipped");
     }
 
     #[test]

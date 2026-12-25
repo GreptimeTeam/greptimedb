@@ -144,6 +144,19 @@ the current version.
 Frozen region manifests that carry pending WAL tails are checked by the manifest tests of `mito2`.
 No SQL statement records a pending tail. See the [fixture notes](manifest/pending_tails/README.md).
 
+The [Export V2 snapshot manifests](manifest/export_v2/) are checked by the unit tests of `cli`,
+because no SQL statement reads or writes them:
+
+```shell
+cargo nextest run -p cli -E 'test(manifest_fixtures_round_trip)'
+```
+
+- `v2-packed.json` is the manifest of a packed Metric export written by v1.4.0-beta.2.
+- `v3-first-run.json`, `v3-published.json` and `v3-pending.json` are incremental snapshots whose
+  first run is not published, that have no run in progress, and whose second run is in progress.
+
+Each file has to decode, pass `Manifest::validate_layout`, and encode to the same JSON.
+
 ## Quick Start
 
 ```shell
