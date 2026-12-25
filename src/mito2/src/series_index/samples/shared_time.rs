@@ -54,14 +54,14 @@ struct Shard {
 
 /// Covers explicit (delta-of-delta) timestamp payloads only; a regular one is two integers.
 #[derive(Default)]
-pub(super) struct SharedTimes {
+pub(crate) struct SharedTimes {
     shards: [Mutex<Shard>; SHARDS],
 }
 
 impl SharedTimes {
     /// Returns the timestamps of `stored`, calling `decode` unless an identical payload with the
     /// same metadata was decoded before. The caller still checks them against its own block.
-    pub(super) fn get_or_decode(
+    pub(crate) fn get_or_decode(
         &self,
         payload: &PayloadReference,
         stored: &[u8],
