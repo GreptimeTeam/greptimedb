@@ -212,7 +212,7 @@ struct EngineInner {
 
     /// Region operations share this lock. Only stop needs exclusive access.
     ///
-    /// This is the first lock in the multi-lock acquisition order.
+    /// Acquired before any region lock.
     lifecycle: AsyncRwLock<()>,
 
     object_store: ObjectStore,
@@ -587,7 +587,8 @@ mod tests {
         let mut next = Box::pin(engine.lock_region(id));
         assert!(futures::poll!(&mut next).is_pending());
         drop(waiter);
-        drop(next.await);
+        // `next` is now the last waiter. Cancelling it must remove the entry.
+        drop(next);
         assert!(engine.region_locks.lock().unwrap().is_empty());
 
         // A subsequent operation creates a fresh lock entry and removes it when done.
