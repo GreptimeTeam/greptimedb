@@ -90,7 +90,8 @@ use crate::sst::parquet::file_range::{
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
 use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
-use crate::sst::parquet::json_path_stats::PathStats;
+use crate::sst::parquet::json_path_index::JsonPathDirectory;
+use crate::sst::parquet::json_path_stats::LazyPathStats;
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
@@ -242,6 +243,8 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    /// File-level JSON2 path directory of the pinned scan version.
+    json_path_directory: Option<Arc<JsonPathDirectory>>,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -283,9 +286,17 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            json_path_directory: None,
             #[cfg(feature = "enterprise")]
             remote_read: None,
         }
+    }
+
+    /// Attaches the JSON2 path directory of the pinned scan version.
+    #[must_use]
+    pub(crate) fn json_path_directory(mut self, directory: Option<Arc<JsonPathDirectory>>) -> Self {
+        self.json_path_directory = directory;
+        self
     }
 
     /// Reads data ranges from the shared cache before the object store.
@@ -528,6 +539,18 @@ impl ParquetReaderBuilder {
             &file_path,
             skip_auto_convert,
         )?;
+        // Directory learning and row-group pruning share this decode, so the footer is decoded
+        // at most once per file and only when one of them needs the statistics.
+        let path_stats = LazyPathStats::new(&parquet_meta);
+        if let Some(directory) = &self.json_path_directory {
+            directory.learn(
+                self.file_handle.file_id(),
+                self.file_handle.level(),
+                region_meta.as_ref(),
+                parquet_schema_desc,
+                &path_stats,
+            );
+        }
         if let Some(mapper) = &self.fixed_columns_mapper
             && region_meta.primary_key_encoding == PrimaryKeyEncoding::Dense
             && read_format.batch_has_raw_pk_columns()
@@ -574,7 +597,12 @@ impl ParquetReaderBuilder {
             build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
-            .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
+            .row_groups_to_read(
+                &read_format,
+                &parquet_meta,
+                &mut metrics.filter_metrics,
+                &path_stats,
+            )
             .await;
 
         if selection.is_empty() {
@@ -989,6 +1017,7 @@ impl ParquetReaderBuilder {
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
         metrics: &mut ReaderFilterMetrics,
+        path_stats: &LazyPathStats<'_>,
     ) -> RowGroupSelection {
         let num_row_groups = parquet_meta.num_row_groups();
         let num_rows = parquet_meta.file_metadata().num_rows();
@@ -1028,6 +1057,7 @@ impl ParquetReaderBuilder {
             parquet_meta,
             &mut output,
             skip_fields,
+            path_stats,
         );
         if output.is_empty() {
             return output;
@@ -1074,14 +1104,15 @@ impl ParquetReaderBuilder {
     /// Prunes row groups whose JSON2 remainder cannot hold the values a predicate requires.
     ///
     /// The statistics of the file describe its remainder only, so a path is decided only when
-    /// the file materializes none of its keys and [`PathStats::may_contain`] rules the row group
-    /// out. Every other row group stays selected.
+    /// the file materializes none of its keys and the statistics rule the row group out. Every
+    /// other row group stays selected.
     fn prune_row_groups_by_json_path_stats(
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
         output: &mut RowGroupSelection,
         skip_fields: bool,
+        path_stats: &LazyPathStats<'_>,
     ) {
         // A tag-only read cannot evaluate a field predicate, and a rewrite changes the layout
         // of the very rows it reads.
@@ -1104,7 +1135,7 @@ impl ParquetReaderBuilder {
         if targets.is_empty() {
             return;
         }
-        let Some(stats) = PathStats::from_metadata(parquet_meta) else {
+        let Some(stats) = path_stats.get() else {
             return;
         };
 
@@ -1537,7 +1568,7 @@ impl ParquetReaderBuilder {
 /// Returns an empty list instead when a conjunction that bounds no path holds a supported call
 /// whose constant path does not parse. Such a call fails the query wherever it is evaluated, so
 /// no row group may be pruned before it runs.
-fn collect_json2_non_null_paths(
+pub(crate) fn collect_json2_non_null_paths(
     exprs: &[Expr],
     metadata: &RegionMetadataRef,
 ) -> Vec<(String, Vec<JsonPathSegment>)> {
@@ -2978,6 +3009,7 @@ mod tests {
     use parquet::arrow::arrow_reader::RowSelector;
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
+    use roaring::RoaringBitmap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
@@ -6127,6 +6159,227 @@ mod tests {
                     .ok_or("predicate must keep row groups")?;
             assert_eq!(2, selection.row_group_count());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_directory_learns_other_paths_when_target_materialized()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[
+                r#"{"a": {"x": 1}, "b": {"c": 7}, "net": {"present": 7}, "events": [{"other": 1}, {"name": 7}]}"#,
+                r#"{"a": {"x": 2}, "events": [{"other": 1}]}"#,
+                r#"{"events": []}"#,
+                r#"{"events": {"name": 7}}"#,
+            ],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let directory = Arc::new(JsonPathDirectory::for_test([(
+            handle.file_id(),
+            handle.level(),
+        )]));
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "net.present"),
+            Operator::Eq,
+            lit(7_i64),
+        )]);
+        let mut metrics = ReaderMetrics::default();
+        let selection = ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
+            .predicate(Some(predicate))
+            .expected_metadata(Some(metadata.clone()))
+            .json_path_directory(Some(directory.clone()))
+            .build_reader_input(&mut metrics)
+            .await?
+            .expect("materialized target keeps row groups")
+            .1;
+        assert_eq!(4, selection.row_group_count());
+
+        let column = metadata.column_by_name("j").unwrap();
+        assert_eq!(1, directory.covered_count_for_test(column));
+        let candidate = |path: &[&str]| {
+            let path = path
+                .iter()
+                .map(|key| JsonPathSegment::Key((*key).to_string()))
+                .collect::<Vec<_>>();
+            directory
+                .candidate_ordinals(&metadata, &[("j".to_string(), path)])
+                .unwrap()
+        };
+        assert!(candidate(&["b", "c"]).contains(0));
+        assert!(candidate(&["missing"]).is_empty());
+        assert!(candidate(&["net", "absent"]).is_empty());
+        assert!(candidate(&["net", "present"]).contains(0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_directory_keeps_unknown_missing_or_bad_stats()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handles = [
+            sst_file_handle(1, 2),
+            sst_file_handle(1, 2),
+            sst_file_handle(1, 2),
+        ];
+        let modes = [
+            Json2PathStatsMode::Valid,
+            Json2PathStatsMode::Missing,
+            Json2PathStatsMode::Bad,
+        ];
+        let mut metadata = None;
+        for (handle, mode) in handles.iter().zip(modes) {
+            let written =
+                write_json2_stats_file(&store, handle, &[r#"{"a": {"x": 1}}"#], 1, mode).await?;
+            metadata = Some(written);
+        }
+        let metadata = metadata.unwrap();
+        let slots = handles
+            .iter()
+            .map(|handle| (handle.file_id(), handle.level()))
+            .collect::<Vec<_>>();
+        let directory = Arc::new(JsonPathDirectory::for_test(slots));
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "a.x"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        for handle in &handles {
+            let mut metrics = ReaderMetrics::default();
+            ParquetReaderBuilder::new(
+                "json2".into(),
+                PathType::Bare,
+                handle.clone(),
+                store.clone(),
+            )
+            .predicate(Some(predicate.clone()))
+            .expected_metadata(Some(metadata.clone()))
+            .json_path_directory(Some(directory.clone()))
+            .build_reader_input(&mut metrics)
+            .await?;
+        }
+        let column = metadata.column_by_name("j").unwrap();
+        assert_eq!(1, directory.covered_count_for_test(column));
+        let missing = directory
+            .candidate_ordinals(
+                &metadata,
+                &[(
+                    "j".to_string(),
+                    vec![JsonPathSegment::Key("missing".to_string())],
+                )],
+            )
+            .unwrap();
+        assert_eq!(RoaringBitmap::from_iter([1, 2]), missing);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_same_name_other_column_id_keeps_files_and_groups()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"a": {"x": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let (expected_metadata, _) = json2_test_metadata_with_column_id(5);
+        let directory = Arc::new(JsonPathDirectory::for_test([(
+            handle.file_id(),
+            handle.level(),
+        )]));
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "missing"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        let mut metrics = ReaderMetrics::default();
+        ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
+            .predicate(Some(predicate))
+            .projection(Some(ReadColumns::new([0, 1])))
+            .expected_metadata(Some(expected_metadata.clone()))
+            .json_path_directory(Some(directory.clone()))
+            .build_reader_input(&mut metrics)
+            .await?
+            .expect("same-name other-ID column must not prune the file");
+        assert_eq!(
+            RoaringBitmap::from_iter([0]),
+            directory
+                .candidate_ordinals(
+                    &expected_metadata,
+                    &[(
+                        "j".to_string(),
+                        vec![JsonPathSegment::Key("missing".to_string())],
+                    )],
+                )
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_directory_over_retains_cross_path_file_and_rg_prunes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 1}}"#, r#"{"d": {"e": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let directory = Arc::new(JsonPathDirectory::for_test([(
+            handle.file_id(),
+            handle.level(),
+        )]));
+        let predicate = Predicate::new(vec![
+            binary_expr(json_get_expr(col("j"), "b.c"), Operator::Eq, lit(1_i64)),
+            binary_expr(json_get_expr(col("j"), "d.e"), Operator::Eq, lit(1_i64)),
+        ]);
+        let mut metrics = ReaderMetrics::default();
+        let result = ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
+            .predicate(Some(predicate))
+            .expected_metadata(Some(metadata.clone()))
+            .json_path_directory(Some(directory.clone()))
+            .build_reader_input(&mut metrics)
+            .await?;
+        assert!(result.is_none());
+        let column = metadata.column_by_name("j").unwrap();
+        assert_eq!(1, directory.covered_count_for_test(column));
+        assert_eq!(
+            RoaringBitmap::from_iter([0]),
+            directory
+                .candidate_ordinals(
+                    &metadata,
+                    &[
+                        (
+                            "j".to_string(),
+                            vec![
+                                JsonPathSegment::Key("b".to_string()),
+                                JsonPathSegment::Key("c".to_string()),
+                            ],
+                        ),
+                        (
+                            "j".to_string(),
+                            vec![
+                                JsonPathSegment::Key("d".to_string()),
+                                JsonPathSegment::Key("e".to_string()),
+                            ],
+                        ),
+                    ],
+                )
+                .unwrap()
+        );
         Ok(())
     }
 }

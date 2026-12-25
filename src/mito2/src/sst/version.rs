@@ -23,6 +23,7 @@ use store_api::storage::{FileId, RegionId};
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
 use crate::sst::file_map::FileMap;
 use crate::sst::file_purger::FilePurgerRef;
+use crate::sst::parquet::json_path_index::JsonPathDirectory;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 /// A version of all SSTs in a region.
@@ -34,6 +35,7 @@ pub(crate) struct SstVersion {
     levels: Arc<LevelMetaArray>,
     series_indexes: Arc<FileMap<FileHandle>>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
+    json_path_directory: Arc<JsonPathDirectory>,
 }
 
 pub(crate) type SstVersionRef = Arc<SstVersion>;
@@ -78,7 +80,29 @@ impl SstVersion {
             levels: Arc::new(new_level_meta_vec()),
             series_indexes: Arc::new(FileMap::default()),
             primary_key_mapper: Arc::new(PrimaryKeyRangeMapper::new(metadata)),
+            json_path_directory: Arc::new(JsonPathDirectory::default()),
         }
+    }
+
+    /// Returns the lazy JSON2 path directory of this pinned file set.
+    ///
+    /// The first applicable query enumerates the level files into dense ordinals. Any
+    /// add, remove or metadata change replaces the directory with a fresh empty one.
+    pub(crate) fn json_path_directory(&self) -> Arc<JsonPathDirectory> {
+        let directory = self.json_path_directory.clone();
+        let levels = self.levels();
+        directory.init_files(|| {
+            levels
+                .iter()
+                .flat_map(|level| {
+                    level
+                        .files
+                        .values()
+                        .map(|file| (file.file_id(), file.level()))
+                })
+                .collect()
+        });
+        directory
     }
 
     pub(crate) fn series_indexes(&self) -> &FileMap<FileHandle> {
@@ -125,6 +149,7 @@ impl SstVersion {
     /// Changes the target schema without copying the SST list or rebinding handles.
     pub(crate) fn set_metadata(&mut self, metadata: RegionMetadataRef) {
         self.primary_key_mapper = Arc::new(self.primary_key_mapper.with_metadata(metadata));
+        self.json_path_directory = Arc::new(JsonPathDirectory::default());
     }
 
     /// Shares the target schema and encoded defaults with comparisons.
@@ -157,6 +182,11 @@ impl SstVersion {
         file_purger: FilePurgerRef,
         files_to_add: impl Iterator<Item = impl Into<FileMetaRef>>,
     ) {
+        let mut files_to_add = files_to_add.peekable();
+        if files_to_add.peek().is_none() {
+            return;
+        }
+        self.json_path_directory = Arc::new(JsonPathDirectory::default());
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_add {
             let file = file.into();
@@ -234,6 +264,11 @@ impl SstVersion {
     /// # Panics
     /// Panics if the level of [FileMeta] is outside the fixed level array.
     pub(crate) fn remove_files(&mut self, files_to_remove: impl Iterator<Item = FileMeta>) {
+        let mut files_to_remove = files_to_remove.peekable();
+        if files_to_remove.peek().is_none() {
+            return;
+        }
+        self.json_path_directory = Arc::new(JsonPathDirectory::default());
         let levels = Arc::make_mut(&mut self.levels);
         for file in files_to_remove {
             let slot = file.level as usize;
@@ -359,6 +394,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::sst::file::RegionFileId;
     use crate::sst::file_purger::FilePurger;
     use crate::test_util::new_noop_file_purger;
 
@@ -729,5 +765,162 @@ mod tests {
                 time_range,
             }
         );
+    }
+
+    fn json2_column() -> store_api::metadata::ColumnMetadata {
+        use api::v1::SemanticType;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::types::json_type::JsonNativeType;
+
+        store_api::metadata::ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "j",
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            ),
+            semantic_type: SemanticType::Field,
+            column_id: 7,
+        }
+    }
+
+    #[test]
+    fn test_json_path_directory_snapshot_sharing_and_invalidation() {
+        use crate::sst::parquet::json_path_index::JsonPathFileSlot;
+
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let file_a = FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let file_b = FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [file_a.clone()].into_iter());
+        let snapshot_before = version.clone();
+        let directory = version.json_path_directory();
+        assert!(Arc::ptr_eq(
+            &directory,
+            &snapshot_before.json_path_directory()
+        ));
+        version.add_files(purger.clone(), std::iter::empty::<FileMeta>());
+        version.remove_files(std::iter::empty::<FileMeta>());
+        assert!(Arc::ptr_eq(&directory, &version.json_path_directory()));
+        assert_eq!(
+            Some(file_a.level),
+            directory.file_slot(0).map(|slot| slot.level)
+        );
+        let column = json2_column();
+        directory.seed_covered_for_test(0, &column);
+        assert_eq!(1, directory.covered_count_for_test(&column));
+        assert_eq!(
+            1,
+            snapshot_before
+                .json_path_directory()
+                .covered_count_for_test(&column)
+        );
+
+        version.add_files(purger.clone(), [file_b.clone()].into_iter());
+        let directory_after_add = version.json_path_directory();
+        assert!(!Arc::ptr_eq(&directory, &directory_after_add));
+        assert_eq!(0, directory_after_add.covered_count_for_test(&column));
+        assert_eq!(1, directory.covered_count_for_test(&column));
+        assert_eq!(2, version.levels()[0].files.len());
+        let snapshot_after_add = version.clone();
+        assert!(Arc::ptr_eq(
+            &directory_after_add,
+            &snapshot_after_add.json_path_directory()
+        ));
+        directory_after_add.seed_covered_for_test(0, &column);
+
+        version.remove_files([file_a.clone()].into_iter());
+        let directory_after_remove = version.json_path_directory();
+        assert!(!Arc::ptr_eq(&directory_after_add, &directory_after_remove));
+        assert_eq!(0, directory_after_remove.covered_count_for_test(&column));
+        // The old snapshot keeps its removed file slot and learned directory.
+        let old_slots = (0..2)
+            .filter_map(|ordinal| snapshot_after_add.json_path_directory().file_slot(ordinal))
+            .collect::<Vec<_>>();
+        assert!(old_slots.contains(&JsonPathFileSlot {
+            region_file_id: RegionFileId::new(region_id, file_a.file_id),
+            level: 0,
+        }));
+        assert_eq!(
+            1,
+            snapshot_after_add
+                .json_path_directory()
+                .covered_count_for_test(&column)
+        );
+        assert_eq!(
+            Some(JsonPathFileSlot {
+                region_file_id: RegionFileId::new(region_id, file_b.file_id),
+                level: 0,
+            }),
+            directory_after_remove.file_slot(0)
+        );
+        assert_eq!(None, directory_after_remove.file_slot(1));
+
+        let snapshot_before_metadata = version.clone();
+        let directory_before_metadata = version.json_path_directory();
+        directory_before_metadata.seed_covered_for_test(0, &column);
+        version.set_metadata(crate::test_util::memtable_util::metadata_for_test());
+        let directory_after_metadata = version.json_path_directory();
+        assert!(!Arc::ptr_eq(
+            &directory_before_metadata,
+            &directory_after_metadata
+        ));
+        assert_eq!(0, directory_after_metadata.covered_count_for_test(&column));
+        assert_eq!(
+            1,
+            snapshot_before_metadata
+                .json_path_directory()
+                .covered_count_for_test(&column)
+        );
+    }
+
+    #[test]
+    fn test_json_path_directory_dense_ordinals_keep_levels() {
+        use crate::sst::parquet::json_path_index::JsonPathFileSlot;
+
+        let purger = new_noop_file_purger();
+        let region_id = RegionId::new(1, 1);
+        let files = [
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                level: 0,
+                ..Default::default()
+            },
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                level: 1,
+                ..Default::default()
+            },
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                level: 0,
+                ..Default::default()
+            },
+        ];
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger, files.iter().cloned());
+        let directory = version.json_path_directory();
+        let slots = (0..files.len() as u32)
+            .map(|ordinal| directory.file_slot(ordinal).expect("dense slot"))
+            .collect::<Vec<_>>();
+        for file in &files {
+            assert!(slots.contains(&JsonPathFileSlot {
+                region_file_id: RegionFileId::new(region_id, file.file_id),
+                level: file.level,
+            }));
+        }
+        assert_eq!(None, directory.file_slot(files.len() as u32));
     }
 }

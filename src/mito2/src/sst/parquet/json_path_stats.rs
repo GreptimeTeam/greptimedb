@@ -40,8 +40,9 @@
 //! row groups of the file is ignored. A missing or rejected payload only costs pruning, never
 //! correctness.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
+use std::sync::OnceLock;
 
 use common_query::json_get::JsonPathSegment;
 use datatypes::arrow::array::{Array, StructArray};
@@ -56,6 +57,45 @@ use parquet::variant::{Variant, VariantArray};
 use serde::{Deserialize, Serialize};
 
 use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+
+/// One step of a remainder path relative to a JSON2 column root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum JsonPathStep {
+    /// An exact object key.
+    Key(String),
+    /// One array element layer selected by a fixed numeric index.
+    Array,
+}
+
+/// Steps of a remainder path relative to a JSON2 column root.
+pub(crate) type JsonPathKey = Vec<JsonPathStep>;
+
+/// Converts parsed `json_get` path steps to the key used by the file path directory.
+pub(crate) fn json_path_key(path: &[JsonPathSegment]) -> JsonPathKey {
+    path.iter()
+        .map(|segment| match segment {
+            JsonPathSegment::Key(key) => JsonPathStep::Key(key.clone()),
+            JsonPathSegment::Array => JsonPathStep::Array,
+        })
+        .collect()
+}
+
+/// One recorded step below a JSON2 column root.
+///
+/// A summary lists one edge per recorded prefix: the index of its parent edge, the single step
+/// from that parent, and the flags of the prefix. A shared prefix is recorded once instead of
+/// once per descendant, and every edge stores one step instead of a whole path.
+#[derive(Debug)]
+pub(crate) struct PathEdge {
+    /// Index of the parent edge in the same list, `None` for a direct child of the column root.
+    pub(crate) parent: Option<usize>,
+    /// The single step from the parent, or from the column root for a top-level edge.
+    pub(crate) step: JsonPathStep,
+    /// Whether some row group records this path.
+    pub(crate) exact: bool,
+    /// Whether the paths below this one are not completely described in some row group.
+    pub(crate) prefix: bool,
+}
 
 /// Node id of the synthetic root that parents the node of every JSON2 column of a file.
 const ROOT: u32 = 0;
@@ -614,6 +654,91 @@ impl PathStats {
         group.contains(node)
     }
 
+    /// Decodes a payload for module tests in sibling modules.
+    #[cfg(test)]
+    pub(crate) fn decode_for_test(payload: &str) -> Option<Self> {
+        Self::decode(payload)
+    }
+
+    /// Returns the paths recorded under each of `columns` by any row group of the file.
+    ///
+    /// The row-group node sets are summarized once for all requested columns. An entry is
+    /// `None` when its column is not described or when its root is missing or opaque in any
+    /// row group, which leaves every path below the column unknown. Otherwise it lists one edge
+    /// per recorded prefix below the column root, and an edge always precedes its children.
+    pub(crate) fn column_path_edges(&self, columns: &[&str]) -> Vec<Option<Vec<PathEdge>>> {
+        let roots = columns
+            .iter()
+            .map(|column| self.described_root(column))
+            .collect::<Vec<_>>();
+        if roots.iter().all(Option::is_none) {
+            return roots.into_iter().map(|_| None).collect();
+        }
+
+        let mut present_nodes = HashSet::new();
+        let mut opaque_nodes = HashSet::new();
+        for group in &self.groups {
+            present_nodes.extend(group.nodes.iter().copied());
+            opaque_nodes.extend(group.opaque.iter().copied());
+        }
+        roots
+            .into_iter()
+            .map(|root| {
+                root.map(|root| self.column_path_edges_from(root, &present_nodes, &opaque_nodes))
+            })
+            .collect()
+    }
+
+    /// Returns the root of `column` when its paths are completely described in every row group.
+    fn described_root(&self, column: &str) -> Option<u32> {
+        let root = *self.roots.get(column)?;
+        if self.groups.is_empty()
+            || self
+                .groups
+                .iter()
+                .any(|group| !group.contains(root) || group.is_opaque(root))
+        {
+            return None;
+        }
+        Some(root)
+    }
+
+    /// Collects one edge per recorded prefix below `root` from the summarized row-group node sets.
+    fn column_path_edges_from(
+        &self,
+        root: u32,
+        present_nodes: &HashSet<u32>,
+        opaque_nodes: &HashSet<u32>,
+    ) -> Vec<PathEdge> {
+        let mut edges = Vec::new();
+        let mut stack = vec![(root, None)];
+        while let Some((node, parent)) = stack.pop() {
+            if let Some(children) = self.children.get(&node) {
+                for (segment, child) in children {
+                    let edge = edges.len();
+                    edges.push(PathEdge {
+                        parent,
+                        step: JsonPathStep::Key(segment.clone()),
+                        exact: present_nodes.contains(child),
+                        prefix: opaque_nodes.contains(child),
+                    });
+                    stack.push((*child, Some(edge)));
+                }
+            }
+            if let Some(child) = self.array_children.get(&node) {
+                let edge = edges.len();
+                edges.push(PathEdge {
+                    parent,
+                    step: JsonPathStep::Array,
+                    exact: present_nodes.contains(child),
+                    prefix: opaque_nodes.contains(child),
+                });
+                stack.push((*child, Some(edge)));
+            }
+        }
+        edges
+    }
+
     /// Restores the statistics from the footer payload.
     fn decode(payload: &str) -> Option<Self> {
         let checksum = u32::from_str_radix(payload.get(..CHECKSUM_CHARS)?, 16).ok()?;
@@ -726,6 +851,48 @@ impl PathStats {
             roots,
             groups,
         })
+    }
+}
+
+/// Lazily decoded [`PathStats`] of one file footer.
+///
+/// A scan builds one per opened file and shares it between directory learning and row-group
+/// pruning, so the footer is decoded at most once and only when one of them needs it. A footer
+/// without usable statistics is remembered as absent, so neither caller retries it.
+pub(crate) struct LazyPathStats<'a> {
+    /// Footer the statistics are decoded from, absent when they were supplied directly.
+    footer: Option<&'a ParquetMetaData>,
+    /// Decoded statistics, filled on first use.
+    stats: OnceLock<Option<PathStats>>,
+}
+
+impl<'a> LazyPathStats<'a> {
+    /// Creates the statistics of `footer`, which is not decoded yet.
+    pub(crate) fn new(footer: &'a ParquetMetaData) -> Self {
+        Self {
+            footer: Some(footer),
+            stats: OnceLock::new(),
+        }
+    }
+
+    /// Returns the decoded statistics, decoding the footer on first use.
+    pub(crate) fn get(&self) -> Option<&PathStats> {
+        self.stats
+            .get_or_init(|| PathStats::from_metadata(self.footer?))
+            .as_ref()
+    }
+}
+
+#[cfg(test)]
+impl LazyPathStats<'_> {
+    /// Wraps statistics that are already decoded, for tests that hold no footer.
+    pub(crate) fn for_test(stats: PathStats) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(stats));
+        Self {
+            footer: None,
+            stats: cell,
+        }
     }
 }
 
@@ -2036,6 +2203,21 @@ mod tests {
         assert!(mutate(&|value| value["groups"][0]["nodes"] = json!([999])).is_none());
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([999])).is_none());
         assert!(mutate(&|value| value["groups"][0]["opaque"] = json!([ROOT])).is_none());
+    }
+    #[test]
+    fn test_lazy_path_stats_decodes_the_footer_once() {
+        let metadata = footer(&[one_column(&[Some(r#"{"a": 1}"#)])], 1);
+        let lazy = LazyPathStats::new(&metadata);
+        let first = lazy.get().expect("statistics of the written file");
+        let second = lazy.get().expect("statistics of the written file");
+        // Every reader of the same file sees the one decode.
+        assert!(std::ptr::eq(first, second));
+
+        // A footer without a payload stays absent instead of being decoded again.
+        let without = footer_with(&[one_column(&[Some(r#"{"a": 1}"#)])], 1, vec![]);
+        let lazy = LazyPathStats::new(&without);
+        assert!(lazy.get().is_none());
+        assert!(lazy.get().is_none());
     }
 }
 
