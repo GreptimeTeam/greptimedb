@@ -16,12 +16,14 @@ use std::fmt::{self, Display};
 use std::sync::Arc;
 
 use arrow::compute;
+use arrow_schema::FieldRef;
 use datafusion_common::arrow::array::{Array, AsArray, BooleanBuilder};
 use datafusion_common::arrow::datatypes::DataType;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature};
+use datafusion_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, Signature};
 
 use crate::function::{Function, extract_args};
 use crate::helper;
+use crate::scalars::json::json_path_query::JsonPathCheck;
 
 /// Check if the given JSON data match the given JSON path's predicate.
 #[derive(Clone, Debug)]
@@ -32,10 +34,10 @@ pub(crate) struct JsonPathMatchFunction {
 impl Default for JsonPathMatchFunction {
     fn default() -> Self {
         Self {
-            signature: helper::one_of_sigs2(
+            signature: JsonPathCheck::signature(helper::one_of_sigs2(
                 vec![DataType::Binary, DataType::BinaryView],
                 vec![DataType::Utf8, DataType::Utf8View],
-            ),
+            )),
         }
     }
 }
@@ -51,6 +53,13 @@ impl Function for JsonPathMatchFunction {
         Ok(DataType::Boolean)
     }
 
+    fn return_field_from_args(
+        &self,
+        args: ReturnFieldArgs<'_>,
+    ) -> datafusion_common::Result<FieldRef> {
+        JsonPathCheck::return_field(NAME, args)
+    }
+
     fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -59,6 +68,9 @@ impl Function for JsonPathMatchFunction {
         &self,
         args: ScalarFunctionArgs,
     ) -> datafusion_common::Result<ColumnarValue> {
+        if args.args.len() == 3 {
+            return JsonPathCheck::Match.invoke(NAME, args);
+        }
         let [arg0, arg1] = extract_args(self.name(), &args)?;
         let arg0 = compute::cast(&arg0, &DataType::BinaryView)?;
         let jsons = arg0.as_binary_view();
