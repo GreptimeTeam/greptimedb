@@ -18,8 +18,8 @@
 //! physical layout stores that path as one scalar leaf and whose read projection preserves
 //! the path with the same value and NULL semantics, the `json_get` subtree is equivalent to
 //! reading that leaf column directly. The binding rewrites such subtrees to conflict-free
-//! internal column names once per file so row-group pruning can share the ordinary column
-//! machinery.
+//! internal column names once per file so row-group pruning and prefiltering can share the
+//! ordinary column machinery.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +30,10 @@ use common_query::json_get;
 use datafusion_common::Column;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::Expr;
+use datatypes::arrow::array::{ArrayRef, StructArray};
+use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, SchemaRef};
+use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::{
     JSON2_REMAINDER_FIELD_NAME, Json2PhysicalLayout, is_json2_extension_type,
 };
@@ -62,12 +65,53 @@ pub(crate) struct JsonLeafBinding {
 }
 
 impl JsonLeafBinding {
+    pub(crate) fn root_column_name(&self) -> &str {
+        &self.root_column_name
+    }
+
+    pub(crate) fn root_column_id(&self) -> ColumnId {
+        self.root_column_id
+    }
+
     pub(crate) fn leaf_index(&self) -> usize {
         self.leaf_index
     }
 
     pub(crate) fn leaf_type(&self) -> &ArrowDataType {
         &self.leaf_type
+    }
+
+    /// Returns whether the bound root still matches both metadata views.
+    pub(crate) fn validate_root(
+        &self,
+        sst_meta: &RegionMetadataRef,
+        expected_meta: Option<&RegionMetadata>,
+    ) -> bool {
+        let Some(column) = root_column(sst_meta, expected_meta, &self.root_column_name) else {
+            return false;
+        };
+        column.column_id == self.root_column_id
+            && column.semantic_type == SemanticType::Field
+            && column.column_schema.data_type.is_json2()
+    }
+
+    /// Fetches the leaf array from a batch carrying the root column as a nested struct.
+    pub(crate) fn array_in_batch(&self, batch: &RecordBatch) -> Option<ArrayRef> {
+        let (root_idx, _) = batch.schema().column_with_name(&self.root_column_name)?;
+        let mut array = batch.column(root_idx).clone();
+        for segment in &self.path {
+            let structs = array.as_any().downcast_ref::<StructArray>()?;
+            array = structs.column_by_name(segment)?.clone();
+        }
+        if array.data_type() == &self.leaf_type {
+            return Some(array);
+        }
+        if is_string_type(array.data_type())
+            && normalize_json_string_type(array.data_type()) == self.leaf_type
+        {
+            return cast(array.as_ref(), &self.leaf_type).ok();
+        }
+        None
     }
 }
 
@@ -79,6 +123,10 @@ pub(crate) struct JsonLeafBindings {
 }
 
 impl JsonLeafBindings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
     pub(crate) fn by_name(&self, name: &str) -> Option<&JsonLeafBinding> {
         self.by_name
             .get(name)
@@ -325,6 +373,13 @@ fn normalize_json_string_type(data_type: &ArrowDataType) -> ArrowDataType {
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => ArrowDataType::Utf8View,
         data_type => data_type.clone(),
     }
+}
+
+fn is_string_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+    )
 }
 
 fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a Field> {
