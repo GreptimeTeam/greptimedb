@@ -1356,19 +1356,13 @@ impl ParquetReaderBuilder {
             if index_result_cache.is_some() && predicate.dyn_filters().is_empty() {
                 // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
                 // building row-group pruning stats for identical predicates across queries.
-                let mut exprs = predicate
-                    .exprs()
-                    .iter()
-                    .map(|expr| format!("{expr:?}"))
-                    .collect::<Vec<_>>();
-                exprs.sort();
                 let schema_version = self
                     .expected_metadata
                     .as_ref()
                     .map(|meta| meta.schema_version)
                     .unwrap_or_else(|| read_format.metadata().schema_version);
                 Some(PredicateKey::new_minmax(
-                    Arc::new(exprs),
+                    Arc::from(predicate.exprs()),
                     schema_version,
                     skip_fields,
                 ))
@@ -2718,8 +2712,8 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
-        TimestampMillisecondArray, UInt8Array, UInt64Array,
+        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray,
+        StringDictionaryBuilder, StructArray, TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
     use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
@@ -4342,6 +4336,253 @@ mod tests {
             .await;
 
         assert!(!selection.is_empty());
+    }
+
+    async fn minmax_selection_for_predicate(
+        object_store: &ObjectStore,
+        file_handle: &FileHandle,
+        metadata: &RegionMetadataRef,
+        parquet_meta: &ParquetMetaData,
+        read_format: &FlatReadFormat,
+        predicate: Predicate,
+        cache: CacheStrategy,
+    ) -> (RowGroupSelection, ReaderFilterMetrics) {
+        let builder = ParquetReaderBuilder::new(
+            "minmax_cache_in_list".to_string(),
+            PathType::Bare,
+            file_handle.clone(),
+            object_store.clone(),
+        )
+        .expected_metadata(Some(metadata.clone()))
+        .predicate(Some(predicate))
+        .cache(cache)
+        .enable_predicate_prefilter(false);
+        let row_group_size = parquet_meta.row_group(0).num_rows() as usize;
+        let total_row_count = parquet_meta.file_metadata().num_rows() as usize;
+        let mut metrics = ReaderFilterMetrics::default();
+        let selection = builder
+            .row_groups_by_minmax(
+                read_format,
+                parquet_meta,
+                row_group_size,
+                total_row_count,
+                &mut metrics,
+                false,
+            )
+            .await;
+        (selection, metrics)
+    }
+
+    fn assert_same_row_group_selection(actual: &RowGroupSelection, expected: &RowGroupSelection) {
+        assert_eq!(actual.row_group_count(), expected.row_group_count());
+        assert_eq!(actual.row_count(), expected.row_count());
+        for (row_group, expected_selection) in expected.iter() {
+            assert_eq!(actual.get(*row_group), Some(expected_selection));
+        }
+    }
+
+    async fn assert_minmax_cache_sequence(
+        object_store: &ObjectStore,
+        file_handle: &FileHandle,
+        metadata: &RegionMetadataRef,
+        parquet_meta: &ParquetMetaData,
+        read_format: &FlatReadFormat,
+        queries: &[(Predicate, RowGroupSelection)],
+    ) {
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        let expected_misses = [1, 1, 0];
+        let expected_hits = [0, 0, 1];
+        for (step, (predicate, expected)) in queries.iter().enumerate() {
+            let (selection, metrics) = minmax_selection_for_predicate(
+                object_store,
+                file_handle,
+                metadata,
+                parquet_meta,
+                read_format,
+                predicate.clone(),
+                cache.clone(),
+            )
+            .await;
+            assert_same_row_group_selection(&selection, expected);
+            assert_eq!(expected_misses[step], metrics.minmax_cache_miss);
+            assert_eq!(expected_hits[step], metrics.minmax_cache_hit);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_minmax_cache_separates_in_lists_with_identical_debug() {
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let metadata: RegionMetadataRef = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
+            builder
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "tag_0".to_string(),
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 0,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "label".to_string(),
+                        ConcreteDataType::utf8_view_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 1,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "ts".to_string(),
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    ),
+                    semantic_type: SemanticType::Timestamp,
+                    column_id: 2,
+                })
+                .primary_key(vec![0]);
+            builder.build().unwrap()
+        });
+
+        let rows = 3;
+        let flat_schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let mut tag_builder = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut pk_builder = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let pk = crate::test_util::sst_util::new_primary_key(&["t"]);
+        for _ in 0..rows {
+            tag_builder.append_value("t");
+            pk_builder.append(&pk).unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            flat_schema,
+            vec![
+                Arc::new(tag_builder.finish()) as ArrayRef,
+                Arc::new(datatypes::arrow::array::StringViewArray::from(vec![
+                    "a";
+                    rows
+                ])),
+                Arc::new(TimestampMillisecondArray::from_iter_values(0..rows as i64)),
+                Arc::new(pk_builder.finish()) as ArrayRef,
+                Arc::new(UInt64Array::from_value(1, rows)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, rows)),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        let file_handle = sst_file_handle(0, rows as i64);
+        let file_path = file_handle.file_path("minmax_cache_in_list", PathType::Bare);
+        let file_size = bytes.len() as u64;
+        object_store.write(&file_path, bytes).await.unwrap();
+
+        let mut metadata_cache_metrics = MetadataCacheMetrics::default();
+        let loader = MetadataLoader::new(object_store.clone(), &file_path, file_size);
+        let parquet_meta = loader.load(&mut metadata_cache_metrics).await.unwrap();
+        assert_eq!(1, parquet_meta.num_row_groups());
+
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(
+                metadata
+                    .column_metadatas
+                    .iter()
+                    .map(|column| column.column_id),
+            ),
+            None,
+            &file_path,
+            false,
+        )
+        .unwrap();
+
+        let d = "\"), None), Literal(Utf8View(\"";
+        let (a, b, c) = ("a", "b", "c");
+        let in_list = |values: Vec<String>| {
+            let list = values
+                .into_iter()
+                .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                .collect();
+            Predicate::new(vec![col("label").in_list(list, false)])
+        };
+        let colliding = in_list(vec![format!("{a}{d}{b}"), c.to_string()]);
+        let matching = in_list(vec![a.to_string(), format!("{b}{d}{c}")]);
+        assert_eq!(
+            format!("{:?}", colliding.exprs()[0]),
+            format!("{:?}", matching.exprs()[0])
+        );
+
+        let truth_colliding = minmax_selection_for_predicate(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            colliding.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert!(truth_colliding.0.is_empty());
+        assert_eq!(0, truth_colliding.1.minmax_cache_hit);
+        assert_eq!(0, truth_colliding.1.minmax_cache_miss);
+
+        let truth_matching = minmax_selection_for_predicate(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            matching.clone(),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert_eq!(1, truth_matching.0.row_group_count());
+        assert_eq!(rows, truth_matching.0.row_count());
+        assert!(truth_matching.0.contains_non_empty_row_group(0));
+        assert_eq!(0, truth_matching.1.minmax_cache_hit);
+        assert_eq!(0, truth_matching.1.minmax_cache_miss);
+
+        assert_minmax_cache_sequence(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            &[
+                (colliding.clone(), truth_colliding.0.clone()),
+                (matching.clone(), truth_matching.0.clone()),
+                (colliding.clone(), truth_colliding.0.clone()),
+            ],
+        )
+        .await;
+        assert_minmax_cache_sequence(
+            &object_store,
+            &file_handle,
+            &metadata,
+            &parquet_meta,
+            &read_format,
+            &[
+                (matching.clone(), truth_matching.0.clone()),
+                (colliding.clone(), truth_colliding.0.clone()),
+                (matching, truth_matching.0.clone()),
+            ],
+        )
+        .await;
     }
 
     #[test]
