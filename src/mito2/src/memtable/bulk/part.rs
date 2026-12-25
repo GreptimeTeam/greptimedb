@@ -32,7 +32,7 @@ use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
     Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    OffsetSizeTrait, StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
@@ -67,7 +67,9 @@ use crate::error::{
 };
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter, ParquetBulkPartIter};
-use crate::memtable::bulk::tracked::{Derivation, TrackedRecordBatch, batches_estimated_size};
+use crate::memtable::bulk::tracked::{
+    Derivation, MemoryUsage, TrackedRecordBatch, batches_estimated_size,
+};
 use crate::memtable::time_series::{ValueBuilder, Values};
 use crate::memtable::{
     AllocTracker, BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats,
@@ -426,8 +428,7 @@ pub struct UnorderedPart {
     num_coalesced: usize,
     /// Total number of rows across all parts.
     total_rows: usize,
-    /// Total estimated uncompressed bytes across all parts.
-    total_bytes: usize,
+    pub(super) usage: MemoryUsage,
     /// Minimum timestamp across all parts.
     min_timestamp: i64,
     /// Maximum timestamp across all parts.
@@ -455,7 +456,7 @@ impl UnorderedPart {
             parts: Vec::new(),
             num_coalesced: 0,
             total_rows: 0,
-            total_bytes: 0,
+            usage: MemoryUsage::default(),
             min_timestamp: i64::MAX,
             max_timestamp: i64::MIN,
             max_sequence: 0,
@@ -497,7 +498,7 @@ impl UnorderedPart {
 
     /// Returns the total estimated uncompressed bytes across all parts.
     pub(crate) fn estimated_bytes(&self) -> usize {
-        self.total_bytes
+        self.usage.bytes
     }
 
     /// Returns the sequence interval occupied by pending small writes.
@@ -507,13 +508,17 @@ impl UnorderedPart {
 
     /// Adds a BulkPart to this unordered collection.
     pub fn push(&mut self, part: BulkPart) {
-        self.push_tracked(TrackedRecordBatch::standalone(part));
+        self.push_tracked(TrackedRecordBatch::new(
+            part,
+            &Arc::new(AllocTracker::new(None)),
+            &mut Derivation::default(),
+        ));
     }
 
     pub(super) fn push_tracked(&mut self, tracked: TrackedRecordBatch) {
         let part = &tracked.part;
         self.total_rows += part.num_rows();
-        self.total_bytes = self.total_bytes.saturating_add(tracked.memory.retained);
+        self.usage.add(&tracked.memory);
         self.min_timestamp = self.min_timestamp.min(part.min_timestamp);
         self.max_timestamp = self.max_timestamp.max(part.max_timestamp);
         self.max_sequence = self.max_sequence.max(part.sequence);
@@ -560,13 +565,14 @@ impl UnorderedPart {
             timestamp_index: pending[0].part.timestamp_index,
             raw_data: None,
         };
-        let replaced_bytes = pending.iter().map(|x| x.memory.retained).sum::<usize>();
         let tracked = TrackedRecordBatch::new(part, tracker, &mut Derivation::unordered(pending));
-        let size = tracked.memory.retained;
+        for input in pending {
+            self.usage.remove(&input.memory);
+        }
+        self.usage.add(&tracked.memory);
         self.parts.truncate(self.num_coalesced);
         self.parts.push(tracked);
         self.num_coalesced += 1;
-        self.total_bytes = self.total_bytes.saturating_sub(replaced_bytes) + size;
         Ok(())
     }
 
@@ -609,7 +615,7 @@ impl UnorderedPart {
         self.parts.clear();
         self.num_coalesced = 0;
         self.total_rows = 0;
-        self.total_bytes = 0;
+        self.usage = MemoryUsage::default();
         self.min_timestamp = i64::MAX;
         self.max_timestamp = i64::MIN;
         self.max_sequence = 0;
@@ -708,13 +714,17 @@ pub(super) fn decoded_size(data: &ArrayData) -> usize {
         ArrowDataType::Struct(_) => {
             validity + data.child_data().iter().map(decoded_size).sum::<usize>()
         }
-        ArrowDataType::List(_) | ArrowDataType::Map(_, _) => {
-            // Slicing a list leaves its child array unsliced.
-            let offsets = data.buffer::<i32>(0);
-            let start = offsets[0] as usize;
-            let len = offsets[data.len()] as usize - start;
-            validity + 4 * (data.len() + 1) + decoded_size(&data.child_data()[0].slice(start, len))
+        ArrowDataType::List(_) | ArrowDataType::Map(_, _) => validity + list_bytes::<i32>(data),
+        ArrowDataType::LargeList(_) => validity + list_bytes::<i64>(data),
+        ArrowDataType::FixedSizeList(_, width) => {
+            let width = *width as usize;
+            validity
+                + decoded_size(
+                    &data.child_data()[0].slice(data.offset() * width, data.len() * width),
+                )
         }
+        ArrowDataType::ListView(_) => validity + list_view_bytes::<i32>(data),
+        ArrowDataType::LargeListView(_) => validity + list_view_bytes::<i64>(data),
         ArrowDataType::Dictionary(key, value)
             if **key == ArrowDataType::UInt32
                 && matches!(**value, ArrowDataType::Binary | ArrowDataType::Utf8) =>
@@ -723,6 +733,41 @@ pub(super) fn decoded_size(data: &ArrayData) -> usize {
         }
         _ => data.get_slice_memory_size().unwrap_or(0),
     }
+}
+
+// Slicing a list leaves its child array unsliced.
+fn list_bytes<O: OffsetSizeTrait>(data: &ArrayData) -> usize {
+    let offsets = data.buffer::<O>(0);
+    let start = offsets[0].as_usize();
+    let len = offsets[data.len()].as_usize() - start;
+    size_of::<O>() * (data.len() + 1) + decoded_size(&data.child_data()[0].slice(start, len))
+}
+
+fn list_view_bytes<O: OffsetSizeTrait>(data: &ArrayData) -> usize {
+    let offsets = data.buffer::<O>(0);
+    let sizes = data.buffer::<O>(1);
+    let child = &data.child_data()[0];
+    let mut bytes = 2 * size_of::<O>() * data.len();
+    // Views may repeat or reorder children. Batch adjacent ranges into one slice.
+    let mut start = 0;
+    let mut end = 0;
+    for i in 0..data.len() {
+        if data.is_null(i) || sizes[i].as_usize() == 0 {
+            continue;
+        }
+        let offset = offsets[i].as_usize();
+        if offset != end {
+            if end > start {
+                bytes += decoded_size(&child.slice(start, end - start));
+            }
+            start = offset;
+        }
+        end = offset + sizes[i].as_usize();
+    }
+    if end > start {
+        bytes += decoded_size(&child.slice(start, end - start));
+    }
+    bytes
 }
 
 // Filtering a tag or encoded primary key retains the entire dictionary. Size the
@@ -2561,9 +2606,11 @@ mod tests {
     use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
-        BinaryArray, BinaryViewBuilder, DictionaryArray, Float64Array, ListBuilder, StringArray,
-        StringViewBuilder, TimestampMillisecondArray,
+        BinaryArray, BinaryViewBuilder, DictionaryArray, FixedSizeListArray, Float64Array,
+        LargeListArray, LargeListViewArray, ListBuilder, ListViewArray, StringArray,
+        StringViewArray, StringViewBuilder, TimestampMillisecondArray,
     };
+    use datatypes::arrow::buffer::OffsetBuffer;
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
     use datatypes::prelude::{ConcreteDataType, Value};
@@ -2824,6 +2871,44 @@ mod tests {
         let selected = lists.finish().slice(1, 1);
         // Two list offsets, two descriptors, and only the non-inline payload.
         assert_eq!(decoded_size(&selected.to_data()), 8 + 32 + 13);
+    }
+
+    #[test]
+    fn test_nested_view_payloads_in_sliced_lists() -> Result<(), Box<dyn Error>> {
+        let long = "x".repeat(64 * 1024);
+        let values: ArrayRef = Arc::new(StringViewArray::from(vec![
+            "inline",
+            long.as_str(),
+            "unused",
+        ]));
+        let field = Arc::new(Field::new_list_field(ArrowDataType::Utf8View, false));
+        let offsets = OffsetBuffer::new(vec![0_i64, 1, 2, 3].into());
+        let large = LargeListArray::try_new(field.clone(), offsets, values.clone(), None)?;
+        let fixed = FixedSizeListArray::try_new(field.clone(), 1, values.clone(), None)?;
+        let payload = 16 + long.len();
+        assert_eq!(16 + payload, decoded_size(&large.to_data().slice(1, 1)));
+        assert_eq!(payload, decoded_size(&fixed.to_data().slice(1, 1)));
+
+        let views = ListViewArray::try_new(
+            field.clone(),
+            vec![2, 1, 1].into(),
+            vec![1, 1, 1].into(),
+            values.clone(),
+            None,
+        )?;
+        let large_views = LargeListViewArray::try_new(
+            field,
+            vec![2, 1, 0].into(),
+            vec![1, 1, 1].into(),
+            values,
+            None,
+        )?;
+        assert_eq!(16 + 2 * payload, decoded_size(&views.to_data().slice(1, 2)));
+        assert_eq!(
+            32 + payload + 16,
+            decoded_size(&large_views.to_data().slice(1, 2))
+        );
+        Ok(())
     }
 
     #[test]

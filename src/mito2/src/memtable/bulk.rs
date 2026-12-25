@@ -196,6 +196,8 @@ struct BulkParts {
     unordered_part: UnorderedPart,
     /// All parts (raw and encoded).
     parts: Vec<BulkPartWrapper>,
+    /// Installed raw and encoded parts, excluding the unordered buffer.
+    usage: MemoryUsage,
 }
 
 impl BulkParts {
@@ -207,17 +209,24 @@ impl BulkParts {
 
     /// Returns the charged bytes of the parts this memtable holds.
     fn held_bytes(&self) -> usize {
-        let mut usage = MemoryUsage::default();
-        self.add_memory(&mut usage);
-        usage.bytes
+        self.usage.bytes + self.unordered_part.estimated_bytes()
     }
 
-    fn add_memory(&self, usage: &mut MemoryUsage) {
-        for tracked in self.unordered_part.parts() {
-            usage.add(&tracked.memory);
-        }
-        for wrapper in &self.parts {
-            usage.add(&wrapper.charge);
+    fn install(&mut self, wrapper: BulkPartWrapper) {
+        self.usage.add(&wrapper.charge);
+        self.parts.push(wrapper);
+    }
+
+    fn replace_merged(&mut self, removed: &HashSet<FileId>, installed: Vec<BulkPartWrapper>) {
+        self.parts.retain(|part| {
+            if removed.contains(&part.file_id()) {
+                self.usage.remove(&part.charge);
+                return false;
+            }
+            true
+        });
+        for part in installed {
+            self.install(part);
         }
     }
 
@@ -261,7 +270,7 @@ impl BulkParts {
         alloc_tracker: &Arc<AllocTracker>,
     ) -> Result<()> {
         if let Some(part) = self.unordered_part.to_bulk_part(metadata)? {
-            self.parts.push(BulkPartWrapper::track(
+            self.install(BulkPartWrapper::track(
                 PartToMerge::Bulk {
                     part,
                     file_id: FileId::random(),
@@ -534,10 +543,10 @@ impl Memtable for BulkMemtable {
     }
 
     fn accumulate_memory(&self, usage: &mut MemoryUsage) {
-        self.parts
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .add_memory(usage);
+        // Safety: a poisoned parts lock is fatal for reads and writes alike.
+        let parts = self.parts.read().unwrap();
+        usage.accumulate(&parts.usage);
+        usage.accumulate(&parts.unordered_part.usage);
     }
 
     fn write_bulk_partition(&self, fragment: BulkPart, source: &mut Derivation<'_>) -> Result<()> {
@@ -554,7 +563,8 @@ impl Memtable for BulkMemtable {
         };
 
         {
-            let mut bulk_parts = self.parts.write().unwrap_or_else(|e| e.into_inner());
+            // Safety: never continue writing after a panic left parts inconsistent.
+            let mut bulk_parts = self.parts.write().unwrap();
 
             // Routes small parts to unordered_part based on row and byte thresholds.
             let buffered = bulk_parts.unordered_part.should_accept(fragment.num_rows())
@@ -562,7 +572,7 @@ impl Memtable for BulkMemtable {
             if buffered {
                 bulk_parts.unordered_part.push_tracked(tracked);
             } else {
-                bulk_parts.parts.push(BulkPartWrapper {
+                bulk_parts.install(BulkPartWrapper {
                     part: PartToMerge::Bulk {
                         part: tracked.part,
                         file_id: FileId::random(),
@@ -1598,11 +1608,9 @@ impl MemtableCompactor {
         let (installed, total_output_rows) =
             BulkParts::prepare_merged_parts(merged_parts, &collected.groups, alloc_tracker);
         {
-            let mut parts = bulk_parts.write().unwrap_or_else(|e| e.into_inner());
-            parts
-                .parts
-                .retain(|p| !merged_file_ids.contains(&p.file_id()));
-            parts.parts.extend(installed);
+            // Safety: never publish a merge into a poisoned memtable.
+            let mut parts = bulk_parts.write().unwrap();
+            parts.replace_merged(&merged_file_ids, installed);
         }
 
         guard.mark_success();
@@ -2667,6 +2675,10 @@ mod tests {
                     vec![value],
                     100 + i as u64,
                 )?)?;
+                assert_eq!(
+                    memtable.alloc_tracker.bytes_allocated(),
+                    memtable.stats().estimated_bytes
+                );
                 if i == 0 {
                     assert!(memtable.stats().estimated_bytes >= message.len());
                 }
@@ -4353,7 +4365,7 @@ mod tests {
                 100 + i as u64,
             )
             .unwrap();
-            bulk_parts.parts.push(create_bulk_part_wrapper(part));
+            bulk_parts.install(create_bulk_part_wrapper(part));
             if i == 0 {
                 assert!(!bulk_parts.may_merge_parts(0));
                 assert!(!bulk_parts.may_merge_parts(1));
@@ -4379,7 +4391,7 @@ mod tests {
                 100 + i as u64,
             )
             .unwrap();
-            bulk_parts.parts.push(create_bulk_part_wrapper(part));
+            bulk_parts.install(create_bulk_part_wrapper(part));
         }
 
         // Should trigger merge since we have 8 parts
@@ -4399,7 +4411,7 @@ mod tests {
                 100 + i as u64,
             )
             .unwrap();
-            bulk_parts.parts.push(create_bulk_part_wrapper(part));
+            bulk_parts.install(create_bulk_part_wrapper(part));
         }
 
         let max_size = bulk_parts.parts[0].estimated_size();
@@ -4428,7 +4440,7 @@ mod tests {
                 100 + i as u64,
             )
             .unwrap();
-            bulk_parts.parts.push(create_bulk_part_wrapper(part));
+            bulk_parts.install(create_bulk_part_wrapper(part));
         }
 
         // Should trigger merge since we have 10 parts

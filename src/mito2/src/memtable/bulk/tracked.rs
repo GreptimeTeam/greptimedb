@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, Weak};
 use datatypes::arrow::array::{Array, ArrayData};
 use datatypes::arrow::record_batch::RecordBatch;
 
-use super::part::{BulkPart, decoded_size};
+use crate::memtable::bulk::part::{BulkPart, decoded_size};
 use crate::memtable::{AllocTracker, MemoryCharge};
 
 /// A buffer slice has the same base pointer and capacity as its allocation.
@@ -69,12 +69,6 @@ pub(super) struct TrackedRecordBatch {
 }
 
 impl TrackedRecordBatch {
-    /// Standalone UnorderedPart users have no write buffer to charge.
-    pub(super) fn standalone(part: BulkPart) -> Self {
-        let memory = BatchMemory::new(part.estimated_size(), 0, Vec::new(), None);
-        Self { part, memory }
-    }
-
     pub(super) fn new(
         part: BulkPart,
         tracker: &Arc<AllocTracker>,
@@ -92,7 +86,8 @@ pub(crate) struct BatchMemory {
     pub(super) retained: usize,
     pub(super) decoded: usize,
     shared: Vec<(usize, Arc<MemoryCharge>)>,
-    private: Option<Mutex<Private>>,
+    partitioned: Vec<(usize, Arc<MemoryCharge>)>,
+    private: Mutex<Private>,
 }
 
 #[derive(Debug)]
@@ -106,43 +101,39 @@ impl BatchMemory {
         retained: usize,
         decoded: usize,
         shared: Vec<(usize, Arc<MemoryCharge>)>,
-        charge: Option<MemoryCharge>,
+        partitioned: Vec<(usize, Arc<MemoryCharge>)>,
+        charge: MemoryCharge,
     ) -> Arc<Self> {
         Arc::new(Self {
             retained,
             decoded,
             shared,
-            private: charge.map(|charge| {
-                Mutex::new(Private {
-                    charge,
-                    promoted: vec![],
-                })
+            partitioned,
+            private: Mutex::new(Private {
+                charge,
+                promoted: vec![],
             }),
         })
     }
 
     pub(super) fn encoded(charge: MemoryCharge) -> Arc<Self> {
-        Self::new(charge.bytes(), 0, vec![], Some(charge))
+        Self::new(charge.bytes(), 0, vec![], vec![], charge)
     }
 
-    fn share(&self, id: usize, bytes: usize) -> Option<Arc<MemoryCharge>> {
+    fn share(&self, id: usize, bytes: usize) -> Arc<MemoryCharge> {
         if let Ok(i) = self.shared.binary_search_by_key(&id, |e| e.0) {
-            return Some(self.shared[i].1.clone());
+            return self.shared[i].1.clone();
         }
 
         // Only a merge promoting previously private storage needs synchronization.
         // Splitting a reservation and publishing its token must be one operation.
-        let mut private = self
-            .private
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut private = self.private.lock().unwrap_or_else(|e| e.into_inner());
         match private.promoted.binary_search_by_key(&id, |e| e.0) {
-            Ok(i) => Some(private.promoted[i].1.clone()),
+            Ok(i) => private.promoted[i].1.clone(),
             Err(i) => {
                 let charge = Arc::new(private.charge.split(bytes));
                 private.promoted.insert(i, (id, charge.clone()));
-                Some(charge)
+                charge
             }
         }
     }
@@ -215,10 +206,11 @@ impl<'a> Derivation<'a> {
         let layout = inspect(batches, Some(&mut decoded));
         if self.inputs.is_empty() {
             let retained = overhead + layout.iter().map(|e| e.1).sum::<usize>();
-            return BatchMemory::new(retained, decoded, vec![], Some(tracker.charge(retained)));
+            return BatchMemory::new(retained, decoded, vec![], vec![], tracker.charge(retained));
         }
 
         let mut shared = Vec::new();
+        let mut partitioned = Vec::new();
         let mut retained = overhead;
         let mut private = overhead;
         let mut i = 0;
@@ -231,43 +223,71 @@ impl<'a> Derivation<'a> {
                 private += bytes;
                 continue;
             }
-            let token = match &mut self.inputs[i].1 {
-                Source::Input(slot) => slot.upgrade().unwrap_or_else(|| {
-                    let charge = Arc::new(tracker.charge(bytes));
-                    *slot = Arc::downgrade(&charge);
-                    charge
-                }),
-                Source::Installed(memory) => {
-                    let Some(charge) = memory.share(id, bytes) else {
-                        private += bytes;
-                        continue;
-                    };
-                    charge
+            match &mut self.inputs[i].1 {
+                Source::Input(slot) => {
+                    let token = slot.upgrade().unwrap_or_else(|| {
+                        let charge = Arc::new(tracker.charge(bytes));
+                        *slot = Arc::downgrade(&charge);
+                        charge
+                    });
+                    partitioned.push((id, token));
                 }
-            };
-            shared.push((id, token));
+                Source::Installed(memory) => {
+                    if let Ok(index) = memory.partitioned.binary_search_by_key(&id, |e| e.0) {
+                        partitioned.push(memory.partitioned[index].clone());
+                    } else {
+                        shared.push((id, memory.share(id, bytes)));
+                    }
+                }
+            }
         }
-        BatchMemory::new(retained, decoded, shared, Some(tracker.charge(private)))
+        BatchMemory::new(
+            retained,
+            decoded,
+            shared,
+            partitioned,
+            tracker.charge(private),
+        )
     }
 }
 
-/// Count only installed parts in the requested version. A reader can keep
-/// replaced allocations charged to the write buffer without pinning this total.
+/// Installed bytes, independent of readers pinning replaced parts. Each split
+/// installs at most one fragment per memtable. Only split tokens can overlap
+/// between memtables, even after merges promote private buffers.
 #[derive(Default)]
 pub struct MemoryUsage {
-    pub(in crate::memtable) bytes: usize,
-    // Weak prevents token address reuse between visits to different partitions.
-    seen: HashMap<usize, Weak<MemoryCharge>>,
+    pub(crate) bytes: usize,
+    // Weak prevents address reuse during a scan without pinning the reservation.
+    seen: HashMap<usize, (Weak<MemoryCharge>, usize)>,
 }
 
 impl MemoryUsage {
     pub(super) fn add(&mut self, memory: &BatchMemory) {
         self.bytes += memory.retained;
-        for (_, token) in &memory.shared {
-            match self.seen.entry(Arc::as_ptr(token).addr()) {
-                Entry::Occupied(_) => self.bytes -= token.bytes(),
+        for (_, token) in &memory.partitioned {
+            let old = self.seen.insert(
+                Arc::as_ptr(token).addr(),
+                (Arc::downgrade(token), token.bytes()),
+            );
+            debug_assert!(old.is_none());
+        }
+    }
+
+    pub(super) fn remove(&mut self, memory: &BatchMemory) {
+        self.bytes -= memory.retained;
+        for (_, token) in &memory.partitioned {
+            let old = self.seen.remove(&Arc::as_ptr(token).addr());
+            debug_assert!(old.is_some());
+        }
+    }
+
+    pub(super) fn accumulate(&mut self, installed: &Self) {
+        self.bytes += installed.bytes;
+        for (&id, token) in &installed.seen {
+            match self.seen.entry(id) {
+                Entry::Occupied(_) => self.bytes -= token.1,
                 Entry::Vacant(slot) => {
-                    slot.insert(Arc::downgrade(token));
+                    slot.insert(token.clone());
                 }
             }
         }
@@ -285,16 +305,13 @@ mod tests {
     #[test]
     fn concurrent_promotion_charges_once() -> Result<(), Box<dyn Error>> {
         let tracker = Arc::new(AllocTracker::new(None));
-        let parent = BatchMemory::new(96, 96, vec![], Some(tracker.charge(96)));
+        let parent = BatchMemory::new(96, 96, vec![], vec![], tracker.charge(96));
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| parent.share(1, 64));
             let second = parent.share(1, 64);
             (first.join(), second)
         });
-        let first = first
-            .map_err(|_| "promotion failed")?
-            .ok_or("missing first charge")?;
-        let second = second.ok_or("missing second charge")?;
+        let first = first.map_err(|_| "promotion failed")?;
         assert!(Arc::ptr_eq(&first, &second));
         let mut current = MemoryUsage::default();
         current.add(&parent);
@@ -356,6 +373,7 @@ mod tests {
         let mut current = MemoryUsage::default();
         current.add(&memory);
         assert_eq!(current.bytes, 2 * bytes);
+        assert!(current.seen.is_empty());
         drop(reader);
         assert_eq!(tracker.bytes_allocated(), 2 * bytes);
         drop(memory);
