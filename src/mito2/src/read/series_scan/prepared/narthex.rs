@@ -692,29 +692,65 @@ fn convert_batch(
     ))
 }
 
+struct SourceSelection {
+    sample_files: BTreeSet<usize>,
+    series_indexes: Vec<usize>,
+    memtable_ranges: Vec<RowGroupIndex>,
+}
+
+fn select_sources(context: &StreamContext, ranges: &[PartitionRange]) -> Result<SourceSelection> {
+    let mut sample_files = file_indices(context, ranges)?;
+    let series_indexes = context
+        .input
+        .narthex_series_indexes
+        .iter()
+        .positions(|file| {
+            let index_range = file.time_range();
+            sample_files
+                .iter()
+                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
+        })
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut memtable_ranges = Vec::new();
+    for range in ranges {
+        let metadata = context
+            .ranges
+            .get(range.identifier)
+            .ok_or_else(|| invalid("invalid narthex prepared scan range"))?;
+        for index in &metadata.row_group_indices {
+            if is_memtable(context, *index) && seen.insert(index.index) {
+                memtable_ranges.push(*index);
+            }
+        }
+    }
+    if series_indexes.is_empty() {
+        sample_files.clear();
+    }
+    Ok(SourceSelection {
+        sample_files,
+        series_indexes,
+        memtable_ranges,
+    })
+}
+
+pub(crate) fn can_stream_windows(context: &StreamContext, ranges: &[PartitionRange]) -> bool {
+    select_sources(context, ranges).is_ok_and(|selection| {
+        selection.series_indexes.len() == 1 && selection.memtable_ranges.is_empty()
+    })
+}
+
 pub(crate) async fn open_sources(
     context: &StreamContext,
     ranges: &[PartitionRange],
     metrics: Option<&crate::read::scan_util::PartitionMetrics>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> Result<(Vec<PreparedSamplesSource>, SeriesDiscovery)> {
-    let mut indices = file_indices(context, ranges)?;
-    let indexes = context
-        .input
-        .narthex_series_indexes
-        .iter()
-        .positions(|file| {
-            let index_range = file.time_range();
-            indices
-                .iter()
-                .any(|i| overlaps(&index_range, &context.input.files[*i].time_range()))
-        })
-        .collect::<Vec<_>>();
-    // Only the index discovers persisted series. An empty partition rebuild
-    // can leave sample files behind, even when the region ID was reused.
-    if indexes.is_empty() {
-        indices.clear();
-    }
+    let SourceSelection {
+        sample_files: indices,
+        series_indexes: indexes,
+        memtable_ranges,
+    } = select_sources(context, ranges)?;
     const MAX_CONCURRENT_OPENS: usize = 16;
     // Consume readers in input order to preserve source order during the merge.
     let (indexes, mut samples) = futures::try_join!(
@@ -740,32 +776,24 @@ pub(crate) async fn open_sources(
     for (reader, range) in indexes {
         series.push_back((Box::new(reader), Some(range)));
     }
-    let mut seen = BTreeSet::new();
-    for range in ranges {
-        for index in &context.ranges[range.identifier].row_group_indices {
-            if context.is_file_range_index(*index) || !seen.insert(index.index) {
-                continue;
-            }
-            let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
-                let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
-                samples.push(PreparedSamplesSource {
-                    reader: discovery.samples.clone(),
-                    file_id: None,
-                    time_range,
-                });
-                series.push_back((Box::new(discovery), None));
-            };
-            #[cfg(feature = "enterprise")]
-            if let Some(ExtensionRange::Narthex(reader)) =
-                context.input.extension_range(index.index)
-            {
-                add_source(MemtableSource::Remote(reader.clone()), None);
-                continue;
-            }
-            let time_range = context.input.memtables[index.index].container_time_range();
-            for range in context.input.build_mem_ranges(*index) {
-                add_source(MemtableSource::Local(range), time_range);
-            }
+    for index in memtable_ranges {
+        let mut add_source = |source: MemtableSource, time_range: Option<FileTimeRange>| {
+            let discovery = MemtableSeriesReader::new(&context.input, source, pool.clone());
+            samples.push(PreparedSamplesSource {
+                reader: discovery.samples.clone(),
+                file_id: None,
+                time_range,
+            });
+            series.push_back((Box::new(discovery), None));
+        };
+        #[cfg(feature = "enterprise")]
+        if let Some(ExtensionRange::Narthex(reader)) = context.input.extension_range(index.index) {
+            add_source(MemtableSource::Remote(reader.clone()), None);
+            continue;
+        }
+        let time_range = context.input.memtables[index.index].container_time_range();
+        for range in context.input.build_mem_ranges(index) {
+            add_source(MemtableSource::Local(range), time_range);
         }
     }
     Ok((samples, series))

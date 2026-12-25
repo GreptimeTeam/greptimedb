@@ -27,19 +27,41 @@ use crate::query_regression_runner::model::Query;
 /// (`session::hints::HINTS_KEY`), which this runner does not depend on.
 const HINTS_HEADER: &str = "x-greptime-hints";
 
+/// The per-query parallelism option, as the `session` crate names it
+/// (`session::query_options`). A literal for the same reason as [`HINTS_HEADER`].
+const QUERY_PARALLELISM_KEY: &str = "query.parallelism";
+
 /// The hints value that asks the frontend to plan a PromQL statement on the
 /// native fused-series route, built from the option key the planner reads.
 pub(super) fn native_promql_hint() -> String {
     format!("{NATIVE_PROMQL_EXTENSION_KEY}=true")
 }
 
+/// The hints value that asks the frontend to plan and run the statement with
+/// `parallelism` instead of the server default.
+pub(super) fn query_parallelism_hint(parallelism: u16) -> String {
+    format!("{QUERY_PARALLELISM_KEY}={parallelism}")
+}
+
 /// The value of the hints header one query needs, or [`None`] when the query
 /// declares no requirement.
 ///
-/// A query without [`Query::require_native`] keeps sending exactly the request it
-/// sent before this header existed.
+/// One header carries every hint of the query, so a query that declares more than
+/// one requirement states them together. A query that declares none keeps sending
+/// exactly the request it sent before this header existed.
 pub(super) fn required_hints(query: &Query) -> Option<String> {
-    query.require_native.then(native_promql_hint)
+    let hints = [
+        query.require_native.then(native_promql_hint),
+        query.query_parallelism.map(query_parallelism_hint),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if hints.is_empty() {
+        None
+    } else {
+        Some(hints.join(", "))
+    }
 }
 
 pub(super) fn sql_string(value: &str) -> String {
@@ -361,24 +383,7 @@ pub(super) fn sql_ident(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn query(require_native: bool) -> Query {
-        Query {
-            name: Some("native_range".to_string()),
-            kind: Some("sql".to_string()),
-            query: "TQL ANALYZE (0, 10, '5s') some_metric".to_string(),
-            start: None,
-            end: None,
-            step: None,
-            candidate_session_sql: Vec::new(),
-            base_session_sql: Vec::new(),
-            candidate_require_plan_contains: Vec::new(),
-            warmup: 0,
-            iterations: 1,
-            thresholds: serde_json::Map::new(),
-            require_native,
-        }
-    }
+    use crate::query_regression_runner::model::planned_query;
 
     fn request_headers(query: &Query) -> reqwest::header::HeaderMap {
         let client = Client::new();
@@ -394,19 +399,36 @@ mod tests {
         .clone()
     }
 
+    fn hints_value(query: &Query) -> Option<String> {
+        request_headers(query)
+            .get(HINTS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string)
+    }
+
     #[test]
-    fn native_route_query_states_the_hint_and_an_unflagged_query_does_not() {
-        let native = request_headers(&query(true));
+    fn hint_headers_state_the_settings_a_query_declares() {
+        let native = planned_query(json!({"require_native": true}));
         assert_eq!(
-            native
-                .get(HINTS_HEADER)
-                .and_then(|value| value.to_str().ok()),
+            hints_value(&native).as_deref(),
             Some("query.experimental_native_promql=true")
         );
 
-        let plain = request_headers(&query(false));
+        let parallelism = planned_query(json!({"query_parallelism": 1}));
+        assert_eq!(parallelism.query_parallelism, Some(1));
+        assert_eq!(
+            hints_value(&parallelism).as_deref(),
+            Some("query.parallelism=1")
+        );
+        let both = planned_query(json!({"query_parallelism": 1, "require_native": true}));
+        assert_eq!(
+            hints_value(&both).as_deref(),
+            Some("query.experimental_native_promql=true, query.parallelism=1")
+        );
+
+        // A query that declares neither setting sends the request it sent before the header.
+        let plain = request_headers(&planned_query(json!({})));
         assert!(plain.get(HINTS_HEADER).is_none());
-        // The unflagged request keeps the headers it sent before the hint existed.
         let baseline = Client::new()
             .post("http://127.0.0.1:4000/v1/sql")
             .form(&[("sql", "SELECT 1"), ("format", "json")])

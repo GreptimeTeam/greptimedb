@@ -439,7 +439,8 @@ read-through cache such as the rollup cache fills: the first repetition executes
 and stores, the rest hit, and the measured repetitions then measure the cached
 path. There is no separate settle or refresh step to wait for.
 
-Two latency thresholds are supported, both on the candidate median:
+Two latency thresholds are supported, both on the candidate median, plus a result
+gate on the timed answer:
 
 - `max_candidate_latency_regression_pct` (default gate): fails when the candidate
   median is more than this percentage slower than the base median. `25` allows
@@ -450,6 +451,43 @@ Two latency thresholds are supported, both on the candidate median:
   that a candidate-only feature is in effect, so that a silently inert feature
   (option ignored, expression outside a feature's allowlist, cache entry aged
   out) fails instead of passing with base-equal latency.
+
+Two further keys bound the work the candidate's own plan reports,
+`candidate_min_scan_metrics` and `candidate_max_scan_metrics`; they are described
+under [scan metric bounds](#scan-metric-bounds). A query can also pin the answer of
+the statement it times:
+
+```toml
+[[scenario.queries]]
+name = "tql_eval_count_all_series"
+kind = "tql"
+query = "TQL EVAL (1704067365, 1704067365, '15s') count(narthex_window_metric)"
+require_native = true
+query_parallelism = 24
+warmup = 3
+iterations = 9
+
+[scenario.queries.thresholds]
+expected_single_value = { "count(narthex_window_metric)" = 20480 }
+max_candidate_latency_regression_pct = 20
+```
+
+`expected_single_value` names one output column and the number it must hold. Every
+measured sample of **both** targets must answer exactly one data row whose column
+is that number; an integral JSON float such as `20480.0` equals the integer the
+case declares. A statement without `AS <alias>` names its column by the
+expression, so the key is quoted. A missing or empty row, several rows, a missing
+or non-numeric column, another number, a missing measurement, or a missing sample
+fails that target. The gate is reported like the latency gates, so it fails the
+case on its own. It is legal only on a single-statement `TQL EVAL` query without
+session statements — only that request answers one data row — and needs
+`iterations` of at least one, because the value is read from every measured
+sample.
+
+[`query_cases/promql_narthex_series_windows_11615/case.toml`](query_cases/promql_narthex_series_windows_11615/case.toml)
+is that case. It stays out of the `all` group, which release validation runs
+against an earlier release, so run it by path:
+`--cases tests/perf/query_cases/promql_narthex_series_windows_11615/case.toml`.
 
 Any other key in a query's `thresholds` table fails the case as an unsupported
 threshold rather than being ignored.
@@ -490,39 +528,54 @@ opt-in and is expected to run the un-rewritten plan. A plan requirement on a
 `prom_http` or `require_native` query is a configuration error, because neither
 statement can be explained with `EXPLAIN ANALYZE`.
 
+## Per-query parallelism
+
+`query_parallelism` runs one query at the `query.parallelism` request hint instead
+of the server default, e.g. `query_parallelism = 1`. The runner states it on every
+request it makes for the query, on both targets, in the same `x-greptime-hints`
+header as `require_native`
+(`query.experimental_native_promql=true, query.parallelism=1` when both are set).
+A query without it sends no parallelism hint, exactly as before.
+
+The range is `1..=1024`, the public `query.parallelism` range; a value outside it,
+or one on a query with session statements (whose request carries no hints), is
+rejected before either target is contacted.
+
 ## Native PromQL route enforcement
 
 The native fused-series PromQL route is off by default
-(`query.experimental_native_promql`) and a query it does not accept falls back to
-the legacy planner without saying so. A case that means to time the native route
-therefore declares it:
-
-```toml
-[[scenario.queries]]
-name = "native_rate"
-kind = "sql"
-query = "TQL ANALYZE VERBOSE FORMAT JSON (1704067200, 1704070800, '15s') rate(some_metric[5m])"
-require_native = true
-warmup = 3
-iterations = 15
-```
-
-`require_native` defaults to `false`, is legal only on a `TQL ANALYZE [VERBOSE]
-FORMAT JSON (...)` statement, and changes two things for that query:
+(`query.experimental_native_promql`). Without the option the statement is planned
+by the legacy planner, so a case that means to time the native route has to declare
+it. The `tql_eval_count_all_series` example above does: `require_native` defaults
+to `false`, is legal on a `TQL ANALYZE [VERBOSE] FORMAT JSON (...)` statement or a
+single `TQL EVAL (...) <expr> [AS alias]` statement, and changes two things for
+that query:
 
 - `query_regression_runner` adds
   `x-greptime-hints: query.experimental_native_promql=true` to every request it
   makes for the query, on both the base and the candidate target. A query without
   the flag sends exactly the request it sent before the flag existed.
-- Once per target, before warmup, the runner runs the same statement one extra
-  time and inspects that untimed response. `FORMAT JSON` is required because the
-  text `ANALYZE` output is plan lines, and a label value or a filter can begin a
-  line with anything; the JSON form answers a plan tree instead. The assertion
-  walks that tree's `children` and reads each node's `name` only, accepting a node
-  whose name is `FusedSeries` or `FusedSeriesExec` (the name may carry the rest of
-  its plan line). A node's `param` is never read, because that is where a label
-  value or a filter spells the marker, and the trailing `Total rows: N` cell is
-  text that carries no node. The timed samples themselves are not re-inspected.
+- Once per target, before warmup, the runner runs one extra untimed request and
+  inspects that response. `FORMAT JSON` is required because the text `ANALYZE`
+  output is plan lines, and a label value or a filter can begin a line with
+  anything; the JSON form answers a plan tree instead. The assertion walks that
+  tree's `children` and reads each node's `name` only, accepting a node whose name
+  is `FusedSeries` or `FusedSeriesExec` (the name may carry the rest of its plan
+  line). A node's `param` is never read, because that is where a label value or a
+  filter spells the marker, and the trailing `Total rows: N` cell is text that
+  carries no node. The timed samples themselves are not re-inspected.
+
+`TQL ANALYZE ... FORMAT JSON` proves itself: the untimed request is that statement.
+A `TQL EVAL` answers data rows, not a plan tree, so the probe sends its twin — the
+same start, end, step, lookback, expression and alias written as `TQL ANALYZE
+FORMAT JSON (...)`, with the same hints — and the timed samples stay the EVAL the
+case declares. The baseline's native route declines the aliased `TQL ANALYZE` probe
+of this count, so its `TQL EVAL` leaves `AS <alias>` out and the column takes the
+expression's name; that is not a statement about `TQL ANALYZE` aliases in general.
+Both targets run the probe, so both are proved before they are compared. An
+explicit `query.experimental_native_promql` request does not fall back: a
+statement the native compiler declines fails the request instead of being planned
+another way, and the probe fails with the cause it recorded.
 
 A plan tree without such a node, or a response that is not a JSON plan tree, fails
 that target: the run records a `validation_errors` entry naming the case, query,
@@ -530,23 +583,72 @@ and target plus the observed response, and reports no benchmark measurement for
 that query, so its latency is never compared. The earlier validation sample of the
 first query keeps its own latency; `measure` exits non-zero.
 
-A `require_native` query whose statement is not a `TQL ANALYZE [VERBOSE] FORMAT
-JSON (...)` form — `kind = "prom_http"`, a plain `TQL EVAL`, `TQL ANALYZE` without
-`FORMAT JSON`, plain SQL — is a configuration error: the run stops before it
-contacts either target, with a message naming the case and the query. Only that
-statement answers the plan tree of the statement being timed, so nothing else
-could prove the route. The statement is parsed, so a keyword that only appears in
-a comment does not qualify. The same holds for a `require_native` query that lists
-`base_session_sql` or `candidate_session_sql`: a request that carries statements
-ahead of the query is answered in the default multi-statement format without the
-request hints, so the assertion would read a response that can prove nothing. A
-`prom_http` query with session statements is rejected as well, because the
-Prometheus range request carries none and would silently ignore them.
+A `require_native` query whose statement is neither a `TQL ANALYZE [VERBOSE]
+FORMAT JSON (...)` form nor a single `TQL EVAL` — `kind = "prom_http"`, `TQL
+EXPLAIN`, `TQL ANALYZE` without `FORMAT JSON`, plain SQL, several statements — is a
+configuration error: the run stops before it contacts either target, with a
+message naming the case and the query. Nothing else answers a plan tree of the
+statement being timed, so nothing else could prove the route. The statement is
+parsed, so a keyword that only appears in a comment does not qualify. The same
+holds for a `require_native` query that lists `base_session_sql` or
+`candidate_session_sql`: a request that carries statements ahead of the query is
+answered in the default multi-statement format without the request hints, so the
+assertion would read a response that can prove nothing. A `prom_http` query with
+session statements is rejected as well, because the Prometheus range request
+carries none and would silently ignore them.
 
 An unknown `query.*` option is a hard HTTP error, so a target whose binary
 predates `query.experimental_native_promql` fails the assertion instead of being
 timed on the legacy route. A `require_native` case needs a base that supports the
 option, and the same holds for the candidate.
+
+### Scan metric bounds
+
+`candidate_min_scan_metrics` and `candidate_max_scan_metrics` (tables of metric
+name to unsigned integer) bound the work each scan of the candidate reports:
+
+```toml
+[scenario.queries.thresholds.candidate_min_scan_metrics]
+narthex_prepare_early_windows = 1
+narthex_prepare_first_chunk_ns = 1
+narthex_prepare_window_max_series = 1
+
+[scenario.queries.thresholds.candidate_max_scan_metrics]
+narthex_prepare_window_max_series = 4096
+```
+
+These are the scan's own metrics. `narthex_prepare_early_windows` counts early
+prepared windows, `narthex_prepare_window_max_series` is the largest series count
+of one prepared window — a series count, not a peak-memory figure — and
+`narthex_prepare_first_chunk_ns` times the first poll of the scan to the first raw
+chunk it yields, not an HTTP response.
+
+They are legal only on a named `require_native` `TQL ANALYZE ... FORMAT JSON`
+result query, whose `name` must be nonblank and unique: only that statement
+answers the plan trees the bounds are read from (a `require_native` `TQL EVAL` is
+proved by its twin, but its timed samples carry no plan tree), and the measurement
+carrying the bounds is the one found by that name. Anything else, and a value that
+is not a non-empty table of integers, is a configuration error before either
+target is contacted. A runner that predates the keys rejects them as unsupported
+thresholds instead of ignoring them.
+
+After the candidate has been timed, every measured sample's plan rows are read:
+only nodes whose own `name` is `SeriesScanExec` count, reached through `children`
+of every row (a distributed answer repeats `(stage, node)` identifiers, so every
+row is read in order), and only a node's own numeric `metrics` table is evidence,
+so a `param` that spells the name is not a scan. Every matching scan must report
+each metric as an unsigned integer within its bound, and figures are never summed
+or reduced across scans or samples, so one scan cannot satisfy another's bound. A
+sample must carry at least one scan; a row that is not a node of the shape the
+JSON analyze output serializes (nonempty `name`, `children`, `metrics`) fails
+instead of leaving its scans unchecked, only the trailing `Total rows: N` line is
+tolerated as text, and a measurement short of its `iterations` or a skipped query
+fails too.
+
+Each bound is one `thresholds` entry with the figure of every scan of every
+sample, and a failure fails the case. The latency thresholds keep their entries,
+and the base is never read, so a base that predates the metric still compares
+latency.
 
 ## Metrics
 

@@ -23,8 +23,9 @@ use serde_json::{Map, Value, json};
 use sql::dialect::GreptimeDbDialect;
 use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
-use sql::statements::tql::Tql;
+use sql::statements::tql::{Tql, TqlAnalyze};
 use sqlparser::ast::AnalyzeFormat;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::query_regression_runner::model::{Measurement, Query, QueryResult, Scenario, Table};
 use crate::query_regression_runner::plan::{load_plan, normalize_scenario};
@@ -51,6 +52,12 @@ const NATIVE_PROMQL_OPERATORS: [&str; 2] = ["FusedSeries", "FusedSeriesExec"];
 const REGION_STATS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Poll interval of [`wait_for_region_statistics`].
 const REGION_STATS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The largest per-query parallelism the frontend accepts through a public query
+/// option, the value of `session::query_options::MAX_PUBLIC_PARALLELISM`. A
+/// larger `query_parallelism` fails every request of the query, so a case that
+/// declares one is rejected before either target is contacted.
+const MAX_QUERY_PARALLELISM: u16 = 1024;
 
 pub(super) async fn run_measure(args: MeasureArgs) -> Result<()> {
     if !args.http_timeout.is_finite() || args.http_timeout < 0.0 {
@@ -379,6 +386,7 @@ async fn run_target(
             iterations: 1,
             thresholds: Map::new(),
             require_native: false,
+            query_parallelism: None,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
@@ -512,6 +520,64 @@ struct NativeRouteFailure {
     reason: String,
 }
 
+/// Whether `statement` holds one statement: a `;` outside a quoted literal may only terminate it.
+///
+/// The parser reads the whole PromQL tail of a TQL statement up to the end of the input, so it
+/// reports one statement for `TQL EVAL (0, 10, '5s') m; SELECT 1`. The tokens tell the two apart,
+/// and a comment or a quoted literal spelling a `;` is not a separator.
+fn is_single_statement(statement: &str) -> bool {
+    let dialect = GreptimeDbDialect {};
+    let Ok(tokens) = Tokenizer::new(&dialect, statement).tokenize() else {
+        return false;
+    };
+    let mut tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    // A `;` only ends the statement where it is the last token.
+    if tokens
+        .last()
+        .is_some_and(|token| matches!(token, Token::SemiColon))
+    {
+        tokens.pop();
+    }
+    !tokens.iter().any(|token| matches!(token, Token::SemiColon))
+}
+
+/// The `TQL ANALYZE FORMAT JSON` twin of a `TQL EVAL` statement: the same start, end, step,
+/// lookback, expression and alias, so it plans the statement the runner times.
+///
+/// [`None`] when the statement is not one `TQL EVAL`. Both forms hold the same parameters, so no
+/// valid `TQL EVAL` needs restricting; a statement the parser does not accept, or several of
+/// them, are not a twin either.
+fn tql_eval_twin(statement: &str) -> Option<TqlAnalyze> {
+    if !is_single_statement(statement) {
+        return None;
+    }
+    let mut statements = ParserContext::create_with_dialect(
+        statement,
+        &GreptimeDbDialect {},
+        ParseOptions::default(),
+    )
+    .ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Some(Statement::Tql(Tql::Eval(eval))) = statements.pop() else {
+        return None;
+    };
+    Some(TqlAnalyze {
+        start: eval.start,
+        end: eval.end,
+        step: eval.step,
+        lookback: eval.lookback,
+        query: eval.query,
+        alias: eval.alias,
+        is_verbose: false,
+        format: Some(AnalyzeFormat::JSON),
+    })
+}
+
 /// Whether a statement is a `TQL ANALYZE ... FORMAT JSON` form, whose own response
 /// carries the plan tree of the statement.
 ///
@@ -519,6 +585,9 @@ struct NativeRouteFailure {
 /// knows whether those keywords belong to the statement or to a comment, and only
 /// `FORMAT JSON` makes the response a plan tree instead of plan text lines.
 fn is_tql_plan_statement(statement: &str) -> bool {
+    if !is_single_statement(statement) {
+        return false;
+    }
     let Ok(mut statements) = ParserContext::create_with_dialect(
         statement,
         &GreptimeDbDialect {},
@@ -559,13 +628,16 @@ fn plan_tree_names_native(tree: &Value) -> bool {
 /// A name may carry the rest of its plan line (`FusedSeriesExec metrics=[]`), so
 /// the operator has to match as a whole word.
 fn is_native_operator_name(name: &str) -> bool {
-    NATIVE_PROMQL_OPERATORS.iter().any(|operator| {
-        name.strip_prefix(operator).is_some_and(|rest| {
-            rest.chars()
-                .next()
-                .is_none_or(|character| !character.is_alphanumeric() && character != '_')
-        })
-    })
+    NATIVE_PROMQL_OPERATORS
+        .iter()
+        .any(|operator| is_node_name(name, *operator))
+}
+
+/// Whether `name` is `operator` as a whole word, so a name that only starts with the operator text
+/// is a different node.
+fn is_node_name(name: &str, operator: &str) -> bool {
+    name.strip_prefix(operator)
+        .is_some_and(|rest| rest.chars().next().is_none_or(is_plan_separator))
 }
 
 /// The name of a query in messages: its declared name, or its statement.
@@ -576,14 +648,16 @@ fn query_label(query: &Query) -> &str {
 /// Rejects queries whose configuration the runner cannot honour, before either target is
 /// contacted: a case defect must stop the run instead of being measured as a different query.
 ///
-/// Two kinds of combination cannot work:
+/// These combinations cannot work:
 ///
-/// * `require_native` needs both the plan tree of its own statement and the request hints of
-///   every request. Only `TQL ANALYZE ... FORMAT JSON` answers that plan tree, and a request that
-///   carries session statements ahead of it is answered in the default multi-statement format
-///   without the hints, so the assertion would read a response that can prove nothing.
-/// * `prom_http` sends a Prometheus range query, which carries no session statements and answers
-///   no plan, so both a session prefix and a plan requirement would be silently ignored.
+/// * `require_native` and `query_parallelism` travel in the request hints, which a request that
+///   carries session statements drops, and `require_native` needs a plan tree that only
+///   `TQL ANALYZE ... FORMAT JSON` answers, or the twin of a `TQL EVAL` answers for it.
+/// * `prom_http` sends a Prometheus range query: it carries no session statements and answers no
+///   plan, so a session prefix or a plan requirement would be silently ignored.
+/// * `expected_single_value` reads the one data row of a timed `TQL EVAL`, not a plan tree, a
+///   range response or a multi-statement response.
+/// * A parallelism the frontend rejects as a public query option fails every request.
 fn validate_queries(case_path: &Path, queries: &[Query]) -> Result<()> {
     for query in queries {
         let label = query_label(query);
@@ -591,11 +665,62 @@ fn validate_queries(case_path: &Path, queries: &[Query]) -> Result<()> {
         let session_sql =
             !query.session_sql(true).is_empty() || !query.session_sql(false).is_empty();
         let plan_required = !query.candidate_require_plan_contains.is_empty();
-        if query.require_native && (prom_http || !is_tql_plan_statement(&query.query)) {
+        let mut bounds_declared = false;
+        for key in [MIN_SCAN_METRICS, MAX_SCAN_METRICS] {
+            let limits = scan_metric_limits(&query.thresholds, key).map_err(|error| {
+                format!("case {}: query `{}`: {error}", case_path.display(), label)
+            })?;
+            bounds_declared |= limits.is_some();
+        }
+        if bounds_declared && !(query.require_native && is_tql_plan_statement(&query.query)) {
+            return Err(format!(
+                "case {}: query `{}` declares `{MIN_SCAN_METRICS}` or `{MAX_SCAN_METRICS}` without \
+                 a require_native `TQL ANALYZE ... FORMAT JSON` statement; only that statement \
+                 answers the plan tree of the timed query, so the bounds would never be checked",
+                case_path.display(),
+                label,
+            )
+            .into());
+        }
+        if bounds_declared
+            && !query
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            return Err(format!(
+                "case {}: query `{}` declares `{MIN_SCAN_METRICS}` or `{MAX_SCAN_METRICS}` without \
+                 a name; the runner reads the bounds of a measurement by query name",
+                case_path.display(),
+                label,
+            )
+            .into());
+        }
+        if bounds_declared
+            && queries
+                .iter()
+                .filter(|other| other.name == query.name)
+                .count()
+                > 1
+        {
+            return Err(format!(
+                "case {}: query `{}` declares `{MIN_SCAN_METRICS}` or `{MAX_SCAN_METRICS}` but its \
+                 name is not unique in the case, so another query's samples would be checked \
+                 against them",
+                case_path.display(),
+                label,
+            )
+            .into());
+        }
+        if query.require_native
+            && (prom_http
+                || (!is_tql_plan_statement(&query.query) && tql_eval_twin(&query.query).is_none()))
+        {
             return Err(format!(
                 "case {}: query `{}` declares require_native but is not a `TQL ANALYZE ... FORMAT \
-                 JSON` request to `/v1/sql`; only that statement answers the plan tree of the \
-                 query being timed, so nothing else can prove the native route",
+                 JSON` or `TQL EVAL` request to `/v1/sql`; the EVAL form is proved by its untimed \
+                 `TQL ANALYZE ... FORMAT JSON` twin, and nothing else answers the plan tree of the \
+                 statement being timed, so nothing else can prove the native route",
                 case_path.display(),
                 label,
             )
@@ -630,15 +755,100 @@ fn validate_queries(case_path: &Path, queries: &[Query]) -> Result<()> {
             )
             .into());
         }
+        if let Some(parallelism) = query.query_parallelism
+            && !(1..=MAX_QUERY_PARALLELISM).contains(&parallelism)
+        {
+            return Err(format!(
+                "case {}: query `{}` declares query_parallelism = {parallelism}, but the frontend \
+                 accepts `query.parallelism` only between 1 and {MAX_QUERY_PARALLELISM}, so every \
+                 request of the query would fail",
+                case_path.display(),
+                label,
+            )
+            .into());
+        }
+        if query.query_parallelism.is_some() && session_sql {
+            return Err(format!(
+                "case {}: query `{}` declares query_parallelism together with session \
+                 statements; a request that carries statements ahead of the query is answered in \
+                 the default multi-statement format without the request hints, so the query would \
+                 be timed with the server default parallelism",
+                case_path.display(),
+                label,
+            )
+            .into());
+        }
+        if let Some(expected) = query.thresholds.get(EXPECTED_SINGLE_VALUE) {
+            let Some((column, _)) =
+                expected_single_value(expected).filter(|(column, _)| !column.trim().is_empty())
+            else {
+                return Err(format!(
+                    "case {}: query `{}` declares thresholds.expected_single_value = {expected}, \
+                     which must be a table of exactly one non-blank column name to its expected \
+                     number",
+                    case_path.display(),
+                    label,
+                )
+                .into());
+            };
+            if prom_http || session_sql || tql_eval_twin(&query.query).is_none() {
+                return Err(format!(
+                    "case {}: query `{}` declares thresholds.expected_single_value but is not a \
+                     single-statement `TQL EVAL` request to `/v1/sql`; only that request answers \
+                     the one data row `{column}` is read from",
+                    case_path.display(),
+                    label,
+                )
+                .into());
+            }
+            if query.iterations == 0 {
+                return Err(format!(
+                    "case {}: query `{}` declares thresholds.expected_single_value with iterations \
+                     = 0; the value is read from every measured sample, so there has to be one",
+                    case_path.display(),
+                    label,
+                )
+                .into());
+            }
+            if query
+                .name
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+                || queries
+                    .iter()
+                    .filter(|other| other.name == query.name)
+                    .count()
+                    > 1
+            {
+                return Err(format!(
+                    "case {}: query `{}` declares thresholds.expected_single_value without its own \
+                     non-blank `name`; the one data row is read from the measurement of that name, \
+                     so it has to be unique",
+                    case_path.display(),
+                    label,
+                )
+                .into());
+            }
+        }
     }
     Ok(())
+}
+
+/// The single `(column, expected)` pair of an `expected_single_value` threshold, or
+/// [`None`] when the value is not a table of exactly one column name to a number.
+fn expected_single_value(expected: &Value) -> Option<(String, f64)> {
+    let fields = expected.as_object().filter(|fields| fields.len() == 1)?;
+    let (column, expected) = fields.iter().next()?;
+    Some((column.clone(), expected.as_f64()?))
 }
 
 /// Proves one `require_native` query runs on the native fused-series route on one
 /// target.
 ///
-/// The assertion runs the same statement one extra time before any timing sample,
-/// with the same hint, and reads the plan tree out of that untimed response.
+/// The assertion runs one extra untimed request before any timing sample, with the same
+/// hint, and reads the plan tree out of that response. A `TQL ANALYZE ... FORMAT JSON`
+/// statement proves itself; a `TQL EVAL` is proved by its twin, because only the analyze
+/// form answers a plan tree, and the timed request stays the EVAL the case declares.
 async fn probe_native_route(
     target: &str,
     client: &Client,
@@ -648,7 +858,9 @@ async fn probe_native_route(
     candidate: bool,
 ) -> std::result::Result<(), NativeRouteFailure> {
     let hints = required_hints(query);
-    let sample = post_query_with_hints(client, port, query, db, candidate, hints.as_deref()).await;
+    let sql = tql_eval_twin(&query.query)
+        .map_or_else(|| query.request_sql(candidate), |twin| twin.to_string());
+    let sample = http_post_sql_with_hints(client, port, &sql, db, hints.as_deref()).await;
     if !sample["ok"].as_bool().unwrap_or(false) {
         return Err(NativeRouteFailure {
             observed: sample
@@ -724,9 +936,10 @@ fn native_operator_list() -> String {
 /// [`Query::candidate_require_plan_contains`].
 ///
 /// The statement is explained with the candidate's session statements in the same request, so a
-/// query whose plan depends on a session opt-in is explained with that opt-in. The explain runs
-/// once before any timing sample, and only the stage-0 plan is read: that is the frontend plan,
-/// the only place a frontend rewrite adds a node to.
+/// query whose plan depends on a session opt-in is explained with that opt-in, and with the
+/// query's request hints, so the plan is read under the options the timed samples run with. The
+/// explain runs once before any timing sample, and only the stage-0 plan is read: that is the
+/// frontend plan, the only place a frontend rewrite adds a node to.
 async fn probe_plan_nodes(
     client: &Client,
     port: u16,
@@ -736,8 +949,9 @@ async fn probe_plan_nodes(
     let sql = query.explain_sql(true);
     // A request with statements ahead of the explain is answered in the default multi-statement
     // format, which the `json` format of a single statement rejects.
+    let hints = required_hints(query);
     let sample = if query.session_sql(true).is_empty() {
-        http_post_sql(client, port, &sql, db).await
+        http_post_sql_with_hints(client, port, &sql, db, hints.as_deref()).await
     } else {
         http_post_multi_statement_sql(client, port, &sql, db).await
     };
@@ -867,7 +1081,8 @@ fn record_plan_check(
 fn request_failure_reason(target: &str, sample: &Value) -> String {
     format!(
         "the request failed ({}); the {target} binary may predate \
-         `{NATIVE_PROMQL_EXTENSION_KEY}`, and require_native needs a base that supports it",
+         `{NATIVE_PROMQL_EXTENSION_KEY}`, and require_native needs a base that supports it; an \
+         explicit native route does not fall back either, so a statement it declines fails here",
         request_status(sample)
     )
 }
@@ -985,6 +1200,23 @@ pub(super) fn round_ties_even(value: f64) -> isize {
 /// take effect fails instead of passing with base-equal latency.
 const MIN_CANDIDATE_LATENCY_SPEEDUP_PCT: &str = "min_candidate_latency_speedup_pct";
 
+/// The threshold that pins the one data row of a timed `TQL EVAL` to a named number:
+/// `expected_single_value = { <column> = <number> }`.
+const EXPECTED_SINGLE_VALUE: &str = "expected_single_value";
+
+/// Whether `key` is a threshold the runner enforces, as opposed to a key a case
+/// misspelled into its `thresholds` table.
+fn is_supported_threshold(key: &str) -> bool {
+    matches!(
+        key,
+        "max_candidate_latency_regression_pct"
+            | MIN_CANDIDATE_LATENCY_SPEEDUP_PCT
+            | EXPECTED_SINGLE_VALUE
+            | MIN_SCAN_METRICS
+            | MAX_SCAN_METRICS
+    )
+}
+
 fn enforce_thresholds(
     queries: &[Query],
     base: &QueryResult,
@@ -995,7 +1227,7 @@ fn enforce_thresholds(
         .iter()
         .map(|measurement| (measurement.name.as_deref(), measurement))
         .collect();
-    let mut results = Vec::new();
+    let mut results = enforce_expected_single_values(queries, base, candidate);
     for candidate_measurement in &candidate.measurements {
         let query = queries
             .iter()
@@ -1054,14 +1286,123 @@ fn enforce_thresholds(
             };
             results.push(result);
         }
-        for key in thresholds.keys().filter(|key| {
-            *key != "max_candidate_latency_regression_pct"
-                && *key != MIN_CANDIDATE_LATENCY_SPEEDUP_PCT
-        }) {
+        for key in thresholds.keys().filter(|key| !is_supported_threshold(key)) {
             results.push(json!({"query": candidate_measurement.name, "threshold": key, "status": "failed", "reason": "unsupported threshold"}));
         }
     }
+    // Scan metric bounds are a requirement on the candidate's measured samples alone: the base of a
+    // case usually runs the build the bounds are measured against, and its samples are never read.
+    for query in queries {
+        for key in [MIN_SCAN_METRICS, MAX_SCAN_METRICS] {
+            let Some(limits) = scan_metric_limits(&query.thresholds, key)? else {
+                continue;
+            };
+            let measurement = candidate
+                .measurements
+                .iter()
+                .find(|measurement| measurement.name == query.name);
+            results.push(scan_metric_result(query, measurement, key, limits));
+        }
+    }
     Ok(results)
+}
+
+/// One result per target of a query that pins its one data row:
+/// `expected_single_value = { <column> = <number> }`.
+///
+/// Every measured sample of both targets must answer exactly one object row whose
+/// `column` is that number, and both targets must have measured the configured
+/// iterations: a short measurement or a missing sample is a failure, not a pass.
+fn enforce_expected_single_values(
+    queries: &[Query],
+    base: &QueryResult,
+    candidate: &QueryResult,
+) -> Vec<Value> {
+    let mut results = Vec::new();
+    for query in queries {
+        let Some(expected) = query.thresholds.get(EXPECTED_SINGLE_VALUE) else {
+            continue;
+        };
+        let gate = expected_single_value(expected).filter(|(column, _)| !column.trim().is_empty());
+        let Some((column, expected)) = gate else {
+            results.push(json!({"query": query.name, "threshold": EXPECTED_SINGLE_VALUE, "status": "failed", "reason": "invalid expected_single_value"}));
+            continue;
+        };
+        for (target, result) in [("base", base), ("candidate", candidate)] {
+            let measurement = result
+                .measurements
+                .iter()
+                .find(|measurement| measurement.name == query.name);
+            let Some(measurement) = measurement else {
+                results.push(json!({"query": query.name, "threshold": EXPECTED_SINGLE_VALUE, "target": target, "status": "failed", "reason": "missing measurement"}));
+                continue;
+            };
+            if query.iterations == 0 || measurement.samples.len() != query.iterations {
+                let measured = measurement.samples.len();
+                results.push(json!({"query": query.name, "threshold": EXPECTED_SINGLE_VALUE, "target": target, "status": "failed", "reason": format!("measured {measured} samples, not the {} configured", query.iterations), "limit": expected}));
+                continue;
+            }
+            let failure = measurement
+                .samples
+                .iter()
+                .enumerate()
+                .find_map(|(index, sample)| {
+                    match single_value_verdict(sample, &column, expected) {
+                        Ok(()) => None,
+                        Err((actual, reason)) => Some((index, actual, reason)),
+                    }
+                });
+            results.push(match failure {
+                None => json!({"query": query.name, "threshold": EXPECTED_SINGLE_VALUE, "target": target, "status": "passed", "limit": expected}),
+                Some((index, actual, reason)) => json!({"query": query.name, "threshold": EXPECTED_SINGLE_VALUE, "target": target, "status": "failed", "reason": reason, "limit": expected, "actual": actual, "sample": index}),
+            });
+        }
+    }
+    results
+}
+
+/// Whether one measured sample answers exactly one data row whose `column` is `expected`.
+///
+/// The column is looked up as an object key, so a scalar row or an array row fails rather
+/// than standing in for the named value. An integral JSON float (`20480.0`) equals the
+/// integer the case declares.
+fn single_value_verdict(
+    sample: &Value,
+    column: &str,
+    expected: f64,
+) -> std::result::Result<(), (Value, String)> {
+    let rows = sample
+        .get("response")
+        .and_then(|response| response.get("data"))
+        .and_then(Value::as_array);
+    let Some(rows) = rows else {
+        return Err((Value::Null, "response carries no data rows".to_string()));
+    };
+    match rows.len() {
+        0 => return Err((Value::Null, "response carries no data rows".to_string())),
+        1 => {}
+        len => {
+            return Err((
+                json!(len),
+                format!("response carries {len} data rows, not one"),
+            ));
+        }
+    }
+    let row = &rows[0];
+    let Some(value) = row.as_object().and_then(|row| row.get(column)) else {
+        return Err((
+            row.clone(),
+            format!("the data row carries no `{column}` value"),
+        ));
+    };
+    match value.as_f64() {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err((
+            json!(actual),
+            format!("`{column}` is {actual}, expected {expected}"),
+        )),
+        None => Err((value.clone(), format!("`{column}` is not a number"))),
+    }
 }
 
 fn value_as_f64(value: &Value) -> Result<f64> {
@@ -1070,9 +1411,216 @@ fn value_as_f64(value: &Value) -> Result<f64> {
     })
 }
 
+/// The physical series scan of an `ANALYZE ... FORMAT JSON` plan: the node whose own figures a
+/// scan metric bound is about.
+const SERIES_SCAN_NODE: &str = "SeriesScanExec";
+
+/// The thresholds key bounding every measured scan of the candidate from below.
+const MIN_SCAN_METRICS: &str = "candidate_min_scan_metrics";
+
+/// The thresholds key bounding every measured scan of the candidate from above.
+const MAX_SCAN_METRICS: &str = "candidate_max_scan_metrics";
+
+/// The limit table one thresholds key declares, or `None` when the query declares no such key.
+///
+/// A key whose value is not a non-empty table of metric names to unsigned integers is a case
+/// defect, because a limit the runner cannot read would leave its metric unchecked.
+fn scan_metric_limits<'a>(
+    thresholds: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>> {
+    let Some(value) = thresholds.get(key) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("`{key}` must be a non-empty table of metric names to unsigned integers"),
+        )
+    };
+    let Some(limits) = value.as_object().filter(|limits| !limits.is_empty()) else {
+        return Err(invalid().into());
+    };
+    if limits.values().any(|limit| limit.as_u64().is_none()) {
+        return Err(invalid().into());
+    }
+    Ok(Some(limits))
+}
+
+/// Whether a `plan` cell is the trailing `Total rows: N` line an analyze answer ends with, which
+/// `analyze.rs` writes with nothing but its row count after the colon.
+fn is_total_rows_cell(cell: &str) -> bool {
+    cell.trim().strip_prefix("Total rows:").is_some_and(|rows| {
+        let rows = rows.trim();
+        !rows.is_empty() && rows.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+/// Appends the figures of every [`SERIES_SCAN_NODE`] of the plan node `node`, and what each one
+/// reports against the bound of `key`.
+///
+/// `JsonMetrics` in `src/query/src/analyze.rs` always serializes a nonempty `name`, the node's own
+/// `metrics` table and its `children` array, so a node without them is not a plan the bounds can be
+/// read from: it fails instead of leaving the scans it holds unchecked. Only `children` is walked,
+/// and only a node's own `name` is read, so a `param` that spells the operator is not a scan.
+fn scan_node_figures(
+    node: &Value,
+    limits: &Map<String, Value>,
+    key: &str,
+    sample: usize,
+    scan: &mut usize,
+    figures: &mut Vec<Value>,
+    violations: &mut Vec<String>,
+) -> std::result::Result<(), String> {
+    let Some(node) = node.as_object() else {
+        return Err("is not a plan node".to_string());
+    };
+    let Some(name) = node
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    else {
+        return Err("is a plan node without a name".to_string());
+    };
+    let children = node
+        .get("children")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("is the plan node `{name}` without its children array"))?;
+    let metrics = node
+        .get("metrics")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("is the plan node `{name}` without its metrics table"))?;
+    if is_node_name(name, SERIES_SCAN_NODE) {
+        let (max, phrase) = if key == MAX_SCAN_METRICS {
+            (true, "above the maximum")
+        } else {
+            (false, "below the minimum")
+        };
+        *scan += 1;
+        let number = *scan;
+        let mut reported = Map::new();
+        for (metric, limit) in limits {
+            let actual = metrics.get(metric).cloned().unwrap_or(Value::Null);
+            reported.insert(metric.clone(), actual.clone());
+            let Some(limit) = limit.as_u64() else {
+                violations.push(format!("the `{metric}` limit is not an unsigned integer"));
+                continue;
+            };
+            let Some(actual) = actual.as_u64() else {
+                violations.push(format!(
+                    "sample {sample} scan {number} reports no unsigned `{metric}` figure"
+                ));
+                continue;
+            };
+            if (max && actual > limit) || (!max && actual < limit) {
+                violations.push(format!(
+                    "sample {sample} scan {number} reports `{metric}` = {actual}, {phrase} {limit}"
+                ));
+            }
+        }
+        figures.push(Value::Object(reported));
+    }
+    for child in children {
+        scan_node_figures(child, limits, key, sample, scan, figures, violations)?;
+    }
+    Ok(())
+}
+
+/// One thresholds key of one query, checked against every measured sample of the candidate.
+///
+/// Every [`SERIES_SCAN_NODE`] of every sample has to report each bounded metric as an unsigned
+/// integer within the bound. The figures are never summed or reduced across scans or samples, so a
+/// bound on one scan is not met by another, and no sample is skipped.
+fn scan_metric_result(
+    query: &Query,
+    measurement: Option<&Measurement>,
+    key: &str,
+    limits: &Map<String, Value>,
+) -> Value {
+    let mut actuals = Vec::new();
+    let mut violations = Vec::new();
+    let mut scans = 0;
+    // `Measurement::iterations` repeats the samples it holds, so the count the case asks for is the
+    // configured one: a query that measured nothing proves no bound however its report reads.
+    if query.iterations == 0 {
+        violations.push("the query asks for no measured iteration".to_string());
+    }
+    if let Some(measurement) = measurement {
+        if measurement.samples.len() != query.iterations {
+            violations.push(format!(
+                "the candidate target measured {} samples of its {} iterations",
+                measurement.samples.len(),
+                query.iterations,
+            ));
+        }
+        for (index, sample) in measurement.samples.iter().enumerate() {
+            let number = index + 1;
+            let rows = sample
+                .get("response")
+                .and_then(|body| body.get("data"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut figures = Vec::new();
+            let mut found = 0;
+            if rows.is_empty() {
+                violations.push(format!(
+                    "sample {number} carries no `data` rows of an `ANALYZE ... FORMAT JSON` answer"
+                ));
+            }
+            for (row, cell) in rows.iter().enumerate() {
+                let last = row + 1 == rows.len();
+                let cell = cell.get("plan").and_then(Value::as_str).unwrap_or_default();
+                match serde_json::from_str::<Value>(cell) {
+                    Ok(node) => {
+                        let walked = scan_node_figures(
+                            &node,
+                            limits,
+                            key,
+                            number,
+                            &mut found,
+                            &mut figures,
+                            &mut violations,
+                        );
+                        if let Err(reason) = walked {
+                            violations.push(format!("sample {number} row {} {reason}", row + 1));
+                        }
+                    }
+                    Err(_) if last && is_total_rows_cell(cell) => {}
+                    Err(_) => violations.push(format!(
+                        "sample {number} row {} is not a JSON plan node: {}",
+                        row + 1,
+                        plan_excerpt(cell),
+                    )),
+                }
+            }
+            if found == 0 {
+                violations.push(format!("sample {number} names no {SERIES_SCAN_NODE} node"));
+            }
+            scans += found;
+            actuals.push(json!({"sample": number, "scans": figures}));
+        }
+    } else {
+        violations.push("the candidate target reports no measurement for the query".to_string());
+    }
+    let mut result = json!({
+        "query": query.name.as_deref().unwrap_or_default(),
+        "threshold": key,
+        "status": if violations.is_empty() { "passed" } else { "failed" },
+        "limits": limits,
+        "scans": scans,
+        "actuals": actuals,
+    });
+    if !violations.is_empty() {
+        result["reason"] = Value::String(plan_excerpt(&violations.join("; ")));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_regression_runner::model::planned_query;
 
     #[test]
     fn median_and_p95_match_python() {
@@ -1187,6 +1735,7 @@ mod tests {
                 ("other".to_string(), json!(1)),
             ]),
             require_native: false,
+            query_parallelism: None,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
@@ -1220,6 +1769,244 @@ mod tests {
         assert_eq!(results[1]["reason"], "unsupported threshold");
     }
 
+    fn expected_value_query() -> Query {
+        planned_query(json!({
+            "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+            "thresholds": {"expected_single_value": {"result_count": 20480}},
+        }))
+    }
+
+    fn measured(name: &str, samples: Vec<Value>) -> QueryResult {
+        QueryResult {
+            validation: vec![],
+            validation_errors: vec![],
+            measurements: vec![Measurement {
+                name: Some(name.to_string()),
+                kind: Some("sql".to_string()),
+                iterations: samples.len(),
+                samples,
+                latency_ms_median: Some(1.0),
+                latency_ms_p95: Some(1.0),
+                status: "ok".to_string(),
+            }],
+            status: "ok".to_string(),
+        }
+    }
+
+    fn value_sample(rows: Value) -> Value {
+        json!({"ok": true, "response": {"data": rows}})
+    }
+
+    #[test]
+    fn expected_single_value_must_match_on_every_measured_sample_of_both_targets() {
+        let query = expected_value_query();
+        let good = measured(
+            "planned",
+            vec![value_sample(
+                json!([{"result_count": 20480.0, "ts": "1970-01-01T00:00:00"}]),
+            )],
+        );
+        let results = enforce_expected_single_values(std::slice::from_ref(&query), &good, &good);
+        assert_eq!(2, results.len());
+        assert!(
+            results.iter().all(|result| result["status"] == "passed"),
+            "{results:?}"
+        );
+
+        for (result, reason) in [
+            (
+                measured(
+                    "planned",
+                    vec![value_sample(json!([{"result_count": 20481.0}]))],
+                ),
+                "expected 20480",
+            ),
+            (
+                measured(
+                    "planned",
+                    vec![value_sample(
+                        json!([{"result_count": 20480}, {"result_count": 20480}]),
+                    )],
+                ),
+                "2 data rows",
+            ),
+            (
+                measured("planned", vec![value_sample(json!([]))]),
+                "no data rows",
+            ),
+            // A scalar or an array row is no named column, whatever it holds.
+            (
+                measured("planned", vec![value_sample(json!([20480]))]),
+                "carries no `result_count`",
+            ),
+            (
+                measured("planned", vec![value_sample(json!([[20480]]))]),
+                "carries no `result_count`",
+            ),
+            (
+                measured("planned", vec![value_sample(json!([{"other": 20480}]))]),
+                "carries no `result_count`",
+            ),
+            (
+                measured(
+                    "planned",
+                    vec![value_sample(json!([{"result_count": "20480"}]))],
+                ),
+                "not a number",
+            ),
+            (
+                measured(
+                    "another_query",
+                    vec![value_sample(json!([{"result_count": 20480}]))],
+                ),
+                "missing measurement",
+            ),
+        ] {
+            let results =
+                enforce_expected_single_values(std::slice::from_ref(&query), &good, &result);
+            assert_eq!("failed", results[1]["status"], "{:?}", results[1]);
+            let reason_text = results[1]["reason"].as_str().unwrap_or_default();
+            assert!(reason_text.contains(reason), "{reason_text}");
+        }
+
+        // A measurement shorter than the configured iterations is not the whole gate.
+        let two_iterations = planned_query(json!({
+            "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+            "iterations": 2,
+            "thresholds": {"expected_single_value": {"result_count": 20480}},
+        }));
+        let short = measured(
+            "planned",
+            vec![value_sample(json!([{"result_count": 20480}]))],
+        );
+        let two_samples = measured(
+            "planned",
+            vec![
+                value_sample(json!([{"result_count": 20480}])),
+                value_sample(json!([{"result_count": 20480}])),
+            ],
+        );
+        let results = enforce_expected_single_values(
+            std::slice::from_ref(&two_iterations),
+            &two_samples,
+            &short,
+        );
+        assert_eq!("passed", results[0]["status"]);
+        assert_eq!("failed", results[1]["status"]);
+        assert!(
+            results[1]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("measured 1 samples, not the 2 configured"),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn expected_single_value_fails_the_case_on_its_own() {
+        let query = planned_query(json!({
+            "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+            "thresholds": {
+                "expected_single_value": {"result_count": 20480},
+                "max_candidate_latency_regression_pct": 25,
+            },
+        }));
+        let base = measured(
+            "planned",
+            vec![value_sample(json!([{"result_count": 20480}]))],
+        );
+        let candidate = measured("planned", vec![value_sample(json!([{"result_count": 7}]))]);
+        let results = enforce_thresholds(std::slice::from_ref(&query), &base, &candidate).unwrap();
+        assert_eq!(3, results.len(), "{results:?}");
+        let expected = results
+            .iter()
+            .find(|result| result["threshold"] == EXPECTED_SINGLE_VALUE)
+            .expect("the value gate is reported");
+        assert_eq!("passed", expected["status"]);
+        assert_eq!("candidate", results[1]["target"]);
+        assert_eq!("failed", results[1]["status"]);
+        assert_eq!(json!(7.0), results[1]["actual"]);
+        let latency = results
+            .iter()
+            .find(|result| result["threshold"] == "max_candidate_latency_regression_pct")
+            .expect("the latency gate is reported");
+        assert_eq!("passed", latency["status"]);
+    }
+
+    #[test]
+    fn expected_single_value_is_rejected_before_either_target_is_contacted() {
+        let case_path = Path::new("tests/perf/query_cases/tql_eval/case.toml");
+        let eval = || {
+            planned_query(json!({
+                "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+                "thresholds": {"expected_single_value": {"result_count": 20480}},
+            }))
+        };
+        assert!(validate_queries(case_path, &[eval()]).is_ok());
+
+        for expected in [
+            json!(20480),
+            json!({}),
+            json!({"result_count": 20480, "other": 1}),
+            json!({"result_count": "20480"}),
+            json!({" ": 20480}),
+        ] {
+            let query = planned_query(json!({
+                "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+                "thresholds": {"expected_single_value": expected},
+            }));
+            let error = validate_queries(case_path, std::slice::from_ref(&query))
+                .expect_err("a bad expected_single_value must be rejected")
+                .to_string();
+            assert!(error.contains("expected_single_value"), "{error}");
+        }
+
+        let mut analyze = eval();
+        analyze.query = "TQL ANALYZE FORMAT JSON (0, 0, '5s') count(some_metric)".to_string();
+        assert!(validate_queries(case_path, &[analyze]).is_err());
+
+        let mut prom_http = eval();
+        prom_http.kind = Some("prom_http".to_string());
+        assert!(validate_queries(case_path, &[prom_http]).is_err());
+
+        let mut session = eval();
+        session.base_session_sql = vec!["SET time_zone = 'UTC'".to_string()];
+        assert!(validate_queries(case_path, &[session]).is_err());
+
+        let mut unmeasured = eval();
+        unmeasured.iterations = 0;
+        let error = validate_queries(case_path, &[unmeasured])
+            .expect_err("a result gate without a sample is rejected")
+            .to_string();
+        assert!(error.contains("iterations"), "{error}");
+
+        // The row is read from the measurement of the query's own unique, non-blank name.
+        for name in [json!("  "), json!(null)] {
+            let query = planned_query(json!({
+                "name": name,
+                "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+                "thresholds": {"expected_single_value": {"result_count": 20480}},
+            }));
+            let error = validate_queries(case_path, std::slice::from_ref(&query))
+                .expect_err("a result gate needs its own non-blank name")
+                .to_string();
+            assert!(error.contains("has to be unique"), "{error}");
+        }
+        let error = validate_queries(case_path, &[eval(), eval()])
+            .expect_err("a duplicated query name cannot identify the measurement")
+            .to_string();
+        assert!(error.contains("has to be unique"), "{error}");
+
+        let blank_column = planned_query(json!({
+            "query": "TQL EVAL (0, 0, '5s') count(some_metric) AS result_count",
+            "thresholds": {"expected_single_value": {" ": 20480}},
+        }));
+        let error = validate_queries(case_path, &[blank_column])
+            .expect_err("a blank column name is rejected")
+            .to_string();
+        assert!(error.contains("non-blank column"), "{error}");
+    }
+
     fn native_query(kind: Option<&str>, query: &str) -> Query {
         let range_parameter =
             |value: &'static str| (kind == Some("prom_http")).then(|| value.to_string());
@@ -1234,6 +2021,7 @@ mod tests {
             iterations: 1,
             thresholds: Map::new(),
             require_native: true,
+            query_parallelism: None,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
@@ -1372,12 +2160,22 @@ mod tests {
     }
 
     #[test]
-    fn require_native_query_must_be_a_tql_analyze_format_json_statement() {
+    fn require_native_query_must_be_a_tql_analyze_format_json_or_eval_statement() {
         let case_path = Path::new("tests/perf/query_cases/prom_native/case.toml");
         for (kind, statement) in [
             (Some("prom_http"), "rate(some_metric[5m])"),
-            (Some("sql"), "TQL EVAL (0, 10, '5s') some_metric"),
             (Some("sql"), "SELECT count(*) FROM t"),
+            (Some("sql"), "TQL EXPLAIN (0, 10, '5s') some_metric"),
+            (
+                Some("sql"),
+                "TQL EVAL (0, 10, '5s') some_metric; TQL EVAL (0, 10, '5s') m2",
+            ),
+            // The parser reads the raw PromQL tail up to the end of the input, so a second
+            // statement behind a terminator is only visible in the tokens.
+            (
+                Some("sql"),
+                "TQL ANALYZE FORMAT JSON (0, 10, '5s') some_metric; SELECT 1",
+            ),
             // The concrete false pass: a commented-out keyword in front of a
             // statement that echoes the marker.
             (
@@ -1403,11 +2201,52 @@ mod tests {
             "TQL ANALYZE VERBOSE FORMAT JSON (0, 10, '5s') some_metric",
             "TQL ANALYZE FORMAT JSON (0, 10, '5s') some_metric",
             "tql analyze format json (0, 10, '5s') some_metric",
+            "TQL EVAL (0, 10, '5s') some_metric",
+            "tql eval (0, 0, '5s', 0) count(some_metric) AS result_count",
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s') some_metric;",
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s') some_metric{path=\"/a;b\"}",
         ] {
             assert!(
                 validate_queries(case_path, &[native_query(Some("sql"), statement)]).is_ok(),
                 "{statement}"
             );
+        }
+    }
+
+    #[test]
+    fn a_tql_eval_is_proved_by_its_analyze_twin() {
+        let twin = tql_eval_twin(
+            "tql eval (0, 10, '5s', '2s') count by (k) (some_metric) AS result_count",
+        )
+        .expect("an EVAL has a twin")
+        .to_string();
+        assert_eq!(
+            twin,
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s', '2s') count by (k) (some_metric) AS result_count"
+        );
+        assert_eq!(
+            tql_eval_twin("TQL EVAL (0, 0, '5s') count(some_metric)").map(|twin| twin.to_string()),
+            Some("TQL ANALYZE FORMAT JSON (0, 0, '5s') count(some_metric)".to_string())
+        );
+
+        // One statement may carry a terminator, and a `;` inside a literal is not a separator.
+        assert_eq!(
+            tql_eval_twin("TQL EVAL (0, 0, '5s') some_metric;").map(|twin| twin.to_string()),
+            Some("TQL ANALYZE FORMAT JSON (0, 0, '5s') some_metric".to_string())
+        );
+        assert_eq!(
+            tql_eval_twin("TQL EVAL (0, 0, '5s') some_metric{path=\"/a;b\"}")
+                .map(|twin| twin.to_string()),
+            Some("TQL ANALYZE FORMAT JSON (0, 0, '5s') some_metric{path=\"/a;b\"}".to_string())
+        );
+
+        for statement in [
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s') some_metric",
+            "TQL EXPLAIN (0, 10, '5s') some_metric",
+            "SELECT count(*) FROM t",
+            "TQL EVAL (0, 10, '5s') some_metric; SELECT 1",
+        ] {
+            assert!(tql_eval_twin(statement).is_none(), "{statement}");
         }
     }
 
@@ -1453,6 +2292,53 @@ mod tests {
         query.candidate_session_sql.clear();
         query.base_session_sql = vec!["SET time_zone = 'UTC'".to_string()];
         assert!(validate_queries(case_path, &[query]).is_err());
+    }
+
+    #[test]
+    fn query_parallelism_is_validated_before_either_target_is_contacted() {
+        let case_path = Path::new("tests/perf/query_cases/parallel/case.toml");
+        for (parallelism, accepted) in [
+            (1, true),
+            (MAX_QUERY_PARALLELISM, true),
+            (0, false),
+            (MAX_QUERY_PARALLELISM + 1, false),
+        ] {
+            let query = planned_query(json!({"query_parallelism": parallelism}));
+            assert_eq!(Some(parallelism), query.query_parallelism);
+            assert_eq!(
+                accepted,
+                validate_queries(case_path, std::slice::from_ref(&query)).is_ok(),
+                "{parallelism}"
+            );
+        }
+
+        // The Prometheus range request carries the header; a multi-statement one does not.
+        let prom_http = planned_query(json!({
+            "kind": "prom_http",
+            "query": "sum(rate(some_metric[5m]))",
+            "query_parallelism": 1,
+        }));
+        assert!(validate_queries(case_path, std::slice::from_ref(&prom_http)).is_ok());
+        let mut native_eval = planned_query(json!({
+            "require_native": true,
+            "query_parallelism": 1,
+        }));
+        assert!(validate_queries(case_path, std::slice::from_ref(&native_eval)).is_ok());
+        native_eval.candidate_session_sql = vec!["SET time_zone = 'UTC'".to_string()];
+        let error = validate_queries(case_path, std::slice::from_ref(&native_eval))
+            .expect_err("require_native with a session prefix must be rejected")
+            .to_string();
+        assert!(error.contains("require_native"), "{error}");
+        assert!(error.contains("session statements"), "{error}");
+
+        let mut parallel = planned_query(json!({"query_parallelism": 1}));
+        assert!(validate_queries(case_path, std::slice::from_ref(&parallel)).is_ok());
+        parallel.candidate_session_sql = vec!["SET time_zone = 'UTC'".to_string()];
+        let error = validate_queries(case_path, std::slice::from_ref(&parallel))
+            .expect_err("query_parallelism with a session prefix must be rejected")
+            .to_string();
+        assert!(error.contains("query_parallelism"), "{error}");
+        assert!(error.contains("session statements"), "{error}");
     }
 
     #[test]
@@ -1747,6 +2633,7 @@ mod tests {
                 json!(limit),
             )]),
             require_native: false,
+            query_parallelism: None,
             base_session_sql: Vec::new(),
             candidate_session_sql: Vec::new(),
             candidate_require_plan_contains: Vec::new(),
@@ -1799,5 +2686,288 @@ mod tests {
             enforce_thresholds(&[speedup_query(50.0)], &base, &measured_result(20.0)).unwrap();
         assert_eq!("failed", results[0]["status"]);
         assert_eq!("missing base measurement", results[0]["reason"]);
+    }
+
+    fn scan_node(metrics: Value) -> Value {
+        let mut node = plan_node("SeriesScanExec", "source=primary_key", vec![]);
+        node["metrics"] = metrics;
+        node
+    }
+
+    fn sample(cells: &[&str]) -> Value {
+        json!({"ok": true, "status": 200, "latency_ms": 3.0, "response": analyze_body(cells)})
+    }
+
+    fn scan_measurement(iterations: usize, samples: Vec<Value>) -> Measurement {
+        Measurement {
+            name: Some("q".to_string()),
+            kind: Some("sql".to_string()),
+            iterations,
+            samples,
+            latency_ms_median: Some(1.0),
+            latency_ms_p95: Some(1.0),
+            status: "ok".to_string(),
+        }
+    }
+
+    /// The result entry of one thresholds key of a query asking for `iterations` samples.
+    fn scan_result(
+        key: &str,
+        limits: Value,
+        iterations: usize,
+        measurement: Option<&Measurement>,
+    ) -> Value {
+        let thresholds = Map::from_iter([(key.to_string(), limits)]);
+        let limits = scan_metric_limits(&thresholds, key).unwrap().unwrap();
+        let mut query = native_query(
+            Some("sql"),
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])",
+        );
+        query.name = Some("q".to_string());
+        query.iterations = iterations;
+        scan_metric_result(&query, measurement, key, limits)
+    }
+
+    #[test]
+    fn scan_metric_bounds_fail_a_plan_row_of_the_wrong_shape() {
+        let valid = plan_node(
+            "CooperativeExec",
+            "",
+            vec![scan_node(json!({"num_rows": 5}))],
+        )
+        .to_string();
+        let nameless = json!({"name": " ", "children": [], "metrics": {}}).to_string();
+        // Every row of a timed answer is a plan node of the shape `analyze.rs` serializes, apart
+        // from the trailing `Total rows` line, so a row the bounds cannot be read from fails
+        // instead of being dropped while its scans stay unchecked.
+        for (malformed, reason) in [
+            (nameless.as_str(), "without a name"),
+            (
+                r#"{"name":"a","children":[{"name":"b"}],"metrics":{}}"#,
+                "children",
+            ),
+            ("{}", "without a name"),
+            ("[false]", "is not a plan node"),
+            ("Total rows corrupted", "is not a JSON plan node"),
+        ] {
+            let measured = scan_measurement(1, vec![sample(&[valid.as_str(), malformed])]);
+            let result = scan_result(MIN_SCAN_METRICS, json!({"num_rows": 5}), 1, Some(&measured));
+            assert_eq!(result["status"], "failed", "{malformed}");
+            let text = result["reason"].as_str().unwrap();
+            assert!(text.contains(reason), "{malformed}: {text}");
+        }
+
+        let measured = scan_measurement(1, vec![sample(&[valid.as_str(), "Total rows: 580"])]);
+        let result = scan_result(MIN_SCAN_METRICS, json!({"num_rows": 5}), 1, Some(&measured));
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn scan_metric_bounds_read_every_stage_row() {
+        let nested = plan_node(
+            "CooperativeExec",
+            "",
+            vec![scan_node(json!({"num_rows": 7}))],
+        )
+        .to_string();
+        let stage = scan_node(json!({"num_rows": 9})).to_string();
+        let measured = scan_measurement(1, vec![sample(&[nested.as_str(), stage.as_str()])]);
+        let result = scan_result(MIN_SCAN_METRICS, json!({"num_rows": 5}), 1, Some(&measured));
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["actuals"][0]["scans"][1]["num_rows"], json!(9));
+
+        // A distributed answer repeats `(stage, node)` identifiers, so every row is read: the scan
+        // that went out of bounds fails even though the other one satisfies the bound.
+        let row =
+            |metrics: Value| json!({"stage": 1, "node": 0, "plan": scan_node(metrics).to_string()});
+        let repeated = json!({"ok": true, "status": 200, "latency_ms": 3.0, "response": {"data": [
+            row(json!({"num_rows": 5})),
+            row(json!({"num_rows": 50})),
+        ]}});
+        let measured = scan_measurement(1, vec![repeated]);
+        let result = scan_result(
+            MAX_SCAN_METRICS,
+            json!({"num_rows": 10}),
+            1,
+            Some(&measured),
+        );
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["scans"], json!(2));
+        let text = result["reason"].as_str().unwrap();
+        assert!(
+            text.contains("scan 2 reports `num_rows` = 50, above"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn scan_metric_bounds_check_every_measured_sample() {
+        let first = scan_node(json!({"num_rows": 7})).to_string();
+        let second = scan_node(json!({"num_rows": 3})).to_string();
+        let third = plan_node(
+            "CooperativeExec",
+            "",
+            vec![
+                scan_node(json!({"other_metric": 40})),
+                scan_node(json!({"num_rows": "8"})),
+            ],
+        )
+        .to_string();
+        let measured = scan_measurement(
+            3,
+            vec![
+                sample(&[first.as_str()]),
+                sample(&[second.as_str()]),
+                sample(&[third.as_str()]),
+            ],
+        );
+        let result = scan_result(MIN_SCAN_METRICS, json!({"num_rows": 5}), 3, Some(&measured));
+        assert_eq!(result["status"], "failed");
+        // The first samples keep their figures although a later sample failed, and the minimum is
+        // never read across samples: `7 + 3` would clear it.
+        assert_eq!(result["actuals"][0]["scans"][0]["num_rows"], json!(7));
+        assert_eq!(result["actuals"][1]["sample"], json!(2));
+        let text = result["reason"].as_str().unwrap();
+        assert!(
+            text.contains("sample 2 scan 1 reports `num_rows` = 3, below"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sample 3 scan 1 reports no unsigned `num_rows`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("sample 3 scan 2 reports no unsigned `num_rows`"),
+            "{text}"
+        );
+
+        // A query the candidate skipped, a query that asks for no iteration, and a measurement
+        // short of the configured iterations prove nothing. Every measurement below reports as many
+        // samples as it holds, so the count has to come from the configured query.
+        let missing = scan_result(MAX_SCAN_METRICS, json!({"num_rows": 10}), 3, None);
+        assert_eq!(missing["status"], "failed");
+        assert_eq!(missing["actuals"], json!([]));
+        let none = scan_measurement(0, Vec::new());
+        let result = scan_result(MAX_SCAN_METRICS, json!({"num_rows": 10}), 0, Some(&none));
+        assert_eq!(result["status"], "failed");
+        let text = result["reason"].as_str().unwrap();
+        assert!(text.contains("asks for no measured iteration"), "{text}");
+        let short = scan_measurement(1, vec![sample(&[first.as_str()])]);
+        let result = scan_result(MAX_SCAN_METRICS, json!({"num_rows": 10}), 3, Some(&short));
+        let text = result["reason"].as_str().unwrap();
+        assert!(
+            text.contains("measured 1 samples of its 3 iterations"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn scan_metric_bounds_keep_the_latency_entry_and_exempt_the_base() {
+        let mut query = native_query(
+            Some("sql"),
+            "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])",
+        );
+        query.name = Some("q".to_string());
+        query.thresholds = serde_json::from_value(json!({
+            "max_candidate_latency_regression_pct": 25.0,
+            "candidate_min_scan_metrics": {"num_rows": 5},
+        }))
+        .unwrap();
+        // The base predates the metric and answers no plan at all; only the candidate is read.
+        let scan = scan_node(json!({"num_rows": 7})).to_string();
+        let candidate = QueryResult {
+            validation: vec![],
+            validation_errors: vec![],
+            measurements: vec![scan_measurement(1, vec![sample(&[scan.as_str()])])],
+            status: "ok".to_string(),
+        };
+        let results = enforce_thresholds(&[query], &measured_result(200.0), &candidate).unwrap();
+        assert_eq!(2, results.len());
+        assert_eq!(
+            results[0]["threshold"],
+            "max_candidate_latency_regression_pct"
+        );
+        assert_eq!(results[0]["status"], "passed");
+        assert_eq!(results[1]["threshold"], MIN_SCAN_METRICS);
+        assert_eq!(results[1]["status"], "passed");
+        assert_eq!(results[1]["actuals"][0]["scans"][0]["num_rows"], json!(7));
+
+        // A query without the keys keeps exactly the entries it produced before.
+        let results = enforce_thresholds(
+            &[speedup_query(50.0)],
+            &measured_result(200.0),
+            &measured_result(20.0),
+        )
+        .unwrap();
+        assert_eq!(1, results.len());
+    }
+
+    #[test]
+    fn scan_metric_bounds_are_rejected_as_a_case_defect() {
+        let case_path = Path::new("tests/perf/query_cases/prom_native/case.toml");
+        let analyze = "TQL ANALYZE FORMAT JSON (0, 10, '5s') rate(some_metric[5m])";
+        let bounded = |statement: &str, thresholds: Value| {
+            let mut query = native_query(Some("sql"), statement);
+            query.thresholds = serde_json::from_value(thresholds).unwrap();
+            query
+        };
+
+        // A limit table the runner cannot read would leave its metric unchecked.
+        for thresholds in [
+            json!({"candidate_min_scan_metrics": 5}),
+            json!({"candidate_min_scan_metrics": {}}),
+            json!({"candidate_min_scan_metrics": {"num_rows": -1}}),
+            json!({"candidate_max_scan_metrics": {"num_rows": 1.5}}),
+        ] {
+            let query = bounded(analyze, thresholds.clone());
+            let error = validate_queries(case_path, &[query])
+                .expect_err("an unreadable limit table must be rejected")
+                .to_string();
+            assert!(error.contains("unsigned integers"), "{thresholds}: {error}");
+        }
+
+        // Only an ANALYZE JSON answer carries the plan trees of the query, so `require_native`
+        // alone -- which a future EVAL form may also satisfy -- is not enough.
+        let query = bounded(
+            "TQL EVAL (0, 10, '5s') some_metric",
+            json!({"candidate_min_scan_metrics": {"num_rows": 5}}),
+        );
+        let error = validate_queries(case_path, &[query])
+            .expect_err("bounds need an ANALYZE JSON plan")
+            .to_string();
+        assert!(error.contains("TQL ANALYZE ... FORMAT JSON"), "{error}");
+
+        // The runner reads a measurement's bounds by query name, so the name has to be there and
+        // has to identify one query.
+        let max_bounds = json!({"candidate_max_scan_metrics": {"num_rows": 5}});
+        for name in [None, Some(String::new()), Some("  ".to_string())] {
+            let mut query = bounded(analyze, max_bounds.clone());
+            query.name = name;
+            let error = validate_queries(case_path, &[query])
+                .expect_err("bounds need a query name")
+                .to_string();
+            assert!(error.contains("without a name"), "{error}");
+        }
+        let unique = bounded(analyze, max_bounds);
+        let error = validate_queries(
+            case_path,
+            &[unique.clone(), native_query(Some("sql"), analyze)],
+        )
+        .expect_err("bounds need a unique query name")
+        .to_string();
+        assert!(error.contains("not unique"), "{error}");
+
+        // Two queries of one name stay legal without bounds, and a bounded query without one is.
+        assert!(
+            validate_queries(
+                case_path,
+                &[
+                    native_query(Some("sql"), analyze),
+                    native_query(Some("sql"), analyze)
+                ],
+            )
+            .is_ok()
+        );
+        assert!(validate_queries(case_path, &[unique]).is_ok());
     }
 }

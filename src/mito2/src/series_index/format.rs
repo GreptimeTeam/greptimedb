@@ -125,6 +125,9 @@ pub(crate) struct SeriesReadRequest {
 
 pub(crate) trait FormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
+    fn supports_ordered_series(&self) -> bool {
+        false
+    }
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>>;
 }
 
