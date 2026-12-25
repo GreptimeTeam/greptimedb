@@ -419,6 +419,32 @@ ON p.p_key = b.b_key
 WHERE p.p_id < 200 AND p.p_key = 10
 GROUP BY b.b_key;
 
+-- The inner cast avoids parsing lowercase `utc` as a zone on the naive timestamp, so the test
+-- isolates the exact timezone spelling `utc` during transport.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(arrow_cast(p.ts AT TIME ZONE 'UTC', 'Timestamp(Nanosecond, Some("utc"))')) AS min_utc
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, ARRAY_AGG(p.p_id ORDER BY p.ord, p.p_id) AS p_ids
+FROM (SELECT p_id, p_key, p_val AS ord FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key,
+       AVG((CASE WHEN p.p_val > 650 THEN named_struct('v', p.p_val)
+                 ELSE named_struct('v', CAST(0 AS INT)) END)['v'] + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;

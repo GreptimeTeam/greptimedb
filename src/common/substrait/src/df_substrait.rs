@@ -201,7 +201,7 @@ fn is_non_utc_timestamp(data_type: &DataType) -> bool {
 }
 
 fn is_non_utc_timezone(timezone: &str) -> bool {
-    !timezone.eq_ignore_ascii_case("UTC")
+    timezone != "UTC"
 }
 
 fn is_non_utc_timestamp_literal(value: &ScalarValue) -> bool {

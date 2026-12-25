@@ -535,6 +535,8 @@ impl DatafusionQueryEngine {
             use catalog::table_source::dummy_catalog::DummyCatalogList;
             use common_query::logical_plan::SubstraitPlanDecoder;
             use datafusion::catalog::CatalogProviderList;
+            use datafusion::optimizer::AnalyzerRule;
+            use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 
             use crate::dist_plan::MergeScanExec;
             use crate::query_engine::DefaultPlanDecoder;
@@ -581,10 +583,22 @@ impl DatafusionQueryEngine {
             let Some(decoded_keys) = join_key_fields(decoded_join) else {
                 return false;
             };
-            if !decoded_keys.is_empty() && bare_join_key_fields(join) != decoded_keys {
+            if !decoded_keys.is_empty()
+                && (bare_join_key_fields(join) != decoded_keys
+                    || join.null_equality != decoded_join.null_equality)
+            {
                 return false;
             }
-            decoded_keys.is_empty() || join.null_equality == decoded_join.null_equality
+            if !matches!(plan, LogicalPlan::Aggregate(_)) {
+                return true;
+            }
+            // The frontend merges state fields by name, so the decoded aggregate template has to
+            // coerce into the schema the frontend expects.
+            let Ok(analyzed) = TypeCoercion::new().analyze(decoded, ctx.state().config_options())
+            else {
+                return false;
+            };
+            analyzed.schema().as_arrow() == plan.schema().as_arrow()
         }
 
         if !ctx
@@ -6828,6 +6842,28 @@ mod tests {
                         vec![col("probe.number").alias("ordered").sort(true, true)],
                     )],
                 ),
+            ),
+            (
+                "aliased sort column",
+                LogicalPlanBuilder::from(merge_scan_test_join(
+                    LogicalPlanBuilder::from(merge_scan_boundary("probe", PROBE_TABLE_ID, "probe"))
+                        .project(vec![col("probe.number"), col("probe.host").alias("ord")])
+                        .unwrap()
+                        .build()
+                        .unwrap(),
+                    merge_scan_boundary("build", BUILD_TABLE_ID, "build"),
+                    vec![(col("probe.number"), col("build.number"))],
+                ))
+                .aggregate(
+                    vec![col("build.host")],
+                    vec![last_value(
+                        col("probe.number"),
+                        vec![col("ord").sort(true, true)],
+                    )],
+                )
+                .unwrap()
+                .build()
+                .unwrap(),
             ),
             (
                 "volatile",

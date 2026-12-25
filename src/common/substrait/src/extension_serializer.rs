@@ -450,6 +450,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timestamp_noncanonical_utc_literal_roundtrip_preserves_type_and_ticks() {
+        let table_name = "noncanonical_utc_literal_input";
+        let ticks = 1_002_000_000;
+        let lowercase_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("utc".into()));
+        let (context, projection, _) = timezone_fixture(table_name, 0, |_| {
+            lit(ScalarValue::TimestampNanosecond(
+                Some(ticks),
+                Some("utc".into()),
+            ))
+        });
+
+        let decoded = substrait_roundtrip(&context, &projection).await;
+        let LogicalPlan::Projection(decoded_projection) = decoded else {
+            panic!("expected decoded projection");
+        };
+        assert_eq!(
+            decoded_projection.schema.field(0).data_type(),
+            &lowercase_utc,
+            "decoded literal type"
+        );
+
+        let value_plan = LogicalPlanBuilder::from(decoded_projection.input.as_ref().clone())
+            .project(vec![decoded_projection.expr[0].clone()])
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = execute_single_batch(&context, value_plan).await;
+        assert_eq!(batch.schema().field(0).data_type(), &lowercase_utc);
+        assert!(!batch.column(0).is_null(0));
+        let ts = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(ts.value(0), ticks);
+    }
+
+    #[tokio::test]
     async fn timestamp_timezone_cast_below_extension_roundtrip_preserves_value_and_hour() {
         let table_name = "timezone_cast_under_extension";
         // Naive 00:00:01.002 at +08:00 is the previous UTC day.
