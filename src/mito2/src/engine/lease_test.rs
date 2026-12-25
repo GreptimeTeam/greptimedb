@@ -1902,7 +1902,9 @@ async fn test_deferred_work_waits_for_next_leader_lease() {
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     listener.wait_for_ends(2).await;
-    listener.wait_for_backfill_persists(1).await;
+    // The refused index build is answered before the sweep of its batch, which may already find the
+    // lease and start the save. The end of the second wait then starts it again.
+    wait_until(|| listener.backfill_persists() >= 1).await;
 }
 
 /// A kept retry, which the missing-index pass cannot replace, survives a catchup that reopens
