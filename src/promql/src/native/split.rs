@@ -312,17 +312,17 @@ pub(crate) fn split(node: &NativeNode) -> DfResult<Option<Split>> {
 /// Splits `cut` out of the `Complete` aggregate `op` over it, when `cut` is the subquery window a
 /// regional placement already runs on the regions.
 ///
-/// `last_over_time(subquery)` answers one value per series per grid point, so summing it per region
-/// and merging the groups above answers the same total, and the regions keep the scan width they
-/// already had. Only that shape enters: another window function, a grouping, or more than one field
-/// keeps the fold above the regions. The grid width is the placement's own condition, which only
-/// cuts a window no wider than the grid it reads.
+/// `first_over_time` and `last_over_time` over a subquery answer one value per series per grid
+/// point, so summing them per region and merging the groups above answers the same total, and
+/// the regions keep the scan width they already had. Only those shapes enter: another window
+/// function, a grouping, or more than one field keeps the fold above the regions. The grid width
+/// is the placement's own condition, which only cuts a window no wider than the grid it reads.
 pub(crate) fn split_regional_window(
     cut: &NativeNode,
     op: &BoundAggregate,
     output: &NativeType,
 ) -> DfResult<Option<Split>> {
-    if !ungrouped_float_sum(op, output) || !subquery_last_over_time(cut) {
+    if !ungrouped_float_sum(op, output) || !subquery_first_or_last_over_time(cut) {
         return Ok(None);
     }
     let state = check_cut(op)?;
@@ -341,17 +341,19 @@ fn ungrouped_float_sum(op: &BoundAggregate, output: &NativeType) -> bool {
             .is_some_and(|schema| schema.fields.len() == 1 && schema.eval_grid.is_some())
 }
 
-/// Whether `node` is a `last_over_time` over an instant sample of a raw input, on two non-empty
-/// grids.
-fn subquery_last_over_time(node: &NativeNode) -> bool {
+/// Whether `node` is a `first_over_time` or `last_over_time` over an instant sample of a raw input,
+/// on two non-empty grids.
+fn subquery_first_or_last_over_time(node: &NativeNode) -> bool {
     let NativeExpr::Window { input, op } = &node.expr else {
         return false;
     };
     let Some(input_grid) = &op.input_grid else {
         return false;
     };
-    if op.function != RangeFunction::LastOverTime
-        || op.window.modifier.is_some()
+    if !matches!(
+        op.function,
+        RangeFunction::FirstOverTime | RangeFunction::LastOverTime
+    ) || op.window.modifier.is_some()
         || input_grid.spec().len == 0
         || op.output_grid.spec().len == 0
     {

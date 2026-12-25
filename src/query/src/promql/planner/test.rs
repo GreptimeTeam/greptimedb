@@ -23580,10 +23580,23 @@ async fn subquery_window_fixture(
 async fn native_subquery_window_sum_splits_on_the_regions() {
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
     for narthex in [false, true] {
-        for (query, inner_points) in [
-            ("sum(last_over_time(some_metric[30s:5s]))", 10u64),
+        for (query, window_function, inner_points) in [
+            (
+                "sum(last_over_time(some_metric[30s:5s]))",
+                RangeFunction::LastOverTime,
+                10u64,
+            ),
+            (
+                "sum(first_over_time(some_metric[30s:5s]))",
+                RangeFunction::FirstOverTime,
+                10u64,
+            ),
             // The equal-width subquery: three inner points for three outer ones.
-            ("sum(last_over_time(some_metric[10s:10s]))", 3u64),
+            (
+                "sum(last_over_time(some_metric[10s:10s]))",
+                RangeFunction::LastOverTime,
+                3u64,
+            ),
         ] {
             let (provider, ..) =
                 subquery_window_fixture(&["tag_0", "tag_1"], 1, narthex, vec![]).await;
@@ -23602,7 +23615,7 @@ async fn native_subquery_window_sum_splits_on_the_regions() {
                 panic!("`{query}`: the region runs the subquery window: {display}");
             };
             assert!(
-                window.function == RangeFunction::LastOverTime
+                window.function == window_function
                     && window.input_grid.as_ref().map(|grid| grid.spec().len) == Some(inner_points)
                     && window.output_grid.spec().len == 3,
                 "`{query}`: the region runs the window on the subquery's grid: {display}"
@@ -23649,8 +23662,8 @@ async fn native_subquery_window_sum_keeps_the_complete_fold_when_the_split_decli
     // A different function, fold or grouping keeps the complete fold above the regional window.
     for (query, window_function) in [
         (
-            "sum(first_over_time(some_metric[30s:5s]))",
-            RangeFunction::FirstOverTime,
+            "sum(max_over_time(some_metric[30s:5s]))",
+            RangeFunction::MaxOverTime,
         ),
         (
             "sum by (tag_0) (last_over_time(some_metric[30s:5s]))",
@@ -23701,32 +23714,42 @@ async fn native_subquery_window_sum_keeps_the_complete_fold_when_the_split_decli
     // A narrower inner grid keeps the window above the placement's cut: `[30s:30s]` names two inner
     // points for three outer ones, so the regions run the instant selection and the frontend folds
     // its own window over their frames.
-    let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
-    let coarse = "sum(last_over_time(some_metric[30s:30s]))";
-    let plan = build_subquery_window_plan(coarse, provider, &state).await;
-    let display = plan.display_indent().to_string();
-    assert!(find_final_split(&plan).is_none(), "`{coarse}`: {display}");
-    let stages = fused_stages(&plan);
-    let [coarse_sum, window, instant] = stages.as_slice() else {
-        panic!("`{coarse}` folds its own wide window over the instant producer: {display}");
-    };
-    assert!(
-        matches!(&coarse_sum.tree().root().expr, NativeExpr::Aggregate { input, op }
-            if op.stage == AggregateStage::Complete && matches!(input.expr, NativeExpr::Input(_))),
-        "`{coarse}` folds the frames completely: {display}"
-    );
-    assert!(
-        matches!(&window.tree().root().expr, NativeExpr::Window { input, op }
-            if op.function == RangeFunction::LastOverTime
-                && op.input_grid.as_ref().is_some_and(|grid| grid.spec().len == 2)
-                && matches!(input.expr, NativeExpr::Input(_))),
-        "`{coarse}` keeps the wide subquery window above its frames: {display}"
-    );
-    assert!(
-        matches!(&instant.tree().root().expr, NativeExpr::Instant { op, .. }
-            if op.value == InstantValue::Sample),
-        "`{coarse}` keeps the instant cut: {display}"
-    );
+    for (coarse, window_function) in [
+        (
+            "sum(last_over_time(some_metric[30s:30s]))",
+            RangeFunction::LastOverTime,
+        ),
+        (
+            "sum(first_over_time(some_metric[30s:30s]))",
+            RangeFunction::FirstOverTime,
+        ),
+    ] {
+        let (provider, ..) = subquery_window_fixture(&["tag_0"], 1, false, vec![]).await;
+        let plan = build_subquery_window_plan(coarse, provider, &state).await;
+        let display = plan.display_indent().to_string();
+        assert!(find_final_split(&plan).is_none(), "`{coarse}`: {display}");
+        let stages = fused_stages(&plan);
+        let [coarse_sum, window, instant] = stages.as_slice() else {
+            panic!("`{coarse}` folds its own wide window over the instant producer: {display}");
+        };
+        assert!(
+            matches!(&coarse_sum.tree().root().expr, NativeExpr::Aggregate { input, op }
+                if op.stage == AggregateStage::Complete && matches!(input.expr, NativeExpr::Input(_))),
+            "`{coarse}` folds the frames completely: {display}"
+        );
+        assert!(
+            matches!(&window.tree().root().expr, NativeExpr::Window { input, op }
+                if op.function == window_function
+                    && op.input_grid.as_ref().is_some_and(|grid| grid.spec().len == 2)
+                    && matches!(input.expr, NativeExpr::Input(_))),
+            "`{coarse}` keeps the wide subquery window above its frames: {display}"
+        );
+        assert!(
+            matches!(&instant.tree().root().expr, NativeExpr::Instant { op, .. }
+                if op.value == InstantValue::Sample),
+            "`{coarse}` keeps the instant cut: {display}"
+        );
+    }
     // Two fields are two accumulators this split does not build; a route that proves nothing, or
     // one a time partition may split, has no placement to reuse. All three keep the admitted
     // subquery, so only their own refusal decides the plan.
