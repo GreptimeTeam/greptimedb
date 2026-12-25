@@ -1553,7 +1553,7 @@ mod tests {
             Some(r#"{"d": 1}"#),
         ]);
         // Two recorded groups of three and one rows, but the file holds one row group.
-        let recorded = build_stats(&[batch.clone()], 3);
+        let recorded = build_stats(std::slice::from_ref(&batch), 3);
         let metadata = footer_with(&[batch], 4, recorded.into_iter().collect());
         assert!(PathStats::from_metadata(&metadata).is_none());
 
@@ -1568,7 +1568,7 @@ mod tests {
             Some(r#"{"g": 1}"#),
             Some(r#"{"h": 1}"#),
         ]);
-        let recorded = build_stats(&[batch.clone()], 4);
+        let recorded = build_stats(std::slice::from_ref(&batch), 4);
         let metadata = footer_with(&[batch], 5, recorded.into_iter().collect());
         assert_eq!(2, metadata.num_row_groups());
         assert!(PathStats::from_metadata(&metadata).is_none());
@@ -1945,8 +1945,8 @@ mod tests {
     #[test]
     fn test_duplicate_footer_entry_is_rejected() {
         let batch = one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"a": 2}"#)]);
-        let first = build_stats(&[batch.clone()], 2).expect("statistics");
-        let second = build_stats(&[batch.clone()], 2).expect("statistics");
+        let first = build_stats(std::slice::from_ref(&batch), 2).expect("statistics");
+        let second = build_stats(std::slice::from_ref(&batch), 2).expect("statistics");
         let metadata = footer_with(&[batch], 2, vec![first, second]);
         let entries = metadata
             .file_metadata()

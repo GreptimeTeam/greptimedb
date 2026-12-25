@@ -1527,64 +1527,111 @@ impl ParquetReaderBuilder {
 
 /// Collects the exact JSON2 remainder paths a predicate requires to hold a value.
 ///
-/// Only conjunctions of `json_get(column, path) = literal` count, with object keys, single fixed
-/// numeric indices, and a non-null literal: the comparison can only hold for a row whose path
-/// holds a value. Other selectors are not bounded.
+/// Top-level conjunctions of a direct `json_get` call compared with a non-null literal (on
+/// either side), `IS NOT NULL`, or a non-negated literal `IN`/`BETWEEN` count. A supported call
+/// is `json_get` with two arguments or a typed NULL third argument, or one of the two-argument
+/// typed `json_get` functions. Object keys and single fixed numeric indices are bounded; other
+/// selectors, disjunctions, `IS NULL`, negated and wrapped forms are not.
 fn collect_json2_non_null_paths(
     exprs: &[Expr],
     metadata: &RegionMetadataRef,
 ) -> Vec<(String, Vec<JsonPathSegment>)> {
     let mut targets = Vec::new();
     for expr in exprs.iter().flat_map(split_conjunction) {
-        let Expr::BinaryExpr(binary) = expr else {
-            continue;
+        let target = match expr {
+            Expr::BinaryExpr(binary)
+                if matches!(
+                    binary.op,
+                    Operator::Eq
+                        | Operator::NotEq
+                        | Operator::Lt
+                        | Operator::LtEq
+                        | Operator::Gt
+                        | Operator::GtEq
+                ) =>
+            {
+                match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::ScalarFunction(_), Expr::Literal(literal, _)) if !literal.is_null() => {
+                        json_get_non_null_path(binary.left.as_ref(), metadata)
+                    }
+                    (Expr::Literal(literal, _), Expr::ScalarFunction(_)) if !literal.is_null() => {
+                        json_get_non_null_path(binary.right.as_ref(), metadata)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::IsNotNull(inner) => json_get_non_null_path(inner.as_ref(), metadata),
+            Expr::InList(in_list) if !in_list.negated && !in_list.list.is_empty() => {
+                let literals = in_list
+                    .list
+                    .iter()
+                    .all(|item| matches!(item, Expr::Literal(value, _) if !value.is_null()));
+                if literals {
+                    json_get_non_null_path(in_list.expr.as_ref(), metadata)
+                } else {
+                    None
+                }
+            }
+            Expr::Between(between) if !between.negated => {
+                let literal =
+                    |bound: &Expr| matches!(bound, Expr::Literal(value, _) if !value.is_null());
+                if literal(between.low.as_ref()) && literal(between.high.as_ref()) {
+                    json_get_non_null_path(between.expr.as_ref(), metadata)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        if binary.op != Operator::Eq {
-            continue;
+        if let Some(target) = target {
+            targets.push(target);
         }
-        let (func, literal) = match (binary.left.as_ref(), binary.right.as_ref()) {
-            (Expr::ScalarFunction(func), Expr::Literal(literal, _))
-            | (Expr::Literal(literal, _), Expr::ScalarFunction(func)) => (func, literal),
-            _ => continue,
-        };
-        // A null literal matches no row, so the comparison bounds nothing.
-        if literal.is_null() {
-            continue;
+    }
+    targets
+}
+
+/// Returns the non-null path of a direct supported `json_get` call in `metadata`.
+fn json_get_non_null_path(
+    expr: &Expr,
+    metadata: &RegionMetadataRef,
+) -> Option<(String, Vec<JsonPathSegment>)> {
+    let Expr::ScalarFunction(func) = expr else {
+        return None;
+    };
+    if func.func.name() == json_get::NAME {
+        if !(2..=3).contains(&func.args.len()) {
+            return None;
         }
-        if func.func.name() != json_get::NAME || !(2..=3).contains(&func.args.len()) {
-            continue;
-        }
-        // The optional result type stays null so the comparison keeps the type of the hint.
+        // `json_get`'s optional third argument is a typed NULL type hint.
         match func.args.get(2) {
             None => {}
             Some(Expr::Literal(value, _)) if value.is_null() => {}
-            Some(_) => continue,
+            Some(_) => return None,
         }
-        let Expr::Column(column) = &func.args[0] else {
-            continue;
-        };
-        let Some(column_meta) = metadata.column_by_name(&column.name) else {
-            continue;
-        };
-        if !column_meta.column_schema.data_type.is_json2() {
-            continue;
+    } else if matches!(
+        func.func.name(),
+        "json_get_int" | "json_get_float" | "json_get_string" | "json_get_bool"
+    ) {
+        if func.args.len() != 2 {
+            return None;
         }
-        let Some(path) = func.args[1]
-            .as_literal()
-            .and_then(|value| value.try_as_str())
-            .flatten()
-        else {
-            continue;
-        };
-        let Ok(Some(path)) = json_get::json_path_segments(path) else {
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-        targets.push((column.name.clone(), path));
+    } else {
+        return None;
     }
-    targets
+
+    let Expr::Column(column) = &func.args[0] else {
+        return None;
+    };
+    let column_meta = metadata.column_by_name(&column.name)?;
+    if !column_meta.column_schema.data_type.is_json2() {
+        return None;
+    }
+    let path = func.args[1].as_literal()?.try_as_str().flatten()?;
+    let path = json_get::json_path_segments(path).ok()??;
+    if path.is_empty() {
+        return None;
+    }
+    Some((column.name.clone(), path))
 }
 
 /// Returns whether `source` column of a file may be decided for `name` under `expected`.
@@ -2852,7 +2899,10 @@ mod tests {
     use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
-    use common_function::scalars::json::json_get::JsonGetWithType;
+    use common_function::scalars::json::json_get::{
+        JsonGetBool, JsonGetFloat, JsonGetInt, JsonGetString, JsonGetWithType,
+    };
+    use common_function::scalars::udf::create_udf;
     use common_recordbatch::ext::RecordBatchExt;
     use common_recordbatch::filter::batch_filter;
     use datafusion::arrow::datatypes::DataType;
@@ -5261,118 +5311,149 @@ mod tests {
     }
 
     fn json_get_expr(base: Expr, path: &str) -> Expr {
-        Expr::ScalarFunction(ScalarFunction::new_udf(
-            JsonGetWithType::udf(),
-            vec![base, lit(path)],
-        ))
+        json_get_expr_with(JsonGetWithType::udf(), base, path)
+    }
+
+    fn json_get_expr_with(udf: Arc<ScalarUDF>, base: Expr, path: &str) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![base, lit(path)]))
     }
 
     #[test]
     fn test_collect_json2_non_null_paths_of_predicate() {
         let (metadata, _) = json2_test_metadata();
         let paths = |exprs: Vec<Expr>| collect_json2_non_null_paths(&exprs, &metadata);
-
         let key = |name: &str| JsonPathSegment::Key(name.to_string());
-        let expected = |segments: Vec<JsonPathSegment>| vec![("j".to_string(), segments)];
-        let equals = |value: Expr| binary_expr(json_get_expr(col("j"), "a.x"), Operator::Eq, value);
-        assert_eq!(
-            expected(vec![key("a"), key("x")]),
-            paths(vec![equals(lit(5_i64))])
-        );
-        // The literal may be on either side.
-        assert_eq!(
-            expected(vec![key("a"), key("x")]),
-            paths(vec![binary_expr(
-                lit(5_i64),
-                Operator::Eq,
-                json_get_expr(col("j"), "a.x")
-            )])
-        );
-        // Conjuncts of a conjunction each bound one path.
-        assert_eq!(
-            2,
-            paths(vec![
-                equals(lit(5_i64)),
-                binary_expr(json_get_expr(col("j"), "$.b.c"), Operator::Eq, lit("value"))
-            ])
-            .len()
-        );
-        // Fixed indices select the same shared array element marker.
-        let indexed = vec![key("a"), JsonPathSegment::Array, key("x")];
-        for path in ["a[0].x", "a[1].x"] {
-            assert_eq!(
-                expected(indexed.clone()),
-                paths(vec![binary_expr(
-                    json_get_expr(col("j"), path),
-                    Operator::Eq,
-                    lit(5_i64)
-                )]),
-                "{path}"
-            );
+        let call = |path: &str| json_get_expr(col("j"), path);
+        let null_lit = || Expr::Literal(ScalarValue::Int64(None), None);
+        let ax: Vec<(String, Vec<JsonPathSegment>)> =
+            vec![("j".to_string(), vec![key("a"), key("x")])];
+        let typed_udfs = [
+            create_udf(Arc::new(JsonGetInt::default())),
+            create_udf(Arc::new(JsonGetFloat::default())),
+            create_udf(Arc::new(JsonGetString::default())),
+            create_udf(Arc::new(JsonGetBool::default())),
+        ]
+        .map(Arc::new);
+
+        let mut supported = Vec::new();
+        for op in [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ] {
+            supported.push((binary_expr(call("a.x"), op, lit(5_i64)), ax.clone()));
+            supported.push((binary_expr(lit(5_i64), op, call("a.x")), ax.clone()));
         }
-        assert_eq!(
-            expected(vec![
-                key("a"),
-                JsonPathSegment::Array,
-                key("b"),
-                JsonPathSegment::Array,
-                key("x")
-            ]),
-            paths(vec![binary_expr(
-                json_get_expr(col("j"), "a[0].b[1].x"),
+        supported.push((call("a.x").is_not_null(), ax.clone()));
+        supported.push((
+            call("a.x").in_list(vec![lit(5_i64), lit("value")], false),
+            ax.clone(),
+        ));
+        supported.push((call("a.x").between(lit(1_i64), lit(5_i64)), ax.clone()));
+        supported.push((
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j"), lit("a.x"), null_lit()],
+                )),
                 Operator::Eq,
-                lit(5_i64)
-            )])
-        );
+                lit(5_i64),
+            ),
+            ax.clone(),
+        ));
+        for udf in &typed_udfs {
+            supported.push((
+                binary_expr(
+                    json_get_expr_with(Arc::clone(udf), col("j"), "a.x"),
+                    Operator::Eq,
+                    lit(5_i64),
+                ),
+                ax.clone(),
+            ));
+        }
+        // Fixed indices select the same shared array element marker.
+        let indexed = vec![(
+            "j".to_string(),
+            vec![key("a"), JsonPathSegment::Array, key("x")],
+        )];
+        for path in ["a[0].x", "a[1].x"] {
+            supported.push((
+                binary_expr(call(path), Operator::Eq, lit(5_i64)),
+                indexed.clone(),
+            ));
+        }
+        supported.push((
+            binary_expr(call("a[0].b[1].x"), Operator::Eq, lit(5_i64)),
+            vec![(
+                "j".to_string(),
+                vec![
+                    key("a"),
+                    JsonPathSegment::Array,
+                    key("b"),
+                    JsonPathSegment::Array,
+                    key("x"),
+                ],
+            )],
+        ));
         // Literal keys that look like selectors stay object keys.
         for (path, name) in [
             (r#"$["a[0]"]"#, "a[0]"),
             (r#"$["0"]"#, "0"),
             (r#"$["[*]"]"#, "[*]"),
         ] {
-            assert_eq!(
-                expected(vec![key(name)]),
-                paths(vec![binary_expr(
-                    json_get_expr(col("j"), path),
-                    Operator::Eq,
-                    lit(5_i64)
-                )]),
-                "{path}"
-            );
+            supported.push((
+                binary_expr(call(path), Operator::Eq, lit(5_i64)),
+                vec![("j".to_string(), vec![key(name)])],
+            ));
+        }
+        for (expr, expected) in supported {
+            assert_eq!(expected, paths(vec![expr.clone()]), "{expr:?}");
         }
 
+        // Conjuncts of a conjunction each bound one path.
+        assert_eq!(
+            vec![
+                ("j".to_string(), vec![key("a"), key("x")]),
+                ("j".to_string(), vec![key("b"), key("c")]),
+            ],
+            paths(vec![
+                binary_expr(call("a.x"), Operator::Eq, lit(5_i64)),
+                binary_expr(call("$.b.c"), Operator::Eq, lit("value")),
+            ])
+        );
+
         let unsupported = vec![
-            // Wildcards, ranges, last, multiple indices and other selectors are not decided.
-            binary_expr(json_get_expr(col("j"), "a[*].x"), Operator::Eq, lit(5_i64)),
-            binary_expr(
-                json_get_expr(col("j"), "a[0 to 1].x"),
-                Operator::Eq,
-                lit(5_i64),
-            ),
-            binary_expr(
-                json_get_expr(col("j"), "a[last].x"),
-                Operator::Eq,
-                lit(5_i64),
-            ),
-            binary_expr(
-                json_get_expr(col("j"), "a[0,1].x"),
-                Operator::Eq,
-                lit(5_i64),
-            ),
-            binary_expr(json_get_expr(col("j"), "a.*"), Operator::Eq, lit(5_i64)),
-            binary_expr(json_get_expr(col("j"), "$"), Operator::Eq, lit(5_i64)),
+            // Other selectors, invalid paths and the root path are not bounded.
+            binary_expr(call("a[*].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[0 to 1].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[last].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a[0,1].x"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a.*"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("$"), Operator::Eq, lit(5_i64)),
+            binary_expr(call("a["), Operator::Eq, lit(5_i64)),
             // A null literal matches no row.
-            binary_expr(
-                json_get_expr(col("j"), "a.x"),
+            binary_expr(call("a.x"), Operator::Eq, null_lit()),
+            binary_expr(call("a.x"), Operator::Gt, null_lit()),
+            // Disjunctions, IS NULL, negations and wrapped calls fall back.
+            binary_expr(call("a.x"), Operator::Eq, lit(5_i64)).or(binary_expr(
+                call("a.x"),
                 Operator::Eq,
-                Expr::Literal(ScalarValue::Int64(None), None),
-            ),
-            // Another comparison, a disjunction and a negated conjunct.
-            binary_expr(json_get_expr(col("j"), "a.x"), Operator::NotEq, lit(5_i64)),
-            binary_expr(equals(lit(5_i64)), Operator::Or, equals(lit(6_i64))),
-            json_get_expr(col("j"), "a.x").is_null(),
-            json_get_expr(col("j"), "a.x").is_not_null(),
-            // A non-null result type changes the comparison of the accessed value.
+                lit(6_i64),
+            )),
+            call("a.x").is_null(),
+            call("a.x").in_list(vec![lit(5_i64)], true),
+            call("a.x").not_between(lit(1_i64), lit(5_i64)),
+            Expr::Not(Box::new(call("a.x").is_not_null())),
+            // IN and BETWEEN only count with non-null literal bounds.
+            call("a.x").in_list(vec![], false),
+            call("a.x").in_list(vec![lit(5_i64), null_lit()], false),
+            call("a.x").in_list(vec![lit(5_i64), col("ts")], false),
+            call("a.x").between(null_lit(), lit(5_i64)),
+            call("a.x").between(lit(1_i64), col("ts")),
+            // The optional third argument of `json_get` must be a typed NULL.
             binary_expr(
                 Expr::ScalarFunction(ScalarFunction::new_udf(
                     JsonGetWithType::udf(),
@@ -5381,10 +5462,33 @@ mod tests {
                 Operator::Eq,
                 lit(5_i64),
             ),
-            // A path of a column that is not a JSON2 column.
+            // Other argument counts and typed functions with a third argument fall back.
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j")],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    Arc::clone(&typed_udfs[0]),
+                    vec![col("j"), lit("a.x"), null_lit()],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
+            // A non-JSON2 column or a dynamic path cannot be resolved.
             binary_expr(json_get_expr(col("ts"), "a.x"), Operator::Eq, lit(5_i64)),
-            // A path that is not a literal cannot be resolved.
-            binary_expr(json_get_expr(col("j"), "a.x"), Operator::Eq, col("ts")),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![col("j"), col("ts")],
+                )),
+                Operator::Eq,
+                lit(5_i64),
+            ),
         ];
         for expr in unsupported {
             assert!(paths(vec![expr.clone()]).is_empty(), "{expr:?}");
@@ -5521,6 +5625,72 @@ mod tests {
         assert!(!object.contains_row_group(1));
         assert!(!object.contains_row_group(2));
         assert!(object.contains_row_group(3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_existing_values_for_non_equality()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 7}}"#, r#"{"x": 1}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let call = || json_get_expr(col("j"), "b.c");
+        let top_level_and = binary_expr(call(), Operator::Gt, lit(1_i64)).and(binary_expr(
+            call(),
+            Operator::Lt,
+            lit(10_i64),
+        ));
+        let predicates = [
+            // A path whose existing value does not match still keeps its row group.
+            binary_expr(call(), Operator::NotEq, lit(7_i64)),
+            binary_expr(call(), Operator::Gt, lit(7_i64)),
+            call().is_not_null(),
+            call().in_list(vec![lit(7_i64), lit(8_i64)], false),
+            call().between(lit(1_i64), lit(10_i64)),
+            binary_expr(
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    JsonGetWithType::udf(),
+                    vec![
+                        col("j"),
+                        lit("b.c"),
+                        Expr::Literal(ScalarValue::Int64(None), None),
+                    ],
+                )),
+                Operator::Eq,
+                lit(7_i64),
+            ),
+            binary_expr(
+                json_get_expr_with(
+                    Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+                    col("j"),
+                    "b.c",
+                ),
+                Operator::Eq,
+                lit(7_i64),
+            ),
+            top_level_and,
+        ];
+        for predicate in predicates {
+            let selection = build_json2_selection(
+                &store,
+                &handle,
+                metadata.clone(),
+                Predicate::new(vec![predicate.clone()]),
+                None,
+                false,
+            )
+            .await?
+            .ok_or("existing path group must stay selected")?;
+            assert!(selection.contains_row_group(0), "{predicate:?}");
+            assert!(!selection.contains_row_group(1), "{predicate:?}");
+        }
         Ok(())
     }
 
