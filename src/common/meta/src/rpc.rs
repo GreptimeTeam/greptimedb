@@ -13,41 +13,14 @@
 // limitations under the License.
 
 pub mod ddl;
-pub mod lock;
 pub mod procedure;
 pub mod router;
 pub mod store;
 
 use std::fmt::{Display, Formatter};
 
-use api::v1::meta::{KeyValue as PbKeyValue, ResponseHeader as PbResponseHeader};
+use api::v1::meta::KeyValue as PbKeyValue;
 use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone)]
-pub struct ResponseHeader(PbResponseHeader);
-
-impl ResponseHeader {
-    #[inline]
-    pub fn protocol_version(&self) -> u64 {
-        self.0.protocol_version
-    }
-
-    #[inline]
-    pub fn error_code(&self) -> i32 {
-        match self.0.error.as_ref() {
-            Some(err) => err.code,
-            None => 0,
-        }
-    }
-
-    #[inline]
-    pub fn error_msg(&self) -> String {
-        match self.0.error.as_ref() {
-            Some(err) => err.err_msg.clone(),
-            None => "None".to_string(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeyValue {
@@ -126,28 +99,5 @@ impl KeyValue {
     #[inline]
     pub fn take_value(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.value)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use api::v1::meta::{Error, ResponseHeader as PbResponseHeader};
-
-    use super::*;
-
-    #[test]
-    fn test_response_header_trans() {
-        let pb_header = PbResponseHeader {
-            protocol_version: 101,
-            error: Some(Error {
-                code: 100,
-                err_msg: "test".to_string(),
-            }),
-        };
-
-        let header = ResponseHeader(pb_header);
-        assert_eq!(101, header.protocol_version());
-        assert_eq!(100, header.error_code());
-        assert_eq!("test".to_string(), header.error_msg());
     }
 }

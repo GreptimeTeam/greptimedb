@@ -39,7 +39,7 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
-use crate::read::scan_region::{self, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{StatisticsSplitPlan, StreamContext, residual_properties};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
@@ -82,7 +82,8 @@ impl UnorderedScan {
     /// Creates a new [UnorderedScan].
     pub(crate) fn new(mut stream_ctx: StreamContext) -> Self {
         let statistics_split = stream_ctx.input.statistics_split.take();
-        let mut properties = stream_ctx.input.scanner_properties();
+        let input = &stream_ctx.input;
+        let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
@@ -98,13 +99,6 @@ impl UnorderedScan {
             pruner,
             metrics_list: PartitionMetricsList::default(),
         }
-    }
-
-    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let ctx = self.stream_ctx.residual_context(remaining_file_indices)?;
-        let mut part = Self::new(ctx);
-        part.properties = scan_region::residual_properties(part.properties, &self.properties);
-        Some(Box::new(part))
     }
 
     /// Scans the region and returns a stream.
@@ -348,6 +342,18 @@ impl RegionScanner for UnorderedScan {
         "UnorderedScan"
     }
 
+    fn properties(&self) -> &ScannerProperties {
+        &self.properties
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.stream_ctx.input.mapper.output_schema()
+    }
+
+    fn metadata(&self) -> RegionMetadataRef {
+        self.stream_ctx.input.mapper.metadata().clone()
+    }
+
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
         if self.properties.distinguish_partition_range {
             return None;
@@ -359,25 +365,14 @@ impl RegionScanner for UnorderedScan {
         if self.properties.distinguish_partition_range {
             return None;
         }
-        let residual =
-            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
+        let plan = self.statistics_split.as_ref()?;
+        let mut residual = Self::new(self.stream_ctx.residual(&plan.remaining_file_indices)?);
+        residual.properties = residual_properties(residual.properties, &self.properties);
         let plan = self.statistics_split.take()?;
         Some(StatisticsSplit {
             stats: plan.stats,
-            residual,
+            residual: Box::new(residual) as RegionScannerRef,
         })
-    }
-
-    fn properties(&self) -> &ScannerProperties {
-        &self.properties
-    }
-
-    fn schema(&self) -> SchemaRef {
-        self.stream_ctx.input.mapper.output_schema()
-    }
-
-    fn metadata(&self) -> RegionMetadataRef {
-        self.stream_ctx.input.mapper.metadata().clone()
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
@@ -426,6 +421,7 @@ impl RegionScanner for UnorderedScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
+            // Prepared statistics did not see the dynamic predicate.
             self.statistics_split = None;
         }
         matched

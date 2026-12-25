@@ -734,8 +734,9 @@ impl MitoRegion {
     }
 
     /// Captures the mode that selects the manifest for this edit.
-    pub(crate) fn begin_edit(&self) -> Result<LeaderState> {
-        let (expected, editing) = if self.is_staging() {
+    pub(crate) fn begin_edit(&self, require_staging: bool) -> Result<LeaderState> {
+        let staging = require_staging || self.is_staging();
+        let (expected, editing) = if staging {
             (LeaderState::STAGING, LeaderState::EDITING_IN_STAGING)
         } else {
             (LeaderState::NORMAL, LeaderState::EDITING)
@@ -3901,7 +3902,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::edit(MitoRegion::begin_edit, RegionOperation::Edit)]
+    #[case::edit(|region: &MitoRegion| region.begin_edit(false), RegionOperation::Edit)]
     #[case::drop(MitoRegion::begin_drop, RegionOperation::Drop)]
     #[tokio::test]
     async fn test_operation_completion_preserves_mode_and_demotion(
@@ -4499,7 +4500,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        let editing = region.begin_edit().unwrap();
+        let editing = region.begin_edit(false).unwrap();
         let add_file = |file_id| {
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                 files_to_add: vec![
@@ -4552,7 +4553,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         ctx.store_state_for_test(RegionState::Leader(source));
-        let stale = region.begin_edit().unwrap();
+        let stale = region.begin_edit(false).unwrap();
         let current = RegionState::Leader(current);
         ctx.store_state_for_test(current);
         let actions =
@@ -4573,7 +4574,7 @@ mod tests {
     async fn test_compaction_update_manifest_allows_editing_state() {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let file_id = FileId::random();
         let edit = RegionEdit {
@@ -4644,7 +4645,7 @@ mod tests {
         let (input_meta, metadata) = seed_series_index_input(&region).await;
         let input = FileHandle::new(input_meta.clone(), crate::test_util::new_noop_file_purger());
         let input_id = input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
         assert!(region.can_run_series_index_maintenance());
         assert!(!region.in_staging_session());
@@ -4710,7 +4711,7 @@ mod tests {
         region
             .manifest_ctx
             .store_state_for_test(RegionState::Leader(LeaderState::STAGING));
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
         assert_eq!(
             region.state(),
             RegionState::Leader(LeaderState::EDITING_IN_STAGING)
@@ -4773,7 +4774,7 @@ mod tests {
         stale_meta.file_size += 1;
         let stale_input = FileHandle::new(stale_meta, crate::test_util::new_noop_file_purger());
         let input_id = stale_input.file_id();
-        region.begin_edit().unwrap();
+        region.begin_edit(false).unwrap();
 
         let output = FileMeta {
             region_id: region.region_id,

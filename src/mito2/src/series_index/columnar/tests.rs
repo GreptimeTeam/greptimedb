@@ -24,8 +24,8 @@ use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use datafusion_expr::Operator;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, StringArray, UInt8Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryDictionaryBuilder, DictionaryArray, StringArray,
+    UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -254,7 +254,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
     assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some("z"), Some("")]
     );
 
@@ -264,7 +264,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
-    assert_eq!(decoded.values().collect::<Vec<_>>(), [None, Some("a")]);
+    assert_eq!(decoded.values.iter().collect::<Vec<_>>(), [None, Some("a")]);
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn integer_and_dictionary_wire() {
     let decoded = codec::decode_dictionary(&codec::encode_dictionary(&values).unwrap(), 5).unwrap();
     assert_eq!(decoded.codes, [0, 1, 2, 0, 2]);
     assert_eq!(
-        decoded.values().collect::<Vec<_>>(),
+        decoded.values.iter().collect::<Vec<_>>(),
         [None, Some(""), Some("a")]
     );
     let mut bytes = codec::encode_dictionary(&values).unwrap();
@@ -2013,6 +2013,83 @@ async fn repeated_tag_projection_counts_each_copy_toward_batch_size() {
         }
         assert!(batches.try_next().await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn filtered_label_reads_share_dictionary_buffers() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat::default();
+    let keys = [
+        new_sparse_primary_key(&["a"], &meta, 1, 0),
+        new_sparse_primary_key(&["a", ""], &meta, 1, 1),
+        new_sparse_primary_key(&["b", "other"], &meta, 1, 2),
+        new_sparse_primary_key(&["a", "last"], &meta, 1, 3),
+    ];
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader = super::reader::ColumnarReader::open_cached(
+        store,
+        handle,
+        &region_dir(),
+        strategy.narthex_cache(),
+    )
+    .await
+    .unwrap();
+    let mut req = request(&["tag_1"]);
+    let plain = reader
+        .read(req.clone())
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.column(0).data_type(), &DataType::Utf8);
+    req.dictionary_labels = true;
+    let read = async |req| {
+        let batch = reader.read(req).unwrap().try_next().await.unwrap().unwrap();
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap()
+            .clone()
+    };
+    let full = read(req.clone()).await;
+    let mut prefix = req.clone();
+    prefix.ids = Some(
+        (0..2)
+            .map(|tsid| MetricSeriesId { table_id: 1, tsid })
+            .collect(),
+    );
+    let prefix = read(prefix).await;
+    assert_eq!(
+        full.keys().values().as_ptr(),
+        prefix.keys().values().as_ptr()
+    );
+    assert_eq!(prefix.len(), 2);
+    assert!(prefix.is_null(0));
+    assert!(prefix.is_valid(1));
+    req.filters
+        .push(SimpleFilterEvaluator::new("tag_0".into(), "a", Operator::Eq).unwrap());
+    let gathered = read(req).await;
+    assert!(Arc::ptr_eq(full.values(), gathered.values()));
+    let values = gathered
+        .values()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        gathered
+            .keys_iter()
+            .map(|key| key.map(|k| values.value(k)))
+            .collect::<Vec<_>>(),
+        [None, Some(""), Some("last")]
+    );
 }
 
 #[tokio::test]

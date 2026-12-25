@@ -792,7 +792,7 @@ mod tests {
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"page").unwrap();
         drop(file);
-        files.put(key, IndexValue { file_size: size }).await;
+        files.put(key, IndexValue::new(size)).await;
         let remote = ObjectStore::new(Memory::default()).unwrap();
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
@@ -1042,7 +1042,7 @@ mod tests {
         let path = dir.path().join(files.cache_file_path(key));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"local!").unwrap();
-        files.put(key, IndexValue { file_size: 6 }).await;
+        files.put(key, IndexValue::new(6)).await;
         assert_eq!(
             fetch(warm, "missing.parquet", &bulk)
                 .fetch_bytes_with_cache(&ranges)

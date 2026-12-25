@@ -27,11 +27,13 @@ use std::time::Instant;
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
+    StringDictionaryBuilder, UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -51,8 +53,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::SequenceRange;
-use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -62,11 +64,11 @@ use crate::error::{
 use crate::metrics::columnar_timer;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
 };
-use crate::read::seq_scan::SeqScan;
+use crate::read::seq_scan::{FlatDedupMode, SeqScan};
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
@@ -76,7 +78,7 @@ use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
-use crate::series_index::samples::{SampleIds, encode_metric_prefix};
+use crate::series_index::samples::{SampleIds, encode_metric_prefix, series_id};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
 
@@ -275,7 +277,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
 }
 
 /// Flattens the scanner predicate into the conjuncts shared by pushdown and residual filters.
-fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
+pub(super) fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
     predicate
         .into_iter()
         .flat_map(|predicate| predicate.exprs())
@@ -294,8 +296,7 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
 /// whole only when the block crosses neither bound, and a source that does not clip is filtered
 /// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
 /// which is "unknown" rather than "no rows", so it keeps its replay.
-fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
-    let input = &context.input;
+pub(super) fn scan_range_implies_time_conjuncts(input: &ScanInput, conjuncts: &[&Expr]) -> bool {
     let Some(range) = input.time_range.as_ref() else {
         return false;
     };
@@ -341,6 +342,7 @@ struct PreparedData {
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
+    has_large_tag: bool,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
@@ -443,7 +445,10 @@ impl PreparedData {
                 }
             }
         }
+        let needs_tag_values =
+            batch_output || sample_schema.is_none() || sample_partition.is_some();
         let mut retained_rows = 0_usize;
+        let mut has_large_tag = false;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
@@ -526,6 +531,9 @@ impl PreparedData {
                         .map_err(|error| invalid(error.to_string()))?,
                 );
             }
+            // Discovery residuals expect the logical Utf8 schema. Sample predicates run
+            // separately on the merged sample columns, not on these label arrays.
+            request.dictionary_labels = !needs_tag_values && filters.is_empty();
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
@@ -637,6 +645,7 @@ impl PreparedData {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
+                    .filter(|_| needs_tag_values)
                     .map(|(id, index)| {
                         let strings = batch
                             .columns()
@@ -659,6 +668,11 @@ impl PreparedData {
                     } else {
                         fresh.push((id, row));
                     }
+                }
+                if fresh.is_empty() {
+                    preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                    preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                    continue;
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -690,9 +704,12 @@ impl PreparedData {
                     let owner = Arc::new(
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
-                    let label_batch =
-                        SeriesLabelBatch::try_new(retained.clone(), columns, owner.clone())
-                            .map_err(|e| invalid(e.to_string()))?;
+                    let label_batch = SeriesLabelBatch::try_new(
+                        compact_label_dictionaries(retained)?,
+                        columns,
+                        owner.clone(),
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
                     owner
                         .try_grow(label_batch.estimated_size())
                         .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -707,10 +724,15 @@ impl PreparedData {
                     if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
-                            values.insert(
-                                *column_id,
-                                (!strings.is_null(row)).then(|| strings.value(row).to_owned()),
-                            );
+                            let value = (!strings.is_null(row)).then(|| strings.value(row));
+                            // Arrow Binary page offsets cover up to PAGE_ROWS keys.
+                            if value.is_some_and(|s| {
+                                s.len()
+                                    > i32::MAX as usize / crate::series_index::samples::PAGE_ROWS
+                            }) {
+                                has_large_tag = true;
+                            }
+                            values.insert(*column_id, value.map(str::to_owned));
                         }
                     } else if let Some(filter) = &sample_partition {
                         for column_id in filter.tag_ids() {
@@ -774,6 +796,7 @@ impl PreparedData {
             merge_field_start,
             dedup_append_raw,
             sample_partition: sample_partition.map(Arc::new),
+            has_large_tag,
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
             scan_pool,
@@ -824,7 +847,6 @@ impl PreparedData {
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
             && input.filter_deleted
-            && input.series_row_selector.is_none()
             && ((!input.append_mode && input.merge_mode == MergeMode::LastRow)
                 || self.dedup_append_raw)
             && self.sample_schema.as_ref().is_some_and(|schema| {
@@ -848,7 +870,7 @@ impl PreparedData {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        scan_range_implies_time_conjuncts(&self.context, &residuals)
+        scan_range_implies_time_conjuncts(&self.context.input, &residuals)
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -892,7 +914,7 @@ impl PreparedData {
                 filters.push(filter);
             }
         }
-        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+        if scan_range_implies_time_conjuncts(&context.input, &time_conjuncts) {
             time_filters.clear();
         }
         Ok((time_filters, filters))
@@ -912,6 +934,8 @@ impl PreparedData {
             .sample_schema
             .clone()
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
+        let explicit_labels = matches!(self.labels, RawLabelSource::Explicit);
+        let has_large_tag = self.has_large_tag;
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -937,6 +961,16 @@ impl PreparedData {
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let metadata = context.input.region_metadata();
+            let allow_pages = sample_partition.is_none()
+                && (sample_schema.fields().iter().all(|field| {
+                    metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
+                }) || (explicit_labels
+                    // Tagged pages can reserve more memory than the per-series path.
+                    // A wrapper may report an infinite limit but enforce a parent budget.
+                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && output_keeps_tag_dictionary(&context)
+                    && !has_large_tag));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -955,13 +989,9 @@ impl PreparedData {
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
-                    let metadata = context.input.region_metadata();
                     let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
                     let time_range_applied = file_id.is_some() && exact_bounds;
-                    let page_batches = reader.supports_page_batches() && sample_partition.is_none()
-                        && sample_schema.fields().iter().all(|field| {
-                            metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                        });
+                    let page_batches = allow_pages && reader.supports_page_batches();
                     let mut projection = sample_projection(&schema, &context);
                     if page_batches {
                         projection.retain(|name| sample_schema.index_of(name).is_ok());
@@ -1050,10 +1080,13 @@ impl PreparedData {
                         };
                         let started = std::time::Instant::now();
                         let flat = match samples {
-                            SamplesBatch::Page(batch) => sample_page_to_flat(
-                                batch,
-                                &sample_schema,
-                            )?,
+                            SamplesBatch::Page(batch) => {
+                                let labels = explicit_labels.then(|| (
+                                    &candidates[range.clone()],
+                                    context.input.region_metadata().as_ref(),
+                                ));
+                                page_to_flat(batch, &sample_schema, labels)?
+                            }
                             SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
                             SamplesBatch::Metric { batch, id: key } => {
                                 let ordinal = candidates[range.clone()]
@@ -1096,8 +1129,16 @@ impl PreparedData {
             }
             if direct_raw {
                 let start = Instant::now();
-                let mut merged =
-                    merge_raw_float(sources, context.input.batch_size(), Some(metrics.clone()));
+                let last_row_only = matches!(
+                    context.input.series_row_selector,
+                    Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+                );
+                let mut merged = merge_raw_float(
+                    sources,
+                    context.input.batch_size(),
+                    Some(metrics.clone()),
+                    last_row_only,
+                );
                 metrics.inc_build_reader_cost(start.elapsed());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
@@ -1108,19 +1149,14 @@ impl PreparedData {
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
             // The merge eagerly polls multiple sources. Each source already times its reader.
+            let dedup = if dedup_append_raw {
+                FlatDedupMode::AppendLastRow
+            } else {
+                FlatDedupMode::Default
+            };
             let mut merged = SeqScan::merge_flat_sources(
-                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+                &context, sources, Some(&metrics), dedup, sample_schema, field_column_start,
             ).await?;
-            // Append mode skips dedup in the merge reader, but raw series reads
-            // require unique timestamps. Non-append reads use the configured merge
-            // mode above; batch reads retain append semantics.
-            if dedup_append_raw {
-                merged = Box::pin(crate::read::flat_dedup::FlatDedupReader::new(
-                    merged,
-                    crate::read::flat_dedup::FlatLastRow::new(context.input.filter_deleted),
-                    Some(metrics.dedup_metrics_reporter()),
-                ).into_stream());
-            }
             while let Some(mut batch) = merged.try_next().await? {
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
@@ -1225,6 +1261,58 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             ),
         ))
     }
+}
+
+/// Shares the decoded block unless filtering or deduplication left a sparse dictionary.
+fn compact_label_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
+    // Check occupancy only for unusually heavy values; this is not a reservation estimate.
+    const BYTES_PER_ROW: usize = 256;
+    let rows = batch.num_rows();
+    let mut compact = None;
+    for (index, array) in batch.columns().iter().enumerate() {
+        let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
+            continue;
+        };
+        // Narthex represents slot zero with null keys. Unconditional Arrow GC would
+        // drop that slot and copy even a fully referenced dictionary on every scan.
+        let values = dict.values();
+        let slots = values.len() - values.null_count();
+        let prune = slots > rows.saturating_mul(2)
+            || values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    let payload = strings.value_data().len();
+                    if payload <= rows.saturating_mul(BYTES_PER_ROW) {
+                        return false;
+                    }
+                    // Count each referenced slot once, excluding offsets and allocation padding.
+                    let used = dict.occupancy().set_indices().fold(0usize, |bytes, i| {
+                        bytes.saturating_add(strings.value(i).len())
+                    });
+                    payload > used.saturating_mul(2)
+                });
+        let retained = if prune {
+            arrow_select::dictionary::garbage_collect_dictionary::<UInt32Type>(dict)
+                .context(ComputeArrowSnafu)?
+        } else if dict.keys().values().inner().capacity()
+            > rows.saturating_mul(4 * size_of::<u32>())
+        {
+            // A small contiguous slice can still pin all block keys. Keep the shared values.
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_iter(dict.keys().iter()),
+                values.clone(),
+            )
+            .context(ComputeArrowSnafu)?
+        } else {
+            continue;
+        };
+        compact.get_or_insert_with(|| batch.columns().to_vec())[index] = Arc::new(retained);
+    }
+    let Some(arrays) = compact else {
+        return Ok(batch);
+    };
+    RecordBatch::try_new(batch.schema(), arrays).context(ComputeArrowSnafu)
 }
 
 /// Omits tags only when every predicate is enforced either on the series index
@@ -1357,7 +1445,7 @@ pub(crate) async fn compact_samples(
             let tags = HashMap::new();
             while let Some(batch) = batches.try_next().await? {
                 let flat = match batch {
-                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Page(batch) => page_to_flat(batch, &schema, None)?,
                     SamplesBatch::Metric { batch, id } => {
                         let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
                         match &partition {
@@ -1375,31 +1463,166 @@ pub(crate) async fn compact_samples(
         }));
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
-    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+    SeqScan::merge_flat_sources(
+        context,
+        sources,
+        Some(metrics),
+        FlatDedupMode::Default,
+        schema,
+        0,
+    )
+    .await
 }
 
-fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let columns = schema
+/// Tagged pages share one dictionary per page. Expanding that dictionary to plain
+/// UTF-8 for the output can overflow Arrow string offsets, so pages are only safe
+/// when every projected string tag keeps its dictionary encoding.
+fn output_keeps_tag_dictionary(context: &StreamContext) -> bool {
+    let metadata = context.input.region_metadata();
+    context
+        .input
+        .mapper
+        .output_schema()
+        .arrow_schema()
         .fields()
         .iter()
-        .map(|field| {
-            let Some(array) = batch.column_by_name(field.name()) else {
-                if field.is_nullable() {
-                    return Ok(datatypes::arrow::array::new_null_array(
-                        field.data_type(),
-                        batch.num_rows(),
-                    ));
-                }
-                return Err(invalid(format!("missing sample column {}", field.name())));
-            };
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                cast(array, field.data_type()).context(ComputeArrowSnafu)
+        .all(|field| {
+            metadata.column_by_name(field.name()).is_none_or(|column| {
+                column.semantic_type != SemanticType::Tag
+                    || !column.column_schema.data_type.is_string()
+                    || matches!(field.data_type(), DataType::Dictionary(_, _))
+            })
+        })
+}
+
+fn page_to_flat(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    labels: Option<(&[Candidate], &store_api::metadata::RegionMetadata)>,
+) -> Result<RecordBatch> {
+    let mut resolved: Option<(UInt32Array, Vec<usize>)> = None;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let array = if let Some((candidates, metadata)) = labels
+            && let Some(column) = metadata.column_by_name(field.name())
+            && column.semantic_type == SemanticType::Tag
+        {
+            if resolved.is_none() {
+                resolved = Some(resolve_page_labels(&batch, candidates)?);
             }
+            let (row_keys, entries) = resolved.as_ref().unwrap();
+            page_tag_column(row_keys, entries, candidates, column.column_id)?
+        } else if let Some(array) = batch.column_by_name(field.name()) {
+            array.clone()
+        } else if field.is_nullable() {
+            datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
+        } else {
+            return Err(invalid(format!("missing sample column {}", field.name())));
+        };
+        columns.push(if array.data_type() == field.data_type() {
+            array
+        } else {
+            cast(&array, field.data_type()).context(ComputeArrowSnafu)?
+        });
+    }
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+}
+
+/// Resolves the page's canonical sparse ID prefixes to candidate ordinals.
+fn resolve_page_labels(
+    batch: &RecordBatch,
+    candidates: &[Candidate],
+) -> Result<(UInt32Array, Vec<usize>)> {
+    let primary_key = batch
+        .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+        .ok_or_else(|| invalid(format!("missing sample column {PRIMARY_KEY_COLUMN_NAME}")))?;
+    let dictionary = primary_key
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .ok_or_else(|| invalid("invalid sample primary key column"))?;
+    let row_keys = dictionary.keys();
+    if row_keys.null_count() != 0 {
+        return Err(invalid("null sample series identity"));
+    }
+    let key_values = dictionary
+        .values()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .ok_or_else(|| invalid("invalid sample primary key dictionary"))?;
+    let mut entries = Vec::with_capacity(key_values.len());
+    for index in 0..key_values.len() {
+        if key_values.is_null(index) {
+            return Err(invalid("null sample series identity"));
+        }
+        let bytes = key_values.value(index);
+        let id = series_id(bytes)?;
+        if bytes != &encode_metric_prefix(id)[..] {
+            return Err(invalid("invalid sample series identity"));
+        }
+        let ordinal = candidates
+            .binary_search_by(|candidate| candidate.key.cmp(&id))
+            .map_err(|_| invalid("sample contains an unselected series"))?;
+        entries.push(ordinal);
+    }
+    if row_keys
+        .values()
+        .iter()
+        .any(|&key| key as usize >= entries.len())
+    {
+        return Err(invalid("invalid sample series identity"));
+    }
+    Ok((row_keys.clone(), entries))
+}
+
+fn page_tag_column(
+    row_keys: &UInt32Array,
+    entries: &[usize],
+    candidates: &[Candidate],
+    column_id: u32,
+) -> Result<ArrayRef> {
+    if column_id == ReservedColumnId::table_id() {
+        return Ok(Arc::new(UInt32Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.table_id),
+        )));
+    }
+    if column_id == ReservedColumnId::tsid() {
+        return Ok(Arc::new(UInt64Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.tsid),
+        )));
+    }
+    let entry_tags = entries
+        .iter()
+        .map(|&ordinal| {
+            candidates[ordinal]
+                .tags
+                .get(&column_id)
+                .map(|value| value.as_deref())
+                .ok_or_else(|| invalid("missing series tag"))
         })
         .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    tag_page_array(&entry_tags, row_keys)
+}
+
+fn tag_page_array(entry_tags: &[Option<&str>], row_keys: &UInt32Array) -> Result<ArrayRef> {
+    // Dictionary values share one i32 offset buffer; the builder panics if it overflows.
+    let bytes = entry_tags
+        .iter()
+        .flatten()
+        .fold(0_usize, |bytes, tag| bytes.saturating_add(tag.len()));
+    if bytes > i32::MAX as usize {
+        return Err(invalid("sample tag values exceed i32::MAX bytes"));
+    }
+    let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+    for run in row_keys.values().chunk_by(|a, b| a == b) {
+        builder.append_options(entry_tags[run[0] as usize], run.len());
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Materializes a tag column that holds one value for the whole block: one dictionary value and an

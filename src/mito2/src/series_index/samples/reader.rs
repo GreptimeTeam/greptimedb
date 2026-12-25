@@ -123,6 +123,7 @@ fn decode_nonnull_float_column(
 pub(crate) struct NarthexBlocks {
     part: NarthexBulkPart,
     schema: SchemaRef,
+    pub(crate) selection: crate::series_index::format::SampleSelection,
     next: usize,
     raw_key: Vec<u8>,
     labels: Option<crate::series_index::columnar::reader::MergeBlock>,
@@ -136,6 +137,10 @@ impl NarthexBlocks {
         keep: &mut dyn FnMut(&[u8], usize) -> Result<bool>,
     ) -> Result<bool> {
         while let Some((_, block)) = self.part.0.blocks.get(self.next) {
+            if !self.selection.includes(block.id) {
+                self.next += 1;
+                continue;
+            }
             self.raw_key = self.part.series().raw_key(block.id, &mut self.labels)?;
             match keep(&self.raw_key, block.rows as usize) {
                 Ok(true) => return Ok(true),
@@ -162,6 +167,7 @@ impl NarthexBulkPart {
         NarthexBlocks {
             part: self.clone(),
             schema,
+            selection: Default::default(),
             next: 0,
             raw_key: Vec::new(),
             labels: None,
@@ -201,6 +207,12 @@ impl NarthexBulkPart {
     }
 }
 
+#[cfg(all(test, feature = "enterprise"))]
+std::thread_local! {
+    /// Leader-tail tests poll the in-memory decoder on the current thread.
+    pub(crate) static DECODED_MEMTABLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn decode_block(
     part: &NarthexBulkPart,
     schema: &SchemaRef,
@@ -209,6 +221,8 @@ fn decode_block(
     key: &[u8],
 ) -> Result<RecordBatch> {
     let rows = block.rows as usize;
+    #[cfg(all(test, feature = "enterprise"))]
+    DECODED_MEMTABLE_ROWS.set(DECODED_MEMTABLE_ROWS.get() + rows);
     let columns = schema
         .fields()
         .iter()
@@ -1534,19 +1548,21 @@ async fn read_block(
     }
     metrics.columnar_decode += decode_started.elapsed();
     if boundary {
-        decoder.release();
         let remaining = columns
             .into_iter()
             .filter(|column| column.role != 1)
             .collect::<Vec<_>>();
-        fetch_columns(
-            reader,
-            &remaining,
-            &mut scratch.buffers,
-            reservation.as_ref(),
-            metrics,
-        )
-        .await?;
+        if !remaining.is_empty() {
+            decoder.release();
+            fetch_columns(
+                reader,
+                &remaining,
+                &mut scratch.buffers,
+                reservation.as_ref(),
+                metrics,
+            )
+            .await?;
+        }
     }
     let decode_started = Instant::now();
     if allow_float_put
@@ -2053,6 +2069,22 @@ impl PrefetchedBlocks {
     }
 }
 
+/// Whether the window is expected to hold samples of a block it cuts. A window that reaches
+/// either end of the block holds the sample there. Inside the block, one average sampling
+/// interval is enough to hold a regular sample.
+fn window_expects_samples(block: &Block, request: &SamplesReadRequest) -> bool {
+    let start = request.start.map_or(block.min, |t| t.max(block.min));
+    let end = request
+        .end
+        .map_or(block.max, |t| t.saturating_sub(1).min(block.max));
+    if start == block.min || end == block.max {
+        return true;
+    }
+    let covered = i128::from(end) - i128::from(start) + 1;
+    let span = i128::from(block.max) - i128::from(block.min);
+    covered * (i128::from(block.rows) - 1) >= span
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
@@ -2078,10 +2110,12 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
-        // A boundary block keeps the per-block plan for timestamp pruning.
+        // A block the window may well miss reads its timestamps first, so its other columns
+        // are fetched only if some rows are selected.
+        let timestamps_only = boundary && !window_expects_samples(block, request);
         let selected = payload_projection
             .columns(block, boundary || payload_projection.time)
-            .filter(|column| !boundary || column.role == 1);
+            .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
@@ -2103,7 +2137,7 @@ async fn prefetch_blocks(
             break;
         }
         size = next_size;
-        if !boundary {
+        if !timestamps_only {
             plans.push(PrefetchedBlock {
                 index: end,
                 ranges: first..ranges.len(),
