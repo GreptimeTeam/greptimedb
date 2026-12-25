@@ -44,7 +44,7 @@ use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
     RemoteObjectInfo, WriteFrame,
 };
-use crate::cache::{CacheManager, MetaValue, SstDecodedMetaKey};
+use crate::cache::{CacheManager, DecodedMeta, SstDecodedMetaKey};
 use crate::sst::file::RegionFileId;
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::test_util::sst_util::sst_region_metadata;
@@ -531,7 +531,7 @@ fn samples_tails_key(file_id: RegionFileId) -> SstDecodedMetaKey {
 
 /// Caches a decoded metadata entry of a Narthex file.
 pub(crate) async fn put_narthex_meta(manager: &CacheManager, file_id: RegionFileId) {
-    let value = MetaValue::Narthex(DecodedValue::empty_directory(10));
+    let value = DecodedMeta::Narthex(DecodedValue::empty_directory(10)).into();
     let cache = manager.sst_decoded_meta_cache.as_ref().unwrap();
     cache.insert(samples_tails_key(file_id), value).await;
 }

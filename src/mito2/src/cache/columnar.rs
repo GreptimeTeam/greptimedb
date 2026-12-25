@@ -28,8 +28,8 @@ use crate::cache::index::result_cache::{IndexResultCache, SeriesIndexKey};
 use crate::cache::sst_page::{PageReadMode, SstPageCache};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
-    CacheManagerRef, CacheStrategy, MetaValue, NarthexPrefilterBlock, PrefilterKey,
-    SstDecodedMetaCache, SstDecodedMetaKey,
+    CacheManagerRef, CacheStrategy, DecodedMeta, MetaValue, NarthexPrefilterBlock, PrefilterKey,
+    SstDecodedMetaCache, SstDecodedMetaKey, UsageRegistration,
 };
 use crate::error::Result;
 use crate::metrics::{CACHE_HIT, CACHE_MISS};
@@ -469,7 +469,8 @@ impl PartArea {
             range,
             decoded,
         });
-        if let Some(MetaValue::Narthex(entry)) = cache.get(&key).await
+        if let Some(value) = cache.get(&key).await
+            && let DecodedMeta::Narthex(entry) = value.metadata
             && let NarthexMetadata::SamplesKeyFrame(bytes) = entry.value
         {
             CACHE_HIT.with_label_values(&[SAMPLE_KEY_FRAME]).inc();
@@ -481,10 +482,11 @@ impl PartArea {
         cache
             .insert(
                 key,
-                MetaValue::Narthex(DecodedValue {
+                DecodedMeta::Narthex(DecodedValue {
                     value: NarthexMetadata::SamplesKeyFrame(bytes.clone()),
                     weight,
-                }),
+                })
+                .into(),
             )
             .await;
         Ok(bytes)
@@ -736,7 +738,9 @@ async fn lookup<T: MetadataValue>(
     cache: &SstDecodedMetaCache,
     key: &SstDecodedMetaKey,
 ) -> Option<Arc<T>> {
-    if let Some(MetaValue::Narthex(hit)) = cache.get(key).await {
+    if let Some(value) = cache.get(key).await
+        && let DecodedMeta::Narthex(hit) = value.metadata
+    {
         CACHE_HIT.with_label_values(&[COLUMNAR_META]).inc();
         Some(T::extract(hit.value))
     } else {
@@ -746,9 +750,11 @@ async fn lookup<T: MetadataValue>(
 }
 
 fn decoded_metadata_weight(cache: &SstDecodedMetaCache, bytes: usize) -> Option<u32> {
-    // The usage tracker holds another copy of the key.
-    let overhead =
-        2 * size_of::<SstDecodedMetaKey>() + size_of::<MetaValue>() + 2 * size_of::<usize>();
+    // The usage registration holds another copy of the key.
+    let overhead = 2 * size_of::<SstDecodedMetaKey>()
+        + size_of::<MetaValue>()
+        + size_of::<UsageRegistration>()
+        + 2 * size_of::<usize>();
     u32::try_from(bytes.saturating_add(overhead))
         .ok()
         .filter(|&weight| u64::from(weight) <= cache.capacity())
@@ -774,18 +780,18 @@ where
                     .map_err(|e| Uncached::Error(Arc::new(e)))?,
             );
             if let Some(weight) = decoded_metadata_weight(cache, weight(&value)) {
-                Ok(MetaValue::Narthex(DecodedValue {
+                Ok(MetaValue::from(DecodedMeta::Narthex(DecodedValue {
                     value: T::wrap(value),
                     weight,
-                }))
+                })))
             } else {
                 Err(Uncached::Value(value))
             }
         })
         .await;
-    match result {
-        Ok(MetaValue::Narthex(entry)) => Ok(T::extract(entry.value)),
-        Ok(MetaValue::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
+    match result.map(|value| value.metadata) {
+        Ok(DecodedMeta::Narthex(entry)) => Ok(T::extract(entry.value)),
+        Ok(DecodedMeta::Parquet(_)) => unreachable!("Narthex key contains Parquet metadata"),
         Err(result) => match result.as_ref() {
             Uncached::Value(value) => Ok(value.clone()),
             Uncached::Error(error) => Err(crate::error::LoadSstMetaSnafu.into_error(error.clone())),

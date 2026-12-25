@@ -707,6 +707,8 @@ impl SamplesFormatReader for SamplesReader {
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
             let mut current = Block::empty();
+            let current_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
             // Only the consumer identity is hoisted: a reservation still belongs to one block's
             // batch, so it is registered per block and released with that batch.
             let buffers_consumer = request.memory_pool.as_ref()
@@ -805,8 +807,13 @@ impl SamplesFormatReader for SamplesReader {
                             .map(|table_id| leaf.table_span(table_id));
                         let mut prefetched = PrefetchedBlocks::default();
                         for block_index in 0..leaf.len() {
-                            leaf.read(block_index, &mut current);
-                            let block = &current;
+                            let block = leaf.read(block_index, &mut current);
+                            // `current` keeps its allocation when a plain leaf follows.
+                            if let Some(reservation) = &current_reservation
+                                && leaf.scratch_size(block) > reservation.size()
+                            {
+                                reservation.try_resize(leaf.scratch_size(block)).context(crate::error::ScanMemoryExhaustedSnafu)?;
+                            }
                             row_count = row_count.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("samples row count overflow"))?;
                             block_count += 1;
                             let order = block.order(group_id);
@@ -2114,8 +2121,7 @@ async fn prefetch_blocks(
             end += 1;
             continue;
         }
-        leaf.read(index, &mut current);
-        let block = &current;
+        let block = leaf.read(index, &mut current);
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
         // A block the window may well miss reads its timestamps first, so its other columns
@@ -2159,6 +2165,8 @@ async fn prefetch_blocks(
         }
         end += 1;
     }
+    // Not needed while the ranges are fetched.
+    drop(current);
     // A single oversized block uses the existing per-block reservation and read path.
     let end = end.max(start + 1);
     let reservation = request

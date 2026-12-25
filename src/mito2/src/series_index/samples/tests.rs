@@ -1030,25 +1030,36 @@ async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
     let cached = super::CachedPage::new(Page::Leaf(blocks));
     assert!(matches!(cached, super::CachedPage::Packed(_)));
 
-    let reader = format.reader(store, handle).await.unwrap();
-    let full = reader
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut request = full_request();
-    request.start = Some(1);
-    request.end = Some(4);
-    let clipped = reader
-        .read(request)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let full = collect_rows(&full);
-    assert_eq!(full, rows);
-    assert_eq!(collect_rows(&clipped), full[1..4]);
+    let strategy = crate::cache::CacheStrategy::EnableAll(Arc::new(
+        crate::cache::CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    // Plain pages without a cache, then packed ones from a cold and a warm cache.
+    for cache in [None, strategy.narthex_cache(), strategy.narthex_cache()] {
+        let reader =
+            reader::SamplesReader::open_cached(store.clone(), handle.clone(), REGION_DIR, cache)
+                .await
+                .unwrap();
+        let full = reader
+            .read(full_request())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut request = full_request();
+        request.start = Some(1);
+        request.end = Some(4);
+        let clipped = reader
+            .read(request)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let full = collect_rows(&full);
+        assert_eq!(full, rows);
+        assert_eq!(collect_rows(&clipped), full[1..4]);
+    }
 }
 
 #[tokio::test]

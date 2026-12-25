@@ -25,6 +25,7 @@ use crate::series_index::samples::{MetricSeriesId, unsupported};
 const STORED_BITS: u32 = 21;
 const DECODED_BITS: u32 = 21;
 const NULLS_BITS: u32 = 14;
+const MAX_KINDS: usize = 1 << 8;
 
 /// A decoded and validated page as the metadata cache retains it.
 #[derive(Debug)]
@@ -90,7 +91,7 @@ pub(super) enum Leaf<'a> {
     Plain(&'a [Block]),
 }
 
-impl Leaf<'_> {
+impl<'a> Leaf<'a> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Packed(leaf) => leaf.blocks.len(),
@@ -98,16 +99,25 @@ impl Leaf<'_> {
         }
     }
 
-    /// Reads a block into `block`, reusing its column allocation.
-    pub(super) fn read(&self, index: usize, block: &mut Block) {
+    /// Returns a block. A packed one is unpacked into `scratch`, reusing its column allocation.
+    pub(super) fn read<'b>(&self, index: usize, scratch: &'b mut Block) -> &'b Block
+    where
+        'a: 'b,
+    {
         match self {
-            Self::Packed(leaf) => leaf.read(index, block),
-            Self::Plain(blocks) => {
-                let source = &blocks[index];
-                let mut columns = std::mem::take(&mut block.columns);
-                columns.clone_from(&source.columns);
-                *block = Block { columns, ..*source };
+            Self::Packed(leaf) => {
+                leaf.read(index, scratch);
+                scratch
             }
+            Self::Plain(blocks) => &blocks[index],
+        }
+    }
+
+    /// Returns the bytes that [`Leaf::read`] of `block` retains in the scratch.
+    pub(super) fn scratch_size(&self, block: &Block) -> usize {
+        match self {
+            Self::Packed(_) => block.columns.capacity() * size_of::<Column>(),
+            Self::Plain(_) => 0,
         }
     }
 
@@ -196,6 +206,10 @@ impl PackedLeaf {
         let mut columns = Vec::with_capacity(blocks.iter().map(|b| b.columns.len()).sum());
         let mut kinds = Vec::new();
         for block in blocks {
+            // Columns of a block are distinct, so more of them cannot fit the kind index.
+            if block.columns.len() > MAX_KINDS {
+                return None;
+            }
             let payload = block.columns.first()?.payload.offset;
             let first_column = narrow(columns.len())?;
             let mut next = payload;
@@ -367,11 +381,11 @@ mod tests {
     fn read_all(page: &CachedPage) -> Vec<Block> {
         let leaf = page.leaf().unwrap();
         // One block is reused, so a read must replace whatever the previous one left.
-        let mut block = Block::empty();
+        let mut scratch = Block::empty();
         (0..leaf.len())
             .rev()
             .map(|index| {
-                leaf.read(index, &mut block);
+                let block = leaf.read(index, &mut scratch);
                 assert_eq!(leaf.bounds(index), block.bounds());
                 block.clone()
             })
