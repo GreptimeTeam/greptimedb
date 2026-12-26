@@ -659,20 +659,14 @@ mod tests {
         use std::hash::{Hash, Hasher};
 
         let exprs = || -> Arc<[Expr]> { Arc::from(vec![col("__json_leaf_0").eq(lit(1_i64))]) };
-        let binding = |leaf_index: usize,
-                       leaf_type: ArrowDataType,
-                       path: &str,
-                       name: &str,
-                       id: ColumnId,
-                       synthetic: &str| MinMaxLeafBinding {
-            synthetic_name: synthetic.to_string(),
-            root_column_name: name.to_string(),
-            root_column_id: id,
-            path: vec![path.to_string()],
-            leaf_index,
-            leaf_type,
+        let base_binding = || MinMaxLeafBinding {
+            synthetic_name: "__json_leaf_0".to_string(),
+            root_column_name: "code".to_string(),
+            root_column_id: 0,
+            path: vec!["code".to_string()],
+            leaf_index: 3,
+            leaf_type: ArrowDataType::Int64,
         };
-        let base_binding = || binding(3, ArrowDataType::Int64, "code", "code", 0, "__json_leaf_0");
         let key = |bindings: Vec<MinMaxLeafBinding>| {
             PredicateKey::new_minmax_with_bindings(exprs(), bindings.into(), 0, false)
         };
@@ -680,72 +674,34 @@ mod tests {
         let bound = key(vec![base_binding()]);
 
         assert_ne!(plain, bound);
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                4,
-                ArrowDataType::Int64,
-                "code",
-                "code",
-                0,
-                "__json_leaf_0"
-            )])
-        );
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                3,
-                ArrowDataType::Utf8View,
-                "code",
-                "code",
-                0,
-                "__json_leaf_0"
-            )])
-        );
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                3,
-                ArrowDataType::Int64,
-                "other",
-                "code",
-                0,
-                "__json_leaf_0"
-            )])
-        );
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                3,
-                ArrowDataType::Int64,
-                "code",
-                "other",
-                0,
-                "__json_leaf_0"
-            )])
-        );
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                3,
-                ArrowDataType::Int64,
-                "code",
-                "code",
-                1,
-                "__json_leaf_0"
-            )])
-        );
-        assert_ne!(
-            bound,
-            key(vec![binding(
-                3,
-                ArrowDataType::Int64,
-                "code",
-                "code",
-                0,
-                "__json_leaf_1"
-            )])
-        );
+        for binding in [
+            MinMaxLeafBinding {
+                leaf_index: 4,
+                ..base_binding()
+            },
+            MinMaxLeafBinding {
+                leaf_type: ArrowDataType::Utf8View,
+                ..base_binding()
+            },
+            MinMaxLeafBinding {
+                path: vec!["other".to_string()],
+                ..base_binding()
+            },
+            MinMaxLeafBinding {
+                root_column_name: "other".to_string(),
+                ..base_binding()
+            },
+            MinMaxLeafBinding {
+                root_column_id: 1,
+                ..base_binding()
+            },
+            MinMaxLeafBinding {
+                synthetic_name: "__json_leaf_1".to_string(),
+                ..base_binding()
+            },
+        ] {
+            assert_ne!(bound, key(vec![binding]));
+        }
         assert_ne!(bound, key(vec![base_binding(), base_binding()]));
         assert_eq!(bound, key(vec![base_binding()]));
 

@@ -172,24 +172,21 @@ pub(crate) fn bind_json_leaf_predicate(
         next_name: 0,
     };
 
-    let mut changed = false;
     let mut exprs = Vec::with_capacity(predicate.exprs().len());
     for expr in predicate.exprs() {
         let transformed = expr
             .clone()
             .transform_down(|node| {
                 if let Some(bound) = builder.bind_expr(&node) {
-                    changed = true;
                     Ok(Transformed::new(bound, true, TreeNodeRecursion::Jump))
                 } else {
                     Ok(Transformed::no(node))
                 }
             })
             .ok()?;
-        changed |= transformed.transformed;
         exprs.push(transformed.data);
     }
-    if !changed || builder.bindings.is_empty() {
+    if builder.bindings.is_empty() {
         return None;
     }
 

@@ -6028,6 +6028,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json_leaf_minmax_cache_isolates_partial_projection_binding() {
+        let sst = json_leaf_behavior_sst().await;
+        let predicate = Predicate::new(vec![
+            json_leaf_i("i")
+                .is_not_null()
+                .and(json_leaf_u("u").is_null()),
+        ]);
+        // Explicit read hints exercise the storage boundary, not SQL-planner reachability.
+        let projection = |u_type| {
+            json_leaf_projection(
+                &sst,
+                JsonNativeType::Object(JsonObjectType::from([
+                    ("i".to_string(), JsonNativeType::i64()),
+                    ("u".to_string(), u_type),
+                ])),
+            )
+        };
+        let projection_a = projection(JsonNativeType::u64());
+        let projection_b = projection(JsonNativeType::i64());
+
+        let mut contexts = Vec::new();
+        for (read_cols, expected_paths) in [
+            (projection_a.clone(), vec!["i", "u"]),
+            (projection_b.clone(), vec!["i"]),
+        ] {
+            let (context, _) = json_leaf_builder(&sst, predicate.clone(), read_cols)
+                .predicate(None)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+            let bound = bind_json_leaf_predicate(
+                &predicate,
+                context.read_format().metadata(),
+                Some(sst.metadata.as_ref()),
+                context.read_format(),
+                context
+                    .reader_builder()
+                    .parquet_metadata()
+                    .file_metadata()
+                    .schema_descr(),
+            )
+            .unwrap();
+            let bindings = bound.bindings.minmax_bindings();
+            assert_eq!(
+                expected_paths,
+                bindings
+                    .iter()
+                    .map(|binding| binding.path[0].as_str())
+                    .collect::<Vec<_>>()
+            );
+            contexts.push(context);
+        }
+
+        let cache = || {
+            CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder()
+                    .index_result_cache_size(65536)
+                    .build(),
+            ))
+        };
+        let (cold_a, metrics) =
+            json_leaf_cached_groups(&sst, predicate.clone(), projection_a.clone(), cache()).await;
+        assert_eq!(vec![1], cold_a);
+        assert_eq!(
+            (1, 0),
+            (metrics.minmax_cache_miss, metrics.minmax_cache_hit)
+        );
+        let (cold_b, metrics) =
+            json_leaf_cached_groups(&sst, predicate.clone(), projection_b.clone(), cache()).await;
+        assert_eq!(vec![0, 1, 2, 3], cold_b);
+        assert_eq!(
+            (1, 0),
+            (metrics.minmax_cache_miss, metrics.minmax_cache_hit)
+        );
+
+        let shared = cache();
+        for (read_cols, expected, miss, hit) in [
+            (projection_a.clone(), &cold_a, 1, 0),
+            (projection_b.clone(), &cold_b, 1, 0),
+            (projection_b, &cold_b, 0, 1),
+            (projection_a, &cold_a, 0, 1),
+        ] {
+            let (groups, metrics) =
+                json_leaf_cached_groups(&sst, predicate.clone(), read_cols, shared.clone()).await;
+            assert_eq!(*expected, groups);
+            assert_eq!(
+                (miss, hit),
+                (metrics.minmax_cache_miss, metrics.minmax_cache_hit)
+            );
+        }
+
+        for (context, expected_u, expected_mask) in [
+            (
+                &contexts[0],
+                ScalarValue::UInt64(Some(u64::MAX - 10)),
+                false,
+            ),
+            (&contexts[1], ScalarValue::Int64(None), true),
+        ] {
+            let mut stream = context
+                .reader_builder()
+                .build(context.build_context(0, None, None, None))
+                .await
+                .unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            let projected = batch
+                .column(batch.schema().index_of("j").unwrap())
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let u = projected.column_by_name("u").unwrap();
+            assert_eq!(
+                expected_u,
+                ScalarValue::try_from_array(u.as_ref(), 0).unwrap()
+            );
+            let mask = Predicate::to_physical_expr(&predicate.exprs()[0], &batch.schema())
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .to_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                ScalarValue::Boolean(Some(expected_mask)),
+                ScalarValue::try_from_array(mask.as_ref(), 0).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_json_leaf_minmax_cache_key_tracks_leaf_mapping() {
         let sst = json_leaf_behavior_sst().await;
         let cache = CacheStrategy::EnableAll(Arc::new(

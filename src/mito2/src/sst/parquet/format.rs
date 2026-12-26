@@ -152,8 +152,8 @@ pub(crate) fn column_values_by_type(
 /// Returns min/max values of the parquet leaf at `leaf_index` as `data_type`.
 ///
 /// A row group without usable bounds contributes a typed NULL, so statistics of mixed
-/// availability still produce one array of the expected Arrow type. String values keep the
-/// Arrow string type of `data_type`.
+/// availability still produce one array of the expected Arrow type. JSON leaf strings use
+/// `Utf8View`.
 pub(crate) fn leaf_values_by_type(
     row_groups: &[impl Borrow<RowGroupMetaData>],
     data_type: &ArrowDataType,
@@ -217,7 +217,6 @@ fn leaf_values(
                     let s = String::from_utf8(bytes.to_vec()).ok();
                     Some(match data_type {
                         ArrowDataType::Utf8View if typed_strings => ScalarValue::Utf8View(s),
-                        ArrowDataType::LargeUtf8 if typed_strings => ScalarValue::LargeUtf8(s),
                         _ => ScalarValue::Utf8(s),
                     })
                 }
