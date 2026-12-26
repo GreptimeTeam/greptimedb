@@ -18,6 +18,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
 
     use api::v1::region::QueryRequest;
     use client::OutputData;
@@ -45,6 +46,23 @@ mod tests {
     use crate::standalone::GreptimeDbStandaloneBuilder;
     use crate::tests;
     use crate::tests::MockDistributedInstance;
+
+    /// Starts the real startup consistency task and waits for recovery to finish before a test
+    /// issues external CREATE FLOW requests, which intentionally wait for recovery.
+    async fn start_flow_recovery(standalone: &crate::standalone::GreptimeDbStandalone) {
+        standalone
+            .flow_engine
+            .start_flow_consistent_check_task()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !standalone.flow_engine.is_recover_done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("flow recovery should finish");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_standalone_exec_sql() {
@@ -1258,6 +1276,7 @@ mod tests {
                 .with_plugin(plugins)
                 .build()
                 .await;
+        start_flow_recovery(&standalone).await;
         let instance = standalone.fe_instance().clone();
 
         create_table(
@@ -1357,6 +1376,12 @@ mod tests {
         assert!(!pretty.contains("flow_missing_denied"), "{pretty}");
         assert!(!pretty.contains("flow_err_sql"), "{pretty}");
         assert!(!pretty.contains("flow_err_grpc"), "{pretty}");
+
+        standalone
+            .flow_engine
+            .stop_flow_consistent_check_task()
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1429,6 +1454,7 @@ mod tests {
                 .with_plugin(plugins)
                 .build()
                 .await;
+        start_flow_recovery(&standalone).await;
         let instance = standalone.fe_instance().clone();
 
         query(&instance, "CREATE DATABASE session_db").await;
@@ -1519,5 +1545,11 @@ mod tests {
             pretty.contains("flow_qual_sink") && pretty.contains("greptime.explicit_db.qual_sink"),
             "{pretty}"
         );
+
+        standalone
+            .flow_engine
+            .stop_flow_consistent_check_task()
+            .await
+            .unwrap();
     }
 }
