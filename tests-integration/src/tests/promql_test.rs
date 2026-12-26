@@ -27284,3 +27284,219 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         );
     }
 }
+
+/// `rate` and `sum_over_time` over a `[5m]` window on `TIMESTAMP(6)` and `TIMESTAMP(9)` tables
+/// decide window membership on each sample's ceiling millisecond, while rate extrapolation reads
+/// the truncated payload milliseconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_sub_millisecond_histogram_rate_and_sum_over_time_boundaries() {
+    use api::greptime_proto::io::prometheus::write::v2::histogram::Count;
+    use api::greptime_proto::io::prometheus::write::v2::{BucketSpan, Histogram};
+    use api::helper::ColumnDataTypeWrapper;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{ColumnDef, CreateTableExpr, DdlRequest, Value};
+    use common_query::native_histogram::{
+        encode_native_histogram, native_histogram_column_schema, native_histogram_value_type,
+    };
+    use common_query::prelude::{greptime_native_histogram, greptime_timestamp};
+    use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
+    use servers::query_handler::PromStoreProtocolHandler;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_sub_millisecond_histogram_boundaries",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+
+    let points = [
+        (299_001_500_i64, 0_i64, 2_u64, 4.0),
+        (299_999_500, 0, 6, 12.0),
+        (300_000_000, 1, 100, 200.0),
+    ];
+    for (metric, physical, data_type, tick_scale, job) in [
+        (
+            "native_hist_edge_us",
+            "native_hist_edge_us_phy",
+            ColumnDataType::TimestampMicrosecond,
+            1_i64,
+            "us",
+        ),
+        (
+            "native_hist_edge_ns",
+            "native_hist_edge_ns_phy",
+            ColumnDataType::TimestampNanosecond,
+            1_000_i64,
+            "ns",
+        ),
+    ] {
+        let (histogram_type, histogram_extension) =
+            ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
+                .unwrap()
+                .into_parts();
+        GrpcQueryHandler::do_query(
+            instance.as_ref(),
+            GrpcRequest::Ddl(DdlRequest {
+                expr: Some(DdlExpr::CreateTable(CreateTableExpr {
+                    catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                    schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+                    table_name: physical.to_string(),
+                    column_defs: vec![
+                        ColumnDef {
+                            name: greptime_timestamp().to_string(),
+                            data_type: data_type as i32,
+                            semantic_type: SemanticType::Timestamp as i32,
+                            ..Default::default()
+                        },
+                        ColumnDef {
+                            name: greptime_native_histogram().to_string(),
+                            data_type: histogram_type as i32,
+                            is_nullable: true,
+                            semantic_type: SemanticType::Field as i32,
+                            datatype_extension: histogram_extension,
+                            ..Default::default()
+                        },
+                    ],
+                    time_index: greptime_timestamp().to_string(),
+                    table_options: [("physical_metric_table".to_string(), "true".to_string())]
+                        .into(),
+                    engine: "metric".to_string(),
+                    ..Default::default()
+                })),
+            }),
+            QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+
+        let timestamp = |tick_us: i64, extra_ticks: i64| {
+            let tick = tick_us * tick_scale + extra_ticks;
+            if data_type == ColumnDataType::TimestampMicrosecond {
+                ValueData::TimestampMicrosecondValue(tick)
+            } else {
+                ValueData::TimestampNanosecondValue(tick)
+            }
+        };
+        let schema = vec![
+            ColumnSchema {
+                column_name: greptime_timestamp().to_string(),
+                datatype: data_type as i32,
+                semantic_type: SemanticType::Timestamp as i32,
+                ..Default::default()
+            },
+            native_histogram_column_schema().unwrap(),
+            ColumnSchema {
+                column_name: "job".to_string(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+            ColumnSchema {
+                column_name: "host".to_string(),
+                datatype: ColumnDataType::String as i32,
+                semantic_type: SemanticType::Tag as i32,
+                ..Default::default()
+            },
+        ];
+        let rows = points
+            .iter()
+            .map(|&(tick_us, extra_ticks, count, sum)| {
+                let histogram = encode_native_histogram(&Histogram {
+                    count: Some(Count::CountInt(count)),
+                    sum,
+                    schema: 0,
+                    positive_spans: vec![BucketSpan {
+                        offset: 0,
+                        length: 2,
+                    }],
+                    positive_deltas: vec![(count / 2) as i64, 0],
+                    ..Default::default()
+                })
+                .unwrap();
+                Row {
+                    values: vec![
+                        Value {
+                            value_data: Some(timestamp(tick_us, extra_ticks)),
+                        },
+                        Value {
+                            value_data: Some(histogram),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue(job.to_string())),
+                        },
+                        Value {
+                            value_data: Some(ValueData::StringValue("a".to_string())),
+                        },
+                    ],
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut ctx = QueryContext::with_db_name(None);
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, physical.to_string());
+        let written = match instance
+            .write(
+                RowInsertRequests {
+                    inserts: vec![RowInsertRequest {
+                        table_name: metric.to_string(),
+                        rows: Some(Rows { schema, rows }),
+                    }],
+                },
+                Arc::new(ctx),
+                true,
+            )
+            .await
+            .unwrap()
+            .data
+        {
+            OutputData::AffectedRows(rows) => rows,
+            other => panic!("{metric}: unexpected write output: {other:?}"),
+        };
+        assert_eq!(written, points.len(), "{metric}");
+
+        let labels = vec!["host=a".to_string(), format!("job={job}")];
+        // The two samples in the `(0, 300s]` window have payload times `299001ms` and
+        // `299999ms`, both with their window time `<= 300s` and one with a truncated payload.
+        let rate_factor = 1_498.0 / 998.0 / 300.0;
+        for (sql, expected) in [
+            (
+                format!("TQL EVAL (300, 600, '300s') rate({metric}[5m])"),
+                vec![(
+                    300_000,
+                    labels.clone(),
+                    4.0 * rate_factor,
+                    8.0 * rate_factor,
+                )],
+            ),
+            (
+                format!("TQL EVAL (300, 600, '300s') sum_over_time({metric}[5m])"),
+                vec![
+                    (300_000, labels.clone(), 8.0, 16.0),
+                    (600_000, labels.clone(), 100.0, 200.0),
+                ],
+            ),
+        ] {
+            observer.clear();
+            let output = native_tql_output(&instance, &sql, true).await;
+            let rows = histogram_label_rows(output).await;
+            assert!(
+                observer.fused().is_some(),
+                "{sql} was answered without a fused node: {}",
+                display_plan_tree(&observer.root_plan())
+            );
+            assert_eq!(rows.len(), expected.len(), "{sql}: {rows:?}");
+            for (row, expected) in rows.iter().zip(&expected) {
+                assert_eq!(row.0, expected.0, "{sql}: {rows:?}");
+                assert_eq!(row.1, expected.1, "{sql}: {rows:?}");
+                for (name, actual, expected) in
+                    [("count", row.2, expected.2), ("sum", row.3, expected.3)]
+                {
+                    assert!(
+                        (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+                        "{sql}: {name} {actual} != {expected}: {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+}

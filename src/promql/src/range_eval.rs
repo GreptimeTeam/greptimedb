@@ -537,6 +537,10 @@ struct FieldSamples {
     head: usize,
     /// Native histogram samples, kept apart from the floats as Prometheus does.
     histograms: Vec<(i64, FloatHistogram)>,
+    /// The window time of each histogram in `histograms`, aligned with it, and the number of
+    /// floats queued before it, when window membership is decided on a finer time than payloads:
+    /// for raw input finer than a millisecond ([`crate::raw_time`]).
+    histogram_windows: Option<Vec<(i64, u64)>>,
     /// Histograms before `histogram_head` are behind every remaining window; their payloads are
     /// released by [`advance_histograms`](Self::advance_histograms).
     histogram_head: usize,
@@ -582,6 +586,9 @@ impl FieldSamples {
             * std::mem::size_of::<i64>()
             + self.values.capacity() * std::mem::size_of::<f64>()
             + self.histograms.capacity() * std::mem::size_of::<(i64, FloatHistogram)>()
+            + self.histogram_windows.as_ref().map_or(0, |windows| {
+                windows.capacity() * std::mem::size_of::<(i64, u64)>()
+            })
             + self.resets.capacity() * std::mem::size_of::<CounterReset>()
             + self.histogram_bytes
     }
@@ -619,6 +626,17 @@ impl FieldSamples {
             windows.push(window);
         }
         self.values.push(value);
+    }
+
+    /// Appends one valid histogram sample with the time its window membership is decided on,
+    /// charging its heap payload.
+    fn push_histogram(&mut self, timestamp: i64, window: Option<i64>, histogram: FloatHistogram) {
+        self.histogram_bytes = self.histogram_bytes.saturating_add(histogram.heap_bytes());
+        let floats_before = self.base + self.timestamps.len() as u64;
+        if let Some(windows) = self.histogram_windows.as_mut() {
+            windows.push((window.unwrap_or(timestamp), floats_before));
+        }
+        self.histograms.push((timestamp, histogram));
     }
 
     /// Same as calling [`push`](Self::push) once per sample.
@@ -676,7 +694,33 @@ impl FieldSamples {
             .map(|(_, histogram)| histogram.heap_bytes())
             .sum();
         self.histogram_bytes = self.histogram_bytes.saturating_sub(dropped);
+        if let Some(windows) = self.histogram_windows.as_mut() {
+            windows.drain(..head);
+        }
         self.histograms.drain(..head);
+    }
+
+    /// The number of histograms from `histogram_head` whose window time is at or before `bound`.
+    fn histogram_prefix(&self, bound: i128) -> usize {
+        let head = self.histogram_head;
+        match self.histogram_windows.as_deref() {
+            Some(windows) => {
+                windows[head..].partition_point(|&(timestamp, _)| i128::from(timestamp) <= bound)
+            }
+            None => self.histograms[head..]
+                .partition_point(|(timestamp, _)| i128::from(*timestamp) <= bound),
+        }
+    }
+
+    /// The window time of the earliest retained histogram.
+    fn first_histogram_window_time(&self) -> Option<i64> {
+        (self.histogram_head < self.histograms.len()).then(|| {
+            self.histogram_windows
+                .as_ref()
+                .map_or(self.histograms[self.histogram_head].0, |windows| {
+                    windows[self.histogram_head].0
+                })
+        })
     }
 
     /// The resets inside the window holding `len` samples from `head`.
@@ -840,8 +884,10 @@ impl RangeEvaluator {
     /// Reads raw chunks whose timestamps are in `unit`.
     pub fn with_raw_time_unit(mut self, unit: RawTimeUnit) -> Self {
         self.raw_time_unit = unit;
+        let finer = !unit.is_whole_millis();
         for field in &mut self.fields {
-            field.windows = (!unit.is_whole_millis()).then(Vec::new);
+            field.windows = finer.then(Vec::new);
+            field.histogram_windows = finer.then(Vec::new);
         }
         self
     }
@@ -1420,9 +1466,7 @@ impl RangeEvaluator {
             let mut stale = false;
             for field in &mut samples {
                 let sample = field.next().expect("field length checked by the caller");
-                if matches!(sample, SampleRef::Histogram(_))
-                    && (self.function.is_none() || windows.is_some())
-                {
+                if matches!(sample, SampleRef::Histogram(_)) && self.function.is_none() {
                     return Err(DataFusionError::NotImplemented(
                         "range evaluation of histogram samples".into(),
                     ));
@@ -1447,7 +1491,7 @@ impl RangeEvaluator {
                 && row
                     .iter()
                     .any(|sample| matches!(sample, SampleRef::Histogram(_)))
-                && self.decided_window_reads(shifted)
+                && self.decided_window_reads(window.unwrap_or(shifted))
             {
                 return Err(DataFusionError::NotImplemented(format!(
                     "the {} range modifier over native histogram samples",
@@ -1467,9 +1511,7 @@ impl RangeEvaluator {
                         if !raw && h.reset_hint != CounterResetHint::Gauge {
                             h.reset_hint = CounterResetHint::Unknown;
                         }
-                        field.histogram_bytes =
-                            field.histogram_bytes.saturating_add(h.heap_bytes());
-                        field.histograms.push((shifted, h));
+                        field.push_histogram(shifted, window, h);
                     }
                 }
             }
@@ -1583,14 +1625,15 @@ impl RangeEvaluator {
             for field in &mut self.fields {
                 field.head += field.window_times()[field.head..]
                     .partition_point(|&timestamp| i128::from(timestamp) <= lower);
-                field.histogram_head += field.histograms[field.histogram_head..]
-                    .partition_point(|(timestamp, _)| i128::from(*timestamp) <= lower);
-                let first_histogram = field.histograms.get(field.histogram_head);
-                for &timestamp in field
+                let expired = field.histogram_prefix(lower);
+                field.histogram_head += expired;
+                let first_histogram = field.first_histogram_window_time();
+                for timestamp in field
                     .window_times()
                     .get(field.head)
+                    .copied()
                     .into_iter()
-                    .chain(first_histogram.map(|(timestamp, _)| timestamp))
+                    .chain(first_histogram)
                 {
                     earliest = Some(earliest.map_or(timestamp, |min: i64| min.min(timestamp)));
                 }
@@ -1638,9 +1681,9 @@ impl RangeEvaluator {
                     let batched = !delta
                         && self.batch.is_some()
                         && !self.fields.iter().any(|field| {
-                            field.histograms.get(field.histogram_head).is_some_and(
-                                |(timestamp, _)| i128::from(*timestamp) <= i128::from(eval_ts),
-                            )
+                            field
+                                .first_histogram_window_time()
+                                .is_some_and(|timestamp| timestamp <= eval_ts)
                         });
                     if batched && let Some(kernel) = self.batch.as_mut() {
                         accumulate(&mut self.pending, state.cursor, eval_ts, &self.fields);
@@ -1799,8 +1842,13 @@ impl RowEvaluator<'_> {
                 parameter,
             });
             let histograms = &field.histograms[field.histogram_head..];
-            let histograms = &histograms
-                [..histograms.partition_point(|(timestamp, _)| *timestamp <= window_end)];
+            let histograms = &histograms[..field.histogram_prefix(i128::from(window_end))];
+            let order = field.histogram_windows.as_ref().map(|windows| {
+                (
+                    field.base + field.head as u64,
+                    &windows[field.histogram_head..field.histogram_head + histograms.len()],
+                )
+            });
             row.push(match self.function {
                 Some(function) if !histograms.is_empty() => histogram::evaluate(
                     function,
@@ -1811,6 +1859,7 @@ impl RowEvaluator<'_> {
                     self.offset_ms,
                     &mut *self.kernel,
                     self.annotations,
+                    order,
                 )?,
                 _ => floats.and_then(|window| (self.kernel)(window).map(GridSample::Float)),
             });
