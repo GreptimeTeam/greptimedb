@@ -813,10 +813,11 @@ impl ObjectStoreLogStore {
 
     /// Takes the bytes of `entries` from the append budget, or the whole budget
     /// when they exceed it, and waits while the pending appends leave too
-    /// little of it. A wait fails once the store is stopped or records a
-    /// terminal error, at once or within a flush interval while the store
-    /// lacks the I/O permission, and once the actor failed its unindexed work
-    /// for lack of it.
+    /// little of it. A wait does not start while the store lacks the I/O
+    /// permission, and fails once the store is stopped or records a terminal
+    /// error. When it gets the bytes and after every flush interval until then,
+    /// it also fails if the permission is absent, or if the actor failed its
+    /// unindexed work for lack of it since the wait began.
     async fn charge_append(&self, entries: &[Entry]) -> Result<Arc<AppendCharge>> {
         let requested = entries.iter().map(Entry::estimated_size).sum::<usize>();
         let charged = requested.min(MAX_PENDING_APPEND_BYTES) as u32;
