@@ -131,6 +131,7 @@ async fn test_partition_filter_basic_with_format(flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     new_partition_expr.clone(),
                 ),
@@ -243,6 +244,7 @@ async fn test_partition_filter_iceberg_hash_with_format(flat_format: bool) {
         .handle_request(
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
+                requirements: store_api::region_request::RegionRequirements::empty(),
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
                     hash_expr.clone(),
                 ),

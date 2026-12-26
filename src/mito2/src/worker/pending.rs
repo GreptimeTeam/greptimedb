@@ -256,7 +256,10 @@ impl RegionQueue {
 
 #[cfg(test)]
 mod tests {
-    use store_api::region_request::{EnterStagingRequest, RegionCloseRequest, RegionFlushRequest};
+    use store_api::region_request::{
+        EnterStagingRequest, RegionCloseRequest, RegionFlushRequest, RegionRequirements,
+        StagingPartitionDirective,
+    };
     use tokio::sync::oneshot;
 
     use super::*;
@@ -301,9 +304,12 @@ mod tests {
         let flush = || ddl(region_id, DdlRequest::Flush(RegionFlushRequest::default()));
         let staging = ddl(
             region_id,
-            DdlRequest::EnterStaging(EnterStagingRequest::with_partition_expr(
-                "a > 1".to_string(),
-            )),
+            DdlRequest::EnterStaging(EnterStagingRequest {
+                partition_directive: StagingPartitionDirective::UpdatePartitionExpr(
+                    "a > 1".to_string(),
+                ),
+                requirements: RegionRequirements::empty(),
+            }),
         );
 
         pending.enqueue_edit(edit(region_id).0).unwrap();

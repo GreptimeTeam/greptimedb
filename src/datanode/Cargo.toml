@@ -84,5 +84,5 @@ common-query.workspace = true
 common-test-util.workspace = true
 datafusion-common.workspace = true
 log-store = { workspace = true, features = ["testing"] }
-mito2 = { workspace = true, features = ["test"] }
+mito2 = { workspace = true, features = ["test", "test-shared-fs-region-migration"] }
 session.workspace = true

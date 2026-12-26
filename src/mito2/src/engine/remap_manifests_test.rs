@@ -26,7 +26,8 @@ use object_store::layers::mock::{
 use partition::expr::{PartitionExpr, col};
 use store_api::region_engine::{RegionEngine, RemapManifestsRequest, SettableRegionRoleState};
 use store_api::region_request::{
-    EnterStagingRequest, RegionFlushRequest, RegionRequest, StagingPartitionDirective,
+    EnterStagingRequest, RegionFlushRequest, RegionRequest, RegionRequirements,
+    StagingPartitionDirective,
 };
 use store_api::storage::{FileId, RegionId};
 
@@ -308,6 +309,7 @@ async fn test_split_reuses_only_current_committed_manifest() {
             source,
             RegionRequest::EnterStaging(EnterStagingRequest {
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(left),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await
@@ -447,6 +449,7 @@ async fn test_merge_replay_cannot_overwrite_new_staging_session(#[case] direct: 
                     source,
                     RegionRequest::EnterStaging(EnterStagingRequest {
                         partition_directive: StagingPartitionDirective::RejectAllWrites,
+                        requirements: RegionRequirements::empty(),
                     }),
                 )
                 .await
@@ -547,6 +550,7 @@ async fn test_remap_replays_lost_response_before_later_commit() {
             region_id,
             RegionRequest::EnterStaging(EnterStagingRequest {
                 partition_directive: StagingPartitionDirective::UpdatePartitionExpr(expr.clone()),
+                requirements: RegionRequirements::empty(),
             }),
         )
         .await

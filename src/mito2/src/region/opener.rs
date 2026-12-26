@@ -302,17 +302,7 @@ impl RegionOpener {
             reason: "missing region options before requirement check".to_string(),
         })?;
         let object_store = get_object_store(&options.storage, &self.object_store_manager)?;
-
-        ensure!(
-            supports_open_region_object_storage_requirement(&object_store),
-            error::RegionRequirementSnafu {
-                region_id: self.region_id,
-                requirement: "object storage",
-                reason: "region data must be accessible from another datanode",
-            }
-        );
-
-        Ok(())
+        ensure_object_store_requirements(self.region_id, &object_store, requirements)
     }
 
     /// Sets the cache manager for the region.
@@ -811,13 +801,31 @@ pub(crate) fn provider_from_wal_options<S: LogStore>(
     }
 }
 
+/// Ensures the object store of a region satisfies `requirements`.
+pub(crate) fn ensure_object_store_requirements(
+    region_id: RegionId,
+    object_store: &ObjectStore,
+    requirements: RegionRequirements,
+) -> Result<()> {
+    ensure!(
+        !requirements.object_storage || supports_object_storage_requirement(object_store),
+        error::RegionRequirementSnafu {
+            region_id,
+            requirement: "object storage",
+            reason: "region data must be accessible from another datanode",
+        }
+    );
+
+    Ok(())
+}
+
 #[cfg(not(feature = "test-shared-fs-region-migration"))]
-fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+fn supports_object_storage_requirement(object_store: &ObjectStore) -> bool {
     is_object_storage(object_store)
 }
 
 #[cfg(feature = "test-shared-fs-region-migration")]
-fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -> bool {
+fn supports_object_storage_requirement(object_store: &ObjectStore) -> bool {
     // Integration tests can configure multiple datanodes to share the same
     // temporary home dir. That makes file storage accessible to all test
     // datanodes, but production file storage still does not satisfy this
@@ -1718,8 +1726,7 @@ mod tests {
 
     use super::{
         initial_pruned_entry_id, maybe_upgrade_json2_layout, preload_sst_meta_cache_for_files,
-        provider_from_wal_options, sanitize_region_options,
-        supports_open_region_object_storage_requirement,
+        provider_from_wal_options, sanitize_region_options, supports_object_storage_requirement,
     };
     use crate::cache::CacheManager;
     use crate::cache::file_cache::{FileType, IndexKey};
@@ -1839,26 +1846,22 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "test-shared-fs-region-migration"))]
-    fn test_open_requirement_rejects_fs_object_store() {
+    fn test_object_storage_requirement_rejects_fs_object_store() {
         let object_store = build_fs_object_store();
 
-        assert!(!supports_open_region_object_storage_requirement(
-            &object_store
-        ));
+        assert!(!supports_object_storage_requirement(&object_store));
     }
 
     #[test]
     #[cfg(feature = "test-shared-fs-region-migration")]
-    fn test_open_requirement_accepts_shared_fs_object_store_for_tests() {
+    fn test_object_storage_requirement_accepts_shared_fs_object_store_for_tests() {
         let object_store = build_fs_object_store();
 
-        assert!(supports_open_region_object_storage_requirement(
-            &object_store
-        ));
+        assert!(supports_object_storage_requirement(&object_store));
     }
 
     #[test]
-    fn test_open_requirement_accepts_s3_object_store() {
+    fn test_object_storage_requirement_accepts_s3_object_store() {
         let object_store = ObjectStore::new(
             S3::default()
                 .bucket("test-bucket")
@@ -1867,9 +1870,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(supports_open_region_object_storage_requirement(
-            &object_store
-        ));
+        assert!(supports_object_storage_requirement(&object_store));
     }
 
     #[test]

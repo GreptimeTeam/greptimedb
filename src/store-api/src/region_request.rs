@@ -2312,15 +2312,9 @@ impl StagingPartitionDirective {
 pub struct EnterStagingRequest {
     /// The staging partition directive of the region.
     pub partition_directive: StagingPartitionDirective,
-}
-
-impl EnterStagingRequest {
-    /// Builds an enter-staging request with a partition expression directive.
-    pub fn with_partition_expr(partition_expr: String) -> Self {
-        Self {
-            partition_directive: StagingPartitionDirective::UpdatePartitionExpr(partition_expr),
-        }
-    }
+    /// Storage requirement for this staging transition.
+    /// Empty requirements do not demand object storage.
+    pub requirements: RegionRequirements,
 }
 
 /// This request is used as part of the region repartition.
