@@ -24,7 +24,10 @@ use datatypes::arrow::array::{Array, AsArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::{ConcreteDataType, DataType};
-use datatypes::schema::{Schema, SchemaRef};
+use datatypes::schema::{
+    STRING_DICTIONARY_TYPE, Schema, SchemaRef, replace_single_json_leaf, set_arrow_field_type,
+};
+use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::Value;
 use datatypes::vectors::json::json2_physical_data_type;
 use snafu::{OptionExt, ResultExt};
@@ -235,6 +238,38 @@ impl FlatProjectionMapper {
             ));
         }
         self
+    }
+
+    pub(crate) fn try_apply_physical_type(&mut self, name: &str, ty: &ArrowDataType) -> Option<()> {
+        let column = self.metadata.column_by_name(name)?;
+        if column.semantic_type != SemanticType::Field {
+            return None;
+        }
+        let id = column.column_id;
+        let field = self
+            .output_schema
+            .arrow_schema()
+            .field_with_name(name)
+            .ok()?;
+        let expected = match self.read_cols.json_target_type(id) {
+            Some(JsonNativeType::Object(_)) => replace_single_json_leaf(
+                field.data_type(),
+                &ArrowDataType::Utf8View,
+                &STRING_DICTIONARY_TYPE,
+            )?,
+            None if field.data_type() == &ArrowDataType::Utf8 => STRING_DICTIONARY_TYPE.clone(),
+            _ => return None,
+        };
+        if ty != &expected {
+            return None;
+        }
+        let mut input = self.input_arrow_schema.clone();
+        set_arrow_field_type(Arc::make_mut(&mut input), name, ty)?;
+        Arc::make_mut(&mut self.output_schema).set_arrow_field_type(name, ty)?;
+        Arc::make_mut(&mut self.read_cols.physical_field_overrides)
+            .insert(id, input.fields().find(name)?.1.clone());
+        self.input_arrow_schema = input;
+        Some(())
     }
 
     /// Returns the metadata that created the mapper.
@@ -490,7 +525,6 @@ mod tests {
     use store_api::storage::RegionId;
 
     use super::*;
-    use datatypes::types::json_type::JsonNativeType;
 
     #[test]
     fn test_json2_root_hint_uses_output_type_before_merge()
@@ -557,6 +591,61 @@ mod tests {
                 column_id: 1,
             });
         Arc::new(builder.build().unwrap())
+    }
+
+    #[test]
+    fn test_physical_hint_for_string_field() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 0));
+        for (id, name, role) in [
+            (0, "tag", SemanticType::Tag),
+            (1, "host", SemanticType::Field),
+        ] {
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
+                semantic_type: role,
+                column_id: id,
+            });
+        }
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![0]);
+
+        let mut mapper = FlatProjectionMapper::new(&Arc::new(builder.build()?), [0, 1, 2])?;
+        assert!(
+            mapper
+                .try_apply_physical_type("tag", &STRING_DICTIONARY_TYPE)
+                .is_none()
+        );
+        assert!(
+            mapper
+                .try_apply_physical_type("ts", &STRING_DICTIONARY_TYPE)
+                .is_none()
+        );
+        assert!(
+            mapper
+                .try_apply_physical_type("host", &ArrowDataType::Int32)
+                .is_none()
+        );
+        assert!(mapper.read_columns().physical_field_overrides.is_empty());
+        assert!(
+            mapper
+                .try_apply_physical_type("host", &STRING_DICTIONARY_TYPE)
+                .is_some()
+        );
+        assert_eq!(
+            mapper.output_schema().arrow_schema().field(1).data_type(),
+            &*STRING_DICTIONARY_TYPE
+        );
+        Ok(())
     }
 
     #[test]

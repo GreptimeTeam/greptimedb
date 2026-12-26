@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use arrow::array::{ArrayRef, AsArray};
+use arrow::compute::{cast, take};
 use arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
     DurationSecondType, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
@@ -21,6 +22,7 @@ use arrow::datatypes::{
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow::downcast_dictionary_array;
+use arrow::error::ArrowError;
 use arrow_array::Array;
 use common_time::time::Time;
 use common_time::{Duration, Timestamp};
@@ -135,6 +137,25 @@ pub fn duration_array_value(array: &ArrayRef, i: usize) -> Duration {
     Duration::new(v, time_unit.into())
 }
 
+/// Arrow 59's Utf8 dictionary to Utf8View fast path checks null keys but
+/// ignores null dictionary values. Decode those values before gathering rows.
+pub fn cast_string_array(array: &dyn Array, target: &DataType) -> Result<ArrayRef, ArrowError> {
+    if target == &DataType::Utf8View
+        && let Some(dict) = array.as_any_dictionary_opt()
+        && dict.values().data_type() == &DataType::Utf8
+        && dict.values().null_count() != 0
+    {
+        let values = cast(dict.values(), target)?;
+        return take(values.as_ref(), dict.keys(), None);
+    }
+    cast(array, target)
+}
+
+/// Whether an Arrow dictionary has integer keys and UTF-8 string values.
+pub(crate) fn is_string_dictionary(ty: &DataType) -> bool {
+    matches!(ty, DataType::Dictionary(key, value) if key.is_dictionary_key_type() && value.is_string())
+}
+
 /// Get the string value at index `i` for string or dictionary-encoded string arrays.
 ///
 /// Returns `None` when the array type is not a string type or the value is null.
@@ -156,9 +177,7 @@ pub fn string_array_value_at_index(array: &ArrayRef, i: usize) -> Option<&str> {
             let array = array.as_string_view();
             array.is_valid(i).then(|| array.value(i))
         }
-        DataType::Dictionary(key_type, value_type)
-            if key_type.is_integer() && value_type.is_string() =>
-        {
+        ty if is_string_dictionary(ty) => {
             downcast_dictionary_array! {
                 array => string_array_value_at_index(array.values(), array.key(i)?),
                 _ => None,
@@ -191,9 +210,7 @@ pub fn is_string_null_at(array: &ArrayRef, i: usize) -> bool {
             let array = array.as_string_view();
             !array.is_valid(i)
         }
-        DataType::Dictionary(key_type, value_type)
-            if key_type.is_integer() && value_type.is_string() =>
-        {
+        ty if is_string_dictionary(ty) => {
             downcast_dictionary_array! {
                 array => array
                     .key(i)
