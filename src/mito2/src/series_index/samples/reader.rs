@@ -54,9 +54,10 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    CachedPage, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest,
-    MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit,
-    ValueColumn, codec, histogram, invalid, is_seekable_float, require, unsupported,
+    CachedPage, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
+    GRID_TIME_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, is_seekable_float,
+    require, unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -114,6 +115,7 @@ fn decode_nonnull_float_column(
             Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
         }
         DECIMAL_FLOAT64_ENCODING => Ok(codec::decode_decimal_float(bytes, rows, selected)?.into()),
+        DECIMAL_PLANES_ENCODING => Ok(codec::decode_decimal_planes(bytes, rows, selected)?.into()),
         FLOAT64_ENCODING => Ok(
             ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
                 .slice(selected.start, selected.len()),

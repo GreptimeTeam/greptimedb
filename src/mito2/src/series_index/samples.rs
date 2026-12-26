@@ -209,6 +209,8 @@ const FLOAT64_ENCODING: u16 = 5;
 const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
 /// Sample column encoding ID for Float64 values stored as bit-packed decimal deltas.
 const DECIMAL_FLOAT64_ENCODING: u16 = 10;
+/// Sample column encoding ID for Float64 values stored as byte planes of decimal deltas.
+const DECIMAL_PLANES_ENCODING: u16 = 12;
 /// Sample column encoding ID for timestamps stored as a grid and the rows that miss it.
 const GRID_TIME_ENCODING: u16 = 11;
 
@@ -216,7 +218,7 @@ const GRID_TIME_ENCODING: u16 = 11;
 fn is_seekable_float(encoding: u16) -> bool {
     matches!(
         encoding,
-        SHUFFLED_FLOAT64_ENCODING | DECIMAL_FLOAT64_ENCODING
+        SHUFFLED_FLOAT64_ENCODING | DECIMAL_FLOAT64_ENCODING | DECIMAL_PLANES_ENCODING
     )
 }
 impl ValueColumn {

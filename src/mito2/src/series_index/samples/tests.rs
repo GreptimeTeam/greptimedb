@@ -1091,6 +1091,14 @@ fn pack_decimal(values: &[f64]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn decimal_planes(values: &[f64]) -> Vec<u8> {
+    let mut packer = codec::DecimalPacker::default();
+    packer.prepare(values).unwrap();
+    let mut bytes = Vec::new();
+    packer.append_planes(&mut bytes);
+    bytes
+}
+
 #[test]
 fn frozen_decimal_float_bytes() {
     let header = |first: i64, min: i64, bits: u8| {
@@ -1099,7 +1107,11 @@ fn frozen_decimal_float_bytes() {
     let cases = [
         (
             vec![100.0, 150.0, 201.0, 250.0],
-            [vec![0], header(100, 49, 2), vec![0x09]].concat(),
+            [vec![0, 0], header(100, 49, 2), vec![0x09]].concat(),
+        ),
+        (
+            vec![8193.0, 12289.0, 4097.0],
+            [vec![0, 12], header(8193, -2, 2), vec![0x03]].concat(),
         ),
         (
             vec![0.75, 0.5, 0.25],
@@ -1116,9 +1128,27 @@ fn frozen_decimal_float_bytes() {
 }
 
 #[test]
+fn frozen_decimal_planes_bytes() {
+    let values = [81.93, 122.89, 40.97, 10526.73];
+    let bytes = [&[2, 12, 2][..], &8193i64.to_le_bytes(), &[2, 3, 0, 0, 0, 2]].concat();
+    assert_eq!(bytes, decimal_planes(&values));
+    assert_eq!(
+        values.to_vec(),
+        codec::decode_decimal_planes(&bytes, 4, 0..4).unwrap()
+    );
+}
+
+#[test]
 fn decimal_float_restores_every_range() {
     let counter = |i: i64| (300_000 + i * 50 + (i * i) % 97) as f64;
-    let cases: [(&str, Vec<f64>); 7] = [
+    let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let cases: [(&str, Vec<f64>); 8] = [
+        (
+            "whole pages above an odd start",
+            (0..700)
+                .map(|i| (7 + (i * i % 89 - 40) * 4096) as f64)
+                .collect(),
+        ),
         ("counter", (0..700).map(counter).collect()),
         (
             "falling gauge",
@@ -1147,19 +1177,18 @@ fn decimal_float_restores_every_range() {
     for (name, values) in cases {
         let bytes = pack_decimal(&values).expect(name);
         let rows = values.len();
+        let linear = bytes[0] & 0x80 != 0;
+        let planes = (!linear).then(|| decimal_planes(&values));
         if name.starts_with("widest") {
-            assert_eq!(55, bytes[17]);
+            assert_eq!(55, bytes[18]);
         }
         for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
             let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
-            assert_eq!(
-                values[selected]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>(),
-                decoded.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "{name}"
-            );
+            assert_eq!(bits(&values[selected.clone()]), bits(&decoded), "{name}");
+            if let Some(planes) = &planes {
+                let decoded = codec::decode_decimal_planes(planes, rows, selected.clone()).unwrap();
+                assert_eq!(bits(&values[selected]), bits(&decoded), "{name}");
+            }
         }
         // Damage is refused whichever rows are selected.
         for damaged in [&bytes[..bytes.len() - 1], &[&bytes[..], &[0]].concat()] {
@@ -1168,8 +1197,15 @@ fn decimal_float_restores_every_range() {
                 "{name}"
             );
         }
-        // Exponent, high bytes of the first value and of the smallest delta, bit width.
-        for (at, value) in [(0, bytes[0] | 0x7f), (8, 0x40), (16, 0x40), (17, 57)] {
+        // Exponent, high bytes of the first value and of the smallest delta, bit width. A block
+        // with a constant delta has no shift before them.
+        let header = usize::from(!linear);
+        for (at, value) in [
+            (0, bytes[0] | 0x7f),
+            (header + 8, 0x40),
+            (header + 16, 0x40),
+            (header + 17, 57),
+        ] {
             let mut damaged = bytes.clone();
             damaged[at] = value;
             assert!(
@@ -1177,12 +1213,32 @@ fn decimal_float_restores_every_range() {
                 "{name} at {at}"
             );
         }
+        if let Some(planes) = planes {
+            for damaged in [&planes[..planes.len() - 1], &[&planes[..], &[0]].concat()] {
+                assert!(
+                    codec::decode_decimal_planes(damaged, rows, 0..1).is_err(),
+                    "{name}"
+                );
+            }
+            // Exponent, shift, number of planes, high byte of the first value.
+            for (at, value) in [(0, 13), (1, 56), (2, 8), (10, 0x40)] {
+                let mut damaged = planes.clone();
+                damaged[at] = value;
+                assert!(
+                    codec::decode_decimal_planes(&damaged, rows, 0..1).is_err(),
+                    "{name} at {at}"
+                );
+            }
+        }
     }
     // The smallest delta is in range, the values it leads to are not.
     let values: Vec<_> = (0..32).map(|i| f64::from(i + i / 2)).collect();
     let mut bytes = pack_decimal(&values).unwrap();
-    bytes[15] ^= 0x10;
+    bytes[16] ^= 0x10;
     assert!(codec::decode_decimal_float(&bytes, 32, 2..3).is_err());
+    let mut planes = decimal_planes(&values);
+    planes[1] = 53;
+    assert!(codec::decode_decimal_planes(&planes, 32, 2..3).is_err());
     // Each field is in range, the last value is not.
     let linear = pack_decimal(&[0.0, 1e15]).unwrap();
     assert!(codec::decode_decimal_float(&linear, 10, 0..1).is_err());
@@ -1284,6 +1340,54 @@ async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
         let full = collect_rows(&full);
         assert_eq!(full, rows);
         assert_eq!(collect_rows(&clipped), full[1..4]);
+    }
+}
+
+#[tokio::test]
+async fn decimal_float_sst_round_trip() {
+    let mixed = |i: i64| {
+        let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as i64
+    };
+    let counter: Vec<_> = (0..2048i64).map(|i| i * 50 + i * i % 97).collect();
+    let random_steps: Vec<_> = (0..2048i64)
+        .scan(1_000_000_000, |value, i| {
+            *value += mixed(i) / 256;
+            Some(*value)
+        })
+        .collect();
+    for (values, encoding) in [
+        (counter, DECIMAL_PLANES_ENCODING),
+        (random_steps, DECIMAL_FLOAT64_ENCODING),
+    ] {
+        let store = store();
+        let meta = metadata();
+        let format = ColumnarSamplesFormat::default();
+        let rows: Vec<Sample> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (1, 7, i as i64, 1, 1, Some((v as f64).to_bits())))
+            .collect();
+        let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+        let (_, _, page, _) = root_page(&store, &handle).await;
+        let Page::Leaf(blocks) = page else {
+            panic!("expected a leaf");
+        };
+        assert_eq!(encoding, blocks[0].columns[3].payload.encoding);
+
+        let reader = format.reader(store, handle).await.unwrap();
+        for (start, end) in [(0, 2048), (300, 1301)] {
+            let mut request = full_request();
+            request.start = Some(start);
+            request.end = Some(end);
+            let batches = reader
+                .read(request)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(rows[start as usize..end as usize], collect_rows(&batches));
+        }
     }
 }
 

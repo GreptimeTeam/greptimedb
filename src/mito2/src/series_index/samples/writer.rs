@@ -51,10 +51,11 @@ use crate::series_index::samples::metadata::{
     self, Block, Column, KeyRef, Page, PageReference, PayloadReference,
 };
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS,
-    Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part, PartDescriptor,
-    SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit,
-    ValueColumn, codec, histogram, invalid, require, valid_rows, validate_narthex_metadata,
+    ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
+    MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part,
+    PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema, TimestampColumn,
+    TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
+    validate_narthex_metadata,
 };
 use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
@@ -226,7 +227,6 @@ impl SampleBuffer {
 struct BlockScratch {
     nullable: Vec<Option<u64>>,
     decimals: codec::DecimalPacker,
-    probe: Vec<u8>,
     encoded: Vec<u8>,
     compressed: Vec<u8>,
 }
@@ -1264,85 +1264,40 @@ impl FormatWriter for SamplesWriter {
         self.outputs.cleanup().await
     }
 }
-const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
+const MIN_DENSE_FLOAT_ROWS: usize = 32;
 
-/// Returns whether the two byte planes that change most take at least `limit` bytes compressed.
-fn planes_exceed(
-    planes: &[u8],
-    limit: usize,
-    compressor: &mut zstd::bulk::Compressor<'_>,
-    probe: &mut Vec<u8>,
-    compressed: &mut Vec<u8>,
-) -> Result<bool> {
-    let rows = planes.len() / 8;
-    let mut busiest = [(0u32, 0usize); 8];
-    for (plane, (bytes, entry)) in planes.chunks_exact(rows).zip(&mut busiest).enumerate() {
-        let changes = bytes.windows(2).map(|v| u32::from(v[0] != v[1])).sum();
-        *entry = (changes, plane);
-    }
-    busiest.sort_unstable_by(|a, b| b.cmp(a));
-    let [(first_changes, first), (second_changes, second), ..] = busiest;
-    // Planes that rarely change compress below the limit.
-    if ((first_changes + second_changes) as usize) < limit {
-        return Ok(false);
-    }
-    probe.clear();
-    for plane in [first, second] {
-        probe.extend_from_slice(&planes[plane * rows..(plane + 1) * rows]);
-    }
-    compressed.clear();
-    compressed.reserve(zstd::zstd_safe::compress_bound(probe.len()));
-    compressor
-        .compress_to_buffer(probe, compressed)
-        .map_err(|e| invalid(format!("sample compression: {e}")))?;
-    Ok(compressed.len() >= limit)
-}
-
-/// Appends a null-free Float64 column as packed decimals or shuffled planes, whichever is
-/// smaller.
+/// Appends a null-free Float64 column. Values that are no short decimals keep their raw byte
+/// planes.
 fn pack_dense_float(
     values: &[f64],
     compressor: &mut zstd::bulk::Compressor<'_>,
     scratch: &mut BlockScratch,
 ) -> Result<PayloadReference> {
     let start = scratch.encoded.len();
-    let decimal = scratch.decimals.prepare(values);
-    // A block with a constant delta skips Zstd.
-    if decimal != Some(codec::LINEAR_DECIMAL_SIZE) {
+    let mut pack = |encoded: &mut Vec<u8>, encoding| {
+        metadata::pack_chunk_tail(
+            compressor,
+            encoded,
+            &mut scratch.compressed,
+            start,
+            encoding,
+        )
+    };
+    let Some(packed) = scratch.decimals.prepare(values) else {
         codec::append_shuffled_float(values, &mut scratch.encoded);
-        // Two planes tell cheaply that the whole frame would be larger.
-        let decimal_wins = match decimal {
-            Some(size) => planes_exceed(
-                &scratch.encoded[start..],
-                size,
-                compressor,
-                &mut scratch.probe,
-                &mut scratch.compressed,
-            )?,
-            None => false,
-        };
-        if !decimal_wins {
-            let payload = metadata::pack_chunk_tail(
-                compressor,
-                &mut scratch.encoded,
-                &mut scratch.compressed,
-                start,
-                SHUFFLED_FLOAT64_ENCODING,
-            )?;
-            if decimal.is_none_or(|size| (payload.stored as usize) < size) {
-                return Ok(payload);
-            }
+        return pack(&mut scratch.encoded, SHUFFLED_FLOAT64_ENCODING);
+    };
+    if packed != codec::LINEAR_DECIMAL_SIZE {
+        scratch.decimals.append_planes(&mut scratch.encoded);
+        let payload = pack(&mut scratch.encoded, DECIMAL_PLANES_ENCODING)?;
+        // Packed deltas decode faster, so the planes have to save a fifth.
+        if payload.stored as usize * 5 <= packed * 4 {
+            return Ok(payload);
         }
         scratch.encoded.truncate(start);
     }
     scratch.decimals.append(&mut scratch.encoded);
-    metadata::pack_chunk_tail(
-        compressor,
-        &mut scratch.encoded,
-        &mut scratch.compressed,
-        start,
-        DECIMAL_FLOAT64_ENCODING,
-    )
+    pack(&mut scratch.encoded, DECIMAL_FLOAT64_ENCODING)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1404,7 +1359,7 @@ fn encode_block(
                 )?;
                 if nulls.len() != rows.len() {
                     let start = scratch.encoded.len();
-                    let payload = if nulls.is_empty() && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
+                    let payload = if nulls.is_empty() && rows.len() >= MIN_DENSE_FLOAT_ROWS {
                         pack_dense_float(values, compressor, scratch)?
                     } else {
                         scratch.nullable.clear();
@@ -1461,25 +1416,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_floats_take_the_smaller_form() {
-        let noisy = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44) as f64;
-        let cases: [(&str, Vec<f64>, u16); 7] = [
+    fn dense_floats_take_the_expected_form() {
+        let noisy = |i: u64| {
+            let mixed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as f64
+        };
+        let cases: [(&str, Vec<f64>, u16); 8] = [
+            (
+                "no short decimal",
+                (0..2048).map(|i| noisy(i) / 3.0).collect(),
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
             (
                 "counter",
                 (0..2048).map(|i| (i * 50 + i * i % 97) as f64).collect(),
-                DECIMAL_FLOAT64_ENCODING,
+                DECIMAL_PLANES_ENCODING,
             ),
             (
                 "rare jumps",
                 (0..2048)
                     .map(|i| (i / 100 % 2 * (64 << 20)) as f64)
                     .collect(),
-                SHUFFLED_FLOAT64_ENCODING,
+                DECIMAL_PLANES_ENCODING,
             ),
             (
                 "single spike",
                 (0..2048).map(|i| f64::from(i == 1000)).collect(),
-                SHUFFLED_FLOAT64_ENCODING,
+                DECIMAL_PLANES_ENCODING,
             ),
             (
                 "random steps",
@@ -1494,18 +1457,20 @@ mod tests {
             (
                 "random cycle",
                 (0..2048).map(|i| noisy(i % 8)).collect(),
-                SHUFFLED_FLOAT64_ENCODING,
+                DECIMAL_PLANES_ENCODING,
             ),
             (
                 "alternating",
                 (0..2048).map(|i| (i % 2 * 512) as f64).collect(),
-                SHUFFLED_FLOAT64_ENCODING,
+                DECIMAL_PLANES_ENCODING,
             ),
             ("constant", vec![0.25; 2048], DECIMAL_FLOAT64_ENCODING),
         ];
         let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        // Blocks share the scratch, as they do in a file.
+        let mut scratch = BlockScratch::default();
         for (name, values, encoding) in cases {
-            let mut scratch = BlockScratch::default();
+            scratch.encoded.clear();
             // The column follows others in the block buffer.
             scratch.encoded.extend([42; 13]);
             let payload = pack_dense_float(&values, &mut compressor, &mut scratch).unwrap();
@@ -1513,10 +1478,18 @@ mod tests {
             assert_eq!(13, payload.offset);
             assert_eq!([42; 13], scratch.encoded[..13]);
             assert_eq!(13 + payload.stored as usize, scratch.encoded.len());
-            let mut planes = Vec::new();
-            codec::append_shuffled_float(&values, &mut planes);
-            let planes = compressor.compress(&planes).unwrap();
-            assert!(payload.stored as usize <= planes.len(), "{name}");
+
+            let bytes = payload.unpack(&scratch.encoded[13..]).unwrap();
+            let rows = values.len();
+            let decoded = match payload.encoding {
+                SHUFFLED_FLOAT64_ENCODING => codec::decode_shuffled_float(&bytes, rows, 0..rows),
+                DECIMAL_FLOAT64_ENCODING => codec::decode_decimal_float(&bytes, rows, 0..rows),
+                DECIMAL_PLANES_ENCODING => codec::decode_decimal_planes(&bytes, rows, 0..rows),
+                other => panic!("{name}: unexpected encoding {other}"),
+            }
+            .unwrap();
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&values), bits(&decoded), "{name}");
         }
     }
 

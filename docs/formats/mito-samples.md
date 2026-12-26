@@ -153,7 +153,7 @@ stored length equals its logical length and Zstd-compressed otherwise.
 | --- | --- |
 | Timestamp | 1 constant step, 2 delta of delta, 11 grid |
 | Sequence | 3 constant, 4 delta |
-| Float64 | 5 nullable XOR, 9 byte-shuffled, 10 packed decimal deltas |
+| Float64 | 5 nullable XOR, 9 byte-shuffled, 10 packed decimal deltas, 12 decimal delta planes |
 | Operation | 6 constant, 7 raw |
 | Native histogram | 8 Arrow struct encoded by child |
 
@@ -168,22 +168,34 @@ most one byte per row and without Zstd. A step (i64) is followed by runs of 256 
 | Bitmap | One bit per row off `base + row * step`, lowest bit first |
 | Distances | One per set bit, minus the smallest, packed lowest bit first and padded to a byte |
 
-Dense null-free Float64 chunks of at least 32 rows use encoding 10 or 9.
+Dense null-free Float64 chunks of at least 32 rows use encoding 9, 10 or 12.
 
-Encoding 10 applies when one exponent from 0 to 12 turns every value into an
+Encodings 10 and 12 apply when one exponent from 0 to 12 turns every value into an
 integer below 9e15 that restores the exact bits after division by that power of
-ten. The writer keeps the smaller of the two encodings, and always uses encoding
-10 for a constant delta. Encoding 10 is stored without Zstd. The exponent byte is
-followed by one header per run of 256 rows, then by the packed deltas of all runs:
+ten. Other chunks use encoding 9. Both store the deltas of these integers, shifted
+right by the number of low zero bits that all deltas of the chunk share. The writer
+uses encoding 12 when it takes at least a fifth less than encoding 10, and always
+uses encoding 10 for a constant delta.
+
+Encoding 10 is stored without Zstd. The exponent and the shift are followed by one
+header per run of 256 rows, then by the packed deltas of all runs:
 
 | Part | Fields in byte order |
 | --- | --- |
 | Exponent | u8, bit 7 set for a constant delta |
-| Run header | First integer i64, smallest delta i64, bit width u8 (up to 56) |
-| Run deltas | `rows - 1` deltas minus the smallest one, lowest bit first, padded to a byte |
+| Shift | u8, up to 55, absent for a constant delta |
+| Run header | First integer i64, smallest shifted delta i64, bit width u8 (up to 56) |
+| Run deltas | `rows - 1` shifted deltas minus the smallest one, lowest bit first, padded to a byte |
 
 With bit 7 set, one header with bit width 0 covers the whole chunk and no deltas
 follow. A run decodes without the others.
+
+Encoding 12 has one header for the chunk:
+
+| Part | Fields in byte order |
+| --- | --- |
+| Header | Exponent u8, shift u8 (up to 55), number of planes u8 (up to 7), first integer i64 |
+| Planes | `rows - 1` bytes each, one per delta, from the least significant byte. A delta is shifted first, then zigzag-encoded |
 
 Encoding 9 stores eight little-endian byte planes. Each plane contains one byte
 per row, ordered from the least to the most significant byte.

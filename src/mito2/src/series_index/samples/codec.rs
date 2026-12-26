@@ -62,62 +62,73 @@ fn majority(values: impl ExactSizeIterator<Item = i64> + Clone) -> Option<i64> {
     (values.filter(|&value| value == candidate).count() > half).then_some(candidate)
 }
 
+/// Returns the median, which is also the value of most entries if there is one.
+fn common_value(values: &[i64]) -> i64 {
+    majority(values.iter().copied()).unwrap_or_else(|| {
+        let mut sorted = [0; TIME_RUN];
+        let sorted = &mut sorted[..values.len()];
+        sorted.copy_from_slice(values);
+        *sorted.select_nth_unstable(values.len() / 2).1
+    })
+}
+
 /// Appends increasing timestamps as a step and runs of [`TIME_RUN`] rows. A run stores its base,
 /// a bitmap of the rows off `base + row * step`, and their bit-packed distances. Appends nothing
-/// and returns `false` when this takes more than a byte per row.
+/// and returns `false` when this takes more than a byte per row, which irregular timestamps show
+/// in the first run.
 fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
     let distance = |to: i64, from: i64| to.wrapping_sub(from);
-    let deltas = values.windows(2).map(|v| distance(v[1], v[0]));
-    let mut scratch = Vec::new();
-    // The value of most deltas is also their median.
-    let step = majority(deltas.clone()).unwrap_or_else(|| {
-        scratch.extend(deltas);
-        let middle = scratch.len() / 2;
-        *scratch.select_nth_unstable(middle).1
-    });
+    let mut deltas = [0; TIME_RUN];
+    for (delta, pair) in deltas.iter_mut().zip(values.windows(2)) {
+        *delta = distance(pair[1], pair[0]);
+    }
+    let step = common_value(&deltas[..TIME_RUN.min(values.len() - 1)]);
     if step <= 0 {
         return false;
     }
     let start = out.len();
     out.extend(step.to_le_bytes());
+    let mut rows = 0;
     for run in values.chunks(TIME_RUN) {
         let mut offsets = [0i64; TIME_RUN];
         for (row, (offset, &value)) in offsets.iter_mut().zip(run).enumerate() {
             *offset = distance(value, run[0]).wrapping_sub(step.wrapping_mul(row as i64));
         }
         let offsets = &mut offsets[..run.len()];
-        let common = majority(offsets.iter().copied()).unwrap_or_else(|| {
-            scratch.clear();
-            scratch.extend_from_slice(offsets);
-            scratch.sort_unstable();
-            scratch
-                .chunk_by(|a, b| a == b)
-                .max_by_key(|equal| equal.len())
-                .map_or(0, |equal| equal[0])
-        });
-        out.extend(run[0].wrapping_add(common).to_le_bytes());
+        let common = common_value(offsets);
         let mut bitmap = [0u8; TIME_RUN / 8];
-        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        let (mut min, mut max, mut off_grid) = (i64::MAX, i64::MIN, 0);
         for (row, offset) in offsets.iter_mut().enumerate() {
             *offset = distance(*offset, common);
             if *offset != 0 {
                 bitmap[row / 8] |= 1 << (row % 8);
                 min = min.min(*offset);
                 max = max.max(*offset);
+                off_grid += 1;
             }
         }
-        if min > max {
-            out.push(ON_GRID);
-            continue;
-        }
-        let bits = (64 - (distance(max, min) as u64).leading_zeros()) as usize;
-        if bits > MAX_DELTA_BITS {
+        let bitmap = &bitmap[..run.len().div_ceil(8)];
+        let (bits, size) = if off_grid == 0 {
+            (0, 9)
+        } else {
+            let bits = (64 - (distance(max, min) as u64).leading_zeros()) as usize;
+            (bits, 17 + bitmap.len() + (off_grid * bits).div_ceil(8))
+        };
+        rows += run.len();
+        // The slack covers the headers of a short last run.
+        let limit = values.len().min(rows + 32);
+        if bits > MAX_DELTA_BITS || out.len() - start + size > limit {
             out.truncate(start);
             return false;
         }
+        out.extend(run[0].wrapping_add(common).to_le_bytes());
+        if off_grid == 0 {
+            out.push(ON_GRID);
+            continue;
+        }
         out.push(bits as u8);
         out.extend(min.to_le_bytes());
-        out.extend_from_slice(&bitmap[..run.len().div_ceil(8)]);
+        out.extend_from_slice(bitmap);
         pack_bits(
             offsets
                 .iter()
@@ -126,10 +137,6 @@ fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
             bits,
             out,
         );
-    }
-    if out.len() - start > values.len() {
-        out.truncate(start);
-        return false;
     }
     true
 }
@@ -485,17 +492,30 @@ fn scale_decimals(values: &[f64], out: &mut Vec<i64>) -> Option<u8> {
     }
 }
 
+fn is_constant(values: &[f64]) -> bool {
+    let first = values[0].to_bits();
+    // Without an early exit a group vectorizes.
+    values.chunks(64).all(|group| {
+        group
+            .iter()
+            .fold(true, |same, value| same & (value.to_bits() == first))
+    })
+}
+
 fn put_decimal_header(out: &mut Vec<u8>, first: i64, min: i64, bits: usize) {
     out.extend(first.to_le_bytes());
     out.extend(min.to_le_bytes());
     out.push(bits as u8);
 }
 
-/// A null-free block as bit-packed deltas of integers scaled by a power of ten: the exponent, then
-/// the header of every [`DECIMAL_RUN`] rows, then their deltas above the smallest one.
+/// A null-free block as deltas of integers scaled by a power of ten, without the low zero bits that
+/// all deltas share. Sizes in whole pages or words have many.
 #[derive(Default)]
 pub(crate) struct DecimalPacker {
     decimals: Vec<i64>,
+    shift: u32,
+    /// The packed form up to its deltas: the exponent, the shift and the header of every
+    /// [`DECIMAL_RUN`] rows.
     headers: Vec<u8>,
     /// Smallest delta and bit width of each run.
     runs: Vec<(i64, usize)>,
@@ -504,18 +524,29 @@ pub(crate) struct DecimalPacker {
 impl DecimalPacker {
     /// Prepares a block and returns its packed size, or `None` if some value is no short decimal.
     pub(crate) fn prepare(&mut self, values: &[f64]) -> Option<usize> {
-        let exponent = scale_decimals(values, &mut self.decimals)?;
-        let decimals = &self.decimals;
         let headers = &mut self.headers;
         headers.clear();
         self.runs.clear();
+        if is_constant(values) {
+            let exponent = scale_decimals(&values[..1], &mut self.decimals)?;
+            headers.push(exponent | LINEAR_BLOCK);
+            put_decimal_header(headers, self.decimals[0], 0, 0);
+            return Some(headers.len());
+        }
+        let exponent = scale_decimals(values, &mut self.decimals)?;
+        let decimals = &self.decimals;
         let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
         if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
             headers.push(exponent | LINEAR_BLOCK);
             put_decimal_header(headers, decimals[0], step, 0);
             return Some(headers.len());
         }
-        headers.push(exponent);
+        // Not zero, as the values differ.
+        let used_bits = decimals
+            .windows(2)
+            .fold(0, |bits, pair| bits | (pair[1] - pair[0]));
+        self.shift = used_bits.trailing_zeros();
+        headers.extend([exponent, self.shift as u8]);
         let mut packed = 0;
         for run in decimals.chunks(DECIMAL_RUN) {
             // Scaled values stay below 2^53, so their differences cannot overflow.
@@ -528,23 +559,42 @@ impl DecimalPacker {
             if run.len() == 1 {
                 (min, max) = (0, 0);
             }
-            let bits = (64 - ((max - min) as u64).leading_zeros()) as usize;
-            put_decimal_header(headers, run[0], min, bits);
+            let bits = (64 - (((max - min) >> self.shift) as u64).leading_zeros()) as usize;
+            put_decimal_header(headers, run[0], min >> self.shift, bits);
             packed += ((run.len() - 1) * bits).div_ceil(8);
             self.runs.push((min, bits));
         }
         Some(headers.len() + packed)
     }
 
-    /// Appends the prepared block.
+    /// Appends the prepared block with its deltas bit-packed above the smallest one of their run.
     pub(crate) fn append(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.headers);
         for (run, &(min, bits)) in self.decimals.chunks(DECIMAL_RUN).zip(&self.runs) {
             pack_bits(
-                run.windows(2).map(|pair| (pair[1] - pair[0] - min) as u64),
+                run.windows(2)
+                    .map(|pair| ((pair[1] - pair[0] - min) >> self.shift) as u64),
                 bits,
                 out,
             );
+        }
+    }
+
+    /// Appends the prepared block, whose deltas must differ, as byte planes for Zstd: the
+    /// exponent, the shift, the number of planes, the first value, then the zigzag deltas from
+    /// their lowest byte.
+    pub(crate) fn append_planes(&self, out: &mut Vec<u8>) {
+        let deltas = self
+            .decimals
+            .windows(2)
+            .map(|pair| zig((pair[1] - pair[0]) >> self.shift));
+        let used_bits = deltas.clone().fold(0, |bits, delta| bits | delta);
+        let planes = (64 - used_bits.leading_zeros()).div_ceil(8);
+        out.extend_from_slice(&self.headers[..2]);
+        out.push(planes as u8);
+        out.extend(self.decimals[0].to_le_bytes());
+        for plane in 0..planes {
+            out.extend(deltas.clone().map(|delta| (delta >> (plane * 8)) as u8));
         }
     }
 }
@@ -563,6 +613,43 @@ fn decimal_header(cursor: &mut Cursor<'_>) -> Result<(i64, i64, usize)> {
     Ok((first, min, bits))
 }
 
+fn decimal_scale(exponent: u8) -> Result<f64> {
+    POWERS_OF_TEN
+        .get(usize::from(exponent))
+        .copied()
+        .ok_or_else(|| invalid("invalid decimal samples float exponent"))
+}
+
+/// Reads how many low zero bits the deltas of a block share.
+fn decimal_shift(cursor: &mut Cursor<'_>) -> Result<u32> {
+    let shift = u32::from(cursor.u8()?);
+    require(
+        shift < MAX_DELTA_BITS as u32,
+        "invalid decimal samples float shift",
+    )?;
+    Ok(shift)
+}
+
+/// Appends the `selected` values of a decoded run and checks the range of all of them.
+fn append_decimals(
+    run: &[i64],
+    selected: Range<usize>,
+    scale: f64,
+    values: &mut Vec<f64>,
+) -> Result<()> {
+    let largest = run
+        .iter()
+        .fold(0, |largest, value| value.unsigned_abs().max(largest));
+    require(largest < MAX_DECIMAL, "decimal samples float out of range")?;
+    let run = &run[selected];
+    if scale == 1.0 {
+        values.extend(run.iter().map(|&value| value as f64));
+    } else {
+        values.extend(run.iter().map(|&value| value as f64 / scale));
+    }
+    Ok(())
+}
+
 /// Decodes a contiguous range of a decimal block, reading only the runs it touches.
 pub(crate) fn decode_decimal_float(
     bytes: &[u8],
@@ -579,9 +666,7 @@ pub(crate) fn decode_decimal_float(
     )?;
     let mut cursor = Cursor::new(bytes);
     let tag = cursor.u8()?;
-    let scale = *POWERS_OF_TEN
-        .get(usize::from(tag & !LINEAR_BLOCK))
-        .ok_or_else(|| invalid("invalid decimal samples float exponent"))?;
+    let scale = decimal_scale(tag & !LINEAR_BLOCK)?;
     let mut values = Vec::with_capacity(selected.len());
     if tag & LINEAR_BLOCK != 0 {
         let (first, step, bits) = decimal_header(&mut cursor)?;
@@ -594,6 +679,7 @@ pub(crate) fn decode_decimal_float(
         values.extend(selected.map(|row| (first + step * row as i64) as f64 / scale));
         return Ok(values);
     }
+    let shift = decimal_shift(&mut cursor)?;
     let mut headers = Cursor::new(cursor.take(rows.div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER)?);
     // Zero bytes behind the longest run keep the eight-byte reads of its last deltas in bounds.
     let mut packed = [0u8; DECIMAL_RUN * MAX_DELTA_BITS / 8 + 8];
@@ -608,22 +694,73 @@ pub(crate) fn decode_decimal_float(
         packed[..deltas.len()].copy_from_slice(deltas);
         run[0] = value;
         for (index, slot) in run[1..end - start].iter_mut().enumerate() {
-            let delta = unpack_bits(&packed, index, bits);
-            value = value.wrapping_add(min).wrapping_add(delta as i64);
+            let delta = min.wrapping_add(unpack_bits(&packed, index, bits) as i64);
+            value = value.wrapping_add(delta << shift);
             *slot = value;
         }
-        let largest = run[..end - start]
-            .iter()
-            .fold(0, |largest, value| value.unsigned_abs().max(largest));
-        require(largest < MAX_DECIMAL, "decimal samples float out of range")?;
-        let run = &run[selected.start.max(start) - start..selected.end.min(end) - start];
-        if scale == 1.0 {
-            values.extend(run.iter().map(|&value| value as f64));
-        } else {
-            values.extend(run.iter().map(|&value| value as f64 / scale));
-        }
+        append_decimals(
+            &run[..end - start],
+            selected.start.max(start) - start..selected.end.min(end) - start,
+            scale,
+            &mut values,
+        )?;
     }
     cursor.end()?;
+    Ok(values)
+}
+
+/// Decodes a contiguous range of a block of decimal delta planes.
+pub(crate) fn decode_decimal_planes(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid decimal samples float count",
+    )?;
+    require(
+        selected.start <= selected.end && selected.end <= rows,
+        "invalid decimal samples float range",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    let scale = decimal_scale(cursor.u8()?)?;
+    let shift = decimal_shift(&mut cursor)?;
+    let planes = usize::from(cursor.u8()?);
+    let mut value = cursor.u64()? as i64;
+    require(
+        planes <= MAX_DELTA_BITS / 8 && value.unsigned_abs() < MAX_DECIMAL,
+        "invalid decimal samples float header",
+    )?;
+    let deltas = cursor.take(planes * (rows - 1))?;
+    cursor.end()?;
+    let mut values = Vec::with_capacity(selected.len());
+    let mut run = [0i64; DECIMAL_RUN];
+    for start in (0..selected.end).step_by(DECIMAL_RUN) {
+        let end = rows.min(start + DECIMAL_RUN);
+        let run = &mut run[..end - start];
+        run.fill(0);
+        // The first row of the block has no delta.
+        let skip = usize::from(start == 0);
+        for plane in 0..planes {
+            let at = plane * (rows - 1);
+            let bytes = &deltas[at + start + skip - 1..at + end - 1];
+            for (slot, &byte) in run[skip..].iter_mut().zip(bytes) {
+                *slot |= i64::from(byte) << (plane * 8);
+            }
+        }
+        for slot in run.iter_mut() {
+            value = value.wrapping_add((unzig(*slot as u64) << shift) as i64);
+            *slot = value;
+        }
+        let first = selected.start.clamp(start, end);
+        append_decimals(
+            run,
+            first - start..selected.end.min(end).max(first) - start,
+            scale,
+            &mut values,
+        )?;
+    }
     Ok(values)
 }
 
