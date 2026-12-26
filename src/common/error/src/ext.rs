@@ -315,15 +315,25 @@ impl From<String> for Whatever {
 /// An opaque boxed error based on errors that implement [ErrorExt] trait.
 pub struct BoxedError {
     inner: Box<dyn crate::ext::ErrorExt + Send + Sync>,
+    submission_disposition: Option<SubmissionDisposition>,
 }
 
 impl BoxedError {
     pub fn new<E: crate::ext::ErrorExt + Send + Sync + 'static>(err: E) -> Self {
         Self {
             inner: Box::new(err),
+            submission_disposition: None,
         }
     }
 
+    /// Attach transport evidence to the box while keeping the original error
+    /// available for owned downcasts via [`Self::into_inner`].
+    pub fn with_submission_disposition(mut self, disposition: SubmissionDisposition) -> Self {
+        self.submission_disposition = Some(disposition);
+        self
+    }
+
+    /// Returns the original error without metadata attached to this box.
     pub fn into_inner(self) -> Box<dyn crate::ext::ErrorExt + Send + Sync> {
         self.inner
     }
@@ -359,7 +369,8 @@ impl crate::ext::ErrorExt for BoxedError {
     }
 
     fn submission_disposition(&self) -> Option<SubmissionDisposition> {
-        self.inner.submission_disposition()
+        self.submission_disposition
+            .or_else(|| self.inner.submission_disposition())
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

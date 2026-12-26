@@ -32,7 +32,7 @@ use api::v1::{ResponseHeader, Status as PbStatus};
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use client::client_manager::NodeClients;
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_grpc::channel_manager::ChannelConfig;
 use common_grpc::flight::{self, FlightDecoder};
@@ -3186,6 +3186,12 @@ async fn test_tracked_batches_retry_whole_rpc_failures() {
         let progress = dispatcher.dispatch_tracked(requests, 1, None).await;
         assert_eq!(progress[0].affected_rows, if failures == 1 { 2 } else { 0 });
         assert_eq!(progress[0].error.is_some(), failures == 3);
+        if let Some(error) = progress[0].error.as_deref() {
+            assert_eq!(
+                ErrorExt::submission_disposition(error),
+                Some(SubmissionDisposition::PotentiallySubmitted)
+            );
+        }
         assert_eq!(
             *server.service.request_sizes.lock().unwrap(),
             vec![2; (failures + 1).min(3)]

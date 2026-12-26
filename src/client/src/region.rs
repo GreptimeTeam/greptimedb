@@ -336,10 +336,8 @@ fn map_region_error(status: tonic::Status, addr: String) -> error::Error {
     error::Error::RegionServer {
         addr,
         code: status.code(),
-        source: BoxedError::new(error::RegionServerError::new(
-            error::Error::from(status),
-            submission_disposition,
-        )),
+        source: BoxedError::new(error::Error::from(status))
+            .with_submission_disposition(submission_disposition),
         location: location!(),
     }
 }
@@ -928,18 +926,18 @@ mod tests {
 
             let Error::RegionServer {
                 addr, code, source, ..
-            } = &region_error
+            } = region_error
             else {
                 panic!("expected a region server error: {region_error:?}");
             };
             assert_eq!(addr, "127.0.0.1:1");
-            assert_eq!(Some(*code), original_tonic_code);
+            assert_eq!(Some(code), original_tonic_code);
             assert_eq!(source.submission_disposition(), Some(expected));
             assert_eq!(source.status_code(), original_status_code);
             assert_eq!(source.retry_hint(), original_retry_hint);
             assert_eq!(source.to_string(), original_display);
             assert_eq!(format!("{source:?}"), original_debug);
-            assert_eq!(StdError::source(source).is_some(), original_has_source);
+            assert_eq!(StdError::source(&source).is_some(), original_has_source);
 
             let original_error = source
                 .as_any()
@@ -949,7 +947,12 @@ mod tests {
             assert_eq!(original_error.status_code(), original_status_code);
             assert_eq!(original_error.retry_hint(), original_retry_hint);
 
-            let external: meta_error::Error = region_error.into();
+            let owned: Box<dyn StdError + Send + Sync> = source.into_inner();
+            let owned = owned.downcast::<Error>().expect("original client error");
+            assert!(matches!(*owned, Error::Tonic { .. }));
+            assert_eq!(owned.tonic_code(), original_tonic_code);
+
+            let external: meta_error::Error = map_region_error(status.clone(), addr).into();
             assert!(matches!(external, meta_error::Error::External { .. }));
             assert_eq!(external.submission_disposition(), Some(expected));
             assert_eq!(external.status_code(), region_status_code);
@@ -1575,6 +1578,11 @@ mod tests {
                         "{code:?}, {hint:?}, {request_type}"
                     );
                     assert_eq!(error.retry_hint().is_retryable(), original.should_retry());
+                    assert_eq!(
+                        error.submission_disposition(),
+                        Some(SubmissionDisposition::PotentiallySubmitted),
+                        "{code:?}, {hint:?}, {request_type}"
+                    );
                     assert_eq!(error.status_code(), StatusCode::RegionNotReady);
                     let meta_error::Error::External { source, .. } = error else {
                         panic!("expected an external error");
@@ -1865,14 +1873,17 @@ mod tests {
                 if has_error {
                     let error = response.unwrap_err();
                     assert!(error.output_msg().contains("entry 0"));
+                    assert_eq!(error.submission_disposition(), None);
                     assert!(error.output_msg().contains("moved"));
                     let error: common_meta::error::Error = error.into();
+                    assert_eq!(error.submission_disposition(), None);
                     assert!(error.output_msg().contains("moved"));
                     let common_meta::error::Error::PartialRegion { response } = error else {
                         panic!("Expected partial region failure");
                     };
                     assert_eq!(response.affected_rows, 3);
                     assert_eq!(response.extensions["test"], vec![1, 2]);
+                    assert_eq!(response.failures[0].1.submission_disposition(), None);
                     assert_eq!(
                         response.failures[0].1.retry_hint(),
                         RetryHint::RetryAfterRouteRefresh
@@ -1947,6 +1958,7 @@ mod tests {
         // A partial envelope must not be interpreted as success by the header-only decoder.
         assert!(check_response_header(&response.header).is_err());
         let error = decode_write_response(response, 1).unwrap_err();
+        assert_eq!(error.submission_disposition(), None);
         assert_eq!(error.status_code(), StatusCode::RegionNotFound);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
