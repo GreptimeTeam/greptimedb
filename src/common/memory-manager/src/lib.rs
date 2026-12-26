@@ -23,6 +23,7 @@ mod granularity;
 mod guard;
 mod manager;
 mod policy;
+mod tracking;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ pub use granularity::PermitGranularity;
 pub use guard::MemoryGuard;
 pub use manager::{MemoryManager, MemoryMetrics};
 pub use policy::{DEFAULT_MEMORY_WAIT_TIMEOUT, OnExhaustedPolicy};
+pub use tracking::{TrackAlloc, TrackedVec};
 
 /// No-op metrics implementation for testing.
 #[derive(Clone, Copy, Debug, Default)]

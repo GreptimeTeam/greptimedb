@@ -18,7 +18,8 @@
 //! one tree builds independent executions. A caller registers the tree's per-node metric handles
 //! into its own metrics set once, before the execution starts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -1097,18 +1098,15 @@ fn known_start(slot: &Option<GridSample>) -> Option<i64> {
 /// the source, every slice would be billed its whole allocation; here each allocation — a raw
 /// chunk's key and timestamp buffers, a chunk's sample buffers and histogram tables — is billed
 /// once, and released when the last held chunk referencing it is handed on. The map remembering
-/// them is billed at its capacity, like the deque's slots.
+/// them is billed for its storage, like the deque's slots.
 #[derive(Default)]
 struct HeldInput {
     /// In arrival order.
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
-    allocations: HashMap<usize, (usize, usize)>,
-    /// Removing keys can reduce HashMap's reported capacity due to tombstones
-    /// without freeing any storage. Keep the charged capacity until the queue drains.
-    charged_capacity: usize,
-    /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
-    /// referenced allocation is billed.
+    allocations: hashbrown::HashMap<usize, (usize, usize), RandomState>,
+    /// The deque's slots and the map storage, plus what each held chunk and each referenced
+    /// allocation is billed.
     bytes: usize,
 }
 
@@ -1122,15 +1120,12 @@ struct HeldChunk {
 }
 
 impl HeldInput {
-    /// The deque's slots and the allocation map's capacity.
+    /// The deque's slots and the map storage.
     fn container_bytes(&self) -> usize {
         self.chunks
             .capacity()
             .saturating_mul(std::mem::size_of::<HeldChunk>())
-            .saturating_add(
-                self.charged_capacity
-                    .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
-            )
+            .saturating_add(self.allocations.allocation_size())
     }
 
     /// Holds `chunk`, reserving its charge in `buffer` before keeping it. A failed hold is
@@ -1169,9 +1164,8 @@ impl HeldInput {
         }
         let container = self.container_bytes();
         self.allocations.try_reserve(fresh_count).map_err(|error| {
-            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error:?}"))
         })?;
-        self.charged_capacity = self.charged_capacity.max(self.allocations.capacity());
         self.chunks.try_reserve(1).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
@@ -1194,9 +1188,9 @@ impl HeldInput {
     }
 
     /// Hands out the oldest held chunk with the bytes billed for it (`charge`) and the bytes its
-    /// removal releases (`released`): the chunk's own charge, plus the deque's slots and the
-    /// allocation map's capacity when the last chunk goes. A fold of the chunk bills `charge`, not
-    /// the container `released` gives back; once the last one is out, [`Self::bytes`] is zero.
+    /// removal releases (`released`): the chunk's own charge, plus the deque's slots and the map
+    /// storage when the last chunk goes. A fold of the chunk bills `charge`, not the container
+    /// `released` gives back; once the last one is out, [`Self::bytes`] is zero.
     fn pop(&mut self) -> Option<(NativeChunk, usize, usize)> {
         let held = self.chunks.pop_front()?;
         let mut charge = held.beside;
@@ -1223,6 +1217,18 @@ impl HeldInput {
     fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
+}
+
+/// How the input chunk a fold is about to read is charged, so a chunk that [`HeldInput`] already
+/// bills is not billed again.
+#[derive(Clone, Copy)]
+enum InputCharge {
+    /// Pulled for this fold only: the node bills the chunk while it folds it.
+    Direct,
+    /// Popped from a [`HeldInput`], which billed it: the fold keeps its `charge` and gives back
+    /// only the container that `released - charge` frees, since allocations a later held chunk
+    /// still references stay billed beside it.
+    Held { charge: usize, released: usize },
 }
 
 /// An input a node reads whole before it computes (a binary operand, or the input of a vector
@@ -3984,14 +3990,15 @@ impl RuntimeNode {
                     let chunk = EvaluatedChunk::try_new(series, true)
                         .map_err(|error| state.context(error))?;
                     return state
-                        .parameterized_map(operation, chunk)
+                        .parameterized_map(operation, chunk, InputCharge::Direct)
                         .map_err(|error| state.context(error))
                         .map(|output| output.map(NativeChunk::Evaluated));
                 }
-                while let Some((chunk, _, _)) = operation.held.pop() {
+                while let Some((chunk, charge, released)) = operation.held.pop() {
                     let chunk = expect_evaluated(chunk, "the map node held")?;
+                    let input = InputCharge::Held { charge, released };
                     if let Some(output) = state
-                        .parameterized_map(operation, chunk)
+                        .parameterized_map(operation, chunk, input)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -4015,7 +4022,7 @@ impl RuntimeNode {
                         None => return Ok(None),
                     };
                     if let Some(output) = state
-                        .parameterized_map(operation, chunk)
+                        .parameterized_map(operation, chunk, InputCharge::Direct)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -4108,9 +4115,10 @@ impl RuntimeNode {
                         "a broadcast scalar did not hand over its value".to_string(),
                     ));
                 }
-                while let Some((chunk, _, _)) = operation.held.pop() {
+                while let Some((chunk, charge, released)) = operation.held.pop() {
+                    let input = InputCharge::Held { charge, released };
                     if let Some(output) = state
-                        .broadcast(operation, chunk)
+                        .broadcast(operation, chunk, input)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -4122,7 +4130,7 @@ impl RuntimeNode {
                         return Ok(None);
                     };
                     if let Some(output) = state
-                        .broadcast(operation, chunk)
+                        .broadcast(operation, chunk, InputCharge::Direct)
                         .map_err(|error| state.context(error))?
                     {
                         return Ok(Some(NativeChunk::Evaluated(output)));
@@ -4838,16 +4846,27 @@ impl NodeState {
         Ok(output)
     }
 
+    /// Reserves `chunk` for a fold, or keeps the charge a [`HeldInput`] already bills for it.
+    fn charge_input(&mut self, chunk: &EvaluatedChunk, input: InputCharge) -> Result<()> {
+        match input {
+            InputCharge::Direct => self.buffer.grow(evaluated_bytes(chunk)),
+            InputCharge::Held { charge, released } => {
+                self.buffer.shrink(released.saturating_sub(charge))
+            }
+        }
+    }
+
     /// Maps one evaluated chunk with its parameters read per point. `None` means no point kept a
     /// value and the chunk does not close its series.
     fn parameterized_map(
         &mut self,
         map: &ParameterizedMapRuntime,
         chunk: EvaluatedChunk,
+        input: InputCharge,
     ) -> Result<Option<EvaluatedChunk>> {
         let (positions, closing) = (chunk.series.time.len(), chunk.is_last);
         let workspace = built_series_workspace_bytes(&chunk.series)?;
-        self.buffer.grow(evaluated_bytes(&chunk))?;
+        self.charge_input(&chunk, input)?;
         self.buffer.grow(workspace)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {
@@ -4936,6 +4955,7 @@ impl NodeState {
         &mut self,
         broadcast: &BroadcastRuntime,
         chunk: NativeChunk,
+        input: InputCharge,
     ) -> Result<Option<EvaluatedChunk>> {
         let NativeChunk::Evaluated(chunk) = chunk else {
             return Err(DataFusionError::Execution(
@@ -4958,7 +4978,7 @@ impl NodeState {
             }
             BroadcastOp::Compare(_) => workspace,
         };
-        self.buffer.grow(evaluated_bytes(&chunk))?;
+        self.charge_input(&chunk, input)?;
         self.buffer.grow(workspace)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {

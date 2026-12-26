@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use common_memory_manager::{TrackAlloc, TrackedVec};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{ArrayRef, Float64Array, TimestampMillisecondArray, UInt32Array};
@@ -84,11 +85,12 @@ fn expiration_probe_matches_full_search() {
 #[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
-        let field = FieldSamples {
-            timestamps: (0..samples as i64).map(|sample| sample * cadence).collect(),
-            ..Default::default()
-        };
-        let mut pending = PendingBatch::with_fields(1);
+        let allocator = TrackAlloc::default();
+        let mut field = FieldSamples::new(false, &allocator);
+        field
+            .timestamps
+            .extend((0..samples as i64).map(|sample| sample * cadence));
+        let mut pending = PendingBatch::with_fields(1, &allocator);
         POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
@@ -1734,6 +1736,50 @@ fn an_evicted_histogram_releases_its_payload() {
     );
 }
 
+/// The shared allocator charges the outer per-field arrays, multi-field growth shows up in
+/// `retained_bytes`, and dropping the evaluator releases all of it.
+#[test]
+fn retained_bytes_charges_the_outer_field_arrays_and_releases_them_on_drop() {
+    let fields = 4;
+    let schema = raw_schema(fields);
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(0, 10_000, 2),
+        RangeWindow {
+            range_ms: 600_000,
+            offset_ms: 0,
+            anchor_ms: None,
+            modifier: None,
+        },
+        RangeFunction::SumOverTime,
+    )
+    .unwrap();
+    let allocator = evaluator.fields.allocator().clone();
+    let outer = fields
+        * (std::mem::size_of::<FieldSamples>()
+            + std::mem::size_of::<TrackedVec<Range<usize>>>()
+            + std::mem::size_of::<TrackedVec<Option<f64>>>());
+    assert!(
+        allocator.requested_bytes() >= outer,
+        "an idle {fields}-field evaluator allocates {} bytes, less than the {outer} bytes of its \
+         field array and both outer pending arrays",
+        allocator.requested_bytes()
+    );
+    let idle = evaluator.retained_bytes();
+    evaluator
+        .push(&chunk(&[(0, vec![Some(1.0); fields])], fields, 0, false))
+        .unwrap();
+    let grown = evaluator.retained_bytes();
+    let samples = fields * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
+    assert!(
+        grown >= idle + samples,
+        "retaining one sample per field grew the estimate from {idle} to {grown} bytes, less than \
+         the {samples} bytes the {fields} retained samples occupy"
+    );
+    drop(evaluator);
+    assert_eq!(allocator.requested_bytes(), 0);
+}
+
 /// A fixed window over a long series of histograms keeps a bounded estimate.
 #[test]
 fn a_fixed_window_over_histograms_keeps_the_estimate_bounded() {
@@ -2644,15 +2690,101 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
     };
     let late = i64::MAX - 5;
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
-    assert!(matches!(
-        evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)),
-        Err(DataFusionError::Execution(_))
-    ));
+    execution_error(evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)));
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    assert!(scratch.bytes() > 0);
+    let allocator = scratch.timestamps.allocator().clone();
+    drop(evaluator);
+    assert_eq!(allocator.requested_bytes(), 0);
 
     let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
     let rows = [(1, vec![Some(1.0)]), (late, vec![Some(stale())])];
     let series = evaluator.push(&chunk(&rows, 1, 0, true)).unwrap();
     assert!(series.is_some());
+}
+
+#[test]
+fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
+    let window = RangeWindow {
+        range_ms: 100,
+        offset_ms: 5,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = RangeEvaluator::try_new(
+        &raw_schema(2),
+        grid(15, 10, 3),
+        window,
+        RangeFunction::SumOverTime,
+    )
+    .unwrap();
+    assert!(evaluator.bulk_scratch.is_none());
+    let second_rows: Vec<Row> = (20..=31)
+        .map(|ts| {
+            let value = if ts == 21 { stale() } else { 2.0 };
+            (ts, vec![Some(value), Some(20.0)])
+        })
+        .collect();
+    let third_rows: Vec<Row> = (40..=51)
+        .map(|ts| (ts, vec![Some(4.0), Some(40.0)]))
+        .collect();
+    let chunks = [
+        chunk(
+            &[
+                (0, vec![Some(1.0), Some(10.0)]),
+                (5, vec![Some(stale()), Some(20.0)]),
+                (10, vec![Some(3.0), Some(30.0)]),
+            ],
+            2,
+            0,
+            false,
+        ),
+        chunk(&second_rows, 2, 0, false),
+        chunk(&third_rows, 2, 0, true),
+    ];
+
+    let mut evaluated = Vec::new();
+    evaluated.extend(evaluator.push(&chunks[0]).unwrap());
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+    let allocator = scratch.timestamps.allocator().clone();
+    let first = scratch.bytes();
+    assert!(first > 0);
+
+    evaluated.extend(evaluator.push(&chunks[1]).unwrap());
+    let grown = evaluator.bulk_scratch.as_ref().unwrap().bytes();
+    assert!(grown > first);
+
+    evaluated.extend(evaluator.push(&chunks[2]).unwrap());
+    assert_eq!(evaluator.bulk_scratch.as_ref().unwrap().bytes(), grown);
+
+    let series = fold_chunks(&evaluated, evaluator.output_schema()).unwrap();
+    let expected = vec![
+        vec![Some(4.0), Some(40.0)],
+        vec![Some(6.0), Some(60.0)],
+        vec![Some(24.0), Some(240.0)],
+    ];
+    assert_series_eq(
+        Some(&series),
+        &expected,
+        &output_metric(RangeFunction::SumOverTime, 0),
+    );
+    evaluator.finish().unwrap();
+    assert_eq!(allocator.requested_bytes(), 0);
+}
+
+#[test]
+fn a_fast_bulk_chunk_never_builds_the_bulk_scratch() {
+    let window = RangeWindow {
+        range_ms: 10,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = probe_evaluator(1, grid(0, 10, 2), window);
+    evaluator
+        .push(&chunk(&[(1, vec![Some(1.0)])], 1, 0, true))
+        .unwrap();
+    assert!(evaluator.bulk_scratch.is_none());
 }
 
 #[test]
@@ -2743,8 +2875,9 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
                     _ => (i % period) as f64,
                 })
                 .collect();
-            let mut scalar = FieldSamples::new(true);
-            let mut bulk = FieldSamples::new(true);
+            let allocator = TrackAlloc::default();
+            let mut scalar = FieldSamples::new(true, &allocator);
+            let mut bulk = FieldSamples::new(true, &allocator);
             for field in [&mut scalar, &mut bulk] {
                 field.base = 700;
                 field.push(-1, None, 90.0);
