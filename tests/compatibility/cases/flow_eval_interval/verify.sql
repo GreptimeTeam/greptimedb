@@ -1,7 +1,12 @@
 SELECT flow_name, source_table_names
 FROM information_schema.flows
-WHERE flow_name IN ('compat_sql_eval_flow', 'compat_tql_eval_flow')
-ORDER BY flow_name;
+WHERE flow_name = 'compat_sql_eval_flow';
+
+SELECT count(*) = 1 AS tql_source_preserved
+FROM information_schema.flows f
+JOIN compat_tql_source_before_upgrade b ON f.source_table_names = b.source_table_names
+WHERE f.flow_name = 'compat_tql_eval_flow'
+  AND b.source_table_names IN ('', 'greptime.flow_eval_interval.compat_tql_input');
 
 SHOW CREATE FLOW compat_sql_eval_flow;
 
