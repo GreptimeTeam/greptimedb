@@ -207,7 +207,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.manifest_ctx.write_guard_registry.clone());
         let replayed = self.replay_tails(&tails, &uncommitted).await;
         drop(permit);
         let (files, last_entry_ids) = match replayed {
@@ -296,7 +297,8 @@ impl<S: LogStore> TailReplayTask<S> {
             region_id,
             self.region.access_layer.clone(),
             Some(self.sst_writer.cache_manager().clone()),
-        );
+        )
+        .with_write_guard(self.region.manifest_ctx.write_guard_registry.clone());
         let replayed = {
             let _permit = self
                 .acquire_permit(&self.limits.catchup_semaphore, "catchup replay")

@@ -219,6 +219,8 @@ pub struct CompactionContext {
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
     /// Narthex samples always rebuild their sidecars from the merged rows.
     narthex: bool,
+    /// Job-level guard that owns the files of the single output this context merges.
+    output_guard: Option<UncommittedSsts>,
     /// Window a shared cache may accept this merge's outputs in, in seconds.
     /// `None` keeps the merge on the object store.
     #[cfg(feature = "enterprise")]
@@ -267,6 +269,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex,
+            output_guard: None,
             #[cfg(feature = "enterprise")]
             cache_window_start: None,
             #[cfg(feature = "enterprise")]
@@ -647,6 +650,15 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
+    /// Attaches the job guard of one output, so the merger hands its files over to it.
+    ///
+    /// Each output gets its own guard: a sibling must never be able to release another output's
+    /// registration.
+    fn with_output_guard(mut self, guard: Option<UncommittedSsts>) -> Self {
+        self.output_guard = guard;
+        self
+    }
+
     /// Remote-cache settings shared by every input read of this merge.
     ///
     /// `None` only when no shared cache is configured. A plan without a usable
@@ -1010,19 +1022,27 @@ impl SstMerger for DefaultSstMerger {
             context.region_id,
             context.access_layer.clone(),
             Some(context.cache_manager.clone()),
-        );
+        )
+        .with_write_guard(context.manifest_ctx.write_guard_registry.clone());
+        let job_guard = context.output_guard.clone();
         let result = self
             .merge_output(context, output, write_opts, &uncommitted, cancellation)
             .await;
         if result.is_err() {
             uncommitted.cleanup().await;
-        } else {
-            // Successful outputs are transferred to the caller for publication.
-            uncommitted.disarm_cleanup();
         }
         match result {
+            Ok((files, sst_infos)) => {
+                // The job owns the files before this merge releases its own protection, so no
+                // interval leaves a written SST registered by neither.
+                if let Some(guard) = &job_guard {
+                    guard.track(&sst_infos);
+                }
+                uncommitted.disarm_cleanup();
+                Ok((files, sst_infos))
+            }
             Err(error::Error::SstWriteCancelled { .. }) => error::CompactionCancelledSnafu.fail(),
-            result => result,
+            Err(err) => Err(err),
         }
     }
 }
@@ -1323,7 +1343,7 @@ impl<M: SstMerger> DefaultCompactor<M> {
             let (files, infos) = self
                 .merger
                 .merge_single_output(
-                    context.clone(),
+                    context.clone().with_output_guard(self.uncommitted.clone()),
                     output.clone(),
                     WriteOptions {
                         write_buffer_size: context.engine_config.sst_write_buffer_size,
@@ -1424,7 +1444,12 @@ where
             let cancellation = self.cancel_token.clone();
             let fut = async move {
                 let result = merger
-                    .merge_single_output(context, output, write_opts, cancellation)
+                    .merge_single_output(
+                        context.with_output_guard(uncommitted.clone()),
+                        output,
+                        write_opts,
+                        cancellation,
+                    )
                     .await;
                 if let (Some(uncommitted), Ok((_, infos))) = (&uncommitted, &result) {
                     uncommitted.track(infos);
@@ -2412,6 +2437,7 @@ mod tests {
             )),
             existing_index_inputs: None,
             narthex: false,
+            output_guard: None,
             #[cfg(feature = "enterprise")]
             cache_window_start: None,
             #[cfg(feature = "enterprise")]
@@ -3021,5 +3047,241 @@ mod tests {
         let merged = compactor.merge_ssts(&region, picker_output).await.unwrap();
         assert!(merged.is_empty());
         assert_eq!(0, calls.load(Ordering::SeqCst));
+    }
+
+    /// The merger hands its outputs to the job guard before it releases its own protection, so a
+    /// written artifact stays registered across the whole hand-off.
+    #[tokio::test]
+    async fn test_default_merger_hands_output_to_the_job_guard_before_release() {
+        use store_api::region_engine::RegionEngine;
+        use store_api::region_request::RegionRequest;
+
+        use crate::test_util::sst_util::new_sparse_primary_key;
+        use crate::test_util::{
+            TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
+        };
+
+        let mut env = TestEnv::new().await;
+        let config = MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let engine = env.create_engine(config.clone()).await;
+        let region_id = RegionId::new(1, 1);
+        let mut request = sparse_metric_create_request("narthex");
+        // Keep the rows in memtables so each flush leaves one Narthex artifact.
+        for (key, value) in [
+            ("memtable.bulk.encode_row_threshold", "1000"),
+            ("memtable.bulk.encode_bytes_threshold", "1000000"),
+        ] {
+            request.options.insert(key.into(), value.into());
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        for tag in ["a", "b"] {
+            let region = engine.get_region(region_id).unwrap();
+            let key = new_sparse_primary_key(&[tag], &region.metadata(), 42, 7);
+            engine
+                .handle_request(region_id, sparse_metric_put(key, 1, Some(1.0)))
+                .await
+                .unwrap();
+            flush_region(&engine, region_id, None).await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(2, inputs.len());
+        let registry = region.manifest_ctx.write_guard_registry.clone();
+        let baseline_releases = registry.final_releases();
+        let job = UncommittedSsts::new(
+            region_id,
+            region.access_layer.clone(),
+            Some(engine.cache_manager()),
+        )
+        .with_write_guard(registry.clone());
+        let context = CompactionContext {
+            region_id,
+            region_options: version.options.clone(),
+            version_options: version.options.clone(),
+            engine_config: Arc::new(config),
+            region_metadata: version.metadata.clone(),
+            cache_manager: engine.cache_manager(),
+            access_layer: region.access_layer.clone(),
+            manifest_ctx: region.manifest_ctx.clone(),
+            plugins: Plugins::new(),
+            index_plan: Arc::default(),
+            index_registry: Arc::new(IndexRegistry::new(
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )),
+            existing_index_inputs: None,
+            narthex: true,
+            output_guard: Some(job.clone()),
+            #[cfg(feature = "enterprise")]
+            cache_window_start: None,
+            #[cfg(feature = "enterprise")]
+            time_window_size: 0,
+        };
+        let (files, infos) = DefaultSstMerger
+            .merge_single_output(
+                context,
+                CompactionOutput {
+                    output_level: 1,
+                    inputs,
+                    filter_deleted: false,
+                    flushed_sequence: 0,
+                    output_time_range: None,
+                },
+                WriteOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(files.len(), infos.len());
+        assert!(!infos.is_empty());
+        assert!(
+            infos
+                .iter()
+                .all(|info| matches!(&info.format, FileFormat::NarthexSamples(_))),
+            "the hand-off must be observed on a guarded artifact"
+        );
+        assert_eq!(
+            infos.len(),
+            job.num_tracked_files(),
+            "the job owns every output before the merge releases it"
+        );
+        assert_eq!(
+            baseline_releases,
+            registry.final_releases(),
+            "releasing first would deregister the output before the job tracks it"
+        );
+        for info in &infos {
+            assert!(registry.is_registered(info.file_id));
+        }
+
+        job.disarm_cleanup();
+        assert_eq!(
+            infos.len() + baseline_releases,
+            registry.final_releases(),
+            "every artifact ends with a single release after the job disarms"
+        );
+        for info in &infos {
+            assert!(!registry.is_registered(info.file_id));
+        }
+    }
+
+    /// An existing alternate merger that returns its output unguarded: the compactor must attach
+    /// the job guard to its context and track what the merger returns.
+    #[derive(Clone, Default)]
+    struct GuardedMerger {
+        calls: Arc<Mutex<Vec<(bool, FileId)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SstMerger for GuardedMerger {
+        async fn merge_single_output(
+            &self,
+            context: CompactionContext,
+            _output: CompactionOutput,
+            _write_opts: WriteOptions,
+            _cancellation: CancellationToken,
+        ) -> Result<(Vec<FileMeta>, Vec<SstInfo>)> {
+            let file_id = FileId::random();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((context.output_guard.is_some(), file_id));
+            Ok((
+                vec![FileMeta {
+                    region_id: context.region_id,
+                    file_id,
+                    ..Default::default()
+                }],
+                vec![SstInfo {
+                    file_id,
+                    file_size: 1,
+                    format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                        parts: Default::default(),
+                    })),
+                    ..Default::default()
+                }],
+            ))
+        }
+    }
+
+    /// Both local compaction paths must attach the job guard to the merger and track the files it
+    /// returns, so an alternate merger that guards nothing is still owned by the job.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_local_compaction_hands_outputs_over_to_the_job_guard(
+        #[values(false, true)] merge_unit: bool,
+        #[values(false, true)] job_tracks: bool,
+    ) {
+        let region = new_test_compaction_region().await;
+        let registry = region.manifest_ctx.write_guard_registry.clone();
+        let job = UncommittedSsts::new(region.region_id, region.access_layer.clone(), None)
+            .with_write_guard(registry.clone());
+        let merger = GuardedMerger::default();
+        let compactor = DefaultCompactor {
+            merger: merger.clone(),
+            cancel_token: CancellationToken::new(),
+            uncommitted: job_tracks.then(|| job.clone()),
+        };
+        let picker_output = PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: vec![new_file_handle(dummy_file_meta())],
+                filter_deleted: false,
+                flushed_sequence: 0,
+                output_time_range: None,
+            }],
+            ..Default::default()
+        };
+        if merge_unit {
+            let context = CompactionContext::try_from(&region).unwrap();
+            let unit = CompactionUnit::from_picker(picker_output)
+                .unwrap()
+                .pop()
+                .unwrap();
+            compactor.merge_unit(&context, &unit).await.unwrap();
+        } else {
+            compactor.merge_ssts(&region, picker_output).await.unwrap();
+        }
+
+        let calls = merger.calls.lock().unwrap();
+        assert_eq!(1, calls.len(), "the single output is merged once");
+        let (saw_output_guard, file_id) = calls[0];
+        drop(calls);
+        assert_eq!(
+            job_tracks, saw_output_guard,
+            "the guard reaches the merger only for a job that tracks outputs"
+        );
+        assert_eq!(
+            usize::from(job_tracks),
+            job.num_tracked_files(),
+            "the caller tracks the file the merger returned unguarded"
+        );
+        assert_eq!(
+            job_tracks,
+            registry.is_registered(file_id),
+            "a tracked output stays registered after the merge returns"
+        );
+        assert_eq!(
+            0,
+            registry.final_releases(),
+            "tracking a returned file must not release it"
+        );
+
+        job.disarm_cleanup();
+        assert_eq!(
+            usize::from(job_tracks),
+            registry.final_releases(),
+            "the job releases each output it tracked exactly once"
+        );
+        assert!(!registry.is_registered(file_id));
     }
 }

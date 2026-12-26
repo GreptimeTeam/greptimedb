@@ -26,12 +26,13 @@ use common_telemetry::init_default_ut_logging;
 use common_time::Timestamp;
 use futures::TryStreamExt;
 use object_store::layers::mock::{
-    Error as MockError, ErrorKind, MockLayerBuilder, Result as MockResult, oio,
+    Buffer, Error as MockError, ErrorKind, Metadata, MockLayerBuilder, OpDelete,
+    Result as MockResult, oio,
 };
 use object_store::{Entry, ObjectStore, services};
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{RegionEngine as _, RegionRole};
-use store_api::region_request::RegionRequest;
+use store_api::region_request::{RegionCloseRequest, RegionRequest};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
 
 use crate::access_layer::AccessLayerRef;
@@ -46,10 +47,16 @@ use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList
 use crate::manifest::storage::{delta_file, gen_path};
 use crate::metrics::{GC_ERRORS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES};
 use crate::region::{LeaderState, MitoRegionRef};
-use crate::sst::file::{ColumnIndexMetadata, FileHandle, FileMeta, IndexType, RegionIndexId};
+use crate::sst::file::{
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, NarthexFileKind, RegionFileId,
+    RegionIndexId, UncommittedSsts,
+};
 use crate::sst::location;
+use crate::sst::parquet::writer::SstWriteGuard as _;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema, tail,
+    CreateRequestBuilder, DeltaFaults, Gate, TestEnv, build_rows, flush_region, put_rows,
+    rows_schema, sparse_metric_create_request, sparse_metric_put, tail,
 };
 use crate::worker::DROPPING_MARKER_FILE;
 
@@ -899,6 +906,282 @@ async fn test_gc_defers_deletion_when_manifest_changes_during_listing() {
             .unwrap(),
         "the admitted SST must not be deleted"
     );
+}
+
+/// A lost manifest response leaves the installed manifest uncertain while storage
+/// may already hold the next version. Full-listing GC must not list or delete
+/// based on that snapshot, nor acknowledge the region as fully listed.
+#[tokio::test]
+async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
+    init_default_ut_logging();
+    let faults = DeltaFaults::default();
+    let mut env = TestEnv::new().await.with_mock_layer(faults.layer());
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let EncodedNarthexFlushSetup { region, .. } =
+        prepare_encoded_narthex_flush(&engine, region_id).await;
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+
+    faults.lose_next_response();
+    assert!(
+        engine
+            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+            .await
+            .is_err(),
+        "the flush must fail after its manifest delta lands"
+    );
+    assert_eq!(version, region.manifest_ctx.manifest_version().await);
+    {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        assert!(
+            manager.committed_manifest_if_certain().is_none(),
+            "the lost manifest response must leave the installed manifest uncertain"
+        );
+        assert!(
+            !manager.has_update().await.unwrap(),
+            "a lost response may advance last_version so has_update misses the delta"
+        );
+    }
+    let layer = &region.access_layer;
+    let store = layer.object_store();
+    let region_dir = layer.build_region_dir(region_id);
+    let mut lister = store
+        .lister_with(&region_dir)
+        .recursive(true)
+        .await
+        .unwrap();
+    let mut artifact_paths = Vec::new();
+    while let Some(entry) = lister.try_next().await.unwrap() {
+        if entry.metadata().is_file()
+            && (entry.name().ends_with(".samples") || entry.name().ends_with(".series"))
+        {
+            artifact_paths.push(entry.path().to_string());
+        }
+    }
+    assert!(
+        !artifact_paths.is_empty(),
+        "the flush must have written Narthex artifact parts"
+    );
+    // The lost response disarmed cleanup. The shared encoded samples artifact
+    // keeps its guard until its owner drops, while the independently built
+    // series index releases the registration with the failed attempt.
+    let mut unguarded = 0usize;
+    for path in &artifact_paths {
+        let file_id = location::parse_narthex_file_id(path).unwrap();
+        let registered = region
+            .manifest_ctx
+            .write_guard_registry
+            .is_registered(file_id);
+        assert_eq!(path.ends_with(".samples"), registered, "{path}");
+        if !registered {
+            unguarded += 1;
+        }
+    }
+    assert!(
+        unguarded > 0,
+        "the failed flush must leave an unguarded Narthex artifact"
+    );
+    let errors = GC_ERRORS_TOTAL
+        .with_label_values(&["uncertain_manifest"])
+        .get();
+
+    let worker = create_gc_worker(
+        &engine,
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        &file_ref_manifest,
+        true,
+    )
+    .await;
+    let report = worker.run().await.unwrap();
+
+    assert!(
+        !report.processed_regions.contains(&region_id),
+        "an uncertain manifest must not acknowledge the region as fully listed"
+    );
+    assert!(
+        report
+            .deleted_files
+            .get(&region_id)
+            .is_none_or(Vec::is_empty),
+        "an uncertain manifest must not report deleted files"
+    );
+    assert!(!report.need_retry_regions.contains(&region_id));
+    assert!(
+        GC_ERRORS_TOTAL
+            .with_label_values(&["uncertain_manifest"])
+            .get()
+            > errors,
+        "the uncertain-manifest skip must be counted"
+    );
+    for path in &artifact_paths {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "flushed Narthex part {path} must survive GC"
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+/// A manifest update that loses its response while GC is listing leaves the
+/// installed manifest uncertain. The final recheck must defer deletion instead
+/// of deleting files the newer manifest may reference.
+#[tokio::test]
+async fn test_gc_defers_deletion_when_manifest_becomes_uncertain_during_listing() {
+    init_default_ut_logging();
+    use object_store::config::FileConfig;
+    use object_store::factory::new_fs_object_store;
+    use object_store::manager::ObjectStoreManager;
+
+    let faults = DeltaFaults::default();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_block = Arc::new(AtomicBool::new(true));
+    let region_id = RegionId::new(1, 1);
+    let region_dir_marker = format!(
+        "{}_{:010}",
+        region_id.table_id(),
+        region_id.region_sequence()
+    );
+    let entered_factory = entered.clone();
+    let release_factory = release.clone();
+    let first_block_factory = first_block.clone();
+    let lister_layer = MockLayerBuilder::default()
+        .lister_factory(Arc::new(move |path, _, inner| {
+            let blocks = path.contains(&region_dir_marker)
+                && !path.contains("/manifest")
+                && first_block_factory.swap(false, Ordering::Relaxed);
+            if blocks {
+                Box::new(BlockingLister {
+                    inner,
+                    entered: entered_factory.clone(),
+                    release: release_factory.clone(),
+                    blocked: false,
+                })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await;
+    let data_home = env.data_home().join("data");
+    let store = new_fs_object_store(data_home.to_str().unwrap(), &FileConfig::default())
+        .unwrap()
+        .layer(lister_layer)
+        .layer(faults.layer());
+    env.object_store_manager = Some(Arc::new(ObjectStoreManager::new("default", store)));
+    env.log_store = Some(env.create_log_store().await);
+    let engine = env
+        .new_mito_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            gc: GcConfig {
+                enable: true,
+                lingering_time: None,
+                unknown_file_lingering_time: std::time::Duration::ZERO,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    let region = engine.get_region(region_id).unwrap();
+    let unknown_file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        ..Default::default()
+    };
+    let unknown_path = location::sst_file_path(
+        region.access_layer.table_dir(),
+        unknown_file.file_id(),
+        region.access_layer.path_type(),
+    );
+    let store = region.access_layer.object_store();
+    store
+        .write(&unknown_path, Bytes::from_static(b"orphan SST"))
+        .await
+        .unwrap();
+    let version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+    let worker = create_gc_worker(
+        &engine,
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        &file_ref_manifest,
+        true,
+    )
+    .await;
+
+    let (report, ()) = tokio::join!(worker.run(), async {
+        entered.notified().await;
+        faults.lose_next_response();
+        assert!(
+            engine
+                .handle_request(region_id, RegionRequest::Flush(Default::default()))
+                .await
+                .is_err(),
+            "the flush must fail after its manifest delta lands"
+        );
+        assert!(
+            region
+                .manifest_ctx
+                .manifest_manager
+                .read()
+                .await
+                .committed_manifest_if_certain()
+                .is_none(),
+            "the lost manifest response must leave the installed manifest uncertain"
+        );
+        release.notify_one();
+    });
+    let report = report.unwrap();
+
+    assert!(
+        report.need_retry_regions.contains(&region_id),
+        "the uncertain manifest must defer the deletion to a later pass"
+    );
+    assert!(
+        !report.processed_regions.contains(&region_id),
+        "the uncertain manifest must not acknowledge the region as fully listed"
+    );
+    assert!(!report.deleted_files.contains_key(&region_id));
+    assert!(
+        store.exists(&unknown_path).await.unwrap(),
+        "the listed SST must survive while the manifest is uncertain"
+    );
+    engine.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -2468,4 +2751,739 @@ async fn test_gc_keeps_tombstone_of_retired_region_until_closed() {
             open
         );
     }
+}
+
+/// A live region whose full-listing GC worker runs with `gc`.
+struct WriteGuardGcEnv {
+    engine: MitoEngine,
+    region: MitoRegionRef,
+    worker: LocalGcWorker,
+    region_id: RegionId,
+    _env: TestEnv,
+}
+
+impl WriteGuardGcEnv {
+    async fn new(gc: GcConfig) -> Self {
+        Self::with_env(gc, TestEnv::new().await).await
+    }
+
+    async fn with_env(gc: GcConfig, mut env: TestEnv) -> Self {
+        let engine = env
+            .create_engine(MitoConfig {
+                gc,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(5, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.manifest_ctx.manifest().await.manifest_version;
+        let file_ref_manifest = FileRefsManifest {
+            file_refs: Default::default(),
+            manifest_version: [(region_id, version)].into(),
+            cross_region_refs: HashMap::new(),
+        };
+        let worker = create_gc_worker(
+            &engine,
+            BTreeMap::from([(region_id, Some(region.clone()))]),
+            &file_ref_manifest,
+            true,
+        )
+        .await;
+        Self {
+            engine,
+            region,
+            worker,
+            region_id,
+            _env: env,
+        }
+    }
+
+    /// Writes the objects of one Narthex artifact, as a flush does before publishing it.
+    async fn write_artifact(&self, id: FileId) -> Vec<String> {
+        let layer = &self.region.access_layer;
+        let prefix = location::narthex_samples_dir(&layer.build_region_dir(self.region_id), id);
+        let paths = ["manifest.json", "part-0", "part-1"]
+            .into_iter()
+            .map(|name| format!("{prefix}{name}"))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            layer
+                .object_store()
+                .write(path, "narthex".as_bytes())
+                .await
+                .unwrap();
+        }
+        paths
+    }
+
+    fn uncommitted(&self) -> UncommittedSsts {
+        UncommittedSsts::new(
+            self.region_id,
+            self.region.access_layer.clone(),
+            Some(self.engine.cache_manager()),
+        )
+        .with_write_guard(self.region.manifest_ctx.write_guard_registry.clone())
+    }
+
+    async fn run_gc(&self) -> crate::gc::RegionGcOutcome {
+        self.worker
+            .do_region_gc(self.region_id, Some(self.region.clone()), &HashSet::new())
+            .await
+            .unwrap()
+    }
+
+    async fn assert_parts_exist(&self, paths: &[String], reason: &str) {
+        let store = self.region.access_layer.object_store();
+        for path in paths {
+            assert!(
+                store.exists(path).await.unwrap(),
+                "{path} must survive: {reason}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_gc_keeps_in_flight_narthex_and_same_id_puffin() {
+    init_default_ut_logging();
+    let env = WriteGuardGcEnv::new(GcConfig {
+        enable: true,
+        lingering_time: None,
+        unknown_file_lingering_time: std::time::Duration::ZERO,
+        ..Default::default()
+    })
+    .await;
+    let in_flight = FileId::random();
+    let control = FileId::random();
+    let layer = &env.region.access_layer;
+    let region_dir = layer.build_region_dir(env.region_id);
+    let series_dir = location::narthex_series_index_dir(&region_dir, in_flight);
+    let narthex_parts = ["manifest.json", "part-0.series", "part-1.series"]
+        .into_iter()
+        .map(|name| format!("{series_dir}{name}"))
+        .collect::<Vec<_>>();
+    let puffin = location::index_file_path(
+        layer.table_dir(),
+        RegionIndexId::new(RegionFileId::new(env.region_id, in_flight), 0),
+        layer.path_type(),
+    );
+    for path in narthex_parts.iter().chain(std::iter::once(&puffin)) {
+        layer
+            .object_store()
+            .write(path, "artifact".as_bytes())
+            .await
+            .unwrap();
+    }
+    let control_paths = env.write_artifact(control).await;
+    let uncommitted = env.uncommitted();
+    uncommitted
+        .before_create_narthex(
+            RegionFileId::new(env.region_id, in_flight),
+            NarthexFileKind::SeriesIndex,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        env.region
+            .manifest_ctx
+            .write_guard_registry
+            .is_registered(in_flight),
+        "the write has not published its artifact"
+    );
+
+    let outcome = env.run_gc().await;
+
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(in_flight)),
+        "the in-flight Narthex artifact must not be scheduled: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::Index(in_flight, 0)),
+        "the same-ID Puffin must not be scheduled: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(control)),
+        "the unrelated control orphan must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    assert!(!outcome.extension_cleanup_failed);
+    env.assert_parts_exist(&narthex_parts, "the write has not published")
+        .await;
+    let store = layer.object_store();
+    assert!(
+        store.exists(&puffin).await.unwrap(),
+        "the same-ID Puffin must survive while its Narthex artifact is in flight"
+    );
+    assert!(
+        !store.exists(&control_paths[0]).await.unwrap(),
+        "the control artifact must be deleted"
+    );
+
+    uncommitted.disarm_cleanup();
+    assert!(
+        !env.region
+            .manifest_ctx
+            .write_guard_registry
+            .is_registered(in_flight)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let outcome = env.run_gc().await;
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(in_flight)),
+        "the released Narthex artifact must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Index(in_flight, 0)),
+        "the released Puffin must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    assert!(store.read(&puffin).await.is_err());
+    for path in &narthex_parts {
+        assert!(store.read(path).await.is_err());
+    }
+}
+
+struct EncodedNarthexFlushSetup {
+    region: MitoRegionRef,
+    file_id: FileId,
+    sample_paths: Vec<String>,
+    puffin_path: String,
+}
+
+async fn prepare_encoded_narthex_flush(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) -> EncodedNarthexFlushSetup {
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for ts in [1000, 2000] {
+        engine
+            .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    let (file_id, part_count) = {
+        let memtables = region.version().memtables.list_memtables();
+        let mem = &memtables[0];
+        mem.compact(false).unwrap();
+        let ranges = mem
+            .ranges(None, crate::memtable::RangesOptions::for_flush())
+            .unwrap();
+        let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+        let part_count = match &encoded.data {
+            crate::memtable::EncodedData::Narthex(part) => part.parts().len(),
+            crate::memtable::EncodedData::Parquet(_) => {
+                panic!("a narthex region must encode a samples part")
+            }
+        };
+        (encoded.sst_info.file_id, part_count)
+    };
+    let region_dir = region.access_layer.build_region_dir(region_id);
+    let samples_dir = location::narthex_samples_dir(&region_dir, file_id);
+    let sample_paths = (0..part_count)
+        .map(|index| location::narthex_part_path(&samples_dir, index, "samples"))
+        .collect::<Vec<_>>();
+    let puffin_path = location::index_file_path(
+        region.access_layer.table_dir(),
+        RegionIndexId::new(RegionFileId::new(region_id, file_id), 0),
+        region.access_layer.path_type(),
+    );
+    EncodedNarthexFlushSetup {
+        region,
+        file_id,
+        sample_paths,
+        puffin_path,
+    }
+}
+
+const UNKNOWN_FILE_TTL: std::time::Duration = std::time::Duration::from_millis(10);
+
+fn encoded_narthex_config() -> MitoConfig {
+    MitoConfig {
+        schedule_compaction_after_edit: false,
+        enable_refill_cache_on_read: false,
+        gc: GcConfig {
+            enable: true,
+            lingering_time: None,
+            unknown_file_lingering_time: UNKNOWN_FILE_TTL,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+struct RejectSeriesWriter {
+    gate: Option<Arc<Gate>>,
+}
+
+impl oio::Write for RejectSeriesWriter {
+    async fn write(&mut self, _: Buffer) -> MockResult<()> {
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
+        Err(MockError::new(
+            ErrorKind::Unsupported,
+            "rejected Narthex series write",
+        ))
+    }
+
+    async fn close(&mut self) -> MockResult<Metadata> {
+        if let Some(gate) = &self.gate {
+            gate.pass().await;
+        }
+        Err(MockError::new(
+            ErrorKind::Unsupported,
+            "rejected Narthex series write",
+        ))
+    }
+
+    async fn abort(&mut self) -> MockResult<()> {
+        Ok(())
+    }
+}
+
+struct GatedManifestWriter {
+    inner: oio::Writer,
+    gate: Arc<Gate>,
+}
+
+impl oio::Write for GatedManifestWriter {
+    async fn write(&mut self, bs: Buffer) -> MockResult<()> {
+        self.gate.pass().await;
+        self.inner.write(bs).await
+    }
+
+    async fn close(&mut self) -> MockResult<Metadata> {
+        self.gate.pass().await;
+        self.inner.close().await
+    }
+
+    async fn abort(&mut self) -> MockResult<()> {
+        self.inner.abort().await
+    }
+}
+
+struct BlockingEndLister {
+    inner: oio::Lister,
+    gate: Arc<Gate>,
+}
+
+impl oio::List for BlockingEndLister {
+    async fn next(&mut self) -> MockResult<Option<oio::Entry>> {
+        let entry = self.inner.next().await?;
+        if entry.is_none() {
+            self.gate.pass().await;
+        }
+        Ok(entry)
+    }
+}
+
+struct GatedDeleter {
+    inner: oio::Deleter,
+    gate: Arc<Gate>,
+}
+
+impl oio::Delete for GatedDeleter {
+    async fn delete(&mut self, path: &str, args: OpDelete) -> MockResult<()> {
+        self.gate.pass().await;
+        self.inner.delete(path, args).await
+    }
+
+    async fn close(&mut self) -> MockResult<()> {
+        self.inner.close().await
+    }
+}
+
+#[tokio::test]
+async fn test_encoded_flush_retry_gap_keeps_narthex_and_same_id_puffin() {
+    use common_recordbatch::RecordBatches;
+    use store_api::storage::ScanRequest;
+
+    init_default_ut_logging();
+    let a_series = Arc::new(Gate::default());
+    let b_manifest = Arc::new(Gate::default());
+    let listing = Arc::new(Gate::default());
+    let deletion = Arc::new(Gate::default());
+    let reject_series = Arc::new(AtomicBool::new(true));
+    let series_ids = Arc::new(std::sync::Mutex::new(Vec::<FileId>::new()));
+    let samples_dir = Arc::new(std::sync::Mutex::new(String::new()));
+    let writer_a_series = a_series.clone();
+    let writer_b_manifest = b_manifest.clone();
+    let writer_reject_series = reject_series.clone();
+    let writer_series_ids = series_ids.clone();
+    let lister_gate = listing.clone();
+    let lister_samples_dir = samples_dir.clone();
+    let deleter_gate = deletion.clone();
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".series") {
+                if let Some(id) = location::parse_narthex_file_id(path) {
+                    writer_series_ids.lock().unwrap().push(id);
+                }
+                if writer_reject_series.swap(false, Ordering::SeqCst) {
+                    return Box::new(RejectSeriesWriter {
+                        gate: Some(writer_a_series.clone()),
+                    });
+                }
+            }
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            if crate::manifest::storage::is_delta_file(file_name) {
+                return Box::new(GatedManifestWriter {
+                    inner,
+                    gate: writer_b_manifest.clone(),
+                });
+            }
+            inner
+        }))
+        .lister_factory(Arc::new(move |path, _, inner| {
+            let target = lister_samples_dir.lock().unwrap();
+            let normalized = path.trim_matches('/').trim_end_matches('/');
+            if !target.is_empty() && normalized == target.as_str() {
+                Box::new(BlockingEndLister {
+                    inner,
+                    gate: lister_gate.clone(),
+                })
+            } else {
+                inner
+            }
+        }))
+        .deleter_factory(Arc::new(move |inner| {
+            Box::new(GatedDeleter {
+                inner,
+                gate: deleter_gate.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(encoded_narthex_config()).await;
+    let region_id = RegionId::new(1024, 0);
+    let EncodedNarthexFlushSetup {
+        region,
+        file_id,
+        sample_paths,
+        puffin_path,
+    } = prepare_encoded_narthex_flush(&engine, region_id).await;
+    let registry = region.manifest_ctx.write_guard_registry.clone();
+    let manifest_version = region.manifest_ctx.manifest_version().await;
+    let file_ref_manifest = FileRefsManifest {
+        manifest_version: [(region_id, manifest_version)].into(),
+        file_refs: Default::default(),
+        cross_region_refs: HashMap::new(),
+    };
+    let region_dir = region.access_layer.build_region_dir(region_id);
+    *samples_dir.lock().unwrap() = location::narthex_samples_dir(&region_dir, file_id)
+        .trim_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+    let store = region.access_layer.object_store().clone();
+    let control = FileId::random();
+    let control_path = location::narthex_part_path(
+        &location::narthex_samples_dir(&region_dir, control),
+        0,
+        "samples",
+    );
+    store
+        .write(&control_path, Bytes::from_static(b"control"))
+        .await
+        .unwrap();
+
+    a_series.arm();
+    let engine_a = engine.clone();
+    let flush_a = tokio::spawn(async move {
+        engine_a
+            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+            .await
+    });
+    a_series.wait_entered().await;
+    for path in &sample_paths {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "the failed attempt must have uploaded {path}"
+        );
+    }
+    store
+        .write(&puffin_path, Bytes::from_static(b"attempt-sidecar"))
+        .await
+        .unwrap();
+    // GC only treats unknown objects as deletable once last-modified milliseconds are strictly
+    // older than now minus the lingering time.
+    tokio::time::sleep(UNKNOWN_FILE_TTL + std::time::Duration::from_millis(10)).await;
+
+    let worker = create_gc_worker(
+        &engine,
+        BTreeMap::from([(region_id, Some(region.clone()))]),
+        &file_ref_manifest,
+        true,
+    )
+    .await;
+    listing.arm();
+    let gc_region = region.clone();
+    let gc_task = tokio::spawn(async move {
+        worker
+            .do_region_gc(region_id, Some(gc_region), &HashSet::new())
+            .await
+    });
+    listing.wait_entered().await;
+
+    a_series.release();
+    assert!(flush_a.await.unwrap().is_err());
+    assert!(
+        !store.exists(&sample_paths[0]).await.unwrap(),
+        "the failed attempt cleanup must remove its uploaded part"
+    );
+    assert!(
+        !store.exists(&puffin_path).await.unwrap(),
+        "the failed attempt cleanup must remove its same-ID Puffin"
+    );
+    {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        assert_eq!(manifest_version, manager.manifest().manifest_version);
+        assert!(
+            manager.committed_manifest_if_certain().is_some(),
+            "the upload failure must leave the manifest certain"
+        );
+    }
+    assert!(
+        registry.is_registered(file_id),
+        "the encoded artifact must keep its guard after the failed attempt cleans up"
+    );
+    let attempt_series: HashSet<FileId> = series_ids.lock().unwrap().drain(..).collect();
+    assert!(!attempt_series.is_empty());
+
+    deletion.arm();
+    listing.release();
+    deletion.wait_entered().await;
+
+    store
+        .write(&puffin_path, Bytes::from_static(b"retry-sidecar"))
+        .await
+        .unwrap();
+    b_manifest.arm();
+    let engine_b = engine.clone();
+    let flush_b = tokio::spawn(async move {
+        engine_b
+            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+            .await
+    });
+    b_manifest.wait_entered().await;
+    for path in &sample_paths {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "the retry must have reuploaded the same-ID part {path}"
+        );
+    }
+    assert!(store.exists(&puffin_path).await.unwrap());
+    assert!(
+        region.version().ssts.levels()[0].files.is_empty(),
+        "the retry must still be unpublished"
+    );
+    let retry_series: HashSet<FileId> = series_ids.lock().unwrap().drain(..).collect();
+    assert!(!retry_series.is_empty());
+    assert!(
+        retry_series.is_disjoint(&attempt_series),
+        "a definitive retry must build fresh series outputs"
+    );
+    assert!(registry.is_registered(file_id));
+
+    deletion.release();
+    b_manifest.release();
+    let outcome = gc_task.await.unwrap().unwrap();
+    flush_b.await.unwrap().unwrap();
+
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(file_id)),
+        "GC must not schedule the retry's Narthex artifact: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        !outcome
+            .removed_files
+            .contains(&RemovedFile::Index(file_id, 0)),
+        "GC must not schedule the retry's same-ID Puffin: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(control)),
+        "GC must still schedule the unrelated control: {:?}",
+        outcome.removed_files
+    );
+    for path in &sample_paths {
+        assert!(
+            store.exists(path).await.unwrap(),
+            "the retry's uploaded part {path} must survive GC"
+        );
+    }
+    assert!(
+        store.exists(&puffin_path).await.unwrap(),
+        "the retry's same-ID Puffin must survive GC"
+    );
+    assert!(
+        !store.exists(&control_path).await.unwrap(),
+        "GC must delete the unrelated unknown control"
+    );
+    assert!(
+        region.version().ssts.levels()[0]
+            .files
+            .contains_key(&file_id),
+        "the retry must publish the original encoded file ID"
+    );
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        2,
+        "the published rows must be readable"
+    );
+    assert!(
+        !registry.is_registered(file_id),
+        "the last owner must release the published artifact's guard"
+    );
+}
+
+#[tokio::test]
+async fn test_encoded_flush_guard_releases_for_reclamation_after_owner_drops() {
+    init_default_ut_logging();
+    let reject_series = Arc::new(AtomicBool::new(true));
+    let writer_reject_series = reject_series.clone();
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".series") && writer_reject_series.swap(false, Ordering::SeqCst) {
+                Box::new(RejectSeriesWriter { gate: None })
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let engine = env.create_engine(encoded_narthex_config()).await;
+    let region_id = RegionId::new(1024, 0);
+    let EncodedNarthexFlushSetup {
+        region,
+        file_id,
+        sample_paths,
+        puffin_path,
+    } = prepare_encoded_narthex_flush(&engine, region_id).await;
+    let registry = region.manifest_ctx.write_guard_registry.clone();
+    let access_layer = region.access_layer.clone();
+
+    assert!(
+        engine
+            .handle_request(region_id, RegionRequest::Flush(Default::default()))
+            .await
+            .is_err()
+    );
+    assert!(!reject_series.load(Ordering::SeqCst));
+    assert!(
+        registry.is_registered(file_id),
+        "the shared encoded artifact must keep its guard after its attempt fails"
+    );
+
+    let store = access_layer.object_store();
+    for path in &sample_paths {
+        store
+            .write(path, Bytes::from_static(b"orphan"))
+            .await
+            .unwrap();
+    }
+    store
+        .write(&puffin_path, Bytes::from_static(b"orphan-puffin"))
+        .await
+        .unwrap();
+
+    let releases_before_drop = registry.final_releases();
+    drop(region);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    // The close reply is sent before the worker drops its region reference, so a
+    // second round-trip through the worker waits until that drop has happened.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !registry.is_registered(file_id),
+        "dropping the abandoned artifact's last owner must release its guard"
+    );
+    assert_eq!(releases_before_drop + 1, registry.final_releases());
+
+    let worker = LocalGcWorker::try_new(
+        access_layer.clone(),
+        Some(engine.cache_manager()),
+        BTreeMap::from([(region_id, None)]),
+        engine.mito_config().gc.clone(),
+        FileRefsManifest::default(),
+        &engine.gc_limiter(),
+        true,
+        engine.region_hook(),
+    )
+    .await
+    .unwrap();
+    let outcome = worker
+        .do_region_gc(region_id, None, &HashSet::new())
+        .await
+        .unwrap();
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Narthex(file_id)),
+        "the released Narthex artifact must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    assert!(
+        outcome
+            .removed_files
+            .contains(&RemovedFile::Index(file_id, 0)),
+        "the released same-ID Puffin must be reclaimed: {:?}",
+        outcome.removed_files
+    );
+    for path in &sample_paths {
+        assert!(store.read(path).await.is_err());
+    }
+    assert!(store.read(&puffin_path).await.is_err());
+    engine.stop().await.unwrap();
 }

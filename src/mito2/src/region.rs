@@ -109,6 +109,86 @@ impl RegionUsage {
     }
 }
 
+/// Region-level registry of Narthex artifacts and their same-ID Puffin indexes while a writer is
+/// still uploading or publishing them.
+///
+/// GC keeps every listed object whose ID is registered here. The owning writer releases the ID
+/// once the artifact is committed or deleted; dropping the registration also releases it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WriteGuardRegistry {
+    /// Registered artifacts and the number of live writers that hold each of them.
+    files: Arc<Mutex<HashMap<FileId, usize>>>,
+    /// Releases that removed the last registration of an artifact.
+    #[cfg(test)]
+    final_releases: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl WriteGuardRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keeps `file_id` uncollectable until every writer that registered it has released it.
+    pub(crate) fn register(&self, file_id: FileId) {
+        *self.files.lock().unwrap().entry(file_id).or_default() += 1;
+    }
+
+    /// Returns a scoped registration of `file_id`, released when the token drops.
+    pub(crate) fn guard(&self, file_id: FileId) -> WriteGuardToken {
+        self.register(file_id);
+        WriteGuardToken {
+            registry: self.clone(),
+            file_id,
+        }
+    }
+
+    pub(crate) fn deregister(&self, file_id: FileId) {
+        let mut files = self.files.lock().unwrap();
+        let released = match files.get_mut(&file_id) {
+            Some(holders) => {
+                *holders = holders.saturating_sub(1);
+                *holders == 0
+            }
+            None => false,
+        };
+        if released {
+            files.remove(&file_id);
+            #[cfg(test)]
+            self.final_releases.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Number of releases that removed the last registration of an artifact.
+    #[cfg(test)]
+    pub(crate) fn final_releases(&self) -> usize {
+        self.final_releases.load(Ordering::SeqCst)
+    }
+
+    /// Whether a writer still owns `file_id`, so GC must keep the artifact's parts.
+    #[cfg(test)]
+    pub(crate) fn is_registered(&self, file_id: FileId) -> bool {
+        self.files.lock().unwrap().contains_key(&file_id)
+    }
+
+    /// Snapshot of the IDs that currently have a live writer.
+    pub(crate) fn active_file_ids(&self) -> HashSet<FileId> {
+        self.files.lock().unwrap().keys().copied().collect()
+    }
+}
+
+/// Scoped registration held by a writer while its artifact is unpublished.
+#[derive(Debug)]
+pub(crate) struct WriteGuardToken {
+    registry: WriteGuardRegistry,
+    file_id: FileId,
+}
+
+impl Drop for WriteGuardToken {
+    fn drop(&mut self) {
+        self.registry.deregister(self.file_id);
+    }
+}
+
 /// Metadata and runtime status of a region.
 ///
 /// Writing and reading a region follow a single-writer-multi-reader rule:
@@ -1826,6 +1906,8 @@ pub(crate) struct ManifestContext {
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
     /// Optional region hook for observing manifest mutations.
     hook: Option<RegionHookRef>,
+    /// Narthex artifacts and same-ID Puffin indexes a writer of this region has not published yet.
+    pub(crate) write_guard_registry: WriteGuardRegistry,
     /// Cancelled once the region is stopped, see [MitoRegion::stop].
     pub(crate) stopped: CancellationToken,
     /// Notifications that the region became writable sent to its worker.
@@ -1869,6 +1951,7 @@ impl ManifestContext {
             node_lease,
             staging_partition_info: Mutex::new(None),
             hook,
+            write_guard_registry: WriteGuardRegistry::new(),
             stopped: CancellationToken::new(),
             #[cfg(test)]
             writable_notifications: std::sync::atomic::AtomicUsize::new(0),

@@ -546,6 +546,7 @@ impl SamplesWriter {
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
             flush_outputs: Default::default(),
+            write_guard: Default::default(),
             parts,
             series: series.finish()?,
             blocks,

@@ -379,6 +379,7 @@ impl CompactionScheduler {
             retired_units: 0,
         };
         let context = CompactionContext::try_from(&region)?;
+        let write_guard = region.manifest_ctx.write_guard_registry.clone();
         let estimated_memory: Vec<_> = units
             .iter()
             .map(|unit| region.estimated_memory_bytes(unit))
@@ -413,7 +414,8 @@ impl CompactionScheduler {
                     context.region_id,
                     context.access_layer.clone(),
                     Some(context.cache_manager.clone()),
-                ),
+                )
+                .with_write_guard(write_guard.clone()),
             });
         }
         local.unit_states = local.units.values().cloned().collect();

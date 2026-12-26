@@ -458,7 +458,8 @@ impl RegionFlushTask {
             self.region_id,
             self.sst_writer.access_layer.clone(),
             Some(self.sst_writer.cache_manager.clone()),
-        );
+        )
+        .with_write_guard(self.manifest_ctx.write_guard_registry.clone());
         self.listener.on_flush_begin(self.region_id).await;
         let flush_result = if state.is_cancelled() {
             FlushCancelledSnafu.fail()
@@ -1192,6 +1193,11 @@ impl MemtableSstWriter {
             // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
             // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
             let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
+            if let EncodedData::Narthex(part) = &encoded.data
+                && let Some(registry) = uncommitted.write_guard_registry()
+            {
+                part.ensure_write_guard(registry);
+            }
             // Encoded parts reuse their file IDs across retries. An earlier edit may already
             // reference these files. Otherwise track them before upload in case it is cancelled.
             if !preserve_encoded_ssts {
