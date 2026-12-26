@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ahash::HashMap;
-use arrow_schema::SortOptions;
+use arrow_schema::{DataType, SortOptions};
 use async_trait::async_trait;
 use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
@@ -54,7 +54,7 @@ use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
-use crate::dist_plan::materialize_exec::MaterializeExec;
+use crate::dist_plan::materialize_exec::{MaterializeExec, PreservedBuildJoinExec};
 use crate::dist_plan::merge_scan::{
     MergeScanBroadcast, MergeScanExec, RouteLayout, routes_changed_error,
 };
@@ -384,13 +384,41 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 .unwrap_or_else(QueryContext::arc);
 
             // The build side is the only child of the stage, and this node is the only one that
-            // evaluates it: the stage runs the planned build side exactly once.
+            // evaluates it: the stage runs the planned build side exactly once. A preserved build
+            // side is materialized with an internal occurrence id column, so the frontend can
+            // tell which of its rows the remote join matched.
             let build = physical_inputs.first().cloned().ok_or_else(|| {
                 DataFusionError::Internal(
                     "MaterializeBroadcastJoin expects one physical input".to_string(),
                 )
             })?;
-            let materialize = Arc::new(MaterializeExec::new(build));
+            let (materialize, preserved_id_index) = if broadcast_join.preserves_build() {
+                let id_index = build.schema().fields().len();
+                let remote_schema = remote_input.schema();
+                let Some(id_field) = remote_schema.fields().get(id_index) else {
+                    return Err(DataFusionError::Internal(format!(
+                        "PreservedBuildJoin has no occurrence id column at {id_index}: the remote \
+                         schema has {} columns",
+                        remote_schema.fields().len()
+                    )));
+                };
+                if remote_schema.fields().len() != broadcast_join.schema().fields().len() + 1
+                    || id_field.data_type() != &DataType::UInt64
+                    || id_field.is_nullable()
+                {
+                    return Err(DataFusionError::Internal(format!(
+                        "PreservedBuildJoin expects a non-null UInt64 occurrence id at {id_index}, \
+                         got {id_field:?}"
+                    )));
+                }
+                let materialize = Arc::new(MaterializeExec::new_with_occurrence_id(
+                    build,
+                    id_field.as_ref().clone(),
+                ));
+                (materialize, Some(id_index))
+            } else {
+                (Arc::new(MaterializeExec::new(build)), None)
+            };
 
             let merge_scan_plan = MergeScanExec::new(
                 session_state,
@@ -408,8 +436,20 @@ impl ExtensionPlanner for DistExtensionPlanner {
             )?
             .with_raw_series_disjoint(series_disjoint)?
             .with_route_layout(route_plan.route_layout)
-            .with_broadcast(MergeScanBroadcast::new(materialize));
-            return Ok(Some(Arc::new(merge_scan_plan) as _));
+            .with_broadcast(MergeScanBroadcast::new(Arc::clone(&materialize)));
+
+            let merge_scan_plan: Arc<dyn ExecutionPlan> = Arc::new(merge_scan_plan);
+            let Some(id_index) = preserved_id_index else {
+                return Ok(Some(merge_scan_plan));
+            };
+            let schema = Arc::new(broadcast_join.schema().as_arrow().clone());
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(PreservedBuildJoinExec::new(
+                merge_scan_plan,
+                schema,
+                id_index,
+                materialize,
+            ));
+            return Ok(Some(plan));
         }
 
         let Some(merge_scan) = node.as_any().downcast_ref::<MergeScanLogicalPlan>() else {
