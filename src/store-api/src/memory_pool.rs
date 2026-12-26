@@ -17,9 +17,9 @@
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::error::Result as DfResult;
-use datafusion::execution::memory_pool::{
-    MemoryLimit, MemoryPool, MemoryReservation, human_readable_size,
+use datafusion_common::Result as DfResult;
+use datafusion_execution::memory_pool::{
+    MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool, human_readable_size,
 };
 
 const STRIPES: usize = 64;
@@ -34,7 +34,7 @@ struct Stripe(AtomicUsize);
 /// Scans and PromQL operators adjust reservations several times per series, so a single counter
 /// is written by every worker thread in the process.
 #[derive(Debug)]
-pub(crate) struct StripedUnboundedPool {
+pub struct StripedUnboundedPool {
     /// Each wraps on its own, as memory can be released on another thread than reserved it. Only
     /// their wrapping sum is meaningful.
     stripes: [Stripe; STRIPES],
@@ -101,11 +101,18 @@ impl MemoryPool for StripedUnboundedPool {
     }
 }
 
+/// Whether `pool` never refuses a reservation.
+///
+/// Checks the type, as a wrapper can report an infinite limit and still enforce a parent budget.
+pub fn is_unbounded(pool: &dyn MemoryPool) -> bool {
+    pool.is::<UnboundedMemoryPool>() || pool.is::<StripedUnboundedPool>()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::execution::memory_pool::MemoryConsumer;
+    use datafusion_execution::memory_pool::MemoryConsumer;
 
     use super::*;
 
