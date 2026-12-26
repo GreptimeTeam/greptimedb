@@ -222,6 +222,9 @@ pub(crate) struct EarlySealPolicy {
     hold: Duration,
     test_period: Duration,
     next_test: Instant,
+    /// The orders that pairs take in turn in place of a draw, if any.
+    #[cfg(test)]
+    orders: VecDeque<bool>,
 }
 
 impl EarlySealPolicy {
@@ -238,6 +241,8 @@ impl EarlySealPolicy {
             hold: HOLD,
             test_period: TEST_PERIOD,
             next_test: now,
+            #[cfg(test)]
+            orders: VecDeque::new(),
         }
     }
 
@@ -275,11 +280,15 @@ impl EarlySealPolicy {
         }
     }
 
-    /// Ends a running test, and early sealing with it, because a batch failed
-    /// whose bytes the test has counted. The test period stays as it is.
-    pub(crate) fn batch_failed(&mut self) {
+    /// Ends a running test at `now`, and early sealing with it, because the
+    /// batches not indexed yet failed whose bytes the test has counted. What the
+    /// unfinished tick counted is dropped too, so that watching does not see it.
+    /// The test period stays as it is.
+    pub(crate) fn batch_failed(&mut self, now: Instant) {
         if self.is_testing() {
-            self.next_test = self.since + self.test_period;
+            self.observe(now, false);
+            self.tick = WaitSpan::default();
+            self.next_test = now + self.test_period;
             self.state = State::Off;
         }
     }
@@ -296,7 +305,7 @@ impl EarlySealPolicy {
                     losses: MAX_LOSSES,
                 }; 2];
                 tallies[count] = Tally::default();
-                Self::pair(true, tallies)
+                self.pair(true, tallies)
             }
             State::Testing(test) => self.test(now, test, tick),
             on => on,
@@ -321,14 +330,24 @@ impl EarlySealPolicy {
             return State::Off;
         }
         self.recent.clear();
-        Self::pair(false, [Tally::default(); 2])
+        self.pair(false, [Tally::default(); 2])
     }
 
-    fn pair(keeps: bool, tallies: [Tally; 2]) -> State {
+    /// Draws whether the first half of the next pair seals early.
+    fn draw_order(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some(early_first) = self.orders.pop_front() {
+            self.orders.push_back(early_first);
+            return early_first;
+        }
+        rand::random()
+    }
+
+    fn pair(&mut self, keeps: bool, tallies: [Tally; 2]) -> State {
         State::Testing(Test {
             keeps,
             tallies,
-            early_first: rand::random(),
+            early_first: self.draw_order(),
             ticks: 0,
             early: Half::default(),
             late: Half::default(),
@@ -390,7 +409,7 @@ impl EarlySealPolicy {
                 count,
             }
         } else {
-            Self::pair(test.keeps, test.tallies)
+            self.pair(test.keeps, test.tallies)
         }
     }
 
@@ -439,12 +458,12 @@ impl EarlySealPolicy {
         sum.ratio() + WATCH_SURE * error < WATCH_RATIO
     }
 
-    /// Returns whether a test is in progress.
     pub(crate) fn is_testing(&self) -> bool {
         matches!(self.state, State::Testing(_))
     }
 
-    /// Returns whether batches seal early now.
+    /// The decision of the policy alone: the actor also checks that the upload
+    /// queue has room before a batch seals early.
     pub(crate) fn seals_early(&self) -> bool {
         match self.state {
             State::Off => false,
@@ -483,10 +502,9 @@ impl EarlySealPolicy {
             wins: START_WINS - 1,
             losses: 0,
         };
-        Self {
-            state: Self::pair(false, [tally; 2]),
-            ..Self::new(Instant::now())
-        }
+        let mut policy = Self::new(Instant::now());
+        policy.state = policy.pair(false, [tally; 2]);
+        policy
     }
 
     /// Returns whether sealed entries waited when last observed.
@@ -553,16 +571,42 @@ mod tests {
         steady_tick(policy, now, if policy.seals_early() { 3000 } else { 2000 });
     }
 
+    /// A new policy whose pairs take `orders` in turn: whether the first half
+    /// of each seals early.
+    fn ordered(now: Instant, orders: &[bool]) -> EarlySealPolicy {
+        EarlySealPolicy {
+            orders: orders.iter().copied().collect(),
+            ..EarlySealPolicy::new(now)
+        }
+    }
+
     /// Runs a new policy for `ticks` ticks, each as `tick` makes it from its
     /// number, and returns its states in order with their lengths in ticks:
     /// without early sealing, with it, in a test that starts it or in a test
-    /// that keeps it.
+    /// that keeps it. They are the same whichever half of a pair comes first,
+    /// and whether the next pair has the same order or the other.
     fn states(
         ticks: usize,
         tick: impl Fn(&mut EarlySealPolicy, &mut Instant, usize),
     ) -> Vec<(&'static str, usize)> {
+        let expected = states_ordered(&[true], ticks, &tick);
+        for orders in [&[false][..], &[true, false], &[false, true]] {
+            assert_eq!(
+                expected,
+                states_ordered(orders, ticks, &tick),
+                "{orders:?} instead of [true]"
+            );
+        }
+        expected
+    }
+
+    fn states_ordered(
+        orders: &[bool],
+        ticks: usize,
+        tick: impl Fn(&mut EarlySealPolicy, &mut Instant, usize),
+    ) -> Vec<(&'static str, usize)> {
         let mut now = Instant::now();
-        let mut policy = EarlySealPolicy::new(now);
+        let mut policy = ordered(now, orders);
         let mut states: Vec<(&'static str, usize)> = Vec::new();
         for at in 0..ticks {
             let state = match policy.state {
@@ -707,14 +751,14 @@ mod tests {
 
     #[test]
     fn test_policy_seals_early_for_one_half_of_each_pair() {
-        // Nothing is appended, so each test is one pair. Which half seals
-        // early is drawn, and the ticks after the second half seal as the
-        // first.
+        // Nothing is appended, so each test is one pair and the next comes
+        // 8 s later. The ticks after the second half seal as the first.
+        let orders = [true, true, false, false];
         let mut now = Instant::now();
-        let mut policy = EarlySealPolicy::new(now);
+        let mut policy = ordered(now, &orders);
         let mut pairs = Vec::new();
         let mut pair = Vec::new();
-        for _ in 0..7809 {
+        for _ in 0..orders.len() * (PAIR + 80) {
             if matches!(policy.state, State::Testing(_)) {
                 pair.push(policy.seals_early());
             } else {
@@ -725,58 +769,44 @@ mod tests {
             }
             steady_tick(&mut policy, &mut now, 0);
         }
-        assert_eq!(64, pairs.len());
-        let half = HALF_TICKS;
-        for pair in &pairs {
-            assert!(pair[..half].iter().all(|early| *early == pair[0]));
-            assert!(pair[half..2 * half].iter().all(|early| *early != pair[0]));
-            assert!(pair[2 * half..].iter().all(|early| *early == pair[0]));
-        }
-        let early_first = pairs.iter().filter(|pair| pair[0]).count();
-        assert!((10..=54).contains(&early_first), "{early_first}");
+        let expected = orders.map(|early_first| {
+            let mut pair = vec![early_first; HALF_TICKS];
+            pair.extend([!early_first; HALF_TICKS]);
+            pair.extend([early_first; LAG_TICKS]);
+            pair
+        });
+        assert_eq!(expected.as_slice(), pairs);
     }
 
     #[test]
     fn test_policy_draws_the_order_of_every_pair() {
         // Early sealing brings more in the tests that start it and no more
         // in those that keep it: three pairs, then 8 s of it, two pairs,
-        // 8 s without, and again. Whether the first half of each pair seals
-        // early, test by test.
+        // 8 s without, and again. In four rounds each of these pairs takes
+        // each of the four orders, so two pairs in a row have the same order
+        // and the other one in every place.
+        let orders = [true, true, false, false];
         let mut now = Instant::now();
-        let mut policy = EarlySealPolicy::new(now);
-        let (mut starts, mut keeps) = (Vec::new(), Vec::new());
-        let mut pairs = Vec::new();
-        for _ in 0..80 * (START + 2 * PAIR + 160) {
+        let mut policy = ordered(now, &orders);
+        let mut drawn = Vec::new();
+        for _ in 0..4 * (START + 2 * PAIR + 160) {
             match policy.state {
                 State::Testing(test) => {
                     if test.ticks == 0 {
-                        pairs.push(test.early_first);
+                        drawn.push((test.keeps, test.early_first));
                     }
                     if test.keeps {
                         steady_tick(&mut policy, &mut now, 2000);
                     } else {
                         waiting_tick(&mut policy, &mut now);
                     }
-                    if !matches!(policy.state, State::Testing(_)) {
-                        let tests = if test.keeps { &mut keeps } else { &mut starts };
-                        tests.push(std::mem::take(&mut pairs));
-                    }
                 }
                 _ => steady_tick(&mut policy, &mut now, 2000),
             }
         }
-        assert!(starts.len() >= 79 && starts.iter().all(|pairs| pairs.len() == 3));
-        assert!(keeps.len() >= 79 && keeps.iter().all(|pairs| pairs.len() == 2));
-        // Each pair is drawn apart from the one before: all four orders of
-        // two pairs in a row come up.
-        for (tests, first) in [(&starts, 0), (&starts, 1), (&keeps, 0)] {
-            for orders in [[false, false], [false, true], [true, false], [true, true]] {
-                assert!(
-                    tests.iter().any(|pairs| pairs[first..first + 2] == orders),
-                    "{first} {orders:?}"
-                );
-            }
-        }
+        let keeps = [false, false, false, true, true].into_iter().cycle();
+        let expected: Vec<_> = keeps.zip(orders.into_iter().cycle()).take(20).collect();
+        assert_eq!(expected, drawn);
     }
 
     #[test]
@@ -799,77 +829,74 @@ mod tests {
             (true, true) => 12000,
             (true, false) => 1000,
         };
-        // Whichever half comes first, so several times.
-        for _ in 0..8 {
-            // Each with whether the test ends there. A pair that both counts
-            // lose does not end it, and neither does one count out: the other
-            // goes on and has its three pairs a pair later.
-            let pairs: [(Bytes, bool); 4] = [
-                // 1.185 times as many bytes without early sealing, which both
-                // count as over 1.15 times.
-                (|early, _| if early { 2000 } else { 2370 }, true),
-                // 1.175 times as many.
-                (|early, _| if early { 2000 } else { 2350 }, false),
-                (plain_out, false),
-                (capped_out, false),
-            ];
-            for (pair, (bytes, ends)) in pairs.into_iter().enumerate() {
-                let states = states(2 * PAIR + 161, |policy, now, at| {
-                    if (PAIR + 1..2 * PAIR + 1).contains(&at) {
-                        let large = (5..11).contains(&half_tick(at));
-                        steady_tick(policy, now, bytes(policy.seals_early(), large));
-                    } else {
-                        waiting_tick(policy, now);
-                    }
-                });
-                let expected = if ends {
-                    [("off", 1), ("starts", 2 * PAIR), ("off", 160)]
-                } else {
-                    [("off", 1), ("starts", START + PAIR), ("on", 76)]
-                };
-                assert_eq!(expected.as_slice(), states, "{pair}");
-            }
-            // The same at the third pair, after two pairs won.
-            let third = states(START + 161, |policy, now, at| {
-                if (2 * PAIR + 1..START + 1).contains(&at) {
-                    steady_tick(policy, now, if policy.seals_early() { 2000 } else { 2370 });
+        // Each with whether the test ends there. A pair that both counts
+        // lose does not end it, and neither does one count out: the other
+        // goes on and has its three pairs a pair later.
+        let pairs: [(Bytes, bool); 4] = [
+            // 1.185 times as many bytes without early sealing, which both
+            // count as over 1.15 times.
+            (|early, _| if early { 2000 } else { 2370 }, true),
+            // 1.175 times as many.
+            (|early, _| if early { 2000 } else { 2350 }, false),
+            (plain_out, false),
+            (capped_out, false),
+        ];
+        for (pair, (bytes, ends)) in pairs.into_iter().enumerate() {
+            let states = states(2 * PAIR + 161, |policy, now, at| {
+                if (PAIR + 1..2 * PAIR + 1).contains(&at) {
+                    let large = (5..11).contains(&half_tick(at));
+                    steady_tick(policy, now, bytes(policy.seals_early(), large));
                 } else {
                     waiting_tick(policy, now);
                 }
             });
-            assert_eq!(
-                [("off", 1), ("starts", START), ("off", 160)].as_slice(),
-                third
-            );
-            // One count out at the second pair and the other at the third.
-            let apart = states(START + 161, |policy, now, at| {
+            let expected = if ends {
+                [("off", 1), ("starts", 2 * PAIR), ("off", 160)]
+            } else {
+                [("off", 1), ("starts", START + PAIR), ("on", 76)]
+            };
+            assert_eq!(expected.as_slice(), states, "{pair}");
+        }
+        // The same at the third pair, after two pairs won.
+        let third = states(START + 161, |policy, now, at| {
+            if (2 * PAIR + 1..START + 1).contains(&at) {
+                steady_tick(policy, now, if policy.seals_early() { 2000 } else { 2370 });
+            } else {
+                waiting_tick(policy, now);
+            }
+        });
+        assert_eq!(
+            [("off", 1), ("starts", START), ("off", 160)].as_slice(),
+            third
+        );
+        // One count out at the second pair and the other at the third.
+        let apart = states(START + 161, |policy, now, at| {
+            let large = (5..11).contains(&half_tick(at));
+            match at.div_ceil(PAIR) {
+                2 => steady_tick(policy, now, plain_out(policy.seals_early(), large)),
+                3 => steady_tick(policy, now, capped_out(policy.seals_early(), large)),
+                _ => waiting_tick(policy, now),
+            }
+        });
+        assert_eq!(
+            [("off", 1), ("starts", START), ("off", 160)].as_slice(),
+            apart
+        );
+        // A count that is out stays out. The pairs that it wins after are
+        // not counted, and the test ends once the other has lost two.
+        for (out, tick) in [(plain_out, plain_tick as Tick), (capped_out, capped_tick)] {
+            let states = states(START + 161, |policy, now, at| {
                 let large = (5..11).contains(&half_tick(at));
                 match at.div_ceil(PAIR) {
-                    2 => steady_tick(policy, now, plain_out(policy.seals_early(), large)),
-                    3 => steady_tick(policy, now, capped_out(policy.seals_early(), large)),
-                    _ => waiting_tick(policy, now),
+                    1 => waiting_tick(policy, now),
+                    2 => steady_tick(policy, now, out(policy.seals_early(), large)),
+                    _ => tick(policy, now, at),
                 }
             });
             assert_eq!(
                 [("off", 1), ("starts", START), ("off", 160)].as_slice(),
-                apart
+                states
             );
-            // A count that is out stays out. The pairs that it wins after are
-            // not counted, and the test ends once the other has lost two.
-            for (out, tick) in [(plain_out, plain_tick as Tick), (capped_out, capped_tick)] {
-                let states = states(START + 161, |policy, now, at| {
-                    let large = (5..11).contains(&half_tick(at));
-                    match at.div_ceil(PAIR) {
-                        1 => waiting_tick(policy, now),
-                        2 => steady_tick(policy, now, out(policy.seals_early(), large)),
-                        _ => tick(policy, now, at),
-                    }
-                });
-                assert_eq!(
-                    [("off", 1), ("starts", START), ("off", 160)].as_slice(),
-                    states
-                );
-            }
         }
     }
 
@@ -1189,31 +1216,31 @@ mod tests {
     #[test]
     fn test_policy_counts_held_up_bytes_for_the_half_that_held_them() {
         let lost = [("off", 1), ("starts", PAIR), ("off", 1)];
-        // Whichever half comes first, so several times.
-        for _ in 0..8 {
-            // Without early sealing a quarter of the bytes stay with the
-            // policy, and come once batches seal early again: no more
-            // bytes, only sooner.
-            let kept_back = std::cell::Cell::new(0);
-            let sooner = states(PAIR + 2, |policy, now, _| {
-                if policy.seals_early() {
-                    let back = kept_back.get().min(5000);
-                    kept_back.set(kept_back.get() - back);
-                    steady_tick(policy, now, 2000 + back);
-                } else {
-                    kept_back.set(kept_back.get() + 500);
-                    steady_tick(policy, now, 1500);
-                }
-            });
-            assert_eq!(lost.as_slice(), sooner);
-            // What the time before a pair kept back comes in its first two
-            // ticks, and counts for neither half.
-            let before = states(PAIR + 2, |policy, now, at| {
-                let first = at > 0 && (at - 1) % PAIR < LAG_TICKS;
-                steady_tick(policy, now, if first { 22000 } else { 2000 });
-            });
-            assert_eq!(lost.as_slice(), before);
-        }
+        // Without early sealing a quarter of the bytes stay with the
+        // policy, and come once batches seal early again: no more
+        // bytes, only sooner.
+        let kept_back = std::cell::Cell::new(0);
+        let sooner = states(PAIR + 2, |policy, now, at| {
+            if at == 0 {
+                kept_back.set(0);
+            }
+            if policy.seals_early() {
+                let back = kept_back.get().min(5000);
+                kept_back.set(kept_back.get() - back);
+                steady_tick(policy, now, 2000 + back);
+            } else {
+                kept_back.set(kept_back.get() + 500);
+                steady_tick(policy, now, 1500);
+            }
+        });
+        assert_eq!(lost.as_slice(), sooner);
+        // What the time before a pair kept back comes in its first two
+        // ticks, and counts for neither half.
+        let before = states(PAIR + 2, |policy, now, at| {
+            let first = at > 0 && (at - 1) % PAIR < LAG_TICKS;
+            steady_tick(policy, now, if first { 22000 } else { 2000 });
+        });
+        assert_eq!(lost.as_slice(), before);
     }
 
     #[test]
@@ -1261,7 +1288,7 @@ mod tests {
             states(ticks, move |policy, now, at| {
                 waiting_tick(policy, now);
                 if at == failed_at {
-                    policy.batch_failed();
+                    policy.batch_failed(*now);
                 }
             })
         };
@@ -1291,6 +1318,35 @@ mod tests {
         // A batch that fails between two tests changes nothing.
         let expected = [("off", 1), ("starts", START), ("on", 80), ("keeps", 1)];
         assert_eq!(expected.as_slice(), fails_at(START + 10, START + 82));
+    }
+
+    #[test]
+    fn test_watching_does_not_see_the_tick_of_a_failed_batch() {
+        let mut now = Instant::now();
+        let mut policy = EarlySealPolicy::new(now);
+        steady_tick(&mut policy, &mut now, 2000);
+        assert!(policy.is_testing());
+        // Entries are appended with and without sealed ones, 30 ms and 60 ms
+        // into the tick, and the batches fail at 70 ms.
+        policy.observe(now + Duration::from_millis(30), false);
+        policy.appended(4000);
+        policy.observe(now + Duration::from_millis(60), true);
+        policy.appended(5000);
+        let failed_at = now + Duration::from_millis(70);
+        policy.batch_failed(failed_at);
+        assert!(!policy.is_testing());
+        assert_eq!(failed_at + TEST_PERIOD, policy.next_test);
+
+        // The rest of the tick, 30 ms, is all that watching sees of it.
+        policy.observe(now + Duration::from_millis(80), false);
+        policy.appended(100);
+        policy.tick(now + Duration::from_millis(100));
+        assert_eq!(1, policy.recent.len());
+        let seen = policy.recent[0];
+        assert_eq!(Duration::from_millis(30), seen.idle);
+        assert_eq!(100, seen.idle_bytes);
+        assert_eq!(Duration::ZERO, seen.waiting);
+        assert_eq!(0, seen.waiting_bytes);
     }
 
     #[test]
@@ -1570,29 +1626,30 @@ mod tests {
         // the first half of the pair bring 4000 bytes each and two of the
         // second 2000. With the larger tick of each half left out, the first
         // half brings twice as much only if its first append counts.
-        let mut now = Instant::now();
-        let mut policy = EarlySealPolicy::new(now);
-        for _ in 0..START + 3 * PAIR + 561 {
-            waiting_tick(&mut policy, &mut now);
+        for early_first in [true, false] {
+            let mut now = Instant::now();
+            let mut policy = ordered(now, &[early_first]);
+            for _ in 0..START + 3 * PAIR + 561 {
+                waiting_tick(&mut policy, &mut now);
+            }
+            for _ in 0..645 {
+                steady_tick(&mut policy, &mut now, 0);
+            }
+            for tick in 5..PAIR {
+                let bytes = match tick {
+                    5 | 6 => 4000,
+                    25 | 26 => 2000,
+                    _ => 0,
+                };
+                split_tick(&mut policy, &mut now, 50, bytes, 0);
+            }
+            // The pair is won where the first half is the one with early
+            // sealing, and lost where it is the other.
+            let kept = matches!(policy.state, State::On { .. });
+            assert_eq!(early_first, kept);
+            let again = matches!(policy.state, State::Testing(Test { keeps: true, .. }));
+            assert_eq!(!early_first, again);
         }
-        for _ in 0..645 {
-            steady_tick(&mut policy, &mut now, 0);
-        }
-        let early_first = policy.seals_early();
-        for tick in 5..PAIR {
-            let bytes = match tick {
-                5 | 6 => 4000,
-                25 | 26 => 2000,
-                _ => 0,
-            };
-            split_tick(&mut policy, &mut now, 50, bytes, 0);
-        }
-        // The pair is won where the first half is the one with early
-        // sealing, and lost where it is the other.
-        let kept = matches!(policy.state, State::On { .. });
-        assert_eq!(early_first, kept);
-        let again = matches!(policy.state, State::Testing(Test { keeps: true, .. }));
-        assert_eq!(!early_first, again);
     }
 
     #[test]

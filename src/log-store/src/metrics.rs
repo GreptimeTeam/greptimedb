@@ -388,8 +388,9 @@ object_store_wal_metrics! {
     /// flush interval ends: 0 it does not, 1 it does, and 2 and 3 the same
     /// during a test of whether that raises the throughput. It stays at 0 in
     /// the `enqueued` mode and with `durable_batch_wait` at `flush_interval`,
-    /// and at 1 without `durable_batch_wait_adaptive`. These codes hold for one
-    /// store: the value is the sum over the stores of the process.
+    /// and at 1 without `durable_batch_wait_adaptive`. A poisoned store is at 0.
+    /// These codes hold for one store: the value is the sum over the stores of
+    /// the process.
     pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL: IntGauge = register_int_gauge!(
         "greptime_logstore_object_store_wal_early_seal",
         "whether the object store logstore seals batches early: 0 no, 1 yes, 2 and 3 the same during a test; the sum over the stores of the process",

@@ -1867,7 +1867,7 @@ struct Actor {
     failed_deletes: HashSet<u64>,
     flush_interval: Duration,
     /// How long after its first append a batch may seal early, `None` when
-    /// batches never do.
+    /// batches never do and once the store is poisoned.
     early_seal_wait: Option<Duration>,
     /// Decides when `early_seal_wait` applies, `None` when it always does.
     early_seal_policy: Option<EarlySealPolicy>,
@@ -1905,10 +1905,7 @@ impl Actor {
             let early_seal_at = self.early_seal_at();
             tokio::select! {
                 Some(()) = OptionFuture::from(early_seal_at.map(|at| tokio::time::sleep_until(at.into()))) => {
-                    // Stop may have begun since the deadline was set.
-                    if !self.is_stopped() {
-                        self.flush_open_batch();
-                    }
+                    self.on_early_seal_deadline();
                 }
                 _ = early_seal_tick.tick(), if self.early_seal_policy.is_some() => {
                     if let Some(policy) = &mut self.early_seal_policy {
@@ -2011,6 +2008,20 @@ impl Actor {
         self.open_batch.first_admitted_at()?.checked_add(wait)
     }
 
+    fn on_early_seal_deadline(&mut self) {
+        // Stop may have begun since the deadline was set.
+        if !self.is_stopped() {
+            self.flush_open_batch();
+        }
+    }
+
+    /// Ends early sealing for good, and a running test with it, because the
+    /// store is poisoned and seals no batch any more.
+    fn retire_early_sealing(&mut self) {
+        self.early_seal_wait = None;
+        self.early_seal_policy = None;
+    }
+
     fn seals_early(&self) -> bool {
         self.early_seal_wait.is_some()
             && self
@@ -2036,8 +2047,10 @@ impl Actor {
             .as_ref()
             .is_some_and(EarlySealPolicy::is_testing);
         let current = i64::from(self.seals_early()) + 2 * i64::from(testing);
-        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.add(current - self.published_early_seal);
-        self.published_early_seal = current;
+        if current != self.published_early_seal {
+            METRIC_OBJECT_STORE_WAL_EARLY_SEAL.add(current - self.published_early_seal);
+            self.published_early_seal = current;
+        }
     }
 
     fn publish_queue(&mut self) {
@@ -2311,6 +2324,7 @@ impl Actor {
                 }
                 .build(),
             );
+            self.retire_early_sealing();
         }
         self.sealed.push_back(SealedBatch {
             object_seq,
@@ -2721,7 +2735,7 @@ impl Actor {
         let stopped = self.is_stopped();
         let backlog_dropped = !self.open_batch.is_empty() || !self.sealed.is_empty();
         if backlog_dropped && let Some(policy) = &mut self.early_seal_policy {
-            policy.batch_failed();
+            policy.batch_failed(Instant::now());
         }
         let failure = || {
             if stopped {
@@ -2800,6 +2814,7 @@ impl Actor {
     /// discarded and `stop` reports it. Returns the recorded error.
     fn poison(&mut self, error: Error) -> Arc<Error> {
         let error = set_terminal(&self.terminal_error, error);
+        self.retire_early_sealing();
         let stopped = self.is_stopped();
         let releases_lost = !self.pending_releases.is_empty()
             || self.sealed.iter().any(|batch| !batch.releases.is_empty());
@@ -8346,8 +8361,7 @@ mod tests {
     #[tokio::test]
     async fn test_early_seal_deadline_does_not_seal_after_stop_began() {
         let _serialized = SERIALIZED.lock().await;
-        let wait = Duration::from_secs(1);
-        let cfg = early_sealing(Duration::from_secs(3600), wait, false);
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_secs(1800), false);
         let store = open(memory_store(), &cfg).await;
         let handoff = {
             let store = store.clone();
@@ -8356,10 +8370,15 @@ mod tests {
         wait_for_handoff_waiters(&store, 1).await;
         let append = submit(&store, region(2), "a1").await;
         store.wait_for_admitted_appends(1).await.unwrap();
-        // Lets the actor set the deadline. Nothing wakes it before that.
-        tokio::time::sleep(wait / 10).await;
-        store.begin_stop();
-        tokio::time::sleep(wait).await;
+        // The deadline is set, stop begins, and then the deadline fires.
+        let was_set = inspect_actor(&store, |a| {
+            let was_set = a.early_seal_at().is_some();
+            a.stopped.store(true, Ordering::Release);
+            a.on_early_seal_deadline();
+            was_set
+        })
+        .await;
+        assert!(was_set);
 
         store.stop().await.unwrap();
         timeout(WAIT, handoff).await.unwrap().unwrap().unwrap();
@@ -8426,6 +8445,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_early_seal_test_ends_when_the_store_is_poisoned() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let gauge = METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get();
+        let object_store = memory_store();
+        // The wait is long, so the batch stays open in either half of a pair.
+        let cfg = early_sealing(Duration::from_secs(3600), Duration::from_secs(1800), true);
+        let store = open(object_store.clone(), &cfg).await;
+        inspect_actor(&store, |a| {
+            a.early_seal_policy = Some(EarlySealPolicy::one_pair_short());
+        })
+        .await;
+        // Another writer of the same epoch took sequence 1.
+        put_foreign(&object_store, 1, 1).await;
+        let append = submit(&store, region(1), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        assert!(inspect_actor(&store, |a| a.published_early_seal).await >= 2);
+
+        assert!(store.seal_open_batch().await.is_err());
+        let error = timeout(WAIT, append).await.unwrap().unwrap_err();
+        assert!(
+            matches!(unwrap_shared(&error), Error::WalObjectConflict { .. }),
+            "unexpected error: {error:?}"
+        );
+        // The actor still runs, without a policy that could test again.
+        let state = inspect_actor(&store, |a| {
+            (
+                a.early_seal_policy.is_some(),
+                a.seals_early(),
+                METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get(),
+            )
+        })
+        .await;
+        assert_eq!((false, false, gauge), state);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_early_seal_tests_by_default_and_exports_its_state() {
+        let _serialized = SERIALIZED.lock().await;
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        let base = METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get();
+        let store = open(memory_store(), &ObjectStoreWalConfig::default()).await;
+        // The first test starts with the first tick of the policy.
+        let (early, exported) = timeout(WAIT, async {
+            loop {
+                let (state, exported) = inspect_actor(&store, |a| {
+                    let policy = a.early_seal_policy.as_ref();
+                    (
+                        policy.map(|policy| (policy.is_testing(), policy.seals_early())),
+                        METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get(),
+                    )
+                })
+                .await;
+                let (testing, early) = state.expect("the default configuration has a policy");
+                if testing {
+                    return (early, exported - base);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(2 + i64::from(early), exported);
+
+        store.stop().await.unwrap();
+        wait_until(|| LIVE_ACTORS.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(base, METRIC_OBJECT_STORE_WAL_EARLY_SEAL.get());
+    }
+
+    #[tokio::test]
     async fn test_early_seal_waits_for_the_creates_of_failed_batches() {
         let _serialized = SERIALIZED.lock().await;
         let cfg = early_sealing(Duration::from_secs(3600), Duration::from_millis(1), false);
@@ -8474,33 +8564,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_early_seal_stops_at_the_in_flight_limit_and_keeps_the_ack_order() {
+    async fn test_early_seal_waits_for_created_batches_behind_a_slow_create() {
         let _serialized = SERIALIZED.lock().await;
         let cfg = early_sealing(Duration::from_secs(3600), Duration::from_millis(1), false);
-        let store = open(memory_store(), &cfg).await;
-        store.hold_creates();
+        let (store, _io, mut parked) = open_parking_creates(memory_store(), &cfg).await;
         let mut tickets = Vec::new();
-        for count in 1..=MAX_IN_FLIGHT_CREATES {
+        let mut releases = HashMap::new();
+        for _ in 0..MAX_IN_FLIGHT_CREATES {
             tickets.push(submit(&store, region(1), "a1").await);
-            timeout(WAIT, store.wait_for_parked_creates(count))
-                .await
-                .expect("the batch seals long before the flush interval ends")
-                .unwrap();
+            let (object_seq, release) = next_parked_operation(&mut parked).await;
+            releases.insert(object_seq, release);
         }
+        // Object 2 is created and leaves its slot, but waits for object 1.
+        releases.remove(&2).unwrap().send(true).unwrap();
+        timeout(WAIT, async {
+            while inspect_actor(&store, |a| a.creates.len()).await == MAX_IN_FLIGHT_CREATES {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         tickets.push(submit(&store, region(1), "a2").await);
         store
             .wait_for_admitted_appends(tickets.len())
             .await
             .unwrap();
-        let (open_batch_empty, seal_at) =
-            inspect_actor(&store, |a| (a.open_batch.is_empty(), a.early_seal_at())).await;
-        assert!(!open_batch_empty);
-        assert_eq!(None, seal_at);
+        let state = inspect_actor(&store, |a| {
+            (
+                a.sealed.len(),
+                a.creates.len(),
+                a.open_batch.is_empty(),
+                a.early_seal_at(),
+            )
+        })
+        .await;
+        assert_eq!(
+            (
+                MAX_IN_FLIGHT_CREATES,
+                MAX_IN_FLIGHT_CREATES - 1,
+                false,
+                None
+            ),
+            state
+        );
         for ticket in &mut tickets {
             assert!(ticket.now_or_never().is_none());
         }
 
-        store.release_creates();
+        // Once object 1 is created both are indexed, and the open batch seals.
+        releases.remove(&1).unwrap().send(true).unwrap();
+        let (object_seq, release) = next_parked_operation(&mut parked).await;
+        releases.insert(object_seq, release);
+        for release in releases.into_values() {
+            release.send(true).unwrap();
+        }
         for (index, ticket) in tickets.into_iter().enumerate() {
             let response = timeout(WAIT, ticket).await.unwrap().unwrap();
             assert_eq!(id(index as u64 + 1, 1), response.last_entry_ids[&region(1)]);
@@ -8987,7 +9104,13 @@ mod tests {
         let last = OBJECT_SEQ_LIMIT - 1;
         // The start object of the store takes the sequence before the last.
         put_object(&object_store, last - 2, region(1), &[id(last - 2, 1)]).await;
-        let store = open(object_store, &eager()).await;
+        let config = ObjectStoreWalConfig {
+            durable_batch_wait: Duration::from_secs(1800),
+            durable_batch_wait_adaptive: false,
+            ..eager()
+        };
+        let store = open(object_store, &config).await;
+        assert!(inspect_actor(&store, |a| a.seals_early()).await);
         let next = entry(&store, region(1), "next");
 
         // The batch at the last sequence is created and acknowledged, and the
@@ -9009,6 +9132,7 @@ mod tests {
                 "unexpected error: {error:?}"
             );
         }
+        assert!(!inspect_actor(&store, |a| a.seals_early()).await);
         store.stop().await.unwrap();
     }
 
