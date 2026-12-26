@@ -662,6 +662,10 @@ mod tests {
         let mut dictionary = encode_dictionary(&[Some("a"); 16]).unwrap();
         *dictionary.last_mut().unwrap() = 2;
         assert!(decode_dictionary(&dictionary, 16).is_err());
+        // So is a code that only becomes valid once truncated to 32 bits.
+        dictionary.pop();
+        put_varint(&mut dictionary, (1 << 32) + 1);
+        assert!(decode_dictionary(&dictionary, 16).is_err());
     }
 
     #[test]
