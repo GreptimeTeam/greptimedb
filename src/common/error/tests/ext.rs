@@ -203,8 +203,6 @@ fn test_submission_disposition_default() {
         err.submission_disposition(),
         SubmissionDisposition::PotentiallySubmitted
     );
-
-    let boxed = BoxedError::new(err);
 }
 
 #[test]
