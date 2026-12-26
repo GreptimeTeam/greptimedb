@@ -134,7 +134,7 @@ pub(super) fn pack_chunk_tail(
         "sample encoded payload exceeds limit",
     )?;
     let mut compression = 0;
-    // Packed deltas have nothing left for zstd to find.
+    // One Zstd frame would make a reader decompress every run to decode one.
     if decoded > SMALL_CHUNK_BYTES && encoding != DECIMAL_FLOAT64_ENCODING {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));

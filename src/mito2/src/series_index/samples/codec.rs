@@ -259,9 +259,21 @@ const DECIMAL_RUN_HEADER: usize = 17;
 const MAX_DELTA_BITS: usize = 56;
 /// Set beside the exponent when one run with a constant delta covers the whole block.
 const LINEAR_BLOCK: u8 = 0x80;
-const POWERS_OF_TEN: [f64; 7] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6];
+const POWERS_OF_TEN: [f64; 13] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+];
 /// Scaled values below 2^53 are exact.
-const MAX_DECIMAL: f64 = 9e15;
+const MAX_DECIMAL: u64 = 9_000_000_000_000_000;
+
+/// How the packed form of a block compares with shuffled planes under Zstd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecimalFit {
+    /// Some value is no short decimal, or repeated values make the planes much smaller.
+    Rejected,
+    /// Either form can be the smaller one.
+    Unsure,
+    Smaller,
+}
 
 /// Scales `values` to integers by the smallest power of ten that restores each of them bit for
 /// bit. NaNs, infinities and negative zeros have none.
@@ -270,7 +282,7 @@ fn scale_decimals(values: &[f64], out: &mut Vec<i64>) -> Option<u8> {
         out.clear();
         for &value in values {
             let scaled = (value * scale).round();
-            if scaled.is_nan() || scaled.abs() >= MAX_DECIMAL {
+            if scaled.is_nan() || scaled.abs() >= MAX_DECIMAL as f64 {
                 return None;
             }
             let decimal = scaled as i64;
@@ -284,50 +296,65 @@ fn scale_decimals(values: &[f64], out: &mut Vec<i64>) -> Option<u8> {
     None
 }
 
-/// Appends a null-free block as bit-packed deltas of integers scaled by a power of ten: the
-/// exponent, then the header of every [`DECIMAL_RUN`] rows, then their deltas above the smallest
-/// one. Appends nothing and returns `false` when a value is no short decimal or the deltas do not
-/// save at least half of the raw size.
-pub(crate) fn append_decimal_float(
+fn put_decimal_header(out: &mut Vec<u8>, first: i64, min: i64, bits: usize) {
+    out.extend(first.to_le_bytes());
+    out.extend(min.to_le_bytes());
+    out.push(bits as u8);
+}
+
+/// Replaces `out` with a null-free block as bit-packed deltas of integers scaled by a power of
+/// ten: the exponent, then the header of every [`DECIMAL_RUN`] rows, then their deltas above the
+/// smallest one. `out` is complete unless the block is rejected.
+///
+/// Zstd spends a few bytes on each change of the value and next to nothing on repeats, while
+/// packing spends the widest delta of a run on every row. The packed size per change therefore
+/// tells which form is smaller, without compressing the block.
+pub(crate) fn pack_decimal_float(
     values: &[f64],
     decimals: &mut Vec<i64>,
     out: &mut Vec<u8>,
-) -> bool {
+) -> DecimalFit {
+    out.clear();
     let Some(exponent) = scale_decimals(values, decimals) else {
-        return false;
-    };
-    let start = out.len();
-    let put_header = |out: &mut Vec<u8>, first: i64, min: i64, bits: usize| {
-        out.extend(first.to_le_bytes());
-        out.extend(min.to_le_bytes());
-        out.push(bits as u8);
+        return DecimalFit::Rejected;
     };
     let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
     if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
         out.push(exponent | LINEAR_BLOCK);
-        put_header(out, decimals[0], step, 0);
-        return true;
+        put_decimal_header(out, decimals[0], step, 0);
+        return DecimalFit::Smaller;
     }
     out.push(exponent);
-    let headers = out.len();
-    out.resize(
-        headers + decimals.len().div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER,
-        0,
-    );
-    let mut header = Vec::with_capacity(DECIMAL_RUN_HEADER);
-    for (index, run) in decimals.chunks(DECIMAL_RUN).enumerate() {
+    let mut packed = 0;
+    let mut changes = 0;
+    let mut widths = Vec::with_capacity(decimals.len().div_ceil(DECIMAL_RUN));
+    for run in decimals.chunks(DECIMAL_RUN) {
         // Scaled values stay below 2^53, so their differences cannot overflow.
-        let deltas = run.windows(2).map(|pair| pair[1] - pair[0]);
-        let min = deltas.clone().min().unwrap_or(0);
-        let max = deltas.clone().max().unwrap_or(0);
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        for pair in run.windows(2) {
+            let delta = pair[1] - pair[0];
+            min = min.min(delta);
+            max = max.max(delta);
+            changes += usize::from(delta != 0);
+        }
+        if run.len() == 1 {
+            (min, max) = (0, 0);
+        }
         let bits = (64 - ((max - min) as u64).leading_zeros()) as usize;
-        header.clear();
-        put_header(&mut header, run[0], min, bits);
-        out[headers + index * DECIMAL_RUN_HEADER..][..DECIMAL_RUN_HEADER].copy_from_slice(&header);
+        put_decimal_header(out, run[0], min, bits);
+        packed += ((run.len() - 1) * bits).div_ceil(8);
+        widths.push((min, bits));
+    }
+    let size = out.len() + packed;
+    if size > 4 * changes + 32 {
+        return DecimalFit::Rejected;
+    }
+    out.reserve(packed);
+    for (run, (min, bits)) in decimals.chunks(DECIMAL_RUN).zip(widths) {
         let mut pending = 0u128;
         let mut filled = 0;
-        for delta in deltas {
-            pending |= u128::from((delta - min) as u64) << filled;
+        for pair in run.windows(2) {
+            pending |= u128::from((pair[1] - pair[0] - min) as u64) << filled;
             filled += bits;
             while filled >= 8 {
                 out.push(pending as u8);
@@ -339,11 +366,25 @@ pub(crate) fn append_decimal_float(
             out.push(pending as u8);
         }
     }
-    if out.len() - start > values.len() * 4 {
-        out.truncate(start);
-        return false;
+    if size > changes + changes / 2 + 32 {
+        DecimalFit::Unsure
+    } else {
+        DecimalFit::Smaller
     }
-    true
+}
+
+/// Reads a run header and refuses values that no encoder writes.
+fn decimal_header(cursor: &mut Cursor<'_>) -> Result<(i64, i64, usize)> {
+    let first = cursor.u64()? as i64;
+    let min = cursor.u64()? as i64;
+    let bits = usize::from(cursor.u8()?);
+    require(
+        first.unsigned_abs() < MAX_DECIMAL
+            && min.unsigned_abs() < 2 * MAX_DECIMAL
+            && bits <= MAX_DELTA_BITS,
+        "invalid decimal samples float header",
+    )?;
+    Ok((first, min, bits))
 }
 
 /// Decodes a contiguous range of a decimal block, reading only the runs it touches.
@@ -367,13 +408,14 @@ pub(crate) fn decode_decimal_float(
         .ok_or_else(|| invalid("invalid decimal samples float exponent"))?;
     let mut values = Vec::with_capacity(selected.len());
     if tag & LINEAR_BLOCK != 0 {
-        let first = cursor.u64()? as i64;
-        let step = cursor.u64()? as i64;
-        require(cursor.u8()? == 0, "invalid linear samples float width")?;
+        let (first, step, bits) = decimal_header(&mut cursor)?;
+        let last = i128::from(first) + i128::from(step) * (rows as i128 - 1);
+        require(
+            bits == 0 && last.unsigned_abs() < u128::from(MAX_DECIMAL),
+            "invalid linear samples float",
+        )?;
         cursor.end()?;
-        values.extend(
-            selected.map(|row| first.wrapping_add(step.wrapping_mul(row as i64)) as f64 / scale),
-        );
+        values.extend(selected.map(|row| (first + step * row as i64) as f64 / scale));
         return Ok(values);
     }
     let mut headers = Cursor::new(cursor.take(rows.div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER)?);
@@ -382,13 +424,7 @@ pub(crate) fn decode_decimal_float(
     let mut run = [0i64; DECIMAL_RUN];
     for start in (0..rows).step_by(DECIMAL_RUN) {
         let end = rows.min(start + DECIMAL_RUN);
-        let mut value = headers.u64()? as i64;
-        let min = headers.u64()? as i64;
-        let bits = usize::from(headers.u8()?);
-        require(
-            bits <= MAX_DELTA_BITS,
-            "invalid decimal samples float width",
-        )?;
+        let (mut value, min, bits) = decimal_header(&mut headers)?;
         let deltas = cursor.take(((end - start - 1) * bits).div_ceil(8))?;
         if end <= selected.start || start >= selected.end {
             continue;

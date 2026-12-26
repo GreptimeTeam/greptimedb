@@ -159,9 +159,10 @@ stored length equals its logical length and Zstd-compressed otherwise.
 
 Dense null-free Float64 chunks of at least 32 rows use encoding 10 or 9.
 
-Encoding 10 applies when one exponent from 0 to 6 turns every value into an
-integer that restores the exact bits after division by that power of ten, and the
-chunk takes at most four bytes per row. It is stored without Zstd. The exponent
+Encoding 10 applies when one exponent from 0 to 12 turns every value into an
+integer below 9e15 that restores the exact bits after division by that power of
+ten. The writer picks it unless encoding 9 is estimated or measured to be smaller.
+It is stored without Zstd. The exponent
 byte is followed by one header per run of 256 rows, then by the packed deltas of
 all runs:
 

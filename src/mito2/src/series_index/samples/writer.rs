@@ -45,9 +45,12 @@ use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+use crate::series_index::samples::codec::DecimalFit;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
-use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
+use crate::series_index::samples::metadata::{
+    self, Block, Column, KeyRef, Page, PageReference, PayloadReference,
+};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS,
     Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part, PartDescriptor,
@@ -224,6 +227,7 @@ impl SampleBuffer {
 struct BlockScratch {
     nullable: Vec<Option<u64>>,
     decimals: Vec<i64>,
+    packed: Vec<u8>,
     encoded: Vec<u8>,
     compressed: Vec<u8>,
 }
@@ -1263,6 +1267,39 @@ impl FormatWriter for SamplesWriter {
 }
 const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 
+/// Appends a null-free Float64 column as packed decimals or shuffled planes, whichever is
+/// smaller. Both are built only when the packed form does not settle it.
+fn pack_dense_float(
+    values: &[f64],
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    scratch: &mut BlockScratch,
+) -> Result<PayloadReference> {
+    let start = scratch.encoded.len();
+    let fit = codec::pack_decimal_float(values, &mut scratch.decimals, &mut scratch.packed);
+    if fit != DecimalFit::Smaller {
+        codec::append_shuffled_float(values, &mut scratch.encoded);
+        let payload = metadata::pack_chunk_tail(
+            compressor,
+            &mut scratch.encoded,
+            &mut scratch.compressed,
+            start,
+            SHUFFLED_FLOAT64_ENCODING,
+        )?;
+        if fit == DecimalFit::Rejected || (payload.stored as usize) < scratch.packed.len() {
+            return Ok(payload);
+        }
+        scratch.encoded.truncate(start);
+    }
+    scratch.encoded.extend_from_slice(&scratch.packed);
+    metadata::pack_chunk_tail(
+        compressor,
+        &mut scratch.encoded,
+        &mut scratch.compressed,
+        start,
+        DECIMAL_FLOAT64_ENCODING,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_block(
     id: MetricSeriesId,
@@ -1290,42 +1327,29 @@ fn encode_block(
         rows: rows.len() as u32,
         columns: Vec::new(),
     };
-    let mut push = |role,
-                    id,
-                    encoding,
-                    bytes: &mut Vec<u8>,
-                    nulls,
-                    start,
-                    compressed: &mut Vec<u8>|
-     -> Result<()> {
-        let payload = metadata::pack_chunk_tail(compressor, bytes, compressed, start, encoding)?;
+    let mut push = |role, id, payload, nulls| {
         block.columns.push(Column {
             role,
             id,
             payload,
             nulls,
         });
-        Ok(())
     };
     let out = &mut scratch.encoded;
     out.clear();
     let start = out.len();
+    let compressed = &mut scratch.compressed;
     let encoding = codec::append_time(&rows.timestamps, out);
-    push(
-        1,
-        manifest.schema.timestamp.column_id,
-        encoding,
-        out,
-        0,
-        start,
-        &mut scratch.compressed,
-    )?;
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(1, manifest.schema.timestamp.column_id, payload, 0);
     let start = out.len();
     let encoding = codec::append_sequence(&rows.sequences, out);
-    push(2, 0, encoding, out, 0, start, &mut scratch.compressed)?;
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(2, 0, payload, 0);
     let start = out.len();
     let encoding = codec::append_operations(&rows.operations, out);
-    push(3, 0, encoding, out, 0, start, &mut scratch.compressed)?;
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(3, 0, payload, 0);
     for (field, pending) in manifest.schema.fields.iter().zip(fields) {
         match pending {
             PendingField::Float { values, nulls } => {
@@ -1335,17 +1359,8 @@ fn encode_block(
                 )?;
                 if nulls.len() != rows.len() {
                     let start = scratch.encoded.len();
-                    let encoding = if nulls.is_empty() && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
-                        if codec::append_decimal_float(
-                            values,
-                            &mut scratch.decimals,
-                            &mut scratch.encoded,
-                        ) {
-                            DECIMAL_FLOAT64_ENCODING
-                        } else {
-                            codec::append_shuffled_float(values, &mut scratch.encoded);
-                            SHUFFLED_FLOAT64_ENCODING
-                        }
+                    let payload = if nulls.is_empty() && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
+                        pack_dense_float(values, compressor, scratch)?
                     } else {
                         scratch.nullable.clear();
                         scratch
@@ -1355,17 +1370,15 @@ fn encode_block(
                             scratch.nullable[row] = None;
                         }
                         codec::append_float(&scratch.nullable, &mut scratch.encoded);
-                        FLOAT64_ENCODING
+                        metadata::pack_chunk_tail(
+                            compressor,
+                            &mut scratch.encoded,
+                            &mut scratch.compressed,
+                            start,
+                            FLOAT64_ENCODING,
+                        )?
                     };
-                    push(
-                        4,
-                        field.column_id,
-                        encoding,
-                        &mut scratch.encoded,
-                        nulls.len() as u32,
-                        start,
-                        &mut scratch.compressed,
-                    )?;
+                    push(4, field.column_id, payload, nulls.len() as u32);
                 }
             }
             PendingField::Histogram { runs, .. } => {
@@ -1383,15 +1396,14 @@ fn encode_block(
                 if array.null_count() != rows.len() {
                     let start = scratch.encoded.len();
                     histogram::encode(array, &mut scratch.encoded)?;
-                    push(
-                        4,
-                        field.column_id,
-                        histogram::ENCODING,
+                    let payload = metadata::pack_chunk_tail(
+                        compressor,
                         &mut scratch.encoded,
-                        array.null_count() as u32,
-                        start,
                         &mut scratch.compressed,
+                        start,
+                        histogram::ENCODING,
                     )?;
+                    push(4, field.column_id, payload, array.null_count() as u32);
                 }
             }
         }
@@ -1402,6 +1414,70 @@ fn encode_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_floats_take_the_smaller_form() {
+        let noisy = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44) as f64;
+        let cases: [(&str, Vec<f64>, DecimalFit, u16); 5] = [
+            (
+                "counter",
+                (0..2048).map(|i| (i * 50 + i * i % 97) as f64).collect(),
+                DecimalFit::Smaller,
+                DECIMAL_FLOAT64_ENCODING,
+            ),
+            (
+                "rare jumps",
+                (0..2048)
+                    .map(|i| (i / 100 % 2 * (64 << 20)) as f64)
+                    .collect(),
+                DecimalFit::Rejected,
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+            (
+                "single spike",
+                (0..2048).map(|i| f64::from(i == 1000)).collect(),
+                DecimalFit::Rejected,
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+            (
+                "random steps",
+                (0..2048)
+                    .scan(1e9, |value, i| {
+                        *value += (noisy(i) / 256.0).floor();
+                        Some(*value)
+                    })
+                    .collect(),
+                DecimalFit::Unsure,
+                DECIMAL_FLOAT64_ENCODING,
+            ),
+            (
+                "random cycle",
+                (0..2048).map(|i| noisy(i % 8)).collect(),
+                DecimalFit::Unsure,
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+        ];
+        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        for (name, values, fit, encoding) in cases {
+            let mut scratch = BlockScratch::default();
+            // The column follows others in the block buffer.
+            scratch.encoded.extend([42; 13]);
+            let payload = pack_dense_float(&values, &mut compressor, &mut scratch).unwrap();
+            assert_eq!(encoding, payload.encoding, "{name}");
+            assert_eq!(13, payload.offset);
+            assert_eq!([42; 13], scratch.encoded[..13]);
+            assert_eq!(13 + payload.stored as usize, scratch.encoded.len());
+            assert_eq!(
+                fit,
+                codec::pack_decimal_float(&values, &mut Vec::new(), &mut Vec::new()),
+                "{name}"
+            );
+            let mut planes = Vec::new();
+            codec::append_shuffled_float(&values, &mut planes);
+            let planes = compressor.compress(&planes).unwrap();
+            assert!(payload.stored as usize <= planes.len(), "{name}");
+        }
+    }
 
     fn outputs() -> (Destination, ObjectStore) {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();

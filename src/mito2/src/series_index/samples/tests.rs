@@ -1008,35 +1008,73 @@ fn frozen_shuffled_float_byte_planes() {
 }
 
 #[test]
+fn frozen_decimal_float_bytes() {
+    let header = |first: i64, min: i64, bits: u8| {
+        [&first.to_le_bytes()[..], &min.to_le_bytes(), &[bits]].concat()
+    };
+    let cases = [
+        (
+            vec![100.0, 150.0, 201.0, 250.0],
+            [vec![0], header(100, 49, 2), vec![0x09]].concat(),
+        ),
+        (
+            vec![0.75, 0.5, 0.25],
+            [vec![0x80 | 2], header(75, -25, 0)].concat(),
+        ),
+    ];
+    for (values, bytes) in cases {
+        let mut encoded = Vec::new();
+        assert_eq!(
+            codec::DecimalFit::Smaller,
+            codec::pack_decimal_float(&values, &mut Vec::new(), &mut encoded)
+        );
+        assert_eq!(bytes, encoded);
+        assert_eq!(
+            values,
+            codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
+        );
+    }
+}
+
+#[test]
 fn decimal_float_restores_every_range() {
     let counter = |i: i64| (300_000 + i * 50 + (i * i) % 97) as f64;
-    let cases: [(&str, Vec<f64>); 6] = [
+    let cases: [(&str, Vec<f64>); 7] = [
         ("counter", (0..700).map(counter).collect()),
         (
             "falling gauge",
-            (0..700).map(|i| (i % 13 - i) as f64 / 100.0).collect(),
+            (0..700).map(|i| (i % 13 * 3 - i) as f64 / 100.0).collect(),
+        ),
+        (
+            "nine digits",
+            (0..700).map(|i| (i * i % 89) as f64 / 1e9).collect(),
         ),
         ("reset", (0..700).map(|i| counter(i % 300)).collect()),
         ("constant", vec![0.25; 700]),
         ("last run holds one row", (0..513).map(counter).collect()),
         (
-            "widest deltas",
-            (0..700).map(|i| [8e15, -8e15, 0.0][i % 3]).collect(),
+            "widest deltas in one run",
+            (0..768)
+                .map(|i| {
+                    if i < 256 {
+                        [8.9e15, -8.9e15, 0.0][i % 3]
+                    } else {
+                        i as f64
+                    }
+                })
+                .collect(),
         ),
     ];
     for (name, values) in cases {
-        let mut bytes = vec![42];
-        let appended = codec::append_decimal_float(&values, &mut Vec::new(), &mut bytes);
-        // 55-bit deltas would not save half of the raw size.
-        assert_eq!(name != "widest deltas", appended, "{name}");
-        if !appended {
-            assert_eq!([42], bytes[..]);
-            continue;
-        }
-        let bytes = &bytes[1..];
+        let mut bytes = Vec::new();
+        let fit = codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes);
+        assert_ne!(codec::DecimalFit::Rejected, fit, "{name}");
         let rows = values.len();
+        if name.starts_with("widest") {
+            assert_eq!(55, bytes[17]);
+        }
         for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
-            let decoded = codec::decode_decimal_float(bytes, rows, selected.clone()).unwrap();
+            let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
             assert_eq!(
                 values[selected]
                     .iter()
@@ -1047,23 +1085,30 @@ fn decimal_float_restores_every_range() {
             );
         }
         // Damage is refused whichever rows are selected.
-        for damaged in [&bytes[..bytes.len() - 1], &[bytes, &[0]].concat()] {
+        for damaged in [&bytes[..bytes.len() - 1], &[&bytes[..], &[0]].concat()] {
             assert!(
                 codec::decode_decimal_float(damaged, rows, 0..1).is_err(),
                 "{name}"
             );
         }
-        let mut exponent = bytes.to_vec();
-        exponent[0] |= 0x7f;
-        assert!(codec::decode_decimal_float(&exponent, rows, 0..1).is_err());
-        let mut width = bytes.to_vec();
-        width[17] = 57;
-        assert!(codec::decode_decimal_float(&width, rows, 0..1).is_err());
+        // Exponent, high bytes of the first value and of the smallest delta, bit width.
+        for (at, value) in [(0, bytes[0] | 0x7f), (8, 0x40), (16, 0x40), (17, 57)] {
+            let mut damaged = bytes.clone();
+            damaged[at] = value;
+            assert!(
+                codec::decode_decimal_float(&damaged, rows, 0..1).is_err(),
+                "{name} at {at}"
+            );
+        }
     }
+    // Each field is in range, the last value is not.
+    let mut linear = Vec::new();
+    codec::pack_decimal_float(&[0.0, 1e15], &mut Vec::new(), &mut linear);
+    assert!(codec::decode_decimal_float(&linear, 10, 0..1).is_err());
 }
 
 #[test]
-fn values_without_a_short_decimal_keep_their_bits_elsewhere() {
+fn values_without_a_short_decimal_are_rejected() {
     let stale = f64::from_bits(0x7ff0_0000_0000_0002);
     for value in [
         -0.0,
@@ -1076,13 +1121,10 @@ fn values_without_a_short_decimal_keep_their_bits_elsewhere() {
     ] {
         let mut values = vec![1.0; 64];
         values[40] = value;
-        let mut bytes = Vec::new();
-        assert!(!codec::append_decimal_float(
-            &values,
-            &mut Vec::new(),
-            &mut bytes
-        ));
-        assert!(bytes.is_empty());
+        assert_eq!(
+            codec::DecimalFit::Rejected,
+            codec::pack_decimal_float(&values, &mut Vec::new(), &mut Vec::new())
+        );
     }
 }
 

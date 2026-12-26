@@ -146,6 +146,9 @@ these descriptors through an OSS writer.
 
 The [Narthex descriptor fixtures](manifest/narthex/) pin the inline samples and
 series JSON written by mito2. The samples tests also verify descriptor ownership.
+`frozen_shuffled_float_byte_planes` and `frozen_decimal_float_bytes` pin the bytes of
+Float64 encodings 9 and 10. Binaries that predate encoding 10 cannot read its values,
+so downgrading below it is not supported.
 `narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
 verifies that neither layout writes key frames, and reads legacy samples after
 corrupting only their key frames.
