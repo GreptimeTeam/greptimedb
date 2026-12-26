@@ -81,9 +81,9 @@ SELECT ts FROM json2_index_query WHERE attrs.duration::BIGINT = 1 ORDER BY ts;
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name = 'absent';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name = 'banana';
 
--- A numeric range prunes all four rows.
+-- A numeric range retains the matching row and prunes the others.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
@@ -101,7 +101,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.nam
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIGINT > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIGINT > 300;
 
 -- A regex predicate prunes all four rows.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_inverted_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
@@ -121,7 +121,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.status::BIG
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name ~ '^z.*[ip]$';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE attrs.service.name ~ '^b.*[ip]$';
 
 -- Matching explicit types use the hint index.
 SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT) = 200 ORDER BY ts;
@@ -143,7 +143,7 @@ SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT)
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT) > 600;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.status', NULL::BIGINT) > 300;
 
 -- A different explicit type scans rows without using the hint index.
 SELECT ts FROM json2_index_query WHERE json_get(attrs, '$.duration', NULL::BIGINT) = 1 ORDER BY ts;

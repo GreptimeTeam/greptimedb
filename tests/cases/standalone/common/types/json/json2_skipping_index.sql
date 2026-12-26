@@ -81,7 +81,7 @@ SELECT ts FROM json2_skipping_query WHERE attrs.duration::BIGINT = 1 ORDER BY ts
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'absent';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'banana';
 
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_bloom_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
@@ -100,7 +100,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.status::BIGINT IN (900, 901);
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.status::BIGINT IN (300, 400);
 
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_bloom_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
@@ -119,7 +119,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.status::
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'absent';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'banana';
 
 INSERT INTO json2_skipping_query VALUES (5, '{"service":{"name":"api"},"status":201}', 'e');
 ADMIN FLUSH_TABLE('json2_skipping_query');
@@ -141,7 +141,7 @@ ADMIN COMPACT_TABLE('json2_skipping_query', 'swcs', '86400');
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'absent';
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'banana';
 SELECT ts FROM json2_skipping_query WHERE attrs.service.name = 'api' ORDER BY ts;
 SELECT ts FROM json2_skipping_query WHERE attrs.status::BIGINT IN (200, 201, 500) ORDER BY ts;
 
@@ -161,7 +161,7 @@ INSERT INTO json2_skipping_evolution VALUES (2, '{"n":42}');
 ADMIN FLUSH_TABLE('json2_skipping_evolution');
 SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 42 ORDER BY ts;
 ALTER TABLE json2_skipping_evolution MODIFY COLUMN j JSON2 (n DOUBLE SKIPPING INDEX WITH (granularity='1'));
-INSERT INTO json2_skipping_evolution VALUES (3, '{"n":42.0}');
+INSERT INTO json2_skipping_evolution VALUES (3, '{"n":42.0}'), (4, '{"n":44.0}');
 ADMIN FLUSH_TABLE('json2_skipping_evolution');
 SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 42.0 ORDER BY ts;
 -- SQLNESS ARG restart=true
@@ -185,6 +185,6 @@ ADMIN COMPACT_TABLE('json2_skipping_evolution', 'swcs', '86400');
 -- SQLNESS REPLACE ,\s"dyn_filters":\s\[.* REDACTED
 -- SQLNESS REPLACE "index_size":\d+ "index_size":REDACTED
 -- SQLNESS REPLACE "max_part_range":\s*\{[^}]*\} "max_part_range":REDACTED
-EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 99.0;
+EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 43.0;
 SELECT ts FROM json2_skipping_evolution WHERE json_get(j, '$.n') = 42.0 ORDER BY ts;
 DROP TABLE json2_skipping_evolution;
