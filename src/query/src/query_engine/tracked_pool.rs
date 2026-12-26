@@ -69,6 +69,8 @@ impl<I: MemoryPool> ShardedTrackConsumersPool<I> {
         }
     }
 
+    /// Reads one shard at a time, so the listed sizes are not a snapshot of a single moment: bytes
+    /// that move between consumers meanwhile can be listed twice or not at all.
     fn report_top(&self) -> String {
         let mut consumers = Vec::new();
         for shard in &self.shards {
