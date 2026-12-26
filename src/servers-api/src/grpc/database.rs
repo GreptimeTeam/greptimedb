@@ -63,12 +63,19 @@ impl GreptimeDatabase for DatabaseService {
             request.get_ref(),
         )
         .await?;
+        // `with_cancellation_handler` drops the request after the RPC, on another
+        // task. An inline request must return its quota as soon as the RPC drops.
+        let (task_charge, _rpc_charge) = if self.handler.spawns_requests() {
+            (charge, None)
+        } else {
+            (None, charge)
+        };
 
         let handler = self.handler.clone();
         let request_future = async move {
             let request = request.into_inner();
             let output = handler
-                .handle_request(request, hints, channel, charge)
+                .handle_request(request, hints, channel, task_charge)
                 .await?;
             let message = match output.data {
                 OutputData::AffectedRows(rows) => GreptimeResponse {

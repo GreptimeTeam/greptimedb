@@ -200,6 +200,7 @@ where
 mod tests {
     use std::convert::Infallible;
 
+    use api::v1::greptime_request;
     use axum::body::Body;
     use axum::response::IntoResponse;
     use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
@@ -241,6 +242,16 @@ mod tests {
 
     impl NamedService for EchoService {
         const NAME: &'static str = "test.Echo";
+    }
+
+    #[tokio::test]
+    async fn test_admits_request_without_limiter() {
+        let request = GreptimeRequest {
+            header: None,
+            request: Some(greptime_request::Request::RowInserts(Default::default())),
+        };
+        let charge = RequestCharge::admit(None, None, &request).await.unwrap();
+        assert!(charge.is_none());
     }
 
     #[tokio::test]

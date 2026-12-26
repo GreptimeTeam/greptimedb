@@ -84,6 +84,11 @@ impl GreptimeRequestHandler {
         }
     }
 
+    /// Returns whether requests execute on their own task instead of inline in the caller.
+    pub(crate) fn spawns_requests(&self) -> bool {
+        self.runtime.is_some()
+    }
+
     #[tracing::instrument(skip_all, fields(protocol = "grpc", request_type = get_request_type(&request)))]
     pub(crate) async fn handle_request(
         &self,
@@ -417,6 +422,7 @@ impl Drop for RequestTimer {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::error::Error as StdError;
     use std::result::Result as StdResult;
     use std::time::Duration;
@@ -426,6 +432,7 @@ mod tests {
     use common_error::ext::BoxedError;
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
     use common_time::Timezone;
+    use futures::future::BoxFuture;
     use futures::stream::{self, BoxStream};
     use query::options::FLOW_SCHEDULED_TIME_MILLIS;
     use session::context::QueryContext;
@@ -442,6 +449,7 @@ mod tests {
     use super::*;
     use crate::error::{ExecuteGrpcRequestSnafu, InvalidParameterSnafu};
     use crate::query_handler::grpc::GrpcQueryHandler;
+    use crate::request_memory_limiter::ServerMemoryLimiter;
 
     struct BlockingQueryHandler {
         started: Arc<Notify>,
@@ -584,10 +592,16 @@ mod tests {
         Ok(())
     }
 
-    async fn check_detached_charge(
+    type TestResult<T> = StdResult<T, Box<dyn StdError + Send + Sync>>;
+    type WriteRpc = BoxFuture<'static, StdResult<axum::response::Response, Infallible>>;
+
+    /// Returns a write RPC whose query blocks, with the limiter that charges it.
+    fn blocking_write_rpc(
         method: &str,
         compressed: bool,
-    ) -> StdResult<(), Box<dyn StdError + Send + Sync>> {
+        schema: &str,
+        runtime: Option<Runtime>,
+    ) -> TestResult<(ServerMemoryLimiter, Arc<BlockingQueryHandler>, WriteRpc)> {
         use api::v1::greptime_database_server::GreptimeDatabaseServer;
         use axum::body::Body;
         use common_memory_manager::OnExhaustedPolicy;
@@ -597,7 +611,6 @@ mod tests {
 
         use crate::grpc::database::DatabaseService;
         use crate::grpc::memory_limit::MemoryLimiterExtensionLayer;
-        use crate::request_memory_limiter::ServerMemoryLimiter;
 
         let limiter = ServerMemoryLimiter::new(2048, OnExhaustedPolicy::Fail);
         let work = Arc::new(BlockingQueryHandler {
@@ -606,17 +619,16 @@ mod tests {
             resume: Arc::new(Notify::new()),
             completed: Arc::new(Notify::new()),
         });
-        let handler = GreptimeRequestHandler::new(
-            work.clone(),
-            None,
-            Some(common_runtime::query_runtime()),
-            FlightCompression::default(),
-        );
+        let handler =
+            GreptimeRequestHandler::new(work.clone(), None, runtime, FlightCompression::default());
         let service = GreptimeDatabaseServer::new(DatabaseService::new(handler))
             .accept_compressed(CompressionEncoding::Zstd);
         let service = MemoryLimiterExtensionLayer::new(limiter.clone(), 2048).layer(service);
         let mut payload = GreptimeRequest {
-            header: None,
+            header: Some(RequestHeader {
+                schema: schema.to_string(),
+                ..Default::default()
+            }),
             request: Some(QueryRequest::RowInserts(Default::default())),
         }
         .encode_to_vec();
@@ -629,9 +641,21 @@ mod tests {
         let mut frame = vec![u8::from(compressed)];
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend(payload);
-        let task = AbortOnDropHandle::new(tokio::spawn(
-            service.oneshot(request.body(Body::from(frame))?),
-        ));
+        let rpc = Box::pin(service.oneshot(request.body(Body::from(frame))?));
+        Ok((limiter, work, rpc))
+    }
+
+    async fn check_detached_charge(method: &str, compressed: bool, schema: &str) -> TestResult<()> {
+        let db = QueryContext::with(DEFAULT_CATALOG_NAME, schema).get_db_string();
+        let req_type = request_type(&QueryRequest::RowInserts(Default::default()));
+        let cancelled = || timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let (limiter, work, rpc) = blocking_write_rpc(
+            method,
+            compressed,
+            schema,
+            Some(common_runtime::query_runtime()),
+        )?;
+        let task = AbortOnDropHandle::new(tokio::spawn(rpc));
         let wait = Duration::from_secs(5);
         timeout(wait, work.started.notified()).await?;
         // The limiter rounds a small plain message to 1 KiB. A compressed
@@ -640,6 +664,14 @@ mod tests {
         assert_eq!(limiter.used_bytes(), charged);
         task.abort();
         assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        // `with_cancellation_handler` drops the request on another task, which
+        // records the cancelled sample. The quota it held is gone by then.
+        timeout(wait, async {
+            while cancelled() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
         let while_detached = limiter.used_bytes();
         work.resume.notify_one();
         timeout(wait, work.completed.notified()).await?;
@@ -654,27 +686,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_unary_keeps_write_charge() -> StdResult<(), Box<dyn StdError + Send + Sync>>
-    {
-        check_detached_charge("Handle", false).await
+    async fn test_cancel_unary_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("Handle", false, "cancel_unary").await
     }
 
     #[tokio::test]
-    async fn test_cancel_stream_keeps_write_charge()
-    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
-        check_detached_charge("HandleRequests", false).await
+    async fn test_cancel_stream_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("HandleRequests", false, "cancel_stream").await
     }
 
     #[tokio::test]
-    async fn test_cancel_zstd_unary_keeps_write_charge()
-    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
-        check_detached_charge("Handle", true).await
+    async fn test_cancel_zstd_unary_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("Handle", true, "cancel_zstd_unary").await
     }
 
     #[tokio::test]
-    async fn test_cancel_zstd_stream_keeps_write_charge()
-    -> StdResult<(), Box<dyn StdError + Send + Sync>> {
-        check_detached_charge("HandleRequests", true).await
+    async fn test_cancel_zstd_stream_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("HandleRequests", true, "cancel_zstd_stream").await
+    }
+
+    #[tokio::test]
+    async fn test_drop_inline_unary_releases_charge() -> TestResult<()> {
+        for (compressed, charged) in [(false, 1024), (true, 2048)] {
+            let (limiter, work, mut rpc) =
+                blocking_write_rpc("Handle", compressed, "drop_inline_unary", None)?;
+            tokio::select! {
+                _ = &mut rpc => return Err("the write must block".into()),
+                started = timeout(Duration::from_secs(5), work.started.notified()) => started?,
+            }
+            assert_eq!(limiter.used_bytes(), charged);
+            drop(rpc);
+            // No await in between: the quota returns with the RPC, before the
+            // task that runs the request is polled again.
+            assert_eq!(limiter.used_bytes(), 0);
+        }
+        Ok(())
     }
 
     enum MockQueryHandler {
