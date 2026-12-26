@@ -1338,6 +1338,43 @@ pub async fn delete_files(
     access_layer: &AccessLayerRef,
     cache_manager: &Option<CacheManagerRef>,
 ) -> crate::error::Result<()> {
+    delete_files_inner(
+        region_id,
+        file_ids,
+        true,
+        delete_index,
+        access_layer,
+        cache_manager,
+    )
+    .await
+}
+
+/// Delete Parquet files for a region without deleting their index files.
+pub(crate) async fn delete_parquet_files(
+    region_id: RegionId,
+    file_ids: &[(FileId, u64)],
+    access_layer: &AccessLayerRef,
+    cache_manager: &Option<CacheManagerRef>,
+) -> crate::error::Result<()> {
+    delete_files_inner(
+        region_id,
+        file_ids,
+        false,
+        false,
+        access_layer,
+        cache_manager,
+    )
+    .await
+}
+
+async fn delete_files_inner(
+    region_id: RegionId,
+    file_ids: &[(FileId, u64)],
+    delete_stored_indexes: bool,
+    delete_cached_indexes: bool,
+    access_layer: &AccessLayerRef,
+    cache_manager: &Option<CacheManagerRef>,
+) -> crate::error::Result<()> {
     // Remove cached metadata for these immutable files.
     if let Some(cache) = &cache_manager {
         for (file_id, _) in file_ids {
@@ -1353,15 +1390,19 @@ pub async fn delete_files(
     for (file_id, index_version) in file_ids {
         let region_file_id = RegionFileId::new(region_id, *file_id);
         attempted_files.push(*file_id);
-        index_ids.extend(
-            (0..=*index_version).map(|version| RegionIndexId::new(region_file_id, version)),
-        );
+        if delete_stored_indexes {
+            index_ids.extend(
+                (0..=*index_version).map(|version| RegionIndexId::new(region_file_id, version)),
+            );
+        }
     }
 
     access_layer
         .delete_ssts(region_id, &attempted_files)
         .await?;
-    access_layer.delete_indexes(&index_ids).await?;
+    if !index_ids.is_empty() {
+        access_layer.delete_indexes(&index_ids).await?;
+    }
 
     debug!(
         "Attempted to delete {} files for region {}: {:?}",
@@ -1373,7 +1414,7 @@ pub async fn delete_files(
     for (file_id, index_version) in file_ids {
         purge_index_cache_stager(
             region_id,
-            delete_index,
+            delete_cached_indexes,
             access_layer,
             cache_manager,
             *file_id,

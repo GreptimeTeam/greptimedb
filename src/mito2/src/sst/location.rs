@@ -80,12 +80,12 @@ pub(crate) fn parse_narthex_file_id(path: &str) -> Option<FileId> {
     parent.rsplit('/').next()?.parse().ok()
 }
 
-/// File name of an SST in its region dir.
+/// File name of a Parquet SST object.
 pub(crate) fn sst_file_name(file_id: FileId) -> String {
     format!("{file_id}.parquet")
 }
 
-/// File name of an index in its index dir. The initial index has version 0.
+/// File name of a Puffin index object in its canonical form. The initial index has version 0.
 pub(crate) fn index_file_name(file_id: FileId, version: IndexVersion) -> String {
     if version == 0 {
         format!("{file_id}.puffin")
@@ -102,7 +102,6 @@ pub fn sst_file_path(table_dir: &str, region_file_id: RegionFileId, path_type: P
 pub fn index_file_path(table_dir: &str, index_id: RegionIndexId, path_type: PathType) -> String {
     let region_dir = region_dir_from_table_dir(table_dir, index_id.region_id(), path_type);
     let index_dir = index_dir(&region_dir);
-
     util::join_path(
         &index_dir,
         &index_file_name(index_id.file_id(), index_id.version),
@@ -158,6 +157,22 @@ pub fn parse_index_file_info(filepath: &str) -> crate::error::Result<(FileId, u6
         }
         .fail()
     }
+}
+
+/// Whether `path` is a canonical Puffin index object inside the region's index directory.
+pub(crate) fn is_canonical_puffin_path(region_dir: &str, path: &str) -> bool {
+    let index_dir = index_dir(region_dir.trim_start_matches('/'));
+    let path = path.trim_start_matches('/');
+    if parent_dir(path) != Some(index_dir.as_str()) {
+        return false;
+    }
+    let Some(name) = path.rsplit('/').next() else {
+        return false;
+    };
+    let Ok((file_id, version)) = parse_index_file_info(name) else {
+        return false;
+    };
+    name == index_file_name(file_id, version)
 }
 
 /// Flat objects recognized by SST garbage collection. Narthex uses a directory inventory.

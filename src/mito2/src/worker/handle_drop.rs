@@ -419,9 +419,10 @@ pub(crate) async fn remove_region_dir_once(
     while let Some(file) = files.try_next().await.context(OpenDalSnafu)? {
         if !force
             && (file.path().ends_with(".parquet")
-                || crate::sst::location::parse_narthex_file_id(file.path()).is_some())
+                || crate::sst::location::parse_narthex_file_id(file.path()).is_some()
+                || crate::sst::location::is_canonical_puffin_path(region_path, file.path()))
         {
-            // Readers may still pin either narthex samples or series indexes.
+            // Readers may still pin parquet SSTs, narthex objects, or Puffin indexes.
             has_sst_file = true;
             break;
         } else if !file.path().ends_with(DROPPING_MARKER_FILE) {
@@ -487,5 +488,41 @@ mod tests {
         store.delete(&series).await.unwrap();
         assert!(remove_region_dir_once(region, &store, false).await.unwrap());
         assert!(!store.exists(&marker).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_canonical_puffin_prevents_region_directory_removal() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let region = "test/region/";
+        let id = store_api::storage::FileId::random();
+        let marker = format!("{region}{DROPPING_MARKER_FILE}");
+        let index = format!("{region}index/{id}.puffin");
+        let versioned = format!("{region}index/{id}.1.puffin");
+        let noncanonical = format!("{region}index/{}.puffin", id.to_string().replace('-', ""));
+
+        store.write(&marker, Bytes::new()).await.unwrap();
+        store
+            .write(&index, Bytes::from_static(b"puffin"))
+            .await
+            .unwrap();
+        assert!(!remove_region_dir_once(region, &store, false).await.unwrap());
+        assert!(store.exists(&marker).await.unwrap());
+
+        store.delete(&index).await.unwrap();
+        store
+            .write(&versioned, Bytes::from_static(b"puffin"))
+            .await
+            .unwrap();
+        assert!(!remove_region_dir_once(region, &store, false).await.unwrap());
+        assert!(store.exists(&marker).await.unwrap());
+
+        store.delete(&versioned).await.unwrap();
+        store
+            .write(&noncanonical, Bytes::from_static(b"puffin"))
+            .await
+            .unwrap();
+        assert!(remove_region_dir_once(region, &store, false).await.unwrap());
+        assert!(!store.exists(&marker).await.unwrap());
+        assert!(!store.exists(&noncanonical).await.unwrap());
     }
 }
