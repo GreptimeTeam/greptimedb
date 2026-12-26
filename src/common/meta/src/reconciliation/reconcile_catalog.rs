@@ -113,6 +113,9 @@ pub(crate) struct VolatileContext {
     inflight_subprocedure: Option<SubprocedureMeta>,
     /// Stores the metrics of reconciling catalog.
     metrics: ReconcileCatalogMetrics,
+    /// The metrics when the current schema stream was opened. A rescan restores them, as it
+    /// schedules the databases counted since then again.
+    scan_start_metrics: ReconcileCatalogMetrics,
     /// The start time of the reconciliation.
     start_time: Instant,
 }
@@ -123,6 +126,7 @@ impl Default for VolatileContext {
             schemas: None,
             inflight_subprocedure: None,
             metrics: Default::default(),
+            scan_start_metrics: Default::default(),
             start_time: Instant::now(),
         }
     }

@@ -55,6 +55,7 @@ impl State for ReconcileTables {
             // already taken from it, so the retry scans again from the start.
             ctx.volatile_ctx.tables = None;
             ctx.volatile_ctx.pending_tables.clear();
+            ctx.volatile_ctx.metrics = ctx.volatile_ctx.scan_start_metrics.clone();
         }
         result
     }
@@ -75,6 +76,7 @@ impl ReconcileTables {
                 .table_name_manager()
                 .tables(catalog, schema);
             ctx.volatile_ctx.tables = Some(tables);
+            ctx.volatile_ctx.scan_start_metrics = ctx.volatile_ctx.metrics.clone();
         }
 
         let pending_tables = &mut ctx.volatile_ctx.pending_tables;
