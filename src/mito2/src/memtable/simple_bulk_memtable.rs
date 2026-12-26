@@ -339,6 +339,7 @@ impl Memtable for SimpleBulkMemtable {
     }
 
     fn freeze(&self) -> error::Result<()> {
+        self.alloc_tracker.done_allocating();
         self.series.write().unwrap().freeze(&self.region_metadata);
         Ok(())
     }
@@ -521,6 +522,34 @@ mod tests {
             write_hint: None,
         };
         KeyValues::new(metadata, mutation).unwrap()
+    }
+
+    #[test]
+    fn test_freeze_releases_mutable_usage() {
+        use crate::flush::WriteBufferManager;
+
+        let manager = Arc::new(crate::flush::WriteBufferManagerImpl::new(1 << 30));
+        let memtable = SimpleBulkMemtable::new(
+            1,
+            new_test_metadata(),
+            Some(manager.clone()),
+            false,
+            MergeMode::LastRow,
+        );
+        let rows = [(1, 1.0, "a".to_string())];
+        memtable
+            .write(&build_key_values(memtable.schema(), 0, &rows, OpType::Put))
+            .unwrap();
+        let used = manager.memory_usage();
+        assert!(used > 0);
+        assert_eq!(used, manager.mutable_usage());
+
+        memtable.freeze().unwrap();
+        assert_eq!(0, manager.mutable_usage());
+        assert_eq!(used, manager.memory_usage());
+
+        drop(memtable);
+        assert_eq!(0, manager.memory_usage());
     }
 
     #[test]

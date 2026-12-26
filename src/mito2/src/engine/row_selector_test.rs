@@ -461,6 +461,46 @@ async fn test_last_row_returns_older_put_after_newest_delete_across_ssts() {
     }
 }
 
+/// SQL `last_value(.. ORDER BY ts) GROUP BY <tags>` asks for the last row before the merge. A
+/// newer delete must still expose the older put underneath it.
+#[tokio::test]
+async fn test_pre_merge_last_row_returns_older_put_after_newest_delete() {
+    for (flat_format, flush_delete) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (_env, engine, region_id, schema, delete_schema) =
+            new_merge_last_row_engine(flat_format).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: vec![value_row("a", 1.0, 1000), value_row("a", 2.0, 2000)],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        delete_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: delete_schema,
+                rows: build_delete_rows_for_key("a", 2, 3),
+            },
+        )
+        .await;
+        if flush_delete {
+            flush_region(&engine, region_id, None).await;
+        }
+
+        let scanner = last_row_scanner(&engine, region_id).await;
+        assert_eq!(
+            vec![("a".to_string(), 1.0, 1000)],
+            last_row_values(&scan_last_row_batches(&scanner).await),
+            "flat_format: {flat_format}, flush_delete: {flush_delete}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_last_row_empty_region_returns_empty() {
     let (_env, engine, region_id, _schema, _delete_schema) = new_merge_last_row_engine(false).await;
