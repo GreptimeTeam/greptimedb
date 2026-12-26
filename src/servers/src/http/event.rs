@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, Map, Value as JsonValue, json};
 use servers_api::error::{
     Error, InvalidParameterSnafu, OtherSnafu, ParseJsonSnafu, PipelineSnafu, Result,
-    status_code_to_http_status,
+    error_to_http_status,
 };
 use session::context::{Channel, QueryContext, QueryContextRef};
 use simd_json::Buffers;
@@ -588,7 +588,7 @@ fn add_step_info_for_pipeline_dryrun_error(step_msg: &str, e: Error) -> Response
         "error": format!("{}: {}", step_msg,e.output_msg()),
     }));
 
-    (status_code_to_http_status(&e.status_code()), body).into_response()
+    (error_to_http_status(&e), body).into_response()
 }
 
 /// Parse the data with given content type
@@ -1076,10 +1076,28 @@ pub(crate) async fn execute_log_context_req(
             .observe(exec_timer.elapsed().as_secs_f64());
     }
 
-    let response = GreptimedbV1Response::from_output(outputs)
+    let response = insert_outputs_response(outputs)
         .await
         .with_execution_time(exec_timer.elapsed().as_millis() as u64);
     Ok(response)
+}
+
+/// Builds the response for insert outputs. The first failure decides it, and
+/// keeps the HTTP status that tells write clients whether to retry.
+async fn insert_outputs_response(outputs: Vec<Result<Output>>) -> HttpResponse {
+    let http_status = outputs
+        .iter()
+        .find_map(|output| output.as_ref().err())
+        .map(|e| error_to_http_status(e));
+    match (
+        GreptimedbV1Response::from_output(outputs).await,
+        http_status,
+    ) {
+        (HttpResponse::Error(resp), Some(status)) => {
+            HttpResponse::Error(resp.with_http_status(status))
+        }
+        (response, _) => response,
+    }
 }
 
 #[async_trait]
@@ -1103,9 +1121,74 @@ pub struct LogState {
 #[cfg(test)]
 mod tests {
 
+    use axum::http::StatusCode as HttpStatusCode;
+    use axum::response::IntoResponse;
+    use common_error::ext::{BoxedError, RetryHint};
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
     use prometheus::Opts;
+    use snafu::IntoError;
 
     use super::*;
+    use crate::error::MemoryLimitExceededSnafu;
+    use crate::http::splunk::hec_ingest_response;
+
+    #[tokio::test]
+    async fn insert_failures_keep_their_retryable_http_status() {
+        let mock = |code, hint| {
+            OtherSnafu.into_error(BoxedError::new(MockError::new(code).with_retry_hint(hint)))
+        };
+        let memory = |requested_bytes| {
+            MemoryLimitExceededSnafu.into_error(common_memory_manager::Error::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes: 1024,
+            })
+        };
+        type MakeError = Box<dyn Fn() -> Error>;
+        let cases: Vec<(MakeError, HttpStatusCode, u64)> = vec![
+            (
+                Box::new(move || {
+                    mock(StatusCode::TableNotFound, RetryHint::RetryAfterRouteRefresh)
+                }),
+                HttpStatusCode::SERVICE_UNAVAILABLE,
+                8,
+            ),
+            (
+                Box::new(move || mock(StatusCode::TableNotFound, RetryHint::NonRetryable)),
+                HttpStatusCode::BAD_REQUEST,
+                6,
+            ),
+            (
+                Box::new(move || memory(1025)),
+                HttpStatusCode::PAYLOAD_TOO_LARGE,
+                6,
+            ),
+            (
+                Box::new(move || memory(1024)),
+                HttpStatusCode::TOO_MANY_REQUESTS,
+                6,
+            ),
+        ];
+
+        for (error, status, hec_code) in cases {
+            // A batch that succeeded first must not hide the failure.
+            let outputs = || vec![Ok(Output::new_with_affected_rows(1)), Err(error())];
+
+            let response = insert_outputs_response(outputs()).await.into_response();
+            assert_eq!(response.status(), status);
+
+            let response = hec_ingest_response(Ok(insert_outputs_response(outputs()).await));
+            assert_eq!(response.status(), status);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: JsonValue = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["code"], hec_code);
+        }
+
+        let ok = insert_outputs_response(vec![Ok(Output::new_with_affected_rows(1))]).await;
+        assert_eq!(ok.into_response().status(), HttpStatusCode::OK);
+    }
 
     #[test]
     fn test_check_data_valid() {

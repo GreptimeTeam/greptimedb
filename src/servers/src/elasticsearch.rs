@@ -21,7 +21,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum_extra::TypedHeader;
-use common_error::ext::ErrorExt;
 use common_telemetry::{debug, error};
 use headers::ContentType;
 use once_cell::sync::Lazy;
@@ -31,8 +30,7 @@ use pipeline::{
 };
 use serde_json::{Deserializer, Value, json};
 use servers_api::error::{
-    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult,
-    status_code_to_http_status,
+    InvalidElasticsearchInputSnafu, ParseJsonSnafu, Result as ServersResult, error_to_http_status,
 };
 use session::context::{Channel, QueryContext};
 use snafu::{ResultExt, ensure};
@@ -211,7 +209,7 @@ async fn do_handle_bulk_api(
             error!(e; "Failed to ingest logs");
             // Elasticsearch clients inspect `items[].create.status`, so report the
             // HTTP status rather than GreptimeDB's internal status code.
-            let http_status = status_code_to_http_status(&e.status_code());
+            let http_status = error_to_http_status(&e);
             return (
                 http_status,
                 elasticsearch_headers(),
@@ -236,7 +234,7 @@ async fn do_handle_bulk_api(
     .await
     {
         error!(e; "Failed to ingest logs");
-        let http_status = status_code_to_http_status(&e.status_code());
+        let http_status = error_to_http_status(&e);
         return (
             http_status,
             elasticsearch_headers(),

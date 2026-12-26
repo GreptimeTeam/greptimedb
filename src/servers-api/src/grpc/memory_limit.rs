@@ -44,6 +44,7 @@ use tonic::codegen::Service;
 use tonic::server::NamedService;
 use tower::Layer;
 
+use crate::error::{DecodeReservationTooLargeSnafu, Error};
 use crate::request_memory_limiter::ServerMemoryLimiter;
 use crate::request_memory_metrics::RequestMemoryMetrics;
 
@@ -148,6 +149,24 @@ where
                         });
                     }
                     Err(e) => {
+                        // The reservation is the server's decoding limit, not
+                        // the request's own size, so a reservation that can
+                        // never fit does not make the request itself invalid.
+                        let e = match e {
+                            Error::MemoryLimitExceeded {
+                                source:
+                                    ref source @ common_memory_manager::Error::MemoryLimitExceeded {
+                                        requested_bytes,
+                                        limit_bytes,
+                                    },
+                                ..
+                            } if source.is_request_too_large() => DecodeReservationTooLargeSnafu {
+                                reserved_bytes: requested_bytes,
+                                limit_bytes,
+                            }
+                            .build(),
+                            e => e,
+                        };
                         return Ok(Status::from(e)
                             .into_http::<axum::body::Body>()
                             .into_response());
@@ -169,7 +188,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::response::IntoResponse;
-    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
+    use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
     use common_memory_manager::OnExhaustedPolicy;
     use futures_util::future::BoxFuture;
     use http::{HeaderValue, StatusCode};
@@ -279,6 +298,51 @@ mod tests {
             res.headers().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
             &(common_error::status_code::StatusCode::RateLimited as u32).to_string()
         );
+        // The reservation can never fit, so retrying cannot help.
+        assert_eq!(
+            res.headers()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap(),
+            common_error::ext::RetryHint::NonRetryable.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_contended_compressed_request_stays_retryable() {
+        use common_error::status_code::StatusCode as ErrorCode;
+
+        let limit = 1024 * 1024;
+        for (policy, expected) in [
+            (OnExhaustedPolicy::Fail, ErrorCode::RateLimited),
+            (
+                OnExhaustedPolicy::Wait {
+                    timeout: std::time::Duration::from_millis(10),
+                },
+                ErrorCode::RuntimeResourcesExhausted,
+            ),
+        ] {
+            let limiter = ServerMemoryLimiter::new(limit, policy);
+            // Another request holds part of the quota the reservation needs.
+            let _held = limiter.try_acquire(1024).unwrap();
+            let mut svc =
+                MemoryLimiterExtensionLayer::new(limiter, limit as usize).layer(EchoService);
+
+            let req = Request::builder()
+                .header(GRPC_ENCODING_HEADER, HeaderValue::from_static("zstd"))
+                .body(Body::empty())
+                .unwrap();
+            let res = svc.ready().await.unwrap().call(req).await.unwrap();
+            assert_eq!(
+                res.headers().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
+                &(expected as u32).to_string()
+            );
+            assert_eq!(
+                res.headers()
+                    .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                    .unwrap(),
+                common_error::ext::RetryHint::Retryable.as_str()
+            );
+        }
     }
 
     #[tokio::test]

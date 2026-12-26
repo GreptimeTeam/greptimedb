@@ -46,6 +46,18 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub fn is_request_too_large(&self) -> bool {
+        matches!(
+            self,
+            Self::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes,
+            } if *limit_bytes > 0 && *requested_bytes > *limit_bytes
+        )
+    }
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         use Error::*;
@@ -63,10 +75,41 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
+            Error::MemoryLimitExceeded { .. } if self.is_request_too_large() => {
+                RetryHint::NonRetryable
+            }
             Error::MemoryLimitExceeded { .. } | Error::MemoryAcquireTimeout { .. } => {
                 RetryHint::Retryable
             }
             _ => RetryHint::NonRetryable,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_requests_are_not_retryable() {
+        for (requested_bytes, status, hint) in [
+            (
+                1025,
+                StatusCode::RuntimeResourcesExhausted,
+                RetryHint::NonRetryable,
+            ),
+            (
+                1024,
+                StatusCode::RuntimeResourcesExhausted,
+                RetryHint::Retryable,
+            ),
+        ] {
+            let error = Error::MemoryLimitExceeded {
+                requested_bytes,
+                limit_bytes: 1024,
+            };
+            assert_eq!(error.status_code(), status);
+            assert_eq!(error.retry_hint(), hint);
         }
     }
 }

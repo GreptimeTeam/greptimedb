@@ -29,7 +29,6 @@ use axum::response::IntoResponse;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use common_base::regex_pattern::NAME_PATTERN_REG;
-use common_error::ext::ErrorExt;
 use common_query::prelude::greptime_timestamp;
 use common_telemetry::{debug, error};
 use operator::insert::SPLUNK_PK_METADATA_ORDER_KEY;
@@ -42,7 +41,7 @@ use serde_json::{Deserializer, json};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{Result, status_code_to_http_status};
+use crate::error::{Result, error_to_http_status};
 use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
@@ -594,22 +593,17 @@ async fn resolve_pipeline_and_ingest(
 
 /// Insert failures come back as `Ok(HttpResponse::Error)`, so they are matched
 /// before the success arm.
-fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
-    let (status_code, msg) = match result {
-        Ok(HttpResponse::Error(resp)) => (
-            common_error::status_code::StatusCode::from_u32(resp.code())
-                .unwrap_or(common_error::status_code::StatusCode::Unknown),
-            resp.into_message(),
-        ),
+pub(crate) fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
+    let (status, msg) = match result {
+        Ok(HttpResponse::Error(resp)) => (resp.http_status(), resp.into_message()),
         // HEC code 0 == "Success".
         Ok(_) => return hec_response(StatusCode::OK, 0, "Success"),
         Err(e) => {
             error!(e; "failed to ingest splunk hec events");
-            (e.status_code(), e.to_string())
+            (error_to_http_status(&e), e.to_string())
         }
     };
     // client errors -> HEC code 6, else 8.
-    let status = status_code_to_http_status(&status_code);
     let code = if status.is_client_error() { 6 } else { 8 };
     hec_response(status, code, &msg)
 }

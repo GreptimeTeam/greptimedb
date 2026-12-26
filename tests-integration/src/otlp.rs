@@ -1958,7 +1958,7 @@ WITH(
             .await
             .expect("requests must not wait for their own body permits")
             .unwrap();
-            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(limiter.used_bytes(), 0);
         }
         let limiter = ServerMemoryLimiter::new(64 * 1024, OnExhaustedPolicy::Fail);
@@ -1999,7 +1999,7 @@ WITH(
             .unwrap();
         let error = sink.as_mut().finish().await.unwrap_err();
         let error = error.as_db_error().unwrap();
-        assert_eq!(error.code().code(), "54000", "{error}");
+        assert_eq!(error.code().code(), "22023", "{error}");
         assert!(
             error.message().starts_with("Memory limit exceeded"),
             "{error}"

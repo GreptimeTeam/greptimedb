@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use axum::Json;
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, StatusCode as HttpStatusCode};
 use axum::response::{IntoResponse, Response};
 use common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT;
 use common_error::ext::{ErrorExt, RetryHint};
@@ -29,6 +29,10 @@ pub struct ErrorResponse {
     code: u32,
     error: String,
     execution_time_ms: u64,
+    /// Overrides the HTTP status derived from `code`, which cannot tell a
+    /// retryable or oversized write from other errors with the same code.
+    #[serde(skip)]
+    http_status: Option<HttpStatusCode>,
     #[serde(skip, default = "default_retry_hint")]
     retry_hint: RetryHint,
 }
@@ -49,6 +53,7 @@ impl ErrorResponse {
             code: code as u32,
             error: error.output_msg(),
             execution_time_ms: 0,
+            http_status: None,
             retry_hint: error.retry_hint(),
         }
     }
@@ -63,6 +68,7 @@ impl ErrorResponse {
             code: code as u32,
             error: msg,
             execution_time_ms: 0,
+            http_status: None,
             retry_hint: RetryHint::NonRetryable,
         }
     }
@@ -70,6 +76,18 @@ impl ErrorResponse {
     pub fn with_execution_time(mut self, execution_time: u64) -> Self {
         self.execution_time_ms = execution_time;
         self
+    }
+
+    pub(crate) fn with_http_status(mut self, http_status: HttpStatusCode) -> Self {
+        self.http_status = Some(http_status);
+        self
+    }
+
+    pub(crate) fn http_status(&self) -> HttpStatusCode {
+        self.http_status.unwrap_or_else(|| {
+            let status = StatusCode::from_u32(self.code).unwrap_or(StatusCode::Unknown);
+            status_code_to_http_status(&status)
+        })
     }
 
     pub fn code(&self) -> u32 {
@@ -94,6 +112,7 @@ impl IntoResponse for ErrorResponse {
         let code = self.code;
         let execution_time = self.execution_time_ms;
         let retry_hint = self.retry_hint;
+        let status_code = self.http_status();
         let new_header = from_err_code_msg_to_header(
             code,
             &format!(
@@ -107,9 +126,6 @@ impl IntoResponse for ErrorResponse {
             GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
             HeaderValue::from_static(retry_hint.as_str()),
         );
-
-        let status = StatusCode::from_u32(code).unwrap_or(StatusCode::Unknown);
-        let status_code = status_code_to_http_status(&status);
 
         (status_code, resp).into_response()
     }

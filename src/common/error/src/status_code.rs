@@ -267,6 +267,9 @@ macro_rules! define_from_tonic_status {
                         _ if peer_unavailable(&e) => StatusCode::StorageUnavailable,
                         tonic::Code::Cancelled => StatusCode::Cancelled,
                         tonic::Code::DeadlineExceeded => StatusCode::DeadlineExceeded,
+                        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
+                            StatusCode::InvalidArguments
+                        }
                         _ => StatusCode::Internal,
                     });
 
@@ -419,6 +422,45 @@ mod tests {
         assert!(!StatusCode::is_success(1));
         assert!(!StatusCode::is_success(2));
         assert!(!StatusCode::is_success(3));
+    }
+
+    #[test]
+    fn test_define_from_tonic_status_without_headers() {
+        use snafu::Location;
+
+        use crate::ext::RetryHint;
+
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum TestError {
+            Tonic {
+                code: StatusCode,
+                msg: String,
+                tonic_code: Code,
+                retry_hint: RetryHint,
+                location: Location,
+            },
+        }
+
+        define_from_tonic_status!(TestError, Tonic);
+
+        let TestError::Tonic {
+            code, retry_hint, ..
+        } = TestError::from(tonic::Status::unavailable("connection refused"));
+        assert_eq!(code, StatusCode::StorageUnavailable);
+        assert_eq!(retry_hint, RetryHint::Retryable);
+
+        let TestError::Tonic {
+            code, retry_hint, ..
+        } = TestError::from(tonic::Status::invalid_argument("bad arg"));
+        assert_eq!(code, StatusCode::InvalidArguments);
+        assert_eq!(retry_hint, RetryHint::NonRetryable);
+
+        let TestError::Tonic {
+            code, retry_hint, ..
+        } = TestError::from(tonic::Status::failed_precondition("missing descriptor"));
+        assert_eq!(code, StatusCode::InvalidArguments);
+        assert_eq!(retry_hint, RetryHint::NonRetryable);
     }
 
     #[test]

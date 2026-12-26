@@ -107,6 +107,16 @@ pub enum Error {
         source: common_memory_manager::Error,
     },
 
+    #[snafu(display(
+        "Cannot reserve {reserved_bytes} bytes to decode a compressed request, request memory limit is {limit_bytes} bytes"
+    ))]
+    DecodeReservationTooLarge {
+        reserved_bytes: u64,
+        limit_bytes: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{} server is already started", server))]
     AlreadyStarted {
         server: String,
@@ -817,7 +827,15 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
-            MemoryLimitExceeded { .. } | WriteRejected { .. } | UnreadPutResponses { .. } => {
+            MemoryLimitExceeded { source, .. } => match source {
+                source if source.is_request_too_large() => StatusCode::InvalidArguments,
+                common_memory_manager::Error::MemoryAcquireTimeout { .. } => {
+                    StatusCode::RuntimeResourcesExhausted
+                }
+                common_memory_manager::Error::MemorySemaphoreClosed => StatusCode::Unexpected,
+                _ => StatusCode::RateLimited,
+            },
+            WriteRejected { .. } | UnreadPutResponses { .. } | DecodeReservationTooLarge { .. } => {
                 StatusCode::RateLimited
             }
 
@@ -892,7 +910,7 @@ pub fn log_error_if_necessary(error: &Error) {
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let error_msg = self.output_msg();
-        let status = status_code_to_http_status(&self.status_code());
+        let status = error_to_http_status(&self);
 
         log_error_if_necessary(&self);
 
@@ -900,6 +918,40 @@ impl IntoResponse for Error {
             "error": error_msg,
         }));
         (status, body).into_response()
+    }
+}
+
+/// Converts an [`ErrorExt`] to an [`HttpStatusCode`], returning `503 Service Unavailable`
+/// for retryable errors that would otherwise map to a non-retryable status (such as `400` or `500`),
+/// and `413 Payload Too Large` when a request's own size exceeds the memory limit.
+pub fn error_to_http_status(error: &dyn ErrorExt) -> HttpStatusCode {
+    let is_too_large = |cause: Option<&common_memory_manager::Error>| {
+        cause.is_some_and(common_memory_manager::Error::is_request_too_large)
+    };
+    let mut sources = std::iter::successors(error.source(), |&cause| cause.source());
+    if is_too_large(error.as_any().downcast_ref())
+        || sources.any(|cause| {
+            is_too_large(cause.downcast_ref())
+                || cause
+                    .downcast_ref::<BoxedError>()
+                    .is_some_and(|boxed| is_too_large(boxed.as_any().downcast_ref()))
+        })
+    {
+        return HttpStatusCode::PAYLOAD_TOO_LARGE;
+    }
+
+    let status = status_code_to_http_status(&error.status_code());
+    if error.retry_hint().is_retryable()
+        && !matches!(
+            status,
+            HttpStatusCode::SERVICE_UNAVAILABLE
+                | HttpStatusCode::GATEWAY_TIMEOUT
+                | HttpStatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        HttpStatusCode::SERVICE_UNAVAILABLE
+    } else {
+        status
     }
 }
 
@@ -1062,5 +1114,81 @@ mod tests {
                 hint.as_str()
             );
         }
+    }
+
+    #[test]
+    fn error_to_http_status_preserves_oversized_requests_through_inserter_wrappers() {
+        let error = Error::ExecuteGrpcQuery {
+            source: BoxedError::new(operator::error::Error::External {
+                source: BoxedError::new(Error::MemoryLimitExceeded {
+                    source: common_memory_manager::Error::MemoryLimitExceeded {
+                        requested_bytes: 2048,
+                        limit_bytes: 1024,
+                    },
+                    location: Location::default(),
+                }),
+                location: Location::default(),
+            }),
+            location: Location::default(),
+        };
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(error.retry_hint(), RetryHint::NonRetryable);
+        assert_eq!(
+            error_to_http_status(&error),
+            HttpStatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn error_to_http_status_maps_retryable_errors_to_503() {
+        // Retryable 400-class error (TableNotFound with RetryAfterRouteRefresh) -> 503 instead of 400
+        let stale_route = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::TableNotFound)
+                    .with_retry_hint(RetryHint::RetryAfterRouteRefresh),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&stale_route),
+            HttpStatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // RuntimeResourcesExhausted with Retryable -> 503 instead of 500
+        let mem_timeout = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RuntimeResourcesExhausted)
+                    .with_retry_hint(RetryHint::Retryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&mem_timeout),
+            HttpStatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // Non-retryable TableNotFound -> still 400
+        let non_retryable = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::TableNotFound).with_retry_hint(RetryHint::NonRetryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&non_retryable),
+            HttpStatusCode::BAD_REQUEST
+        );
+
+        // RateLimited with Retryable -> preserves 429
+        let rate_limited = Error::Other {
+            source: BoxedError::new(
+                MockError::new(StatusCode::RateLimited).with_retry_hint(RetryHint::Retryable),
+            ),
+            location: Location::default(),
+        };
+        assert_eq!(
+            error_to_http_status(&rate_limited),
+            HttpStatusCode::TOO_MANY_REQUESTS
+        );
     }
 }
