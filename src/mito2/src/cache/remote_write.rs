@@ -9,7 +9,7 @@
 // distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
 // either express or implied.
 
-//! Bounded bypass of one Parquet output to the remote cache.
+//! Bounded forwarding of Parquet files and Narthex parts to the remote cache.
 //!
 //! The writer keeps the object store as the primary destination and hands the
 //! same encoded bytes to a bounded queue. A background task forwards them, so a
@@ -18,22 +18,32 @@
 //! the receiver drops its staged bytes instead of holding them until the plugin
 //! resumes.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use common_time::Timestamp;
 use futures::StreamExt;
+use object_store::Buffer;
 use store_api::storage::RegionId;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
 use crate::cache::window::align_window_start;
 
+/// One queue slot per producer write, even for a segmented columnar buffer.
+/// The consumer expands the segments without copying or reserving a slot per column.
+enum PendingFrame {
+    Chunk(Buffer),
+    Resident(Bytes, SemaphorePermit<'static>),
+    Finish(u64),
+}
+
 struct BypassState {
     /// `None` once the stream is closed, finished or abandoned.
-    sender: Option<mpsc::Sender<WriteFrame>>,
+    sender: Option<mpsc::Sender<PendingFrame>>,
     /// Bytes handed to the queue so far.
     sent_bytes: u64,
     /// Whether a Finish frame was queued, which hands the stream to the receiver.
@@ -62,6 +72,16 @@ impl RemoteSstBypass {
         path: String,
         physical_region_id: RegionId,
     ) -> Arc<Self> {
+        Self::open_object(ctx, path, physical_region_id, ObjectKind::Parquet)
+    }
+
+    /// Opens a stream for one physical object, using its authoritative path.
+    pub(crate) fn open_object(
+        ctx: &RemoteWriteContext,
+        path: String,
+        physical_region_id: RegionId,
+        object_kind: ObjectKind,
+    ) -> Arc<Self> {
         let object = RemoteObjectInfo {
             storage_name: ctx.storage_name.as_deref().map(str::to_lowercase),
             path,
@@ -70,27 +90,37 @@ impl RemoteSstBypass {
             physical_region_id,
             time_window_start: ctx.cache_window_start,
             logical_region_id: Some(ctx.logical_region_id),
-            object_kind: ObjectKind::Parquet,
+            object_kind,
         };
         let pending = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
-        let (sender, receiver) = mpsc::channel(ctx.queue_capacity.max(1));
+        let (sender, mut receiver) = mpsc::channel(ctx.queue_capacity.max(1));
         let cache = ctx.cache.clone();
         let consumer_pending = pending.clone();
         let consumer_cancel = cancel.clone();
         common_runtime::spawn_global(async move {
             let object = object.object();
-            let frames = futures::stream::unfold(receiver, move |mut receiver| {
-                let consumer_pending = consumer_pending.clone();
-                async move {
-                    receiver.recv().await.map(|frame| {
-                        if let WriteFrame::Chunk(chunk) = &frame {
-                            consumer_pending.fetch_sub(chunk.len(), Ordering::Relaxed);
+            let frames = async_stream::stream! {
+                while let Some(frame) = receiver.recv().await {
+                    match frame {
+                        PendingFrame::Chunk(buffer) => {
+                            for bytes in buffer {
+                                if !bytes.is_empty() {
+                                    consumer_pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                                    yield WriteFrame::Chunk(bytes);
+                                }
+                            }
                         }
-                        (frame, receiver)
-                    })
+                        PendingFrame::Resident(bytes, permit) => {
+                            yield WriteFrame::Chunk(bytes);
+                            drop(permit);
+                        }
+                        PendingFrame::Finish(file_size) => {
+                            yield WriteFrame::Finish { file_size, layout_slices: Vec::new() };
+                        }
+                    }
                 }
-            })
+            }
             .boxed();
             // Dropping the future drops the stream, so an abandoned output
             // releases its queued frames immediately instead of when the plugin
@@ -115,12 +145,42 @@ impl RemoteSstBypass {
         })
     }
 
+    /// A bulk memtable already owns the entire part. Unlike streamed writes
+    /// it cannot pace the producer by flushing smaller buffers. Bound the
+    /// additional lifetime of these allocations across all concurrent flushes.
+    pub(crate) fn open_resident_samples(
+        ctx: &RemoteWriteContext,
+        path: String,
+        owner: RegionId,
+        bytes: &Bytes,
+    ) -> Option<Arc<Self>> {
+        static RESIDENT_BYTES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
+        let permit = RESIDENT_BYTES
+            .try_acquire_many(u32::try_from(bytes.len()).ok()?)
+            .ok()?;
+        let stream = Self::open_object(ctx, path, owner, ObjectKind::NarthexSamples);
+        {
+            let mut state = stream.state.lock().unwrap();
+            state
+                .sender
+                .as_ref()?
+                .try_send(PendingFrame::Resident(bytes.clone(), permit))
+                .ok()?;
+            state.sent_bytes = bytes.len() as u64;
+        }
+        Some(stream)
+    }
+
     /// Queues the next bytes of the output, or abandons the bypass when the
     /// queue is full.
     ///
     /// The parallel Parquet writer hands over a whole encoded row group before
     /// upload chunking, so each group must fit the byte budget on its own.
     pub(crate) fn write(&self, bytes: &Bytes) {
+        self.write_buffer(bytes.clone().into());
+    }
+
+    fn write_buffer(&self, bytes: Buffer) {
         if bytes.is_empty() {
             return;
         }
@@ -138,7 +198,7 @@ impl RemoteSstBypass {
             self.abandon_locked(&mut state);
             return;
         }
-        if sender.try_send(WriteFrame::Chunk(bytes.clone())).is_err() {
+        if sender.try_send(PendingFrame::Chunk(bytes)).is_err() {
             self.pending.fetch_sub(len, Ordering::Relaxed);
             self.abandon_locked(&mut state);
             return;
@@ -169,14 +229,7 @@ impl RemoteSstBypass {
         // A successful finish leaves the stream to the receiver: dropping the
         // sender after the frame ends it normally. A queue that cannot take the
         // final frame never publishes, so the consumer must stop holding it.
-        if sender
-            .try_send(WriteFrame::Finish {
-                file_size,
-                // The receiver derives its layout from the object; no hints yet.
-                layout_slices: Vec::new(),
-            })
-            .is_err()
-        {
+        if sender.try_send(PendingFrame::Finish(file_size)).is_err() {
             self.cancel.cancel();
             return;
         }
@@ -208,6 +261,76 @@ impl Drop for RemoteSstBypass {
             .unwrap_or(false);
         if !finished {
             self.cancel.cancel();
+        }
+    }
+}
+
+/// Streams the parts of one logical file. A rollover can close the last part
+/// before the writer has seen its final timestamp. Only the completed inventory
+/// proves that each part was uploaded and supplies its exact byte count.
+pub(crate) struct RemoteParts {
+    context: Arc<RemoteWriteContext>,
+    owner: RegionId,
+    kind: ObjectKind,
+    streams: VecDeque<Arc<RemoteSstBypass>>,
+    time_end: Option<Timestamp>,
+    cancellation: Option<CancellationToken>,
+}
+
+impl RemoteParts {
+    pub(crate) fn new(
+        context: Arc<RemoteWriteContext>,
+        owner: RegionId,
+        kind: ObjectKind,
+        cancellation: Option<CancellationToken>,
+    ) -> Self {
+        Self {
+            context,
+            owner,
+            kind,
+            streams: VecDeque::new(),
+            time_end: None,
+            cancellation,
+        }
+    }
+
+    pub(crate) fn open(&mut self, path: &str) {
+        // Bound both server staging slots and outstanding local buffers. When a
+        // file outgrows the limit, abandon its oldest uncommitted stream first.
+        const MAX_OPEN_PARTS: usize = 4;
+        if self.streams.len() == MAX_OPEN_PARTS {
+            self.streams.pop_front();
+        }
+        self.streams.push_back(RemoteSstBypass::open_object(
+            &self.context,
+            path.to_owned(),
+            self.owner,
+            self.kind,
+        ));
+    }
+
+    pub(crate) fn write(&self, bytes: &Buffer) {
+        if let Some(stream) = self.streams.back() {
+            stream.write_buffer(bytes.clone());
+        }
+    }
+
+    pub(crate) fn set_time_end(&mut self, end: Timestamp) {
+        self.time_end = Some(end);
+    }
+
+    /// The retained streams are a suffix of the inventory, in physical part order.
+    pub(crate) fn commit(self, sizes: impl DoubleEndedIterator<Item = u64>) {
+        let Some(end) = self.time_end else { return };
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return;
+        }
+        for (stream, size) in self.streams.into_iter().rev().zip(sizes.rev()) {
+            stream.finish(size, end);
         }
     }
 }
@@ -252,6 +375,52 @@ mod tests {
             logical_region_id: Some(RegionId::new(1024, 7)),
             object_kind: ObjectKind::Parquet,
         }
+    }
+
+    #[tokio::test]
+    async fn segmented_sample_buffer_and_tail_fit_without_consumer_progress() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let release = cache.hold_puts();
+        let end = Timestamp::new_millisecond(59_999);
+        let ctx = RemoteWriteContext::for_narthex_at(cache.clone(), None, cache_owner(), 60, end)
+            .unwrap();
+        let mut parts = RemoteParts::new(ctx, cache_owner(), ObjectKind::NarthexSamples, None);
+        parts.open("part-0.samples");
+        let block = Bytes::from(vec![1; 1024 * 1024]);
+        let buffer = Buffer::from(vec![block; 8]);
+        parts.write(&buffer);
+        parts.write(&Buffer::from(Bytes::from_static(b"tail")));
+        parts.set_time_end(end);
+        let size = buffer.len() as u64 + 4;
+        parts.commit(std::iter::once(size));
+        release.send(()).unwrap();
+        let frames = cache.wait_streams(1).await;
+        assert_eq!(finished_size(&frames[0]), Some(size));
+        assert_eq!(&cache.published()[0].1[buffer.len()..], b"tail");
+    }
+
+    #[tokio::test]
+    async fn rolled_parts_keep_only_the_bounded_suffix_with_its_own_sizes() {
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let mut parts = RemoteParts::new(
+            Arc::new(context(cache.clone())),
+            cache_owner(),
+            ObjectKind::NarthexSeriesIndex,
+            None,
+        );
+        for n in 1..=6 {
+            parts.open(&format!("part-{n}.series"));
+            parts.write(&Buffer::from(vec![n as u8; n]));
+        }
+        parts.set_time_end(Timestamp::new_second(120));
+        parts.commit(1u64..=6);
+        cache.wait_published(4).await;
+        let mut published = cache.published();
+        published.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = (3..=6)
+            .map(|n| (format!("part-{n}.series"), Bytes::from(vec![n as u8; n])))
+            .collect::<Vec<_>>();
+        assert_eq!(published, expected);
     }
 
     #[tokio::test]

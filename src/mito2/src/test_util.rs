@@ -1655,7 +1655,8 @@ pub fn delete_rows_schema(request: &RegionCreateRequest) -> Vec<api::v1::ColumnS
         .collect::<Vec<_>>()
 }
 
-pub(crate) fn sparse_metric_create_request(format: &str) -> RegionCreateRequest {
+/// Creates a sparse metric region matching the rows from [`sparse_metric_put`].
+pub fn sparse_metric_create_request(format: &str) -> RegionCreateRequest {
     let mut request = CreateRequestBuilder::new()
         .tag_num(1)
         .field_num(1)

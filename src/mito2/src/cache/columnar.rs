@@ -25,6 +25,8 @@ use store_api::storage::FileId;
 
 use crate::cache::file_cache::{FileCacheRef, FileType, IndexKey};
 use crate::cache::index::result_cache::{IndexResultCache, SeriesIndexKey};
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{ObjectKind, RemoteCacheRef, RemoteReadContext, RemoteReadTarget};
 use crate::cache::sst_page::{PageReadMode, SstPageCache};
 use crate::cache::write_cache::WriteCacheRef;
 use crate::cache::{
@@ -142,12 +144,152 @@ impl DecodedValue {
     }
 }
 
+/// Purpose of a Narthex byte range, so a shared cache can classify its slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceKind {
+    /// Part header, trailer, catalog or tail.
+    Metadata,
+    /// Metadata pages, key frames and series column chunks.
+    Index,
+    /// Sample column payload and IPC data.
+    Data,
+}
+
+/// Classifies the absolute byte ranges of one immutable part.
+///
+/// A samples part holds a header, then for every group its column payload area
+/// followed by its key and metadata areas, and finally the tail. A read can
+/// cross those areas -- an IPC read-ahead window does -- so the ranges are
+/// split at the boundaries and each piece keeps the purpose of its own bytes.
+#[derive(Clone)]
+pub(crate) enum SliceSpans {
+    Uniform(SliceKind),
+    Mixed(Arc<[(u64, SliceKind)]>),
+    /// A samples part classified from its fixed-width directory on demand.
+    ///
+    /// A single-ID read decodes only the groups it selects, so an aligned page
+    /// that reaches a neighbouring group walks the directory by byte position
+    /// instead of needing the whole part inventory.
+    Directory(samples::PartTailIndex),
+}
+
+impl SliceSpans {
+    /// Layout of one samples part whose tail starts at `file_size - tail_size`.
+    pub(crate) fn samples(groups: &[samples::Group], file_size: u64, tail_size: u64) -> Self {
+        let mut spans = Vec::with_capacity(2 * groups.len() + 2);
+        spans.push((0, SliceKind::Metadata));
+        for group in groups {
+            spans.push((group.start, SliceKind::Data));
+            spans.push((group.payload_end, SliceKind::Index));
+        }
+        spans.push((file_size.saturating_sub(tail_size), SliceKind::Metadata));
+        Self::Mixed(spans.into())
+    }
+
+    /// Appends the pieces of `range`, split at every boundary it crosses, in order.
+    fn split_into(
+        &self,
+        range: &Range<u64>,
+        pieces: &mut Vec<(SliceKind, Range<u64>)>,
+    ) -> object_store::Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Uniform(kind) => pieces.push((*kind, range.clone())),
+            Self::Mixed(spans) => split_at_boundaries(spans, range, pieces),
+            Self::Directory(directory) => split_at_directory(directory, range, pieces)?,
+        }
+        Ok(())
+    }
+}
+
+/// Appends the pieces of `range` from a fixed span table.
+fn split_at_boundaries(
+    spans: &[(u64, SliceKind)],
+    range: &Range<u64>,
+    pieces: &mut Vec<(SliceKind, Range<u64>)>,
+) {
+    // The span holding `range.start` is the last one that starts at or before it.
+    let mut index = spans.partition_point(|(start, _)| *start <= range.start);
+    let mut position = range.start;
+    while position < range.end {
+        let kind = spans[index - 1].1;
+        let end = spans
+            .get(index)
+            .map_or(range.end, |(next, _)| (*next).min(range.end));
+        pieces.push((kind, position..end));
+        position = end;
+        index += 1;
+    }
+}
+
+/// Appends the pieces of `range` from the fixed-width directory of one samples part.
+fn split_at_directory(
+    directory: &samples::PartTailIndex,
+    range: &Range<u64>,
+    pieces: &mut Vec<(SliceKind, Range<u64>)>,
+) -> object_store::Result<()> {
+    let mut position = range.start;
+    // The header is metadata and needs no directory entry.
+    if position < samples::HEADER_SIZE {
+        let end = samples::HEADER_SIZE.min(range.end);
+        pieces.push((SliceKind::Metadata, position..end));
+        position = end;
+    }
+    if position >= range.end {
+        return Ok(());
+    }
+    for group in directory.groups_from(position).map_err(directory_error)? {
+        let group = group.map_err(directory_error)?;
+        let group_end = group.root.payload.end().map_err(directory_error)?;
+        // One decode yields both areas of the group.
+        for (kind, end) in [
+            (SliceKind::Data, group.payload_end),
+            (SliceKind::Index, group_end),
+        ] {
+            let end = end.min(range.end);
+            if position < end {
+                pieces.push((kind, position..end));
+                position = end;
+            }
+        }
+        if position >= range.end {
+            return Ok(());
+        }
+    }
+    // Past the last group only the metadata tail remains.
+    pieces.push((SliceKind::Metadata, position..range.end));
+    Ok(())
+}
+
+/// Presents a part-directory error as the object-store error a range read returns.
+fn directory_error(error: crate::error::Error) -> object_store::Error {
+    object_store::Error::new(
+        object_store::ErrorKind::Unexpected,
+        "invalid Narthex part directory",
+    )
+    .set_source(error)
+}
+
 /// Selects the caches a Narthex reader may access for a given operation.
 #[derive(Clone)]
 pub(crate) struct NarthexCache {
     memory: MemoryCache,
     disk: Option<WriteCacheRef>,
     download_on_miss: bool,
+    /// Read route through the shared cache and the scan-wide identity its
+    /// objects carry. `None` keeps every read on the object store.
+    #[cfg(feature = "enterprise")]
+    shared: Option<SharedRoute>,
+}
+
+/// Shared cache of one scan together with what only the scan knows.
+#[cfg(feature = "enterprise")]
+#[derive(Clone)]
+struct SharedRoute {
+    cache: RemoteCacheRef,
+    context: RemoteReadContext,
 }
 
 #[derive(Clone)]
@@ -163,16 +305,16 @@ impl CacheStrategy {
     /// Selects Narthex read caches for the current scan.
     pub(crate) fn narthex_cache(&self) -> Option<NarthexCache> {
         match self {
-            Self::EnableAll(manager) => Some(NarthexCache {
-                memory: MemoryCache::All(manager.clone()),
-                disk: manager.write_cache().cloned(),
-                download_on_miss: true,
-            }),
-            Self::BulkOnce(manager) => Some(NarthexCache {
-                memory: MemoryCache::MetadataOnly(manager.clone()),
-                disk: manager.write_cache().cloned(),
-                download_on_miss: false,
-            }),
+            Self::EnableAll(manager) => Some(NarthexCache::local(
+                MemoryCache::All(manager.clone()),
+                manager.write_cache().cloned(),
+                true,
+            )),
+            Self::BulkOnce(manager) => Some(NarthexCache::local(
+                MemoryCache::MetadataOnly(manager.clone()),
+                manager.write_cache().cloned(),
+                false,
+            )),
             Self::Compaction(manager) => NarthexCache::maintenance(manager.write_cache()),
             Self::Disabled => None,
         }
@@ -180,13 +322,75 @@ impl CacheStrategy {
 }
 
 impl NarthexCache {
+    fn local(memory: MemoryCache, disk: Option<WriteCacheRef>, download_on_miss: bool) -> Self {
+        Self {
+            memory,
+            disk,
+            download_on_miss,
+            #[cfg(feature = "enterprise")]
+            shared: None,
+        }
+    }
+
+    /// Adds the shared-cache read route to the selected caches.
+    ///
+    /// `cache` may be `None`: a maintenance or merge pass has no local write
+    /// cache, and the shared cache then serves those reads alone.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn with_remote(
+        cache: Option<Self>,
+        remote: Option<RemoteCacheRef>,
+        context: RemoteReadContext,
+    ) -> Option<Self> {
+        let Some(remote) = remote else {
+            return cache;
+        };
+        let shared = SharedRoute {
+            cache: remote,
+            context,
+        };
+        Some(match cache {
+            Some(mut cache) => {
+                cache.shared = Some(shared);
+                cache
+            }
+            None => Self {
+                memory: MemoryCache::Disabled,
+                disk: None,
+                download_on_miss: false,
+                shared: Some(shared),
+            },
+        })
+    }
+
+    /// Returns the shared-cache identity of one part, when this reader has a route.
+    #[cfg(feature = "enterprise")]
+    fn shared_target(
+        &self,
+        file: &crate::sst::file::FileHandle,
+        kind: FileType,
+        path: &str,
+        size: u64,
+    ) -> Option<Arc<RemoteReadTarget>> {
+        let shared = self.shared.as_ref()?;
+        Some(Arc::new(RemoteReadTarget {
+            cache: shared.cache.clone(),
+            object: shared.context.object_for(
+                file.meta_ref(),
+                path.to_owned(),
+                size,
+                object_kind(kind),
+            ),
+        }))
+    }
+
     /// Allows maintenance reads to use files already present on disk.
     pub(crate) fn maintenance(disk: Option<&WriteCacheRef>) -> Option<Self> {
-        Some(Self {
-            memory: MemoryCache::Disabled,
-            disk: Some(disk?.clone()),
-            download_on_miss: false,
-        })
+        Some(Self::local(
+            MemoryCache::Disabled,
+            Some(disk?.clone()),
+            false,
+        ))
     }
 
     /// Keeps file-cache fallback and leaves decoded metadata and downloads disabled.
@@ -194,11 +398,11 @@ impl NarthexCache {
         let Some(pages) = &manager.page_cache else {
             return Self::maintenance(manager.write_cache());
         };
-        Some(Self {
-            memory: MemoryCache::LookupOnly(pages.clone()),
-            disk: manager.write_cache().cloned(),
-            download_on_miss: false,
-        })
+        Some(Self::local(
+            MemoryCache::LookupOnly(pages.clone()),
+            manager.write_cache().cloned(),
+            false,
+        ))
     }
 
     /// Returns the write cache used for local reads and merged output.
@@ -212,11 +416,11 @@ impl NarthexCache {
         if manager.columnar_load_metrics.is_none() || cache.weighted_size() >= cache.capacity() {
             return None;
         }
-        Some(Self {
-            memory: MemoryCache::All(manager.clone()),
-            disk: manager.write_cache().cloned(),
-            download_on_miss: false,
-        })
+        Some(Self::local(
+            MemoryCache::All(manager.clone()),
+            manager.write_cache().cloned(),
+            false,
+        ))
     }
 
     /// Whether decoded metadata is retained after a read.
@@ -240,8 +444,17 @@ impl NarthexCache {
     }
 }
 
+/// One slot per requested range: the bytes the shared cache answered, or `None`
+/// where the caller must read the object store.
+type SharedSlots = Vec<Option<bytes::Bytes>>;
+
+/// Byte chunk every reader this module opens splits its ranges into.
+const READ_CHUNK: usize = 256 * 1024;
+
 /// Reads each immutable object locally when resident. The remote reader retains
-/// its coalescing options and serves the same ranges on eviction.
+/// its coalescing options and serves the same ranges on eviction. Ranges the
+/// file cache cannot answer are looked up in the shared cache before the object
+/// store, and only what the store serves queues a refill.
 #[derive(Clone)]
 pub(crate) struct ObjectReader {
     remote: object_store::Reader,
@@ -249,6 +462,20 @@ pub(crate) struct ObjectReader {
     coalesce_local_ranges: bool,
     refill: Option<Arc<NarthexRefill>>,
     local: Option<(FileCacheRef, IndexKey)>,
+    /// Shared Series part of this reader, so disjoint misses of a genuine partial hit
+    /// can be fetched without coalescing. `None` for every other read.
+    #[cfg(feature = "enterprise")]
+    shared_series: Option<Arc<SharedSeries>>,
+    /// Shared-cache route of this object. `None` reads the object store directly.
+    #[cfg(feature = "enterprise")]
+    shared: Option<Arc<RemoteReadTarget>>,
+}
+
+/// Store and path of a shared Series part, shared by the reader clones of one part.
+#[cfg(feature = "enterprise")]
+struct SharedSeries {
+    store: object_store::ObjectStore,
+    path: Arc<str>,
 }
 
 struct NarthexRefill {
@@ -287,7 +514,6 @@ impl ObjectReader {
                 queued: false.into(),
             })
         });
-        const READ_CHUNK: usize = 256 * 1024;
         let gap = match (kind, cache.map(|c| &c.memory)) {
             // OpenDAL splits each merged range into chunks. Skipping a cached
             // gap of at least one chunk can never add a request. Smaller gaps
@@ -296,20 +522,48 @@ impl ObjectReader {
             (FileType::Series(_), _) => byte_range::MERGE_GAP,
             _ => 0,
         };
-        let remote = store
-            .reader_with(path)
-            .concurrent(byte_range::FETCH_PARALLELISM)
-            .chunk(READ_CHUNK)
-            .gap(gap)
+        let remote = Self::reader(store, path, gap)
             .await
             .context(crate::error::OpenDalSnafu)?;
+        #[cfg(feature = "enterprise")]
+        let shared =
+            file.and_then(|file| cache.and_then(|c| c.shared_target(file, kind, path, size)));
+        // Only a shared Series part may need a second, uncoalesced reader.
+        #[cfg(feature = "enterprise")]
+        let shared_series = shared
+            .as_ref()
+            .filter(|_| matches!(kind, FileType::Series(_)))
+            .map(|shared| {
+                Arc::new(SharedSeries {
+                    store: store.clone(),
+                    path: Arc::from(shared.object.path.as_str()),
+                })
+            });
         Ok(Self {
             remote,
             refill_on_read: false,
             coalesce_local_ranges: false,
             local,
             refill,
+            #[cfg(feature = "enterprise")]
+            shared_series,
+            #[cfg(feature = "enterprise")]
+            shared,
         })
+    }
+
+    /// Opens the object with this module's chunking and the given coalescing gap.
+    async fn reader(
+        store: &object_store::ObjectStore,
+        path: &str,
+        gap: usize,
+    ) -> object_store::Result<object_store::Reader> {
+        store
+            .reader_with(path)
+            .concurrent(byte_range::FETCH_PARALLELISM)
+            .chunk(READ_CHUNK)
+            .gap(gap)
+            .await
     }
 
     /// Enables refill on a miss for payload reads.
@@ -318,7 +572,12 @@ impl ObjectReader {
         self
     }
 
+    /// Queues a download of the whole object when this reader refills on read and
+    /// a write cache can hold it.
     fn queue_refill(&self) {
+        if !self.refill_on_read {
+            return;
+        }
         if let (Some(refill), Some((disk, key))) = (&self.refill, &self.local)
             && !refill
                 .queued
@@ -334,36 +593,146 @@ impl ObjectReader {
         }
     }
 
-    pub(crate) async fn fetch(
-        &self,
-        ranges: Vec<std::ops::Range<u64>>,
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
-        if let Some((cache, key)) = &self.local {
-            let bytes = if self.coalesce_local_ranges {
-                // Local reads aren't chunked. Keep a merge window to one read,
-                // even if the first and last missing pages are far apart.
-                cache.read_ranges_with_gap(*key, &ranges, usize::MAX).await
-            } else {
-                cache.read_ranges(*key, &ranges).await
-            };
-            if let Some(bytes) = bytes {
-                return Ok(bytes);
-            }
+    pub(crate) fn has_shared_cache(&self) -> bool {
+        #[cfg(feature = "enterprise")]
+        {
+            self.shared.is_some()
         }
-        if self.refill_on_read {
-            self.queue_refill();
+        #[cfg(not(feature = "enterprise"))]
+        {
+            false
         }
-        byte_range::fetch_from_reader(&self.remote, ranges).await
     }
 
-    /// Reads a single range, falling back to the remote object on a file cache miss.
-    pub(crate) async fn read(&self, range: Range<u64>) -> object_store::Result<bytes::Bytes> {
+    /// Reader for the misses of a genuine partial hit, or `None` for the ordinary one.
+    ///
+    /// A single miss cannot merge across cached bytes and Samples already read without
+    /// a gap, so only a shared Series part with several disjoint misses reopens it.
+    async fn miss_reader(
+        &self,
+        cached: bool,
+        missing: usize,
+    ) -> object_store::Result<Option<object_store::Reader>> {
+        #[cfg(feature = "enterprise")]
+        {
+            if cached
+                && missing > 1
+                && let Some(series) = self.shared_series.as_ref()
+            {
+                return Self::reader(&series.store, &series.path, 0).await.map(Some);
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        let _ = (cached, missing);
+        Ok(None)
+    }
+
+    pub(crate) async fn fetch(
+        &self,
+        kind: SliceKind,
+        ranges: Vec<std::ops::Range<u64>>,
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if !self.has_shared_cache() {
+            if let Some(bytes) = self.fetch_local(&ranges).await {
+                return Ok(bytes);
+            }
+            self.queue_refill();
+            return byte_range::fetch_from_reader(&self.remote, ranges).await;
+        }
+        let pieces = ranges
+            .into_iter()
+            .map(|range| (kind, range))
+            .collect::<Vec<_>>();
+        self.fetch_pieces(&pieces).await
+    }
+
+    /// Fetches one buffer per piece, in request order. A piece carries its own
+    /// purpose, so one request may mix slices of one object.
+    async fn fetch_pieces(
+        &self,
+        pieces: &[(SliceKind, std::ops::Range<u64>)],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let ranges = pieces
+            .iter()
+            .map(|(_, range)| range.clone())
+            .collect::<Vec<_>>();
+        if let Some(bytes) = self.fetch_local(&ranges).await {
+            return Ok(bytes);
+        }
+        let Some(mut slots) = self.shared_slices(pieces).await else {
+            self.queue_refill();
+            return byte_range::fetch_from_reader(&self.remote, ranges).await;
+        };
+        let mut cached = false;
+        let mut missing = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            if slots[index].is_some() {
+                // An empty range only leaves a placeholder; it is not a cache hit.
+                cached |= !range.is_empty();
+            } else {
+                missing.push(range.clone());
+            }
+        }
+        if !missing.is_empty() {
+            // Only a read that still reaches the object store refills the file cache,
+            // so a full shared-cache hit leaves no download behind.
+            self.queue_refill();
+            // The ordinary reader would merge a gap across the bytes the cache already
+            // answered, so the disjoint misses of a genuine partial hit stay separate.
+            let fetched = match self.miss_reader(cached, missing.len()).await? {
+                Some(reader) => byte_range::fetch_from_reader(&reader, missing).await?,
+                None => byte_range::fetch_from_reader(&self.remote, missing).await?,
+            };
+            let mut fetched = fetched.into_iter();
+            for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+                *slot = fetched.next();
+            }
+        }
+        slots
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                object_store::Error::new(
+                    object_store::ErrorKind::Unexpected,
+                    "missing Narthex range response",
+                )
+            })
+    }
+
+    /// Answers the pieces the shared cache holds, or `None` without a route.
+    async fn shared_slices(
+        &self,
+        pieces: &[(SliceKind, std::ops::Range<u64>)],
+    ) -> Option<SharedSlots> {
+        #[cfg(feature = "enterprise")]
+        if let Some(shared) = &self.shared {
+            return Some(
+                crate::cache::remote_cache::read_slices(&shared.cache, &shared.object, pieces)
+                    .await,
+            );
+        }
+        let _ = pieces;
+        None
+    }
+
+    /// Reads a single range, falling back to the object store on a shared-cache miss.
+    pub(crate) async fn read(
+        &self,
+        kind: SliceKind,
+        range: Range<u64>,
+    ) -> object_store::Result<bytes::Bytes> {
         if let Some(bytes) = self.read_local(&range).await {
             return Ok(bytes);
         }
-        if self.refill_on_read {
-            self.queue_refill();
+        let piece = (kind, range.clone());
+        if let Some(bytes) = self
+            .shared_slices(std::slice::from_ref(&piece))
+            .await
+            .and_then(|mut slots| slots.first_mut().and_then(Option::take))
+        {
+            return Ok(bytes);
         }
+        self.queue_refill();
         self.remote.read(range).await.map(|b| b.to_bytes())
     }
 
@@ -371,6 +740,18 @@ impl ObjectReader {
         self.local
             .as_ref()
             .is_some_and(|(cache, key)| cache.contains_key(key))
+    }
+
+    /// Reads every range from the file cache when the object is resident there.
+    async fn fetch_local(&self, ranges: &[std::ops::Range<u64>]) -> Option<Vec<bytes::Bytes>> {
+        let (cache, key) = self.local.as_ref()?;
+        if self.coalesce_local_ranges {
+            // Local reads aren't chunked. Keep a merge window to one read,
+            // even if the first and last missing pages are far apart.
+            cache.read_ranges_with_gap(*key, ranges, usize::MAX).await
+        } else {
+            cache.read_ranges(*key, ranges).await
+        }
     }
 
     async fn read_local(&self, range: &Range<u64>) -> Option<bytes::Bytes> {
@@ -389,6 +770,7 @@ pub(crate) struct PartArea {
     cache: Option<NarthexCache>,
     part: NarthexPartKey,
     bounds: std::ops::Range<u64>,
+    spans: SliceSpans,
 }
 
 impl PartArea {
@@ -407,13 +789,92 @@ impl PartArea {
         cache: Option<NarthexCache>,
         part: NarthexPartKey,
         bounds: std::ops::Range<u64>,
+        kind: SliceKind,
+    ) -> Self {
+        Self::with_spans(reader, cache, part, bounds, SliceSpans::Uniform(kind))
+    }
+
+    /// An area whose byte ranges span more than one purpose.
+    pub(crate) fn with_spans(
+        reader: ObjectReader,
+        cache: Option<NarthexCache>,
+        part: NarthexPartKey,
+        bounds: std::ops::Range<u64>,
+        spans: SliceSpans,
     ) -> Self {
         Self {
             reader: reader.with_refill(),
             cache,
             part,
             bounds,
+            spans,
         }
+    }
+
+    /// Reads one range of this area, splitting the request where the purpose changes
+    /// and rejoining the pieces into one buffer.
+    pub(crate) async fn read(&self, range: Range<u64>) -> object_store::Result<bytes::Bytes> {
+        if range.is_empty() {
+            return Ok(bytes::Bytes::new());
+        }
+        if let SliceSpans::Uniform(kind) = self.spans {
+            return self.reader.read(kind, range).await;
+        }
+        let mut pieces = Vec::new();
+        self.spans.split_into(&range, &mut pieces)?;
+        if let [(kind, piece)] = pieces.as_slice() {
+            return self.reader.read(*kind, piece.clone()).await;
+        }
+        let buffers = self.reader.fetch_pieces(&pieces).await?;
+        let mut joined = bytes::BytesMut::with_capacity((range.end - range.start) as usize);
+        for buffer in buffers {
+            joined.extend_from_slice(&buffer);
+        }
+        Ok(joined.freeze())
+    }
+
+    /// Fetches one buffer per range, in request order. Ranges that cross a purpose
+    /// boundary are split and rejoined.
+    pub(crate) async fn fetch(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let SliceSpans::Uniform(kind) = self.spans else {
+            let mut pieces = Vec::with_capacity(ranges.len());
+            let mut counts = Vec::with_capacity(ranges.len());
+            for range in &ranges {
+                let before = pieces.len();
+                self.spans.split_into(range, &mut pieces)?;
+                counts.push(pieces.len() - before);
+            }
+            let mut buffers = self.reader.fetch_pieces(&pieces).await?.into_iter();
+            let mut joined = Vec::with_capacity(ranges.len());
+            for (count, range) in counts.into_iter().zip(ranges) {
+                if count == 1 {
+                    joined.push(buffers.next().ok_or_else(|| {
+                        object_store::Error::new(
+                            object_store::ErrorKind::Unexpected,
+                            "missing range response",
+                        )
+                    })?);
+                    continue;
+                }
+                let mut range_bytes =
+                    bytes::BytesMut::with_capacity(range.end.saturating_sub(range.start) as usize);
+                for _ in 0..count {
+                    let Some(piece) = buffers.next() else {
+                        return Err(object_store::Error::new(
+                            object_store::ErrorKind::Unexpected,
+                            "missing split read result",
+                        ));
+                    };
+                    range_bytes.extend_from_slice(&piece);
+                }
+                joined.push(range_bytes.freeze());
+            }
+            return Ok(joined);
+        };
+        self.reader.fetch(kind, ranges).await
     }
 
     pub(crate) fn prefilter(
@@ -545,11 +1006,7 @@ impl PartArea {
                 .ok_or_else(|| series::invalid("missing series payload range"))?;
             return Ok((bytes, stats.loaded_bytes()));
         }
-        let bytes = self
-            .reader
-            .read(range)
-            .await
-            .context(crate::error::OpenDalSnafu)?;
+        let bytes = self.read(range).await.context(crate::error::OpenDalSnafu)?;
         let fetched = bytes.len() as u64;
         Ok((bytes, fetched))
     }
@@ -590,11 +1047,15 @@ impl PartArea {
             .iter()
             .map(|r| self.relative_range(r))
             .collect::<Vec<_>>();
-        let reader = NarthexPageReader {
+        let area = PartArea {
             reader: ObjectReader {
                 coalesce_local_ranges: matches!(mode, PageReadMode::LookupOnly),
                 ..self.reader.clone()
             },
+            ..self.clone()
+        };
+        let reader = NarthexPageReader {
+            area,
             bounds: self.bounds.clone(),
             _guard: guard,
         };
@@ -621,9 +1082,16 @@ impl PartArea {
 
 /// Keeps the read budget alive until a worker completes or drops this request.
 struct NarthexPageReader {
-    reader: ObjectReader,
+    area: PartArea,
     bounds: std::ops::Range<u64>,
     _guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl NarthexPageReader {
+    /// Shifts a page-relative range to the part the area addresses.
+    fn absolute(&self, range: &std::ops::Range<u64>) -> std::ops::Range<u64> {
+        self.bounds.start + range.start..self.bounds.start + range.end
+    }
 }
 
 #[async_trait::async_trait]
@@ -634,8 +1102,8 @@ impl common_base::range_read::RangeReader for NarthexPageReader {
         })
     }
     async fn read(&self, range: std::ops::Range<u64>) -> std::io::Result<bytes::Bytes> {
-        self.reader
-            .read(self.bounds.start + range.start..self.bounds.start + range.end)
+        self.area
+            .read(self.absolute(&range))
             .await
             .map_err(narthex_page_io_error)
     }
@@ -643,14 +1111,8 @@ impl common_base::range_read::RangeReader for NarthexPageReader {
         &self,
         ranges: &[std::ops::Range<u64>],
     ) -> std::io::Result<Vec<bytes::Bytes>> {
-        let ranges = ranges
-            .iter()
-            .map(|r| self.bounds.start + r.start..self.bounds.start + r.end)
-            .collect::<Vec<_>>();
-        self.reader
-            .fetch(ranges)
-            .await
-            .map_err(narthex_page_io_error)
+        let ranges = ranges.iter().map(|r| self.absolute(r)).collect::<Vec<_>>();
+        self.area.fetch(ranges).await.map_err(narthex_page_io_error)
     }
 }
 
@@ -678,6 +1140,17 @@ fn aligned_page_fetch_bytes(
 
 fn narthex_page_io_error(error: object_store::Error) -> std::io::Error {
     std::io::Error::other(Arc::new(crate::error::OpenDalSnafu.into_error(error)))
+}
+
+/// Object kind a Narthex part of this file type is cached as.
+#[cfg(feature = "enterprise")]
+fn object_kind(kind: FileType) -> ObjectKind {
+    match kind {
+        FileType::Samples(_) => ObjectKind::NarthexSamples,
+        FileType::Series(_) => ObjectKind::NarthexSeriesIndex,
+        FileType::Parquet => ObjectKind::Parquet,
+        FileType::Puffin(_) => ObjectKind::Puffin,
+    }
 }
 
 // Moka shares initializer errors with current waiters without caching them.
@@ -803,7 +1276,292 @@ where
 mod tests {
     use super::*;
     use crate::cache::CacheManager;
+    #[cfg(feature = "enterprise")]
+    use crate::cache::remote_cache::{CacheSlice, ObjectKind, RemoteObjectInfo, RemoteReadContext};
+    #[cfg(feature = "enterprise")]
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+    #[cfg(feature = "enterprise")]
+    use crate::sst::file::{FileHandle, FileMeta};
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::new_noop_file_purger;
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::sst_util::record_reads;
     use common_cache::LoadPool;
+    #[cfg(feature = "enterprise")]
+    use common_time::Timestamp;
+    #[cfg(feature = "enterprise")]
+    use store_api::storage::RegionId;
+
+    #[test]
+    fn slice_spans_split_a_range_at_every_boundary() {
+        let spans = SliceSpans::Mixed(Arc::from([
+            (0, SliceKind::Metadata),
+            (8, SliceKind::Data),
+            (20, SliceKind::Index),
+            (40, SliceKind::Metadata),
+        ]));
+        let split = |range: Range<u64>| {
+            let mut pieces = Vec::new();
+            spans.split_into(&range, &mut pieces).unwrap();
+            pieces
+        };
+        assert_eq!(
+            split(0..50),
+            vec![
+                (SliceKind::Metadata, 0..8),
+                (SliceKind::Data, 8..20),
+                (SliceKind::Index, 20..40),
+                (SliceKind::Metadata, 40..50),
+            ]
+        );
+        assert_eq!(
+            split(18..21),
+            vec![(SliceKind::Data, 18..20), (SliceKind::Index, 20..21)]
+        );
+        assert_eq!(split(8..8), Vec::<(SliceKind, Range<u64>)>::new());
+    }
+
+    /// A file handle whose part reads route by its inclusive time upper bound.
+    #[cfg(feature = "enterprise")]
+    fn part_handle(region_id: RegionId, time_end: i64) -> FileHandle {
+        FileHandle::new(
+            FileMeta {
+                region_id,
+                time_range: (Timestamp::new_second(0), Timestamp::new_second(time_end)),
+                ..Default::default()
+            },
+            new_noop_file_purger(),
+        )
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn memory_store() -> object_store::ObjectStore {
+        object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap()
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn remote_only_reads_classify_slices_and_skip_the_object_store() {
+        let region_id = RegionId::new(1024, 1);
+        let handle = part_handle(region_id, 120);
+        let path = "region/part-0.samples";
+        let bytes = bytes::Bytes::from_static(b"0123456789abcdef");
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = RemoteObjectInfo {
+            storage_name: Some("s3".to_string()),
+            ..test_narthex_object(path, bytes.len() as u64, ObjectKind::NarthexSamples)
+        };
+        remote.insert(&object, bytes.clone());
+        let cache = NarthexCache::with_remote(
+            None,
+            Some(remote.clone()),
+            RemoteReadContext {
+                storage_name: Some("S3".to_string()),
+                time_window_size: Some(60),
+                logical_region_id: Some(RegionId::new(1024, 2)),
+            },
+        )
+        .unwrap();
+        assert!(cache.write_cache().is_none());
+        assert!(cache.data_manager().is_none());
+        assert!(cache.metadata_manager().is_none());
+
+        // The store holds nothing, so any read it served would fail.
+        let reader = ObjectReader::open(
+            Some(&cache),
+            Some(&handle),
+            FileType::Samples(0),
+            &memory_store(),
+            path,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reader.read(SliceKind::Data, 4..8).await.unwrap(),
+            bytes.slice(4..8)
+        );
+        assert!(reader.read(SliceKind::Data, 0..32).await.is_err());
+
+        let queries = remote.queries();
+        assert_eq!(queries.len(), 2);
+        let object = &queries[0];
+        assert_eq!(object.path, path);
+        assert_eq!(object.file_size, bytes.len() as u64);
+        assert_eq!(object.object_kind, ObjectKind::NarthexSamples);
+        assert_eq!(object.storage_name.as_deref(), Some("s3"));
+        assert_eq!(object.physical_region_id, region_id);
+        // The window comes from the file's inclusive upper bound.
+        assert_eq!(object.time_window_start, 120);
+        assert_eq!(object.logical_region_id, Some(RegionId::new(1024, 2)));
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn partial_hit_fetches_only_the_missing_ranges_in_request_order() {
+        let store = memory_store();
+        let path = "region/part-1.samples";
+        store
+            .write(path, bytes::Bytes::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = test_narthex_object(path, 10, ObjectKind::NarthexSamples);
+        remote.insert(&object, bytes::Bytes::from_static(b"0123XY6789"));
+        remote.limit_reads_to(4..6);
+        let cache = NarthexCache::with_remote(None, Some(remote), Default::default());
+        let handle = part_handle(RegionId::new(1024, 1), 120);
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&handle),
+            FileType::Samples(1),
+            &store,
+            path,
+            10,
+        )
+        .await
+        .unwrap();
+        let ranges = vec![4..6, 8..10, 4..6, 0..0, 1..3];
+        let bytes = reader.fetch(SliceKind::Data, ranges).await.unwrap();
+        assert_eq!(
+            bytes.iter().map(|b| b.as_ref()).collect::<Vec<_>>(),
+            [b"XY".as_slice(), b"89", b"XY", b"", b"12"]
+        );
+    }
+
+    /// A genuine partial hit must not fetch the bytes it already holds: the remaining
+    /// disjoint Series misses stay separate, while an all-miss batch keeps coalescing.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn series_partial_hit_reads_only_the_disjoint_misses() {
+        const CHUNK: u64 = 64 * 1024;
+
+        let path = "region/part-0.series";
+        let data = (0..3 * CHUNK).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let store = memory_store();
+        store
+            .write(path, bytes::Bytes::from(data.clone()))
+            .await
+            .unwrap();
+        let (store, reads) = record_reads(store);
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = test_narthex_object(path, 3 * CHUNK, ObjectKind::NarthexSeriesIndex);
+        remote.insert(&object, bytes::Bytes::from(data.clone()));
+        // Only the middle chunk is cached, between two disjoint misses.
+        remote.limit_reads_to(CHUNK..2 * CHUNK);
+        let cache = NarthexCache::with_remote(None, Some(remote.clone()), Default::default());
+        let handle = part_handle(RegionId::new(1024, 1), 120);
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&handle),
+            FileType::Series(0),
+            &store,
+            path,
+            3 * CHUNK,
+        )
+        .await
+        .unwrap();
+
+        let ranges = vec![0..CHUNK, CHUNK..2 * CHUNK, 2 * CHUNK..3 * CHUNK];
+        let bytes = reader.fetch(SliceKind::Index, ranges).await.unwrap();
+        let joined = bytes
+            .iter()
+            .flat_map(|buffer| buffer.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(joined, data);
+        let mut origin = reads
+            .take()
+            .iter()
+            .map(|(_, range)| (range.offset(), range.size().unwrap()))
+            .collect::<Vec<_>>();
+        origin.sort_unstable();
+        assert_eq!(origin, vec![(0, CHUNK), (2 * CHUNK, CHUNK)]);
+
+        // The same span with an unavailable cache and an empty range: nothing is a hit,
+        // so the small gap between the misses keeps merging as before.
+        remote.stop_answering();
+        let bytes = reader
+            .fetch(
+                SliceKind::Index,
+                vec![0..CHUNK, CHUNK..CHUNK, 2 * CHUNK..3 * CHUNK],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(&bytes[0][..], &data[..CHUNK as usize]);
+        assert!(bytes[1].is_empty());
+        assert_eq!(&bytes[2][..], &data[2 * CHUNK as usize..]);
+        let origin = reads.take();
+        assert_eq!(origin.len(), 1, "the misses must still coalesce");
+        assert_eq!(
+            (origin[0].1.offset(), origin[0].1.size().unwrap()),
+            (0, 3 * CHUNK)
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn part_area_asks_for_one_slice_per_purpose() {
+        let handle = part_handle(RegionId::new(1024, 1), 120);
+        let path = "region/part-0.samples";
+        let bytes = bytes::Bytes::from_static(b"0123456789abcdefghijklmnopqrstuv");
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = test_narthex_object(path, bytes.len() as u64, ObjectKind::NarthexSamples);
+        remote.insert(&object, bytes.clone());
+        let cache = NarthexCache::with_remote(
+            None,
+            Some(remote.clone()),
+            RemoteReadContext {
+                storage_name: None,
+                time_window_size: Some(60),
+                logical_region_id: None,
+            },
+        );
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&handle),
+            FileType::Samples(0),
+            &memory_store(),
+            path,
+            bytes.len() as u64,
+        )
+        .await
+        .unwrap();
+        let spans = SliceSpans::Mixed(Arc::from([
+            (0, SliceKind::Metadata),
+            (8, SliceKind::Data),
+            (20, SliceKind::Index),
+            (28, SliceKind::Metadata),
+        ]));
+        let area = PartArea::with_spans(
+            reader,
+            cache,
+            NarthexPartKey {
+                samples_location: None,
+                generation: FileId::random(),
+                part_id: 0,
+            },
+            0..bytes.len() as u64,
+            spans,
+        );
+        // An IPC read-ahead window crosses the payload, key and metadata areas.
+        assert_eq!(area.read(6..22).await.unwrap(), bytes.slice(6..22));
+        let slices = remote
+            .reads()
+            .into_iter()
+            .flat_map(|read| read.slices)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            slices,
+            vec![
+                CacheSlice::Metadata(Some(6..8)),
+                CacheSlice::Data(Some(8..20)),
+                CacheSlice::Index(20..22),
+            ]
+        );
+        let fetched = area.fetch(vec![20..24, 6..9]).await.unwrap();
+        assert_eq!(fetched, vec![bytes.slice(20..24), bytes.slice(6..9)]);
+    }
 
     #[test]
     fn page_fetch_charge_counts_shared_pages_once() {
@@ -921,6 +1679,7 @@ mod tests {
                 part_id: 0,
             },
             0..128,
+            SliceKind::Index,
         );
         let first = bytes::Bytes::from_static(b"labels-a");
         assert_eq!(
@@ -1124,8 +1883,20 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(&warmed_dir, &reused_dir));
 
-        let warm_part = PartArea::new(reader.clone(), Some(warm_cache), part_meta.clone(), 0..128);
-        let bulk_part = PartArea::new(reader, Some(bulk_cache), part_meta, 0..128);
+        let warm_part = PartArea::new(
+            reader.clone(),
+            Some(warm_cache),
+            part_meta.clone(),
+            0..128,
+            SliceKind::Index,
+        );
+        let bulk_part = PartArea::new(
+            reader,
+            Some(bulk_cache),
+            part_meta,
+            0..128,
+            SliceKind::Index,
+        );
         let frame = bytes::Bytes::from_static(b"warmed-key-frame");
         assert_eq!(
             warm_part

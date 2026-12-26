@@ -21,7 +21,7 @@ use crate::series_index::samples::{
     invalid, require, unsupported, valid_rows,
 };
 
-pub(super) const HEADER_SIZE: u64 = 16;
+pub(crate) const HEADER_SIZE: u64 = 16;
 /// Limit a single directory fetch even for a malformed footer.
 pub(super) const MAX_GROUPS: usize = (8 * 1024 * 1024) / GROUP_BYTES;
 pub(super) const PAGE_LIMIT: usize = 65536;
@@ -950,7 +950,9 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
     })
 }
 
-pub(super) struct PartTailIndex {
+/// The immutable part directory of one samples part, retained as its raw tail bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct PartTailIndex {
     bytes: bytes::Bytes,
     end: u64,
 }
@@ -990,6 +992,46 @@ impl PartTailIndex {
             .ok_or_else(|| invalid("sample group offset overflow"))
     }
 
+    /// Byte where one group starts, which is where the previous group's metadata ends.
+    fn group_start(entries: &[[u8; GROUP_BYTES]], index: usize) -> Result<u64> {
+        match index.checked_sub(1) {
+            None => Ok(HEADER_SIZE),
+            Some(previous) => Self::group_end(&entries[previous]),
+        }
+    }
+
+    /// Decodes the groups holding the bytes at or after `position`, in order.
+    ///
+    /// The first group is located by binary search over the fixed-width entries, so a
+    /// read that covers one group decodes that group only, and a position past the last
+    /// group decodes nothing without searching. Group offsets are checked, so a corrupt
+    /// entry is an error.
+    pub(crate) fn groups_from(
+        &self,
+        position: u64,
+    ) -> Result<impl Iterator<Item = Result<Group>> + '_> {
+        let (entries, _) = self.bytes.as_chunks::<GROUP_BYTES>();
+        let first = if position >= self.end {
+            entries.len()
+        } else {
+            // The first group whose metadata page ends after `position` holds it.
+            let (mut low, mut high) = (0, entries.len());
+            while low < high {
+                let middle = (low + high) / 2;
+                if Self::group_end(&entries[middle])? > position {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        Ok((first..entries.len()).map(move |index| {
+            let start = Self::group_start(entries, index)?;
+            decode_group(&entries[index], start, self.end)
+        }))
+    }
+
     pub(super) fn point(&self, id: MetricSeriesId) -> Result<Vec<Group>> {
         let (entries, _) = self.bytes.as_chunks::<GROUP_BYTES>();
         let start = entries.partition_point(|entry| Self::id(entry, 12) < id);
@@ -997,12 +1039,11 @@ impl PartTailIndex {
         require(start <= end, "unordered sample groups")?;
         (start..end)
             .map(|index| {
-                let offset = if index == 0 {
-                    HEADER_SIZE
-                } else {
-                    Self::group_end(&entries[index - 1])?
-                };
-                decode_group(&entries[index], offset, self.end)
+                decode_group(
+                    &entries[index],
+                    Self::group_start(entries, index)?,
+                    self.end,
+                )
             })
             .collect()
     }

@@ -46,6 +46,7 @@ use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
 use crate::region::options::{CompactionOptions, MergeMode};
+use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileTimeRange, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
@@ -108,6 +109,8 @@ pub(crate) struct TwcsCandidates {
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
     region_id: RegionId,
     append_mode: bool,
+    /// The output format determines write admission independently of input selection.
+    narthex: bool,
     /// Whether outputs use the unselected ranges: only Narthex merges with LastRow do.
     narthex_last_row: bool,
     max_output_file_size: Option<u64>,
@@ -117,25 +120,37 @@ pub(crate) struct TwcsCandidates {
     all_windows_inactive: bool,
 }
 
-impl TwcsCandidates {
-    /// Returns the window a cache may accept this plan's outputs in.
-    ///
-    /// The picker's active window is kept as-is, including the replayed and
-    /// historical windows the max-sequence rule selects. Manual compaction and
-    /// a plan without an active window authorize no write-through.
-    fn cache_window_start(&self) -> Option<i64> {
-        if self.all_windows_inactive {
-            return None;
-        }
-        self.active_window
+/// A backfill can make a historical window active for picking. Only Parquet
+/// follows that window; Narthex shares outputs in the current natural window.
+fn cache_window_start(
+    manual: bool,
+    narthex: bool,
+    active: Option<i64>,
+    width: i64,
+    now: Timestamp,
+) -> Option<i64> {
+    if manual {
+        None
+    } else if narthex {
+        align_window_start(now, width)
+    } else {
+        active
     }
+}
 
+impl TwcsCandidates {
     /// Materializes the selected candidates off the async runtime. The snapshot
     /// supplies unselected peers for tombstone safety, even after truncation.
     pub(crate) async fn finish(self) -> Result<PickerOutput> {
         common_runtime::spawn_blocking_compact(move || {
             // Read the authorization before moving fields out of the snapshot.
-            let cache_window_start = self.cache_window_start();
+            let cache_window_start = cache_window_start(
+                self.all_windows_inactive,
+                self.narthex,
+                self.active_window,
+                self.time_window_size,
+                Timestamp::current_millis(),
+            );
             let outputs = self
                 .candidates
                 .into_iter()
@@ -214,6 +229,7 @@ struct WindowOutputContext {
     max_outputs: Option<usize>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
     flushed_sequence: SequenceNumber,
+    narthex: bool,
     narthex_last_row: bool,
 }
 
@@ -324,6 +340,7 @@ impl TwcsPicker {
             max_outputs,
             primary_key_mapper,
             flushed_sequence,
+            narthex,
             narthex_last_row,
         } = context;
         let region_sequence = time_windows
@@ -443,6 +460,7 @@ impl TwcsPicker {
             primary_key_mapper,
             region_id,
             append_mode: self.append_mode,
+            narthex,
             narthex_last_row,
             max_output_file_size: self.max_output_file_size,
             flushed_sequence,
@@ -1406,6 +1424,7 @@ impl TwcsPicker {
                 max_outputs,
                 primary_key_mapper,
                 flushed_sequence: compaction_region.current_version.flushed_sequence,
+                narthex: region_options.sst_format == Some(FormatType::Narthex),
                 narthex_last_row: uses_unselected_ranges(region_options),
             },
         )
@@ -1489,6 +1508,13 @@ impl TwcsPicker {
         let mapper = region.current_version.ssts.primary_key_mapper();
         let CompactionOptions::Twcs(options) = &region.region_options.compaction;
         let window_limit = options.experimental_max_groups_per_window.max(1);
+        let cache_window_start = cache_window_start(
+            self.all_windows_inactive,
+            region.region_options.sst_format == Some(FormatType::Narthex),
+            active,
+            time_window_size,
+            Timestamp::current_millis(),
+        );
         let picker = self.clone();
         common_runtime::spawn_blocking_compact(move || {
             let mut outputs = Vec::new();
@@ -1518,9 +1544,7 @@ impl TwcsPicker {
                     .max_output_file_size
                     .filter(|n| *n > 0)
                     .map(|n| n as usize),
-                // Refill runs only for an authorized remote plan, so the
-                // snapshot's active window applies to its independent units.
-                cache_window_start: (!picker.all_windows_inactive).then_some(active).flatten(),
+                cache_window_start,
             })
         })
         .await
@@ -1820,6 +1844,7 @@ mod tests {
                     max_outputs: self.max_background_tasks,
                     primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                     flushed_sequence: 0,
+                    narthex: false,
                     narthex_last_row: false,
                 },
             )
@@ -1848,6 +1873,7 @@ mod tests {
                         max_outputs: None,
                         primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                         flushed_sequence: 0,
+                        narthex: false,
                         narthex_last_row: false,
                     },
                 )
@@ -2098,7 +2124,10 @@ mod tests {
                 ..Default::default()
             };
             let picker = new_twcs_picker(&region.region_options, None, None, false);
-            let outputs = picker.pick(&region).await.unwrap().unwrap().outputs;
+            let before = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let output = picker.pick(&region).await.unwrap().unwrap();
+            let after = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let outputs = output.outputs;
             assert_eq!(1, outputs.len());
             assert_eq!(2, outputs[0].inputs.len());
             assert_eq!(
@@ -2106,6 +2135,19 @@ mod tests {
                 outputs[0].unselected_ranges,
                 "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
             );
+            if sst_format == FormatType::Narthex {
+                let window = output.cache_window_start.expect("narthex natural window");
+                assert!(
+                    (before..=after).contains(&window) && window > 200,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}, window: {window}"
+                );
+            } else {
+                assert_eq!(
+                    Some(200),
+                    output.cache_window_start,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
+                );
+            }
         }
     }
 
@@ -2145,6 +2187,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn narthex_admits_the_natural_window_even_during_backfill() {
+        let now = Timestamp::new_millisecond(120_000);
+        let active = Some(0);
+        assert_eq!(Some(120), cache_window_start(false, true, active, 60, now));
+        assert_eq!(active, cache_window_start(false, false, active, 60, now));
+        assert_eq!(None, cache_window_start(true, true, active, 60, now));
+        assert_eq!(None, cache_window_start(false, true, active, 0, now));
+    }
+
     #[tokio::test]
     async fn test_plan_carries_the_active_window_as_write_authorization() {
         let candidates = |active_window, all_windows_inactive| TwcsCandidates {
@@ -2158,6 +2210,7 @@ mod tests {
             primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
             region_id: RegionId::from_u64(1),
             append_mode: true,
+            narthex: false,
             narthex_last_row: false,
             max_output_file_size: None,
             flushed_sequence: 0,
