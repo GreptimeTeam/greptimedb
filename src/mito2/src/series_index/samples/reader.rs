@@ -53,6 +53,7 @@ use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
+use crate::series_index::samples::shared_time::SharedTimes;
 use crate::series_index::samples::{
     CachedPage, FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor,
     SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec, histogram,
@@ -305,6 +306,7 @@ pub(crate) struct SamplesReader {
     handle: FileHandle,
     parts: PartReaders,
     prefix: Arc<str>,
+    shared_times: Arc<SharedTimes>,
 }
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
@@ -411,6 +413,7 @@ impl SamplesReader {
             manifest: descriptor.manifest.clone(),
             schema: descriptor.schema.clone(),
             cache,
+            shared_times: Arc::default(),
         })
     }
 
@@ -594,6 +597,7 @@ impl SamplesFormatReader for SamplesReader {
         let handle = self.handle.clone();
         let parts = self.parts.clone();
         let tail_groups = self.tail_groups.clone();
+        let shared_times = self.shared_times.clone();
         if manifest.schema.layout.ipc() {
             let disk_schema = ipc_pages::disk_schema(&schema);
             let page_schema = request
@@ -869,6 +873,7 @@ impl SamplesFormatReader for SamplesReader {
                                     &mut direct,
                                     &mut scratch,
                                     &mut decoder,
+                                    &shared_times,
                                     metrics,
                                 )
                                 .await;
@@ -970,7 +975,7 @@ impl SamplesFormatReader for SamplesReader {
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
                                     let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
-                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &shared_times, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
@@ -1684,6 +1689,7 @@ async fn read_block(
     prefetched: &mut PrefetchedBlocks,
     scratch: &mut ReadScratch,
     decoder: &mut codec::PayloadDecoder,
+    shared_times: &SharedTimes,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<Option<(DecodedBlock, Option<MemoryReservation>, bool)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
@@ -1782,12 +1788,24 @@ async fn read_block(
     let mut times = None;
     if needs_time {
         let column = &block.columns[0];
-        let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
         let values = if column.payload.encoding == 1 {
+            let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
             SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
         } else {
-            let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
-            SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            let stored = scratch.buffers.get(&column.payload.offset);
+            let mut decode = || {
+                let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+                let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
+                Ok(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            };
+            // Reads without a pool, such as compaction, could not account for the shared columns.
+            let times = match (&request.memory_pool, stored, column.payload.encoding) {
+                (Some(pool), Some(stored), 2) => {
+                    shared_times.get_or_decode(&column.payload, stored, rows, pool, decode)?
+                }
+                _ => decode()?,
+            };
+            SampleTimestamps::Explicit(times)
         };
         let timestamps = values.view();
         require(

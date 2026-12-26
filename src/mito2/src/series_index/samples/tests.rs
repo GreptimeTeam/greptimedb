@@ -3861,6 +3861,61 @@ async fn batches_column_io_reuses_readers_and_releases_reservations() {
 }
 
 #[tokio::test]
+async fn series_with_identical_timestamps_share_one_decoded_column() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Series 1 and 3 are scraped together. Series 2 has the same bounds and row count.
+    let time = |id: u64, i: i64| {
+        i * 1000
+            + if i % 99 == 0 {
+                0
+            } else {
+                (i * i * id as i64) % 7
+            }
+    };
+    let mut rows = Vec::new();
+    for id in [1, 2, 3] {
+        for i in 0..100 {
+            let ts = time(if id == 3 { 1 } else { id }, i);
+            rows.push((1, id, ts, 1, 1, Some(id * 1000 + i as u64)));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    let mut request = full_request();
+    request.selection = select_ids(1, [1, 2, 3]);
+    request.memory_pool = Some(pool.clone());
+    let blocks = reader
+        .read_for_merge(request, true)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut buffers = Vec::new();
+    for (block, expected) in blocks.iter().zip(rows.chunks(100)) {
+        let MergeSamples::FloatPut { block, .. } = block else {
+            panic!("expected a float Put block");
+        };
+        let SampleTimestamps::Explicit(time) = &block.time else {
+            panic!("expected explicit timestamps");
+        };
+        assert!(time.iter().copied().eq(expected.iter().map(|row| row.2)));
+        buffers.push(time.as_ptr());
+    }
+    assert_eq!(3, buffers.len());
+    assert_eq!(buffers[0], buffers[2]);
+    assert_ne!(buffers[0], buffers[1]);
+    assert!(pool.reserved() >= 2 * 100 * size_of::<i64>());
+    drop(reader);
+    assert_eq!(0, pool.reserved());
+}
+
+#[tokio::test]
 async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     let store = store();
     let m = metadata();

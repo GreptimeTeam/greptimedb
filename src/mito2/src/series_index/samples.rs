@@ -27,6 +27,7 @@ mod metadata;
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
 pub(crate) use metadata::{Group, PageReference};
 pub(crate) mod reader;
+mod shared_time;
 #[cfg(test)]
 mod tests;
 pub(crate) mod writer;
