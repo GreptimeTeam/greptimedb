@@ -220,8 +220,8 @@ impl Default for BulkScratch {
     fn default() -> Self {
         let allocator = TrackAlloc::default();
         Self {
-            timestamps: TrackedVec::new_in(allocator.clone()),
-            windows: TrackedVec::new_in(allocator.clone()),
+            timestamps: allocator.vec(),
+            windows: allocator.vec(),
             columns: TrackedVec::new_in(allocator),
         }
     }
@@ -261,22 +261,15 @@ struct PendingBatch {
 
 impl PendingBatch {
     fn with_fields(fields: usize, allocator: &TrackAlloc) -> Self {
-        let mut spans: TrackedVec<TrackedVec<Range<usize>>> =
-            TrackedVec::with_capacity_in(fields, allocator.clone());
-        spans.resize_with(fields, || TrackedVec::new_in(allocator.clone()));
-        let mut columns: TrackedVec<TrackedVec<Option<f64>>> =
-            TrackedVec::with_capacity_in(fields, allocator.clone());
-        columns.resize_with(fields, || TrackedVec::new_in(allocator.clone()));
-        let mut ends: TrackedVec<usize> = TrackedVec::with_capacity_in(fields, allocator.clone());
+        let mut ends = allocator.vec_with_capacity(fields);
         ends.resize(fields, 0);
-        let mut positioned: TrackedVec<bool> =
-            TrackedVec::with_capacity_in(fields, allocator.clone());
+        let mut positioned = allocator.vec_with_capacity(fields);
         positioned.resize(fields, false);
         Self {
-            indices: TrackedVec::new_in(allocator.clone()),
-            eval_ts: TrackedVec::new_in(allocator.clone()),
-            spans,
-            columns,
+            indices: allocator.vec(),
+            eval_ts: allocator.vec(),
+            spans: allocator.vec_with(fields, |allocator| allocator.vec()),
+            columns: allocator.vec_with(fields, |allocator| allocator.vec()),
             ends,
             positioned,
         }
@@ -584,15 +577,15 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 impl FieldSamples {
     fn new(index_resets: bool, allocator: &TrackAlloc) -> Self {
         Self {
-            timestamps: TrackedVec::new_in(allocator.clone()),
+            timestamps: allocator.vec(),
             windows: None,
-            values: TrackedVec::new_in(allocator.clone()),
+            values: allocator.vec(),
             head: 0,
-            histograms: TrackedVec::new_in(allocator.clone()),
+            histograms: allocator.vec(),
             histogram_head: 0,
             histogram_bytes: 0,
             base: 0,
-            resets: TrackedVec::new_in(allocator.clone()),
+            resets: allocator.vec(),
             index_resets,
         }
     }
@@ -808,10 +801,8 @@ impl RangeEvaluator {
             eval_grid: Some(grid.clone()),
         });
         let allocator = TrackAlloc::default();
-        let mut fields: TrackedVec<FieldSamples> =
-            TrackedVec::with_capacity_in(input.fields.len(), allocator.clone());
-        fields.resize_with(input.fields.len(), || {
-            FieldSamples::new(index_resets, &allocator)
+        let fields = allocator.vec_with(input.fields.len(), |allocator| {
+            FieldSamples::new(index_resets, allocator)
         });
         let pending = PendingBatch::with_fields(fields.len(), fields.allocator());
         Ok(Self {
@@ -847,10 +838,8 @@ impl RangeEvaluator {
     /// Reads raw chunks whose timestamps are in `unit`.
     pub fn with_raw_time_unit(mut self, unit: RawTimeUnit) -> Self {
         self.raw_time_unit = unit;
-        let allocator = self.fields.allocator().clone();
         for field in &mut self.fields {
-            field.windows =
-                (!unit.is_whole_millis()).then(|| TrackedVec::new_in(allocator.clone()));
+            field.windows = (!unit.is_whole_millis()).then(|| field.timestamps.allocator().vec());
         }
         self
     }
@@ -1380,8 +1369,7 @@ impl RangeEvaluator {
             }
             Some(stale) => {
                 if compacted.len() != columns.len() {
-                    let allocator = compacted.allocator().clone();
-                    compacted.resize_with(columns.len(), || TrackedVec::new_in(allocator.clone()));
+                    compacted.resize_with(columns.len(), || shifted.allocator().vec());
                 }
                 for (retained, values) in compacted.iter_mut().zip(columns) {
                     retained.clear();
