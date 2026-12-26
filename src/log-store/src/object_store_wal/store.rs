@@ -509,6 +509,8 @@ impl ObjectStoreLogStore {
             parked_creates: Arc::new(parked_creates_tx),
             #[cfg(any(test, feature = "testing"))]
             durability_waits: durability_waits_tx,
+            #[cfg(test)]
+            long_history_clock_offset: Duration::ZERO,
         };
         #[cfg(test)]
         LIVE_ACTORS.fetch_add(1, Ordering::SeqCst);
@@ -1884,6 +1886,9 @@ struct Actor {
     parked_creates: Arc<watch::Sender<usize>>,
     #[cfg(any(test, feature = "testing"))]
     durability_waits: watch::Sender<usize>,
+    /// Moves the clock of the check for a long history forward.
+    #[cfg(test)]
+    long_history_clock_offset: Duration,
 }
 
 impl Actor {
@@ -2593,10 +2598,18 @@ impl Actor {
         true
     }
 
+    /// Returns the time on the clock of the check for a long history.
+    fn long_history_clock(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.long_history_clock_offset;
+        now
+    }
+
     /// Warns about a [long history](Self::long_history) above
     /// [`FLUSH_DESCRIPTOR_THRESHOLD`].
     fn warn_long_history(&mut self) {
-        let now = Instant::now();
+        let now = self.long_history_clock();
         if let Some((descriptors, region_ids)) = self.long_history(now, FLUSH_DESCRIPTOR_THRESHOLD)
         {
             warn!(
@@ -3098,7 +3111,7 @@ impl Actor {
             .reclaim_boundary(self.reclaim_boundary);
         if reclaim_boundary != self.reclaim_boundary {
             self.reclaim_boundary = reclaim_boundary;
-            self.reclaim_boundary_moved_at = Instant::now();
+            self.reclaim_boundary_moved_at = self.long_history_clock();
         }
     }
 
@@ -10759,10 +10772,10 @@ mod tests {
         let store = open(memory_store(), &eager()).await;
         let region_id = region(1);
         append(&store, region_id, "a1").await.unwrap();
-        let stalled_since = Instant::now().checked_sub(LONG_HISTORY_STALL).unwrap();
-        inspect_actor(&store, move |actor| {
+        let stalled_since = inspect_actor(&store, |actor| {
             assert_eq!(None, actor.long_history_checked_at);
-            actor.reclaim_boundary_moved_at = stalled_since;
+            actor.long_history_clock_offset = LONG_HISTORY_STALL;
+            actor.reclaim_boundary_moved_at
         })
         .await;
 
@@ -10870,6 +10883,45 @@ mod tests {
         release.send(true).unwrap();
         assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
         assert!(!store.catalog.read().unwrap().contains_object(0));
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_counts_the_history_after_deletes_out_of_order() {
+        let _serialized = SERIALIZED.lock().await;
+        let (io, mut parked) = ParkedIo::parking_creates(memory_store());
+        let store = open_over(io.clone(), &eager()).await;
+        let region_id = region(1);
+        for data in ["a1", "a2", "a3", "a4", "a5"] {
+            append(&store, region_id, data).await.unwrap();
+        }
+        assert_eq!(vec![1, 2, 3, 4, 5], collected_object_seqs(&store).await);
+        store
+            .obsolete(&provider(region_id), region_id, id(4, 1))
+            .await
+            .unwrap();
+
+        // Object 6 makes boundary 5 durable. The deletes of objects 1 and 2
+        // fail, and those of objects 3 and 4 succeed.
+        io.deletes_parked.store(true, Ordering::SeqCst);
+        append(&store, region_id, "a6").await.unwrap();
+        let mut releases = parked_operations(&mut parked, 4).await;
+        for (object_seq, deleted) in [(1, false), (2, false), (3, true), (4, true)] {
+            releases.remove(&object_seq).unwrap().send(deleted).unwrap();
+        }
+        assert_eq!(vec![1, 2, 5, 6], collected_object_seqs(&store).await);
+        let expected = Some((4, vec![region_id]));
+        assert_eq!(expected, stalled_long_history(&store, 3).await);
+        assert_eq!(None, stalled_long_history(&store, 4).await);
+
+        // The next collection deletes them.
+        io.deletes_parked.store(false, Ordering::SeqCst);
+        store
+            .obsolete(&provider(region_id), region_id, id(4, 1))
+            .await
+            .unwrap();
+        assert_eq!(vec![5, 6], collected_object_seqs(&store).await);
+        assert_eq!(expected, stalled_long_history(&store, 3).await);
         store.stop().await.unwrap();
     }
 

@@ -14,7 +14,7 @@
 
 //! In-memory index over the footers of the objects of one WAL prefix.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use snafu::{OptionExt, ensure};
@@ -33,8 +33,9 @@ use crate::object_store_wal::format::{FooterEntry, RELEASE_REGION_ID};
 struct IndexedObject {
     footer: Vec<FooterEntry>,
     /// The difference between the positions of two indexed objects is the
-    /// number of descriptors of the indexed objects from the lower one up to
-    /// the higher one, excluding the higher one.
+    /// number of descriptors of the objects from the lower one up to the
+    /// higher one, excluding the higher one. It includes the objects removed
+    /// between the two, so that a removal moves no position.
     descriptor_position: usize,
 }
 
@@ -176,11 +177,6 @@ impl ObjectCatalog {
     /// largest entry id of every region it held is kept.
     pub(crate) fn remove_object(&mut self, object_seq: u64) -> Option<Vec<FooterEntry>> {
         let footer = self.objects.remove(&object_seq)?.footer;
-        // Deletes start in sequence order, so only objects whose delete is in
-        // flight or failed are below.
-        for (_, below) in self.objects.range_mut(..object_seq) {
-            below.descriptor_position += 1 + footer.len();
-        }
         self.live_segments.remove(&object_seq);
         for entry in &footer {
             if let Some(objects) = self.regions.get_mut(&entry.region_id) {
@@ -347,13 +343,17 @@ impl ObjectCatalog {
     /// newest objects that number at most `max_objects` and hold at most
     /// `max_descriptors` [descriptors](Self::descriptors_from) together.
     /// Already reclaimable objects awaiting deletion do not cause more
-    /// flushes. Sequence gaps do not count as objects. Regions are
-    /// deduplicated in order of the oldest object they pin.
+    /// flushes. Sequence gaps do not count as objects. Regions are in order
+    /// of the oldest object they pin, then of their ids. The cost is a walk
+    /// over the newest objects and a lookup per region, whatever the number
+    /// of older objects.
     pub(crate) fn flush_candidates(
         &self,
         max_objects: usize,
         max_descriptors: usize,
     ) -> Vec<RegionId> {
+        // Below a removed object the count can be too high, but those objects
+        // are below the reclaim boundary and pin no region.
         let first_exceeding =
             self.objects
                 .iter()
@@ -366,17 +366,32 @@ impl ObjectCatalog {
         let Some((_, (&last, _))) = first_exceeding else {
             return Vec::new();
         };
-        let mut seen = HashSet::new();
-        self.live_segments
-            .range(..=last)
-            .flat_map(|(seq, _)| self.live_regions_in(*seq))
-            .filter(|region_id| seen.insert(*region_id))
-            .collect()
+        // The first segment above the watermark is in the oldest object that
+        // the region pins.
+        let mut pinned = self
+            .regions
+            .iter()
+            .filter(|(region_id, _)| **region_id != RELEASE_REGION_ID)
+            .filter_map(|(region_id, objects)| {
+                let live = (
+                    self.watermark(*region_id).map_or(Unbounded, Excluded),
+                    Unbounded,
+                );
+                let (_, (oldest, _)) = objects.range(live).next()?;
+                (*oldest <= last).then_some((*oldest, *region_id))
+            })
+            .collect::<Vec<_>>();
+        pinned.sort_unstable();
+        pinned.into_iter().map(|(_, region_id)| region_id).collect()
     }
 
     /// Returns the descriptors the index keeps in memory for the objects from
     /// `object_seq` on: one per object and one per segment. This is a lookup,
-    /// whatever the number of objects.
+    /// whatever the number of objects. The count is exact when every removed
+    /// object is below the first indexed object at or above `object_seq`, as
+    /// it is from the reclaim boundary on, since only objects below the
+    /// boundary are deleted. Otherwise it includes the removed objects above
+    /// that object.
     pub(crate) fn descriptors_from(&self, object_seq: u64) -> usize {
         self.objects
             .range(object_seq..)
@@ -501,6 +516,41 @@ mod tests {
         assert_eq!(expected, catalog.flush_candidates(1_200, 29));
         // The limit on objects applies below the limit on descriptors.
         assert_eq!(expected, catalog.flush_candidates(2, 30));
+    }
+
+    #[test]
+    fn test_counts_stay_exact_after_objects_are_removed_out_of_order() {
+        let region_id = RegionId::new(1, 1);
+        let mut catalog = ObjectCatalog::default();
+        for seq in 1..=6 {
+            catalog
+                .insert_object(seq, vec![footer_entry(region_id, seq, seq)])
+                .unwrap();
+        }
+        catalog.obsolete(region_id, 4);
+        let positions = |catalog: &ObjectCatalog| {
+            [1, 2].map(|object_seq| catalog.objects[&object_seq].descriptor_position)
+        };
+        let assert_counts = |catalog: &ObjectCatalog| {
+            assert_eq!(4, catalog.descriptors_from(5));
+            assert_eq!(vec![region_id], catalog.flush_candidates(1_200, 3));
+            assert!(catalog.flush_candidates(1_200, 4).is_empty());
+        };
+
+        // The deletes of objects 1 and 2 fail, and later ones succeed without
+        // a write to the objects left below them.
+        let before = positions(&catalog);
+        for object_seq in [3, 4] {
+            assert!(catalog.remove_object(object_seq).is_some());
+        }
+        assert_eq!(before, positions(&catalog));
+        assert_counts(&catalog);
+
+        // The retry deletes them.
+        for object_seq in [1, 2] {
+            assert!(catalog.remove_object(object_seq).is_some());
+        }
+        assert_counts(&catalog);
     }
 
     #[test]
@@ -879,8 +929,9 @@ mod tests {
     /// Random appends, watermark moves, releases, drops, collections and
     /// recoveries give the reclaim boundary that a scan of the footers from
     /// `from` gives, whatever `from` is, the descriptors that a scan counts
-    /// from there on, and the objects of a region that a scan finds for a
-    /// range of entry ids.
+    /// from above the removed objects on, the flush candidates that a scan
+    /// finds, and the objects of a region that a scan finds for a range of
+    /// entry ids.
     #[test]
     fn test_catalog_matches_a_scan_of_the_footers() {
         let regions = (1..=6)
@@ -895,6 +946,8 @@ mod tests {
             let mut written = HashMap::new();
             let mut next_object_seq = 0;
             let mut boundary = 0;
+            // The sequence after the last object removed since the recovery.
+            let mut removed_end = 0;
             for step in 0..128 {
                 let mut releases = rng.random_bool(0.2);
                 match rng.random_range(0..8) {
@@ -938,6 +991,7 @@ mod tests {
                             .collect::<Vec<_>>();
                         for object_seq in collected {
                             assert!(catalog.remove_object(object_seq).is_some());
+                            removed_end = removed_end.max(object_seq + 1);
                         }
                     }
                     // A recovery indexes the objects in any order, then the
@@ -949,6 +1003,7 @@ mod tests {
                             .collect::<Vec<_>>();
                         objects.shuffle(&mut rng);
                         catalog = ObjectCatalog::default();
+                        removed_end = 0;
                         for (object_seq, footer) in objects {
                             catalog.insert_object(object_seq, footer).unwrap();
                         }
@@ -990,7 +1045,7 @@ mod tests {
                     "seed {seed}, step {step}, from {from}"
                 );
                 boundary = expected;
-                for from in [from, boundary] {
+                for from in [from, boundary].map(|from| from.max(removed_end)) {
                     let scanned = catalog
                         .objects_in_order()
                         .filter(|(object_seq, _)| *object_seq >= from)
@@ -1000,6 +1055,26 @@ mod tests {
                         scanned,
                         catalog.descriptors_from(from),
                         "seed {seed}, step {step}, from {from}"
+                    );
+                }
+
+                // The store removes objects only below the boundary, and the
+                // limit on descriptors holds only then.
+                let max_descriptors = if removed_end <= boundary {
+                    rng.random_range(0..64)
+                } else {
+                    usize::MAX
+                };
+                for max_objects in [0, rng.random_range(0..16), usize::MAX] {
+                    assert_eq!(
+                        scanned_flush_candidates(
+                            &catalog,
+                            max_objects,
+                            max_descriptors,
+                            &watermarks
+                        ),
+                        catalog.flush_candidates(max_objects, max_descriptors),
+                        "seed {seed}, step {step}, limits {max_objects} and {max_descriptors}"
                     );
                 }
 
@@ -1056,14 +1131,7 @@ mod tests {
         let live = catalog
             .objects_in_order()
             .filter(|(object_seq, _)| *object_seq >= from)
-            .find(|(_, footer)| {
-                footer.iter().any(|entry| {
-                    entry.region_id != RELEASE_REGION_ID
-                        && watermarks
-                            .get(&entry.region_id)
-                            .is_none_or(|watermark| entry.max_entry_id > *watermark)
-                })
-            });
+            .find(|(_, footer)| footer.iter().any(|entry| is_live_under(watermarks, entry)));
         match live {
             Some((object_seq, _)) => object_seq,
             None => catalog
@@ -1073,6 +1141,48 @@ mod tests {
                     object_seq.saturating_add(1).max(from)
                 }),
         }
+    }
+
+    /// The regions with a live segment in an object older than the newest
+    /// objects within the limits, found by reading every footer in order.
+    fn scanned_flush_candidates(
+        catalog: &ObjectCatalog,
+        max_objects: usize,
+        max_descriptors: usize,
+        watermarks: &HashMap<RegionId, EntryId>,
+    ) -> Vec<RegionId> {
+        let footers = catalog
+            .objects_in_order()
+            .map(|(_, footer)| footer)
+            .collect::<Vec<_>>();
+        let mut descriptors = 0;
+        let retained = footers
+            .iter()
+            .rev()
+            .take(max_objects)
+            .take_while(|footer| {
+                descriptors += 1 + footer.len();
+                descriptors <= max_descriptors
+            })
+            .count();
+        let mut candidates = Vec::new();
+        for entry in footers[..footers.len() - retained]
+            .iter()
+            .copied()
+            .flatten()
+        {
+            if is_live_under(watermarks, entry) && !candidates.contains(&entry.region_id) {
+                candidates.push(entry.region_id);
+            }
+        }
+        candidates
+    }
+
+    fn is_live_under(watermarks: &HashMap<RegionId, EntryId>, entry: &FooterEntry) -> bool {
+        entry.region_id != RELEASE_REGION_ID
+            && watermarks
+                .get(&entry.region_id)
+                .is_none_or(|watermark| entry.max_entry_id > *watermark)
     }
 
     fn footer_entry(region_id: RegionId, min_entry_id: u64, max_entry_id: u64) -> FooterEntry {
