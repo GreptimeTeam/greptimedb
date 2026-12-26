@@ -480,7 +480,8 @@ impl EarlySealPolicy {
 /// States and counts that the tests of the store set and read.
 #[cfg(test)]
 impl EarlySealPolicy {
-    /// Creates a policy that keeps early sealing on or off for ten minutes.
+    /// Creates a policy with early sealing on or off whose next test is
+    /// scheduled in ten minutes.
     pub(crate) fn fixed(early: bool) -> Self {
         let now = Instant::now();
         let until = now + Duration::from_secs(600);
@@ -1669,6 +1670,19 @@ mod tests {
             });
             assert_eq!(expected, ticks, "{idle_ms} {waiting}");
         }
+        // After the first test bytes come faster with sealed entries for 60
+        // ticks, and then none do for 20. At the 80th tick only the last 20
+        // show waiting writers: over the last 40 the ratio is one.
+        let recent = 1 + PAIR + 60;
+        let ticks = ticks_before_tests(2, |policy, now, at| {
+            let waiting = if (recent..recent + 20).contains(&at) {
+                0
+            } else {
+                2000
+            };
+            split_tick(policy, now, 50, 1000, waiting);
+        });
+        assert_eq!(vec![1, 80], ticks);
     }
 
     #[test]

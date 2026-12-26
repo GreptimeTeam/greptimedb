@@ -384,16 +384,19 @@ object_store_wal_metrics! {
     )
     .unwrap();
 
-    /// Whether the object store logstore seals `durable` batches before the
-    /// flush interval ends: 0 it does not, 1 it does, and 2 and 3 the same
-    /// during a test of whether that raises the throughput. It stays at 0 in
-    /// the `enqueued` mode and with `durable_batch_wait` at `flush_interval`,
-    /// and at 1 without `durable_batch_wait_adaptive`. A poisoned store is at 0.
+    /// Whether the object store logstore lets `durable` batches seal before the
+    /// flush interval ends: 0 it does not, 1 it does while the upload queue has
+    /// room, and 2 and 3 the same during a test of whether that raises the
+    /// throughput. The value does not tell whether the queue has room. It stays
+    /// at 0 in the `enqueued` mode and with `durable_batch_wait` at
+    /// `flush_interval`, whatever `durable_batch_wait_adaptive` says. Otherwise
+    /// it stays at 1 without `durable_batch_wait_adaptive`. A poisoned store is
+    /// at 0.
     /// These codes hold for one store: the value is the sum over the stores of
     /// the process.
     pub static ref METRIC_OBJECT_STORE_WAL_EARLY_SEAL: IntGauge = register_int_gauge!(
         "greptime_logstore_object_store_wal_early_seal",
-        "whether the object store logstore seals batches early: 0 no, 1 yes, 2 and 3 the same during a test; the sum over the stores of the process",
+        "whether the object store logstore lets batches seal early while the upload queue has room: 0 no, 1 yes, 2 and 3 the same during a test; the sum over the stores of the process",
     )
     .unwrap();
 

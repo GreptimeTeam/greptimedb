@@ -8356,8 +8356,9 @@ mod tests {
         store.stop().await.unwrap();
     }
 
-    /// A deadline that was set before stop began does not seal once it did, so
-    /// a pending hand-off still gets the outcome of stop's last object.
+    /// A deadline that was set before stop began does not seal once it did and
+    /// is not set again, so a pending hand-off still gets the outcome of stop's
+    /// last object.
     #[tokio::test]
     async fn test_early_seal_deadline_does_not_seal_after_stop_began() {
         let _serialized = SERIALIZED.lock().await;
@@ -8371,14 +8372,15 @@ mod tests {
         let append = submit(&store, region(2), "a1").await;
         store.wait_for_admitted_appends(1).await.unwrap();
         // The deadline is set, stop begins, and then the deadline fires.
-        let was_set = inspect_actor(&store, |a| {
-            let was_set = a.early_seal_at().is_some();
+        let (before, after) = inspect_actor(&store, |a| {
+            let before = a.early_seal_at();
             a.stopped.store(true, Ordering::Release);
             a.on_early_seal_deadline();
-            was_set
+            (before, a.early_seal_at())
         })
         .await;
-        assert!(was_set);
+        assert!(before.is_some());
+        assert_eq!(None, after);
 
         store.stop().await.unwrap();
         timeout(WAIT, handoff).await.unwrap().unwrap().unwrap();
