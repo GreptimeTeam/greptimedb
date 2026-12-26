@@ -250,14 +250,22 @@ fn routed_input(
     partition: usize,
     context: &Arc<TaskContext>,
 ) -> DataFusionResult<RoutedInput> {
-    if let Some(plan) = hand_over {
+    let chunks = match hand_over {
+        Some(plan) => Some(plan.execute_series(partition, Arc::clone(context))?),
+        None if content == FrameContent::Raw => {
+            crate::extension_plan::raw_series_source::typed_scan_chunks(
+                input.as_ref(),
+                partition,
+                context,
+            )?
+        }
+        None => None,
+    };
+    if let Some(chunks) = chunks {
         // A handed-over stream is checked against the order its own plan declares, exactly as a
         // decoded frame is: this node narrows what it publishes, but the child's promise is what its
         // chunks were produced under, and a chain that breaks it has to be refused here too.
-        let chunks = checked_series_stream(
-            plan.execute_series(partition, Arc::clone(context))?,
-            declared_ordering,
-        );
+        let chunks = checked_series_stream(chunks, declared_ordering);
         return Ok(match content {
             FrameContent::Evaluated => {
                 RoutedInput::Evaluated(Box::pin(HeldSeriesCharges::evaluated(chunks)))

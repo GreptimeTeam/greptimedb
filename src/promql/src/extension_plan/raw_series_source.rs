@@ -1394,6 +1394,16 @@ pub(crate) mod tests {
         explicit_labels: bool,
         ordering: SeriesOrdering,
     ) -> Arc<dyn ExecutionPlan> {
+        per_series_scan_with_tracker(partitions, chunks, explicit_labels, ordering, None)
+    }
+
+    fn per_series_scan_with_tracker(
+        partitions: usize,
+        chunks: Vec<RawSeriesChunk>,
+        explicit_labels: bool,
+        ordering: SeriesOrdering,
+        tracker: Option<common_recordbatch::QueryMemoryTracker>,
+    ) -> Arc<dyn ExecutionPlan> {
         let scanner = RawSeriesScanner {
             metadata: region_metadata(),
             properties: ScannerProperties::new(vec![vec![]; partitions], false, 0),
@@ -1402,7 +1412,7 @@ pub(crate) mod tests {
             ordering,
         };
         let scan = Arc::new(
-            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
+            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), tracker)
                 .expect("the fixture scanner scans"),
         );
         scan.try_to_series_scan(per_series_labels())
@@ -1844,6 +1854,76 @@ pub(crate) mod tests {
         assert!(metrics.iter().any(|metric| {
             matches!(metric.value(), MetricValue::OutputBytes(bytes) if bytes.value() > 0)
         }));
+    }
+
+    #[tokio::test]
+    async fn bare_and_cooperative_scans_route_typed_chunks() {
+        for cooperative in [false, true] {
+            let chunks = vec![
+                series_chunk("a", &[1000, 2000, 3000], true),
+                series_chunk("b", &[4000, 5000], true),
+            ];
+            let scan = per_series_scan_with(1, chunks.clone(), true, SeriesOrdering::Contiguous);
+            let input: Arc<dyn ExecutionPlan> = if cooperative {
+                Arc::new(CooperativeExec::new(Arc::clone(&scan)))
+            } else {
+                Arc::clone(&scan)
+            };
+            let router = SeriesRepartitionExec::try_new_complete_disjoint(input, 1).unwrap();
+            let frames = router.execute(0, SessionContext::new().task_ctx()).unwrap();
+            let mut output = unpack_raw_series(frames, Some(series_schema(&declared_fields())))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            output.sort_by(|a, b| a.identity.cmp(&b.identity));
+            assert_eq!(output.len(), 2);
+            for (actual, expected) in output.iter().zip(&chunks) {
+                assert_eq!(actual.identity, expected.identity);
+                assert_eq!(actual.metric, expected.metric);
+                assert_eq!(actual.time.as_buffer(), expected.time.as_buffer());
+                assert!(actual.is_last);
+                let values = actual
+                    .fields
+                    .get(0)
+                    .unwrap()
+                    .iter()
+                    .map(|sample| match sample {
+                        datatypes::series::samples::SampleRef::Float(value) => Some(value),
+                        datatypes::series::samples::SampleRef::Missing => None,
+                        _ => panic!("expected float samples"),
+                    });
+                assert_eq!(
+                    values.collect::<Vec<_>>(),
+                    vec![Some(1.0); expected.time.len()]
+                );
+            }
+            assert_eq!(scan.metrics().unwrap().output_rows(), Some(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_bare_scan_falls_back_to_frames() {
+        let tracker = common_recordbatch::QueryMemoryTracker::builder(1024).build();
+        let scan = per_series_scan_with_tracker(
+            1,
+            vec![series_chunk(&"a".repeat(2048), &[1000, 2000], true)],
+            true,
+            SeriesOrdering::Contiguous,
+            Some(tracker.clone()),
+        );
+        let router = SeriesRepartitionExec::try_new(scan, 1).unwrap();
+        let frames = router.execute(0, SessionContext::new().task_ctx()).unwrap();
+        let error = unpack_raw_series(frames, Some(series_schema(&declared_fields())))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("the tracked frame must be refused");
+        assert!(
+            error.to_string().contains("Exceeded memory limit"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(tracker.current(), 0);
     }
 
     /// A child whose frame is this node's own is still decoded when nothing vouches for it.

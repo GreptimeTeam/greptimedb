@@ -86,6 +86,7 @@ use futures::Stream;
 use crate::evaluated::EvaluatedChunk;
 use crate::extension_plan::RawSeriesSourceExec;
 use crate::extension_plan::fused_series::FusedSeriesExec;
+use crate::extension_plan::row_series_source::RowSeriesSourceExec;
 use crate::extension_plan::series_repartition::SeriesRepartitionExec;
 use crate::native::state::StateChunk;
 
@@ -276,6 +277,9 @@ pub trait SeriesExecutionPlan: ExecutionPlan {
 pub fn series_execution_plan(plan: &dyn ExecutionPlan) -> Option<&dyn SeriesExecutionPlan> {
     let plan: &dyn Any = plan;
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
+        return Some(source as &dyn SeriesExecutionPlan);
+    }
+    if let Some(source) = plan.downcast_ref::<RowSeriesSourceExec>() {
         return Some(source as &dyn SeriesExecutionPlan);
     }
     // A router is asked for every content it publishes: an owner's merged raw identity, the series
