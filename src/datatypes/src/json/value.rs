@@ -920,11 +920,46 @@ impl Clone for JsonValueRef<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::json_type::JsonObjectType;
+    use crate::json::JsonSettings;
+    use crate::types::json_type::{JsonObjectType, JsonStringEncoding};
+    use crate::value::ValueRef;
+    use crate::vectors::MutableVector;
+    use crate::vectors::json::builder::JsonVectorBuilder;
 
     fn jsonb_bytes(json: &str) -> Vec<u8> {
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         encode_json_variant(value.into()).unwrap()
+    }
+
+    #[test]
+    fn test_only_the_legacy_builder_infers_the_type_of_a_pushed_value() {
+        let infers_type = |mut builder: JsonVectorBuilder| {
+            let object = BTreeMap::from([("a", JsonVariantRef::from(1i64))]);
+            let value = ValueRef::Json(Box::new(JsonVariantRef::from(object).into()));
+            builder.try_push_value_ref(&value).unwrap();
+            let ValueRef::Json(value) = &value else {
+                unreachable!()
+            };
+            value.json_type.get().is_some()
+        };
+        let strings = JsonStringEncoding::Utf8;
+        let explicit_only = JsonSettings::try_new(vec![], Some(0)).unwrap();
+
+        assert!(!infers_type(JsonVectorBuilder::with_settings(
+            &JsonSettings::new_v2(),
+            1,
+            strings
+        )));
+        assert!(!infers_type(JsonVectorBuilder::with_settings(
+            &explicit_only,
+            1,
+            strings
+        )));
+        assert!(infers_type(JsonVectorBuilder::new(
+            JsonNativeType::Null,
+            1,
+            strings
+        )));
     }
 
     #[test]

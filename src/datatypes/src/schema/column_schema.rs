@@ -161,6 +161,14 @@ impl ColumnSchema {
         self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8)
     }
 
+    /// Returns the JSON2 extension if the column uses layout version 2.
+    pub fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
+        self.extension_type::<Json2ExtensionType>()
+            .ok()
+            .flatten()
+            .filter(|ext| ext.metadata().is_version_2())
+    }
+
     fn create_vector_with_json_strings(
         &self,
         capacity: usize,
@@ -170,13 +178,6 @@ impl ColumnSchema {
             return self.data_type.create_mutable_vector(capacity);
         };
         Box::new(self.json2_builder(json, capacity, strings))
-    }
-
-    fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
-        self.extension_type::<Json2ExtensionType>()
-            .ok()
-            .flatten()
-            .filter(|ext| ext.metadata().is_version_2())
     }
 
     fn json2_builder(
