@@ -15,7 +15,7 @@
 use std::str::Utf8Error;
 use std::sync::Arc;
 
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_procedure::ProcedureId;
@@ -1561,6 +1561,14 @@ impl ErrorExt for Error {
             #[cfg(any(feature = "pg_kvbackend", feature = "mysql_kvbackend"))]
             RdsTransactionRetryFailed { .. } | SqlExecutionTimeout { .. } => RetryHint::Retryable,
             _ => RetryHint::NonRetryable,
+        }
+    }
+
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        match self {
+            Error::External { source, .. } => source.submission_disposition(),
+            Error::BatchRequest { source } => source.submission_disposition(),
+            _ => SubmissionDisposition::PotentiallySubmitted,
         }
     }
 }
