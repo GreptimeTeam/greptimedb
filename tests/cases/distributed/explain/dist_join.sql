@@ -211,7 +211,74 @@ WHERE p.p_id < 200
 GROUP BY b.b_id
 ORDER BY b.b_id;
 
+-- A correlated `EXISTS` decorrelates into a left semi join. A semi join returns the probe side
+-- only, so the rewrite materializes the non-output build side and each probe region runs
+-- `RIGHT SEMI` over the broadcast build and its own probe rows. Probe row `101` in the second
+-- region matches both duplicate build rows of key 10 once, the NULL probe key matches nothing,
+-- and the residual predicate rejects the row of key 10 whose values sum to at most 105.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
 
+-- The EXISTS query returns every matching probe row once.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
+-- A correlated `NOT EXISTS` decorrelates into an ordinary left anti join, not a null-aware
+-- `NOT IN`: the rewrite materializes the non-output build side and the regions run `RIGHT ANTI`.
+-- The probe rows of key 30, of the NULL key and the row rejected by the residual predicate have
+-- no build match.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
+-- The NOT EXISTS query returns every unmatched probe row.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
 
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
 -- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the

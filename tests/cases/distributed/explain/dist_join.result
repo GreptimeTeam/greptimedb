@@ -406,6 +406,156 @@ ORDER BY b.b_id;
 | 101  | 1          | 1              |
 +------+------------+----------------+
 
+-- A correlated `EXISTS` decorrelates into a left semi join. A semi join returns the probe side
+-- only, so the rewrite materializes the non-output build side and each probe region runs
+-- `RIGHT SEMI` over the broadcast build and its own probe rows. Probe row `101` in the second
+-- region matches both duplicate build rows of key 10 once, the NULL probe key matches nothing,
+-- and the residual predicate rejects the row of key 10 whose values sum to at most 105.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_SortPreservingMergeExec: [p_id@0 ASC NULLS LAST] REDACTED
+|_|_|_SortExec: expr=[p_id@0 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b_key@0, p_key@1)], filter=p_val@1 + b_val@0 > 105 REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(b_key@0, p_key@1)], filter=p_val@1 + b_val@0 > 105 REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_FilterExec: p_key@1 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@0 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@0 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 4_|
++-+-+-+
+
+-- The EXISTS query returns every matching probe row once.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
++------+-------+-------+
+| p_id | p_key | p_val |
++------+-------+-------+
+| 2    | 10    | 600   |
+| 4    | 20    | 200   |
+| 6    | 10    | 700   |
+| 101  | 10    | 600   |
++------+-------+-------+
+
+-- A correlated `NOT EXISTS` decorrelates into an ordinary left anti join, not a null-aware
+-- `NOT IN`: the rewrite materializes the non-output build side and the regions run `RIGHT ANTI`.
+-- The probe rows of key 30, of the NULL key and the row rejected by the residual predicate have
+-- no build match.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
++-+-+-+
+| stage | node | plan_|
++-+-+-+
+| 0_| 0_|_SortPreservingMergeExec: [p_id@0 ASC NULLS LAST] REDACTED
+|_|_|_SortExec: expr=[p_id@0 ASC NULLS LAST], preserve_partitioning=[true] REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_MaterializeExec REDACTED
+|_|_|_CoalescePartitionsExec REDACTED
+|_|_|_MergeScanExec: REDACTED
+|_|_|_|
+| 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(b_key@0, p_key@1)], filter=p_val@1 + b_val@0 > 105 REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(b_key@0, p_key@1)], filter=p_val@1 + b_val@0 > 105 REDACTED
+|_|_|_DataSourceExec: partitions=1, partition_sizes=[2] REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 0_|_FilterExec: b_key@0 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+| 1_| 1_|_FilterExec: b_key@0 IS NOT NULL REDACTED
+|_|_|_CooperativeExec REDACTED
+|_|_|_SeqScan
+|_|_|_|
+|_|_| Total rows: 3_|
++-+-+-+
+
+-- The NOT EXISTS query returns every unmatched probe row.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val
+FROM dist_join_probe p
+WHERE p.p_id < 200
+  AND NOT EXISTS (
+      SELECT 1
+      FROM dist_join_build b
+      WHERE b.b_key = p.p_key AND p.p_val + b.b_val > 105
+  )
+ORDER BY p.p_id;
+
++------+-------+-------+
+| p_id | p_key | p_val |
++------+-------+-------+
+| 1    | 10    | 100   |
+| 3    |       | 700   |
+| 5    | 30    | 30    |
++------+-------+-------+
+
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
 -- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the
 -- NULL key have no build partner: the region that holds them null-extends them exactly once,
