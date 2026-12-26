@@ -65,33 +65,23 @@ impl FlatRowGroupLastRowCachedReader {
             selector: TimeSeriesRowSelector::LastRow { after_merge: false },
         };
 
-        if let Some(value) = cache_strategy.get_selector_result(&key) {
-            let is_flat = matches!(&value.result, SelectorResult::Flat(_));
-            let schema_matches = value.read_cols == *read_cols;
-            let json_target_types_matches = value.json_target_types == json_target_types;
-            let sequence_matches = value.override_sequence == override_sequence;
-            if is_flat && schema_matches && json_target_types_matches && sequence_matches {
-                Self::new_hit(value)
-            } else {
-                Self::new_miss(
-                    key,
-                    read_cols,
-                    json_target_types,
-                    override_sequence,
-                    reader,
-                    cache_strategy,
-                )
-            }
-        } else {
-            Self::new_miss(
-                key,
-                read_cols,
-                json_target_types,
-                override_sequence,
-                reader,
-                cache_strategy,
-            )
+        if let Some(value) = cache_strategy.get_selector_result(&key)
+            && matches!(&value.result, SelectorResult::Flat(_))
+            && value.read_cols == *read_cols
+            && value.json_target_types == json_target_types
+            && value.override_sequence == override_sequence
+        {
+            return Self::new_hit(value);
         }
+
+        Self::new_miss(
+            key,
+            read_cols,
+            json_target_types,
+            override_sequence,
+            reader,
+            cache_strategy,
+        )
     }
 
     /// Returns the next RecordBatch.
