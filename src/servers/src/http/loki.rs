@@ -836,7 +836,12 @@ pub fn parse_loki_labels(labels: &str) -> Result<BTreeMap<String, String>> {
             match chars.next() {
                 Some((i, '"')) => break i + 1,
                 Some((_, '\\')) => {
-                    chars.next();
+                    ensure!(
+                        chars.next().is_some_and(|(_, escaped)| escaped.is_ascii()),
+                        InvalidLokiLabelsSnafu {
+                            msg: "expected an ASCII escape after backslash"
+                        }
+                    );
                 }
                 Some(_) => {}
                 None => {
@@ -1493,6 +1498,11 @@ mod tests {
 
         let escaped = parse_loki_labels(r#"{job="a\",b\\c\x21"}"#).unwrap();
         assert_eq!(escaped["job"], "a\",b\\c!");
+
+        let invalid_escape = parse_loki_labels(r#"{path="C:\日志"}"#);
+        assert!(matches!(invalid_escape, Err(InvalidLokiLabels { .. })));
+        let escaped_path = parse_loki_labels(r#"{path="C:\\日志"}"#).unwrap();
+        assert_eq!(escaped_path["path"], r"C:\日志");
 
         // too short
         let too_short = r#"}"#;
