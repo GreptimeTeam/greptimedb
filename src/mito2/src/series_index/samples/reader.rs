@@ -1585,12 +1585,16 @@ impl GroupTimes {
         }
     }
 
-    fn insert_decoded(&mut self, offset: u64, values: &SampleTimestamps) {
+    /// Keeps `values`, or the `stored` bytes when enough others are decoded.
+    fn insert_decoded(&mut self, offset: u64, stored: &[u8], values: &SampleTimestamps) {
         let bytes = match values {
             SampleTimestamps::Explicit(values) => values.inner().len(),
             SampleTimestamps::Regular(_) => 0,
         };
         if self.decoded == Self::MAX_DECODED || !self.try_reserve(bytes) {
+            if !self.values.contains_key(&offset) {
+                self.insert_stored(offset, stored);
+            }
             return;
         }
         self.decoded += 1;
@@ -1881,7 +1885,10 @@ async fn read_block(
                 SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
             };
             if shared_time {
-                scratch.times.insert_decoded(time_payload.offset, &values);
+                let offset = time_payload.offset;
+                scratch
+                    .times
+                    .insert_decoded(offset, &scratch.buffers[&offset], &values);
             }
             values
         };
