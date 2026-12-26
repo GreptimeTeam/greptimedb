@@ -42,7 +42,8 @@ use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::request::OptionOutputTx;
 use crate::wal::{EntryId, WalWriter};
 
-/// Notifier to notify write result on drop.
+/// Answers the waiter of a write: with its result once the write is published, or with an error
+/// if it is dropped before that.
 struct WriteNotify {
     /// Error to send to the waiter.
     err: Option<Arc<Error>>,
@@ -77,16 +78,19 @@ impl WriteNotify {
 
 impl Drop for WriteNotify {
     fn drop(&mut self) {
-        // A panic may have interrupted the write, so it must not be reported as written.
-        if self.err.is_none() && std::thread::panicking() {
-            self.err = Some(Arc::new(
-                UnexpectedSnafu {
-                    reason: "the write was interrupted by a panic",
-                }
-                .build(),
-            ));
+        // The sender is still here only if the write was dropped before publication, for example
+        // by a cancelled submission or a panic.
+        if let Some(sender) = self.sender.take_inner() {
+            let err = self.err.take().unwrap_or_else(|| {
+                Arc::new(
+                    UnexpectedSnafu {
+                        reason: "the write was interrupted before publication",
+                    }
+                    .build(),
+                )
+            });
+            sender.send(Err(err).context(WriteGroupSnafu));
         }
-        self.notify_result();
     }
 }
 
@@ -317,17 +321,16 @@ impl RegionWriteCtx {
 
     /// Sets error for all notifiers. The writes still go to the memtables.
     pub(crate) fn fail_waiters(&mut self, err: Arc<Error>) {
-        // Set error for all notifiers.
-        for notify in self
-            .wal_notifiers
+        for notify in self.notifiers() {
+            notify.err = Some(err.clone());
+        }
+    }
+
+    fn notifiers(&mut self) -> impl Iterator<Item = &mut WriteNotify> {
+        self.wal_notifiers
             .iter_mut()
             .chain(self.memtable_mutations.iter_mut().map(|(_, notify)| notify))
-        {
-            notify.err = Some(err.clone());
-        }
-        for notify in &mut self.bulk_notifiers {
-            notify.err = Some(err.clone());
-        }
+            .chain(&mut self.bulk_notifiers)
     }
 
     /// Returns whether the write operation is already marked as failed.
@@ -391,6 +394,9 @@ impl RegionWriteCtx {
             }
         }
         self.publish_sequence_and_entry_id();
+        for notify in self.notifiers() {
+            notify.notify_result();
+        }
     }
 
     fn is_skip_wal_write(&self, request_skip_wal: bool) -> bool {
@@ -1047,14 +1053,30 @@ mod tests {
         assert_eq!(ctx.memtable_mutations.len(), 1);
         assert_eq!(ctx.next_entry_id(), 1);
         assert_eq!(ctx.next_sequence, 3);
-        ctx.set_error(Arc::new(
+        let error = Arc::new(
             UnexpectedSnafu {
                 reason: "wal failed".to_string(),
             }
             .build(),
-        ));
+        );
+        ctx.set_error(error.clone());
         drop(ctx);
-        assert!(rx.blocking_recv().unwrap().is_err());
+        check_waiter_error(rx, &error);
+    }
+
+    /// Checks that the waiter gets the `expected` error itself.
+    fn check_waiter_error(
+        rx: oneshot::Receiver<Result<store_api::region_request::AffectedRows>>,
+        expected: &Arc<Error>,
+    ) {
+        let error = rx.blocking_recv().unwrap().unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            Arc::ptr_eq(expected, source),
+            "unexpected error: {source:?}"
+        );
     }
 
     #[test]
@@ -1121,16 +1143,15 @@ mod tests {
         assert!(ctx.push_bulk(OptionOutputTx::from(tx), new_bulk_part(), None, skip_wal));
         assert_eq!(ctx.wal_entry.bulk_entries.len(), usize::from(!skip_wal));
         assert_eq!(ctx.bulk_parts.len(), 1);
-        ctx.set_error(Arc::new(
+        let error = Arc::new(
             UnexpectedSnafu {
                 reason: "wal failed".to_string(),
             }
             .build(),
-        ));
+        );
+        ctx.set_error(error.clone());
         drop(ctx);
-
-        let result = rx.blocking_recv().unwrap();
-        assert!(result.is_err(), "bulk notifier should report WAL error");
+        check_waiter_error(rx, &error);
     }
 
     #[tokio::test]
