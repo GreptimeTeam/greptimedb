@@ -1564,27 +1564,16 @@ impl ErrorExt for Error {
         }
     }
 
-    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
-        Error::submission_disposition(self)
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        match self {
+            Error::External { source, .. } => source.submission_disposition(),
+            Error::BatchRequest { source } => source.submission_disposition(),
+            _ => SubmissionDisposition::PotentiallySubmitted,
+        }
     }
 }
 
 impl Error {
-    /// Returns typed transport evidence about whether the failed request was
-    /// submitted to the server.
-    ///
-    /// External errors delegate to their source, which is where client errors
-    /// are boxed. `BatchRequest` repeats one whole-RPC error for every request
-    /// in the batch, so it delegates as well. `None` means no layer provided
-    /// evidence; it must not be read as "submitted" or "not submitted".
-    pub fn submission_disposition(&self) -> Option<SubmissionDisposition> {
-        match self {
-            Self::External { source, .. } => source.submission_disposition(),
-            Self::BatchRequest { source } => source.submission_disposition(),
-            _ => None,
-        }
-    }
-
     /// Returns the original Authority request error without inviting write replay.
     pub fn authority_storage_error(&self) -> Option<&object_store::Error> {
         match self {

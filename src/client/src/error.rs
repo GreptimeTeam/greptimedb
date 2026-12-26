@@ -104,6 +104,8 @@ pub enum Error {
     RegionServer {
         addr: String,
         code: Code,
+        /// Evidence for this RPC attempt, captured before status normalization.
+        submission_disposition: SubmissionDisposition,
         source: BoxedError,
         #[snafu(implicit)]
         location: Location,
@@ -229,11 +231,14 @@ impl ErrorExt for Error {
         }
     }
 
-    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
+    fn submission_disposition(&self) -> SubmissionDisposition {
         match self {
-            Error::RegionServer { source, .. } => source.submission_disposition(),
+            Error::RegionServer {
+                submission_disposition,
+                ..
+            } => *submission_disposition,
             Error::External { source, .. } => source.submission_disposition(),
-            _ => None,
+            _ => SubmissionDisposition::PotentiallySubmitted,
         }
     }
 }

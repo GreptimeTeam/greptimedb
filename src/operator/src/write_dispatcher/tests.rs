@@ -3189,7 +3189,7 @@ async fn test_tracked_batches_retry_whole_rpc_failures() {
         if let Some(error) = progress[0].error.as_deref() {
             assert_eq!(
                 ErrorExt::submission_disposition(error),
-                Some(SubmissionDisposition::PotentiallySubmitted)
+                SubmissionDisposition::PotentiallySubmitted
             );
         }
         assert_eq!(

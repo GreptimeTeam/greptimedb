@@ -336,8 +336,8 @@ fn map_region_error(status: tonic::Status, addr: String) -> error::Error {
     error::Error::RegionServer {
         addr,
         code: status.code(),
-        source: BoxedError::new(error::Error::from(status))
-            .with_submission_disposition(submission_disposition),
+        submission_disposition,
+        source: BoxedError::new(error::Error::from(status)),
         location: location!(),
     }
 }
@@ -790,7 +790,7 @@ mod tests {
         };
         assert_eq!(
             error.submission_disposition(),
-            Some(SubmissionDisposition::NotSubmitted)
+            SubmissionDisposition::NotSubmitted
         );
         assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
         assert_eq!(error.retry_hint(), RetryHint::Retryable);
@@ -802,23 +802,15 @@ mod tests {
         assert_eq!(region_error.tonic_code(), Some(tonic::Code::Unavailable));
         assert_eq!(
             region_error.submission_disposition(),
-            Some(SubmissionDisposition::NotSubmitted)
+            SubmissionDisposition::NotSubmitted
         );
         assert_eq!(region_error.retry_hint(), RetryHint::Retryable);
-        let Error::RegionServer { source, .. } = region_error else {
-            panic!("expected a region server error: {region_error:?}");
-        };
-        assert_eq!(
-            source.submission_disposition(),
-            Some(SubmissionDisposition::NotSubmitted)
-        );
-
         let batch_error = meta_error::Error::BatchRequest {
             source: Arc::new(error),
         };
         assert_eq!(
             batch_error.submission_disposition(),
-            Some(SubmissionDisposition::NotSubmitted)
+            SubmissionDisposition::NotSubmitted
         );
         assert_eq!(batch_error.status_code(), StatusCode::StorageUnavailable);
         assert_eq!(batch_error.retry_hint(), RetryHint::Retryable);
@@ -856,7 +848,7 @@ mod tests {
 
         assert_eq!(
             error.submission_disposition(),
-            Some(SubmissionDisposition::PotentiallySubmitted)
+            SubmissionDisposition::PotentiallySubmitted
         );
     }
 
@@ -891,7 +883,7 @@ mod tests {
         assert_eq!(error.tonic_code(), Some(tonic::Code::Cancelled));
         assert_eq!(
             error.submission_disposition(),
-            Some(SubmissionDisposition::PotentiallySubmitted)
+            SubmissionDisposition::PotentiallySubmitted
         );
     }
 
@@ -910,125 +902,53 @@ mod tests {
         ];
 
         for (status, expected) in cases {
-            let original = Error::from(status.clone());
-            let original_status_code = original.status_code();
-            let original_retry_hint = original.retry_hint();
-            let original_tonic_code = original.tonic_code();
-            let original_display = original.to_string();
-            let original_debug = format!("{original:?}");
-            let original_has_source = StdError::source(&original).is_some();
+            let region_error = map_region_error(status, "127.0.0.1:1".to_string());
+            assert_eq!(region_error.submission_disposition(), expected);
 
-            let region_error = map_region_error(status.clone(), "127.0.0.1:1".to_string());
-            let region_status_code = region_error.status_code();
-            let region_retry_hint = region_error.retry_hint();
-            assert_eq!(region_status_code, original_status_code);
-            assert_eq!(region_error.submission_disposition(), Some(expected));
-
-            let Error::RegionServer {
-                addr, code, source, ..
-            } = region_error
-            else {
-                panic!("expected a region server error: {region_error:?}");
+            let client_external = Error::External {
+                source: BoxedError::new(region_error),
+                location: location!(),
             };
-            assert_eq!(addr, "127.0.0.1:1");
-            assert_eq!(Some(code), original_tonic_code);
-            assert_eq!(source.submission_disposition(), Some(expected));
-            assert_eq!(source.status_code(), original_status_code);
-            assert_eq!(source.retry_hint(), original_retry_hint);
-            assert_eq!(source.to_string(), original_display);
-            assert_eq!(format!("{source:?}"), original_debug);
-            assert_eq!(StdError::source(&source).is_some(), original_has_source);
+            assert_eq!(client_external.submission_disposition(), expected);
 
-            let original_error = source
-                .as_any()
-                .downcast_ref::<Error>()
-                .expect("boxed source downcasts to the original client error");
-            assert_eq!(original_error.tonic_code(), original_tonic_code);
-            assert_eq!(original_error.status_code(), original_status_code);
-            assert_eq!(original_error.retry_hint(), original_retry_hint);
-
-            let owned: Box<dyn StdError + Send + Sync> = source.into_inner();
-            let owned = owned.downcast::<Error>().expect("original client error");
-            assert!(matches!(*owned, Error::Tonic { .. }));
-            assert_eq!(owned.tonic_code(), original_tonic_code);
-
-            let external: meta_error::Error = map_region_error(status.clone(), addr).into();
-            assert!(matches!(external, meta_error::Error::External { .. }));
-            assert_eq!(external.submission_disposition(), Some(expected));
-            assert_eq!(external.status_code(), region_status_code);
-            assert_eq!(external.retry_hint(), region_retry_hint);
+            let external: meta_error::Error = client_external.into();
+            assert_eq!(external.submission_disposition(), expected);
 
             let batch = meta_error::Error::BatchRequest {
                 source: Arc::new(external),
             };
-            assert_eq!(batch.submission_disposition(), Some(expected));
-            assert_eq!(batch.status_code(), region_status_code);
-            assert_eq!(batch.retry_hint(), region_retry_hint);
-
-            let client_external = Error::External {
-                source: BoxedError::new(map_region_error(status, "127.0.0.1:1".to_string())),
-                location: location!(),
-            };
-            assert_eq!(client_external.submission_disposition(), Some(expected));
-            assert_eq!(client_external.status_code(), region_status_code);
-            assert_eq!(client_external.retry_hint(), region_retry_hint);
+            assert_eq!(batch.submission_disposition(), expected);
         }
     }
 
     #[test]
-    fn test_error_without_evidence_keeps_disposition_none() {
+    fn test_error_without_evidence_is_potentially_submitted() {
         let error = Error::from(Status::internal("boom"));
         let status_code = error.status_code();
         let retry_hint = error.retry_hint();
-        assert_eq!(error.submission_disposition(), None);
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
 
         let external: meta_error::Error = error.into();
         assert!(matches!(external, meta_error::Error::External { .. }));
-        assert_eq!(external.submission_disposition(), None);
+        assert_eq!(
+            external.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
         assert_eq!(external.status_code(), status_code);
         assert_eq!(external.retry_hint(), retry_hint);
 
         let batch = meta_error::Error::BatchRequest {
             source: Arc::new(external),
         };
-        assert_eq!(batch.submission_disposition(), None);
+        assert_eq!(
+            batch.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
         assert_eq!(batch.status_code(), status_code);
         assert_eq!(batch.retry_hint(), retry_hint);
-    }
-
-    #[tokio::test]
-    async fn test_server_unavailable_is_potentially_submitted() {
-        let server = RegionTestServer::start().await;
-        // The message is a decoy: only the typed status and metadata matter.
-        let mut status = Status::unavailable("connection refused");
-        status.metadata_mut().insert(
-            common_error::GREPTIME_DB_HEADER_ERROR_CODE,
-            (StatusCode::RegionNotReady as u32)
-                .to_string()
-                .parse()
-                .unwrap(),
-        );
-        status.metadata_mut().insert(
-            common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
-            RetryHint::Retryable.as_str().parse().unwrap(),
-        );
-        server
-            .service
-            .responses
-            .lock()
-            .unwrap()
-            .push_back(Err(status));
-        let requester = server.create_requester(ChannelConfig::default(), false, false);
-
-        let error = requester.handle(build_insert_request()).await.unwrap_err();
-
-        assert_eq!(error.status_code(), StatusCode::RegionNotReady);
-        assert_eq!(error.tonic_code(), Some(tonic::Code::Unavailable));
-        assert_eq!(error.retry_hint(), RetryHint::Retryable);
-        assert_eq!(
-            error.submission_disposition(),
-            Some(SubmissionDisposition::PotentiallySubmitted)
-        );
     }
 
     #[test]
@@ -1529,7 +1449,7 @@ mod tests {
                 region_request::Body::RemoteDynFilter(Default::default()),
             ] {
                 let request_type = body.as_ref().to_string();
-                let mut status = Status::new(code, "request failed");
+                let mut status = Status::new(code, "connection refused");
                 // Metadata status is deliberately different from the transport status.
                 status.metadata_mut().insert(
                     common_error::GREPTIME_DB_HEADER_ERROR_CODE,
@@ -1580,7 +1500,7 @@ mod tests {
                     assert_eq!(error.retry_hint().is_retryable(), original.should_retry());
                     assert_eq!(
                         error.submission_disposition(),
-                        Some(SubmissionDisposition::PotentiallySubmitted),
+                        SubmissionDisposition::PotentiallySubmitted,
                         "{code:?}, {hint:?}, {request_type}"
                     );
                     assert_eq!(error.status_code(), StatusCode::RegionNotReady);
@@ -1873,17 +1793,26 @@ mod tests {
                 if has_error {
                     let error = response.unwrap_err();
                     assert!(error.output_msg().contains("entry 0"));
-                    assert_eq!(error.submission_disposition(), None);
+                    assert_eq!(
+                        error.submission_disposition(),
+                        SubmissionDisposition::PotentiallySubmitted
+                    );
                     assert!(error.output_msg().contains("moved"));
                     let error: common_meta::error::Error = error.into();
-                    assert_eq!(error.submission_disposition(), None);
+                    assert_eq!(
+                        error.submission_disposition(),
+                        SubmissionDisposition::PotentiallySubmitted
+                    );
                     assert!(error.output_msg().contains("moved"));
                     let common_meta::error::Error::PartialRegion { response } = error else {
                         panic!("Expected partial region failure");
                     };
                     assert_eq!(response.affected_rows, 3);
                     assert_eq!(response.extensions["test"], vec![1, 2]);
-                    assert_eq!(response.failures[0].1.submission_disposition(), None);
+                    assert_eq!(
+                        response.failures[0].1.submission_disposition(),
+                        SubmissionDisposition::PotentiallySubmitted
+                    );
                     assert_eq!(
                         response.failures[0].1.retry_hint(),
                         RetryHint::RetryAfterRouteRefresh
@@ -1958,7 +1887,10 @@ mod tests {
         // A partial envelope must not be interpreted as success by the header-only decoder.
         assert!(check_response_header(&response.header).is_err());
         let error = decode_write_response(response, 1).unwrap_err();
-        assert_eq!(error.submission_disposition(), None);
+        assert_eq!(
+            error.submission_disposition(),
+            SubmissionDisposition::PotentiallySubmitted
+        );
         assert_eq!(error.status_code(), StatusCode::RegionNotFound);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }

@@ -109,10 +109,11 @@ impl FromStr for RetryHint {
     }
 }
 
-/// Typed transport evidence about whether a failed request was submitted.
+/// Submission evidence for the single unary RPC attempt that produced this error.
 ///
-/// This is independent of [`RetryHint`]: retrying does not imply a request was
-/// not submitted, and a non-retryable error does not establish either outcome.
+/// This says nothing about earlier attempts or the logical write as a whole.
+/// Callers that need certainty about the whole operation must account for
+/// each attempt independently. The disposition is independent of [`RetryHint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionDisposition {
     /// A typed transport error proves the request was not submitted, matching
@@ -169,14 +170,12 @@ pub trait ErrorExt: StackError {
         RetryHint::NonRetryable
     }
 
-    /// Returns typed submission evidence carried by this error, or `None`
-    /// when it carries none.
+    /// Returns the submission disposition of the unary RPC attempt that produced this error.
     ///
-    /// Implementations must not derive a disposition from status codes, error
-    /// messages, timeouts, or retry hints, and `None` does not mean either
-    /// outcome.
-    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
-        None
+    /// Only typed transport evidence can establish [`SubmissionDisposition::NotSubmitted`].
+    /// Status codes, messages, timeouts and retry hints alone are insufficient.
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        SubmissionDisposition::PotentiallySubmitted
     }
 
     /// Returns whether this error instance is marked retryable.
@@ -315,25 +314,15 @@ impl From<String> for Whatever {
 /// An opaque boxed error based on errors that implement [ErrorExt] trait.
 pub struct BoxedError {
     inner: Box<dyn crate::ext::ErrorExt + Send + Sync>,
-    submission_disposition: Option<SubmissionDisposition>,
 }
 
 impl BoxedError {
     pub fn new<E: crate::ext::ErrorExt + Send + Sync + 'static>(err: E) -> Self {
         Self {
             inner: Box::new(err),
-            submission_disposition: None,
         }
     }
 
-    /// Attach transport evidence to the box while keeping the original error
-    /// available for owned downcasts via [`Self::into_inner`].
-    pub fn with_submission_disposition(mut self, disposition: SubmissionDisposition) -> Self {
-        self.submission_disposition = Some(disposition);
-        self
-    }
-
-    /// Returns the original error without metadata attached to this box.
     pub fn into_inner(self) -> Box<dyn crate::ext::ErrorExt + Send + Sync> {
         self.inner
     }
@@ -368,9 +357,8 @@ impl crate::ext::ErrorExt for BoxedError {
         self.inner.retry_hint()
     }
 
-    fn submission_disposition(&self) -> Option<SubmissionDisposition> {
-        self.submission_disposition
-            .or_else(|| self.inner.submission_disposition())
+    fn submission_disposition(&self) -> SubmissionDisposition {
+        self.inner.submission_disposition()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
