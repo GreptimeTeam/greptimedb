@@ -47,6 +47,8 @@ use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSE
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
 use crate::series_index::samples::bulk::NarthexBulkPart;
+#[cfg(feature = "enterprise")]
+use crate::series_index::samples::bulk::NarthexPartWriteThrough;
 use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
@@ -59,6 +61,8 @@ use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
+#[cfg(feature = "enterprise")]
+pub use crate::sst::narthex::write_narthex_pair_with_remote_cache;
 pub use crate::sst::narthex::{
     NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
     write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
@@ -621,12 +625,16 @@ impl AccessLayer {
     }
 
     /// Uploads the complete sample parts before making their codec manifest available.
+    ///
+    /// `remote_write` only adds a best-effort copy of the uploaded parts to the shared
+    /// cache; the object store stays authoritative.
     pub(crate) async fn put_narthex_part(
         &self,
         region: RegionId,
         artifact: &NarthexBulkPart,
         cache_manager: &CacheManagerRef,
         preserve_existing: bool,
+        #[cfg(feature = "enterprise")] remote_write: Option<NarthexPartWriteThrough<'_>>,
     ) -> Result<()> {
         let prefix = crate::sst::location::narthex_samples_dir(
             &self.build_region_dir(region),
@@ -639,6 +647,8 @@ impl AccessLayer {
                 region,
                 cache_manager.write_cache().map(Arc::as_ref),
                 preserve_existing,
+                #[cfg(feature = "enterprise")]
+                remote_write,
             )
             .await
     }

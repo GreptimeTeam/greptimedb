@@ -58,7 +58,7 @@ use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
 #[cfg(feature = "enterprise")]
-use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
+use crate::cache::remote_cache::{ObjectKind, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
     prepare_sst_meta,
@@ -1835,14 +1835,11 @@ impl RowGroupReaderBuilder {
         let meta = self.file_handle.meta_ref();
         Some(RemoteReadTarget {
             cache,
-            object: RemoteObjectInfo::parquet(
-                context.storage_name.as_deref(),
+            object: context.object_for(
+                meta,
                 self.file_path.clone(),
                 meta.file_size,
-                meta.region_id,
-                meta.time_range.1,
-                context.time_window_size,
-                context.logical_region_id,
+                ObjectKind::Parquet,
             ),
         })
     }

@@ -19,17 +19,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(feature = "enterprise")]
+use common_base::Plugins;
 use common_time::util::current_time_millis;
 use serde::{Deserialize, Serialize};
 use snafu::ensure;
-use store_api::metadata::RegionMetadataRef;
 use store_api::region_request::PathType;
 use store_api::storage::{FileId, RegionId};
 
-use crate::access_layer::AccessLayer;
 use crate::cache::columnar::NarthexCache;
-use crate::cache::write_cache::WriteCacheRef;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{RemoteCacheRef, RemoteReadContext, RemoteWriteContext};
 use crate::compaction::compactor::CompactionRegionBase;
+#[cfg(feature = "enterprise")]
+use crate::compaction::progress::window_seconds;
 use crate::error::{InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu};
 use crate::manifest::action::RegionManifest;
 use crate::region::options::RegionOptions;
@@ -129,11 +132,9 @@ pub async fn merge_series_indexes_for_compaction(
         }
     );
     let handles = validate_merge_input(&manifest, region_id, input)?;
-    let metadata = manifest.metadata.clone();
     let new_index = write_merged_series_index(
-        &base.access_layer,
-        None,
-        metadata,
+        base,
+        &manifest,
         &handles,
         input.output_file_id,
         Some(input.expires_at_millis),
@@ -159,32 +160,101 @@ pub async fn merge_series_indexes_for_compaction(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_merged_series_index(
-    layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
-    metadata: RegionMetadataRef,
+/// Reads one merge's series inputs through the shared cache as well as local files.
+///
+/// A worker-level cache carries no region, so every merge adds the storage alias, window
+/// width and owning region that its own inputs route by. Without an installed cache the
+/// local files stay the only source.
+#[cfg(feature = "enterprise")]
+pub(crate) fn merge_read_cache(
+    local: Option<NarthexCache>,
+    plugins: &Plugins,
+    storage_name: Option<String>,
+    time_window_size: Option<i64>,
+    logical_region_id: RegionId,
+) -> Option<NarthexCache> {
+    let Some(remote) = plugins.get::<RemoteCacheRef>() else {
+        return local;
+    };
+    NarthexCache::with_remote(
+        local,
+        Some(remote),
+        RemoteReadContext {
+            storage_name,
+            time_window_size,
+            logical_region_id: Some(logical_region_id),
+        },
+    )
+}
+
+/// Authorizes the write-through of one merge output into the shared cache.
+///
+/// `None` without an installed cache or without a usable window width, which keeps the
+/// output on the object store only.
+#[cfg(feature = "enterprise")]
+pub(crate) fn merge_write_context(
+    plugins: &Plugins,
+    storage_name: Option<String>,
+    logical_region_id: RegionId,
+    time_window_size: Option<i64>,
+) -> Option<Arc<RemoteWriteContext>> {
+    let cache = plugins.get::<RemoteCacheRef>()?;
+    RemoteWriteContext::for_narthex(cache, storage_name, logical_region_id, time_window_size?)
+}
+
+/// Executes one series-index merge for a remote job and returns its unpublished output.
+async fn write_merged_series_index(
+    base: &CompactionRegionBase,
+    manifest: &RegionManifest,
     inputs: &[FileHandle],
     output_file_id: FileId,
     expires_at_millis: Option<i64>,
 ) -> Result<Option<FileMeta>> {
+    let metadata = manifest.metadata.clone();
     let region_id = metadata.region_id;
     if let Some(expires_at_millis) = expires_at_millis {
         ensure_not_expired(region_id, expires_at_millis)?;
     }
     let scope: Option<PartitionExprRef> =
         parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
+    // The executor routes its inputs and its output by the target region's own storage
+    // alias and window width: the options it opened the target with, then the persisted
+    // value, as the region opener resolves them.
+    #[cfg(feature = "enterprise")]
+    let (cache, remote_write) = {
+        let time_window_size = window_seconds(
+            base.region_options
+                .compaction
+                .time_window()
+                .or(manifest.compaction_time_window),
+        );
+        let storage_name = base.region_options.storage.clone();
+        (
+            merge_read_cache(
+                None,
+                &base.plugins,
+                storage_name.clone(),
+                time_window_size,
+                region_id,
+            ),
+            merge_write_context(&base.plugins, storage_name, region_id, time_window_size),
+        )
+    };
+    #[cfg(not(feature = "enterprise"))]
+    let cache: Option<NarthexCache> = None;
     // A merged series file holds labels only, so the merge neither reads nor writes a sidecar.
-    let Some(mut new_index) = narthex::merge_series(
-        layer,
-        NarthexCache::maintenance(cache).as_ref(),
+    let merged = narthex::merge_series(
+        &base.access_layer,
+        cache.as_ref(),
         metadata,
         inputs,
         output_file_id,
         scope.as_ref(),
+        #[cfg(feature = "enterprise")]
+        remote_write,
     )
-    .await?
-    else {
+    .await;
+    let Some(mut new_index) = merged? else {
         return Ok(None);
     };
     if let Some(expires_at_millis) = expires_at_millis {
@@ -383,4 +453,56 @@ fn ensure_not_expired(region_id: RegionId, expires_at_millis: i64) -> Result<()>
         SeriesIndexMergeExpiredSnafu { region_id }
     );
     Ok(())
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod tests {
+    use common_base::Plugins;
+    use store_api::storage::RegionId;
+
+    use super::*;
+    use crate::cache::remote_cache::RemoteCacheRef;
+    use crate::cache::test_util::InMemoryRemoteCache;
+
+    fn region_id() -> RegionId {
+        RegionId::new(1024, 1)
+    }
+
+    fn plugins_with_remote() -> Plugins {
+        let plugins = Plugins::new();
+        let cache: RemoteCacheRef = Arc::new(InMemoryRemoteCache::default());
+        plugins.insert(cache);
+        plugins
+    }
+
+    #[test]
+    fn test_merge_write_context_needs_a_cache_and_a_window() {
+        assert!(
+            merge_write_context(&Plugins::new(), None, region_id(), Some(3600)).is_none(),
+            "a node without a shared cache never writes through"
+        );
+        let plugins = plugins_with_remote();
+        assert!(
+            merge_write_context(&plugins, None, region_id(), None).is_none(),
+            "a region without a usable window has no cache window"
+        );
+        let context = merge_write_context(&plugins, None, region_id(), Some(3600))
+            .expect("an installed cache authorizes a merge output");
+        assert_eq!(context.logical_region_id, region_id());
+        assert_eq!(context.time_window_size, 3600);
+    }
+
+    #[test]
+    fn test_merge_read_cache_keeps_local_files_without_a_shared_cache() {
+        // Nothing local and nothing shared leaves the merge on the object store.
+        assert!(merge_read_cache(None, &Plugins::new(), None, Some(3600), region_id()).is_none());
+    }
+
+    #[test]
+    fn test_merge_read_cache_serves_a_merge_without_local_files() {
+        assert!(
+            merge_read_cache(None, &plugins_with_remote(), None, Some(3600), region_id()).is_some(),
+            "a remote-only maintenance read must still see the shared cache"
+        );
+    }
 }

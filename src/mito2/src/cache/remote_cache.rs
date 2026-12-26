@@ -27,7 +27,9 @@ use common_time::Timestamp;
 use futures::stream::BoxStream;
 use store_api::storage::RegionId;
 
+use crate::cache::columnar::SliceKind;
 pub use crate::cache::window::route_window_start;
+use crate::sst::file::FileMeta;
 
 /// Kind of the physical object a [CacheObject] describes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -137,7 +139,7 @@ pub trait RemoteCache: Send + Sync + 'static {
 pub type RemoteCacheRef = Arc<dyn RemoteCache>;
 
 /// Owned identity of a physical object, so it can outlive the borrow of a scan.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteObjectInfo {
     /// Object store alias, lower-cased. `None` is the default store.
     pub storage_name: Option<String>,
@@ -156,31 +158,6 @@ pub struct RemoteObjectInfo {
 }
 
 impl RemoteObjectInfo {
-    /// Builds the identity of one Parquet SST.
-    ///
-    /// `file_time_end` is the inclusive upper bound of the file's time range;
-    /// `time_window_size` is the window width the caller used for its own windows.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn parquet(
-        storage_name: Option<&str>,
-        path: String,
-        file_size: u64,
-        physical_region_id: RegionId,
-        file_time_end: Timestamp,
-        time_window_size: Option<i64>,
-        logical_region_id: Option<RegionId>,
-    ) -> Self {
-        Self {
-            storage_name: storage_name.map(|name| name.to_lowercase()),
-            path,
-            file_size,
-            physical_region_id,
-            time_window_start: route_window_start(file_time_end, time_window_size.unwrap_or(0)),
-            logical_region_id,
-            object_kind: ObjectKind::Parquet,
-        }
-    }
-
     /// Borrows this identity as a [CacheObject].
     pub fn object(&self) -> CacheObject<'_> {
         CacheObject {
@@ -210,7 +187,32 @@ pub struct RemoteReadContext {
     pub logical_region_id: Option<RegionId>,
 }
 
-/// One object to read through the remote cache.
+impl RemoteReadContext {
+    /// The physical owner and inclusive time upper bound belong to the logical
+    /// file. Each Narthex part has its own path and size, unlike a Parquet SST.
+    pub(crate) fn object_for(
+        &self,
+        file: &FileMeta,
+        path: String,
+        file_size: u64,
+        object_kind: ObjectKind,
+    ) -> RemoteObjectInfo {
+        RemoteObjectInfo {
+            storage_name: self.storage_name.as_deref().map(str::to_lowercase),
+            path,
+            file_size,
+            physical_region_id: file.region_id,
+            time_window_start: route_window_start(
+                file.time_range.1,
+                self.time_window_size.unwrap_or(0),
+            ),
+            logical_region_id: self.logical_region_id,
+            object_kind,
+        }
+    }
+}
+
+/// One object to read through the shared cache.
 pub struct RemoteReadTarget {
     /// Shared cache.
     pub cache: RemoteCacheRef,
@@ -226,28 +228,72 @@ impl fmt::Debug for RemoteReadTarget {
     }
 }
 
-/// Authorization of one compaction output bypass.
-///
-/// The window comes from the TWCS picker of the region that planned the merge;
-/// an output whose actual window differs is not shared.
+/// Admission and queue limits for an immutable output. Parquet uses the picker
+/// window. Narthex snapshots the current window once per write, shared by its
+/// parts, and checks the final file bounds before publishing any of them.
 #[derive(Clone)]
 pub struct RemoteWriteContext {
     /// Shared cache.
     pub cache: RemoteCacheRef,
     /// Object store alias of the region. `None` is the default store.
     pub storage_name: Option<String>,
-    /// Region that planned the merge.
+    /// Writing region. A frontend batch spanning logical tables uses its physical target.
     pub logical_region_id: RegionId,
-    /// Window start the picker approved, in seconds.
+    /// Window start approved for this write, in seconds.
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub time_window_size: i64,
-    /// Maximum queued bytes per output (4 MiB by default). A single encoded
-    /// write over this limit disables caching for the whole SST, even with an
-    /// empty queue. The object store upload continues.
+    /// Maximum queued bytes per streamed object. Already-encoded bulk parts
+    /// use a separate shared limit on retained buffers.
     pub max_pending_bytes: usize,
     /// Queued frames allowed per output before the bypass is dropped.
     pub queue_capacity: usize,
+}
+
+impl RemoteWriteContext {
+    /// Captures the natural window for a Narthex output. A missing or invalid
+    /// width disables writes without affecting remote reads.
+    pub fn for_narthex(
+        cache: RemoteCacheRef,
+        storage_name: Option<String>,
+        region_id: RegionId,
+        time_window_size: i64,
+    ) -> Option<Arc<Self>> {
+        Self::for_narthex_at(
+            cache,
+            storage_name,
+            region_id,
+            time_window_size,
+            Timestamp::current_millis(),
+        )
+    }
+
+    pub(crate) fn for_narthex_at(
+        cache: RemoteCacheRef,
+        storage_name: Option<String>,
+        region_id: RegionId,
+        time_window_size: i64,
+        now: Timestamp,
+    ) -> Option<Arc<Self>> {
+        let cache_window_start = crate::cache::window::align_window_start(now, time_window_size)?;
+        Some(Arc::new(Self {
+            cache,
+            storage_name,
+            logical_region_id: region_id,
+            cache_window_start,
+            time_window_size,
+            // One full SampleBuffer plus the next flush (often the part tail).
+            max_pending_bytes: 2 * crate::sst::DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize,
+            // A series part also emits small headers, pages, a catalog and a trailer.
+            queue_capacity: 64,
+        }))
+    }
+
+    /// Tests the inclusive upper endpoint, without the read-side fallback to zero.
+    pub(crate) fn matches_window(&self, end: Timestamp) -> bool {
+        crate::cache::window::align_window_start(end, self.time_window_size)
+            == Some(self.cache_window_start)
+    }
 }
 
 impl fmt::Debug for RemoteWriteContext {
@@ -266,7 +312,7 @@ pub(crate) const DEFAULT_BYPASS_PENDING_BYTES: usize = 4 * 1024 * 1024;
 /// Frames a bypass may queue per output.
 pub(crate) const DEFAULT_BYPASS_QUEUE_CAPACITY: usize = 8;
 
-/// Reads Parquet data ranges through the remote cache.
+/// Reads Parquet data ranges through the shared cache.
 ///
 /// Returns one slot per requested range: `Some` when the cache answered with the
 /// exact number of bytes, `None` when the caller must read the range from the
@@ -276,16 +322,34 @@ pub(crate) async fn read_data_ranges(
     object: &RemoteObjectInfo,
     ranges: &[Range<u64>],
 ) -> Vec<Option<Bytes>> {
-    let mut slots: Vec<Option<Bytes>> = ranges
+    let pieces = ranges
         .iter()
-        .map(|range| range.is_empty().then(Bytes::new))
+        .map(|range| (SliceKind::Data, range.clone()))
+        .collect::<Vec<_>>();
+    read_slices(cache, object, &pieces).await
+}
+
+/// Reads classified byte ranges of one Narthex part through the shared cache.
+///
+/// Returns one slot per piece, in request order: `Some` when the cache answered
+/// with the exact number of bytes, `None` when the caller must read that piece
+/// from the object store. Repeated pieces are asked for independently and empty
+/// ones never reach the cache.
+pub(crate) async fn read_slices(
+    cache: &RemoteCacheRef,
+    object: &RemoteObjectInfo,
+    pieces: &[(SliceKind, Range<u64>)],
+) -> Vec<Option<Bytes>> {
+    let mut slots: Vec<Option<Bytes>> = pieces
+        .iter()
+        .map(|(_, range)| range.is_empty().then(Bytes::new))
         .collect();
     let mut pending = Vec::new();
     let mut slices = Vec::new();
-    for (index, range) in ranges.iter().enumerate() {
+    for (index, (kind, range)) in pieces.iter().enumerate() {
         if slots[index].is_none() {
             pending.push(index);
-            slices.push(CacheSlice::Data(Some(range.clone())));
+            slices.push(slice(*kind, range.clone()));
         }
     }
     if slices.is_empty() {
@@ -298,13 +362,22 @@ pub(crate) async fn read_data_ranges(
         return slots;
     }
     for (index, value) in pending.into_iter().zip(results) {
-        let range = &ranges[index];
+        let (_, range) = &pieces[index];
         let Some(bytes) = value else { continue };
         if bytes.len() as u64 == range.end - range.start {
             slots[index] = Some(bytes);
         }
     }
     slots
+}
+
+/// Describes one classified range as a cache slice.
+fn slice(kind: SliceKind, range: Range<u64>) -> CacheSlice {
+    match kind {
+        SliceKind::Metadata => CacheSlice::Metadata(Some(range)),
+        SliceKind::Index => CacheSlice::Index(range),
+        SliceKind::Data => CacheSlice::Data(Some(range)),
+    }
 }
 
 #[cfg(test)]
@@ -316,33 +389,70 @@ mod tests {
     use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
 
     #[test]
-    fn test_parquet_identity_uses_inclusive_upper_bound_and_lowercased_storage() {
-        let object = RemoteObjectInfo::parquet(
-            Some("S3"),
-            "region_id=1/file_id=2".to_string(),
-            42,
-            RegionId::new(1024, 1),
-            Timestamp::new_second(120),
-            Some(60),
-            Some(RegionId::new(1024, 1)),
-        );
-        assert_eq!(object.storage_name.as_deref(), Some("s3"));
-        assert_eq!(object.time_window_start, 120);
-        assert_eq!(object.object_kind, ObjectKind::Parquet);
+    fn test_parquet_and_narthex_route_by_owner_and_inclusive_file_end() {
+        let file = FileMeta {
+            region_id: RegionId::new(1024, 1),
+            time_range: (Timestamp::new_second(1), Timestamp::new_second(120)),
+            file_size: 42,
+            ..Default::default()
+        };
+        let context = RemoteReadContext {
+            storage_name: Some("S3".into()),
+            time_window_size: Some(60),
+            logical_region_id: Some(RegionId::new(1024, 2)),
+        };
+        for (kind, path, size) in [
+            (ObjectKind::Parquet, "file.parquet", file.file_size),
+            (ObjectKind::NarthexSeriesIndex, "part-1.series", 9),
+        ] {
+            let object = context.object_for(&file, path.into(), size, kind);
+            assert_eq!(object.storage_name.as_deref(), Some("s3"));
+            assert_eq!(object.time_window_start, 120);
+            assert_eq!(object.physical_region_id, file.region_id);
+            assert_eq!(object.logical_region_id, context.logical_region_id);
+            assert_eq!(object.object_kind, kind);
+            assert_eq!(object.file_size, size);
+        }
+        let unknown =
+            RemoteReadContext::default().object_for(&file, "p".into(), 42, ObjectKind::Parquet);
+        assert_eq!(unknown.time_window_start, 0);
     }
 
-    #[test]
-    fn test_parquet_identity_routes_unknown_window_to_zero() {
-        let object = RemoteObjectInfo::parquet(
-            None,
-            "p".to_string(),
-            1,
-            RegionId::new(1024, 1),
-            Timestamp::new_second(120),
-            None,
-            None,
+    #[tokio::test]
+    async fn test_read_slices_keeps_purposes_positions_and_empty_ranges() {
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let object = test_remote_object("p", 12);
+        memory.insert(&object, Bytes::from_static(b"abcdefghijkl"));
+        let cache: RemoteCacheRef = memory.clone();
+
+        let pieces = [
+            (SliceKind::Data, 8..12),
+            (SliceKind::Index, 0..4),
+            (SliceKind::Metadata, 4..8),
+            (SliceKind::Data, 8..12),
+            (SliceKind::Index, 0..0),
+            (SliceKind::Metadata, 4..20), // beyond the object: a miss
+        ];
+        let slots = read_slices(&cache, &object, &pieces).await;
+        assert_eq!(slots[0].as_deref(), Some(&b"ijkl"[..]));
+        assert_eq!(slots[1].as_deref(), Some(&b"abcd"[..]));
+        assert_eq!(slots[2].as_deref(), Some(&b"efgh"[..]));
+        assert_eq!(slots[3].as_deref(), Some(&b"ijkl"[..]));
+        assert_eq!(slots[4].as_deref(), Some(&b""[..]));
+        assert!(slots[5].is_none());
+
+        let reads = memory.reads();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(
+            reads[0].slices,
+            vec![
+                CacheSlice::Data(Some(8..12)),
+                CacheSlice::Index(0..4),
+                CacheSlice::Metadata(Some(4..8)),
+                CacheSlice::Data(Some(8..12)),
+                CacheSlice::Metadata(Some(4..20)),
+            ]
         );
-        assert_eq!(object.time_window_start, 0);
     }
 
     #[tokio::test]

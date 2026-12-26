@@ -172,8 +172,21 @@ impl FileCacheIndex {
 }
 
 impl FileCacheInner {
-    /// Returns the appropriate memory index for the given file type.
+    /// Returns the memory index that holds `file_type`.
+    ///
+    /// A data-only cache serves every data object it admits - a Parquet data file and each part
+    /// of a Narthex samples or series index artifact - from the one budget it was created with, so
+    /// they evict each other. The write cache keeps its own split, where a series index shares the
+    /// Puffin pool.
     fn index(&self, file_type: FileType) -> &FileCacheIndex {
+        if self.data_only {
+            return match file_type {
+                FileType::Puffin(_) => &self.puffin_index,
+                FileType::Parquet | FileType::Samples(_) | FileType::Series(_) => {
+                    &self.parquet_index
+                }
+            };
+        }
         match file_type {
             FileType::Parquet | FileType::Samples(_) => &self.parquet_index,
             FileType::Puffin(_) | FileType::Series(_) => &self.puffin_index,
@@ -214,7 +227,7 @@ impl FileCacheInner {
             let Some(key) = parse_index_key(entry.name()) else {
                 continue;
             };
-            if self.data_only && key.file_type != FileType::Parquet {
+            if self.data_only && !key.file_type.is_data_object() {
                 warn!("Ignoring the cached file {} in a data-only cache", key);
                 continue;
             }
@@ -609,9 +622,11 @@ impl FileCache {
 
     /// Creates a cache that serves whole data files and owns an independent directory.
     ///
-    /// Only Parquet files are admitted: every other file type has no capacity, so a write of that
-    /// type is rejected before a byte is staged. Background downloads stay out of this instance.
-    /// The byte gauge of the shared cache still follows the insertions and evictions here.
+    /// It admits the immutable objects of the read path - a Parquet data file and each part of a
+    /// Narthex samples or series index artifact - and holds them in one budget, so a part competes
+    /// for capacity with a Parquet file. A Puffin index has no capacity here, so a write of one is
+    /// rejected before a byte is staged. Background downloads stay out of this instance. The byte
+    /// gauge of the shared cache still follows the insertions and evictions here.
     pub(crate) fn new_data_only(
         local_store: ObjectStore,
         capacity: ReadableSize,
@@ -730,7 +745,7 @@ impl FileCache {
     /// Returns whether this cache serves files of `file_type`.
     pub(crate) fn is_file_type_enabled(&self, file_type: FileType) -> bool {
         if self.inner.data_only {
-            return file_type == FileType::Parquet;
+            return file_type.is_data_object();
         }
         self.inner
             .index(file_type)
@@ -1345,6 +1360,15 @@ impl fmt::Display for FileType {
 }
 
 impl FileType {
+    /// Whether this file type is a whole immutable data object of the read path.
+    ///
+    /// A data-only cache serves exactly these: Parquet data files and every part of a Narthex
+    /// samples or series index artifact. A Puffin index is a sidecar of a Parquet file, not a data
+    /// object, so it never enters one.
+    fn is_data_object(&self) -> bool {
+        matches!(self, Self::Parquet | Self::Samples(_) | Self::Series(_))
+    }
+
     /// Parses the file type from string.
     pub(crate) fn parse(s: &str) -> Option<FileType> {
         if let Some(part) = s.strip_suffix(".series") {

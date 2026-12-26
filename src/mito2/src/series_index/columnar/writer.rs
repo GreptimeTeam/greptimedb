@@ -124,6 +124,18 @@ impl ColumnarWriter {
         self.outputs.metrics = Some(metrics);
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_remote_write(&mut self, remote: crate::cache::remote_write::RemoteParts) {
+        self.outputs.remote = Some(Box::new(remote));
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_time_end(&mut self, end: Timestamp) {
+        if let Some(remote) = &mut self.outputs.remote {
+            remote.set_time_end(end);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         self.outputs.upload = Some(upload);
     }
@@ -156,14 +168,7 @@ impl ColumnarWriter {
             prefix,
             generation: file_id,
             parts: Vec::new(),
-            outputs: Outputs {
-                store,
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-                metrics: None,
-            },
+            outputs: Outputs::new(store),
             ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
                 slots: vec![usize::MAX; tags.len()],
@@ -538,6 +543,10 @@ impl ColumnarWriter {
         }
         let catalog_tail_size = trailer.file_length - trailer.catalog_start()?;
         self.outputs.commit().await;
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = self.outputs.remote.take() {
+            remote.commit(self.parts.iter().map(|part| part.file_size));
+        }
         Ok(ColumnarWriterOutput {
             file_size,
             num_series,

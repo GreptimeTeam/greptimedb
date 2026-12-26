@@ -101,14 +101,18 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 ## When you change X, also touch Y
 
 - **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
-  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
-  write cache misses, each range-read batch querying the cache once for one
-  physical object, and fall back to the object store for the ranges it cannot
-  answer. A merge output is shared only when the picker authorized a window:
+  feature only): a plugin may install a `RemoteCacheRef`. Scans read Parquet
+  data and Narthex part ranges after local cache misses and fetch only remaining
+  misses from storage. Narthex uses absolute part offsets and the logical file's
+  inclusive time upper bound for routing. Flush, series-index merge and frontend
+  ingestion share parts in the current natural TWCS window. Each part needs an
+  accepted upload, final file window and matching byte count before Finish.
+  Samples and Parquet compaction require a picker-authorized window:
   `PickerOutput.cache_window_start` reaches `CompactionUnit` and
   `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
-  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
-  cache. Local unit execution, including a fallback after a rejected remote
+  into a `RemoteWriteContext`. Parquet follows the picker's active window;
+  Narthex requires the planned natural window to still be current at write start.
+  Local unit execution, including a fallback after a rejected remote
   submission, authorizes nothing. Read routing may report an unknown window as
   `0`, but a write authorization only matches a successfully aligned window.
   The writer checks the bypass budget before splitting the upload into chunks.

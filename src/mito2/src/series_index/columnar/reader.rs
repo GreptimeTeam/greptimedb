@@ -36,6 +36,7 @@ use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
+    SliceKind,
 };
 use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
@@ -220,13 +221,19 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
-            if index.catalog_tail_size <= catalog::IO_CHUNK {
-                object.read(start..size).await.map(Some)
-            } else {
-                Ok(None)
+        let (header, tail) = futures::try_join!(
+            object.read(SliceKind::Metadata, 0..metadata::HEADER_SIZE),
+            async {
+                if index.catalog_tail_size <= catalog::IO_CHUNK {
+                    object
+                        .read(SliceKind::Metadata, start..size)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
             }
-        })
+        )
         .context(OpenDalSnafu)?;
         let version = metadata::validate_header(&header)?;
         let tail = tail.map(|tail| (start, tail));
@@ -723,6 +730,7 @@ impl ColumnarReader {
             cache.clone(),
             object.clone(),
             metadata::HEADER_SIZE..trailer.payload_end,
+            SliceKind::Index,
         );
         let root = load_metadata_page(
             cache.as_ref(),
@@ -755,7 +763,10 @@ async fn read_nonfinal_trailer(
         .filter(|&start| start >= metadata::HEADER_SIZE)
         .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
     let framing = reader
-        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+        .fetch(
+            SliceKind::Metadata,
+            vec![0..metadata::HEADER_SIZE, trailer_start..size],
+        )
         .await
         .context(OpenDalSnafu)?;
     require(
@@ -930,7 +941,10 @@ async fn fetch_leaf_pages(
         .iter()
         .map(|child| Ok(child.payload.offset..child.payload.end()?))
         .collect::<Result<Vec<_>>>()?;
-    reader.fetch(ranges).await.context(OpenDalSnafu)
+    reader
+        .fetch(SliceKind::Index, ranges)
+        .await
+        .context(OpenDalSnafu)
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
@@ -1000,7 +1014,10 @@ async fn load_metadata_page(
         move || async move {
             check_metadata_encoding(&reference)?;
             let bytes = reader
-                .read(reference.payload.offset..reference.payload.end()?)
+                .read(
+                    SliceKind::Index,
+                    reference.payload.offset..reference.payload.end()?,
+                )
                 .await
                 .context(OpenDalSnafu)?;
             decode_metadata_page(&reference, &bytes, depth, payload_end, &catalog)
@@ -1178,12 +1195,7 @@ impl PayloadWindow {
         // A single oversized chunk can span arbitrarily many pages. Keep its
         // original contiguous read instead of staging a second copy in pages.
         let (fetched, loaded) = if length > MERGE_READ_WINDOW {
-            let bytes = self
-                .area
-                .reader
-                .read(window.clone())
-                .await
-                .context(OpenDalSnafu)?;
+            let bytes = self.area.read(window.clone()).await.context(OpenDalSnafu)?;
             (bytes, length)
         } else {
             self.area.read_payload(window.clone()).await?
@@ -1451,7 +1463,7 @@ async fn prefetch_projection(
             stats.loaded_bytes(),
         ),
         None => {
-            let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
+            let payloads = area.fetch(ranges).await.context(OpenDalSnafu)?;
             let fetched = payloads.iter().map(|bytes| bytes.len() as u64).sum();
             (payloads, 1, fetched)
         }

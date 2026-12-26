@@ -57,11 +57,31 @@ pub(super) struct Outputs {
     pub(super) committed: bool,
     pub(crate) upload: Option<NarthexUpload>,
     pub(super) metrics: Option<Arc<PairWriteMetrics>>,
+    #[cfg(feature = "enterprise")]
+    pub(crate) remote: Option<Box<crate::cache::remote_write::RemoteParts>>,
 }
 impl Outputs {
+    pub(crate) fn new(store: ObjectStore) -> Self {
+        Self {
+            store,
+            active: None,
+            paths: Vec::new(),
+            committed: false,
+            upload: None,
+            metrics: None,
+            #[cfg(feature = "enterprise")]
+            remote: None,
+        }
+    }
+
     pub(super) async fn open(&mut self, path: String) -> Result<()> {
         let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.open));
         require(self.active.is_none(), "artifact output already open")?;
+        // Only the object-store path identifies a part, never its staging path.
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = &mut self.remote {
+            remote.open(&path);
+        }
         let path = if self.upload.is_some() {
             WriteCache::narthex_stage(&path)
         } else {
@@ -91,6 +111,10 @@ impl Outputs {
     }
     pub(super) async fn write(&mut self, bytes: Buffer) -> Result<()> {
         let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.write));
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = &self.remote {
+            remote.write(&bytes);
+        }
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
@@ -133,6 +157,8 @@ impl Outputs {
     }
 
     pub(super) async fn cleanup(&mut self) -> Result<()> {
+        #[cfg(feature = "enterprise")]
+        self.remote.take();
         if let Some(upload) = &mut self.upload {
             upload.clean().await;
         }
@@ -181,6 +207,8 @@ impl Drop for Outputs {
                 committed: true,
                 upload: self.upload.take(),
                 metrics: None,
+                #[cfg(feature = "enterprise")]
+                remote: None,
             };
             common_runtime::spawn_compact(async move {
                 if let Err(error) = owned.cleanup().await {
@@ -263,14 +291,7 @@ mod tests {
     #[tokio::test]
     async fn segmented_payload_crosses_chunk_boundary_in_order() {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
-        let mut outputs = Outputs {
-            store: store.clone(),
-            active: None,
-            paths: Vec::new(),
-            committed: false,
-            upload: None,
-            metrics: None,
-        };
+        let mut outputs = Outputs::new(store.clone());
         let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
         outputs.open("series".to_string()).await.unwrap();
         outputs.write(vec![1].into()).await.unwrap();
@@ -294,14 +315,9 @@ mod tests {
     async fn pair_times_follow_the_writer_across_tasks() {
         let first = Arc::new(PairWriteMetrics::default());
         let other = PairWriteMetrics::default();
-        let mut outputs = Outputs {
-            store: ObjectStore::new(object_store::services::Memory::default()).unwrap(),
-            active: None,
-            paths: Vec::new(),
-            committed: false,
-            upload: None,
-            metrics: Some(first.clone()),
-        };
+        let mut outputs =
+            Outputs::new(ObjectStore::new(object_store::services::Memory::default()).unwrap());
+        outputs.metrics = Some(first.clone());
         let _other_timer = other.samples();
         tokio::spawn(async move {
             outputs.open("series".into()).await.unwrap();
@@ -347,14 +363,8 @@ mod tests {
             .layer(layer);
         for fail_write in [true, false] {
             let metrics = Arc::new(PairWriteMetrics::default());
-            let mut outputs = Outputs {
-                store: store.clone(),
-                active: None,
-                paths: Vec::new(),
-                committed: false,
-                upload: None,
-                metrics: Some(metrics.clone()),
-            };
+            let mut outputs = Outputs::new(store.clone());
+            outputs.metrics = Some(metrics.clone());
             outputs.open(format!("series-{fail_write}")).await.unwrap();
             let result = if fail_write {
                 outputs
@@ -385,14 +395,7 @@ mod tests {
             "region/",
             store_api::storage::FileId::random(),
         );
-        let mut outputs = Outputs {
-            store: store.clone(),
-            active: None,
-            paths: Vec::new(),
-            committed: false,
-            upload: None,
-            metrics: None,
-        };
+        let mut outputs = Outputs::new(store.clone());
         outputs.open(format!("{dir}part-0.series")).await.unwrap();
         outputs.write(vec![1, 2, 3].into()).await.unwrap();
         outputs.close(FileType::Series(0)).await.unwrap();

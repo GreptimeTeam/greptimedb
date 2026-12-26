@@ -381,6 +381,22 @@ impl SamplesWriter {
         }
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_remote_write(&mut self, remote: crate::cache::remote_write::RemoteParts) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs {
+            outputs.remote = Some(Box::new(remote));
+        }
+    }
+
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn set_time_end(&mut self, end: common_time::Timestamp) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs
+            && let Some(remote) = &mut outputs.remote
+        {
+            remote.set_time_end(end);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -398,14 +414,7 @@ impl SamplesWriter {
             options,
             metadata,
             Destination::Store {
-                outputs: Outputs {
-                    store,
-                    active: None,
-                    paths: Vec::new(),
-                    committed: false,
-                    upload: None,
-                    metrics: None,
-                },
+                outputs: Outputs::new(store),
                 parts: Default::default(),
             },
             prefix,
@@ -1214,6 +1223,10 @@ impl SamplesWriter {
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
         }
         outputs.commit().await;
+        #[cfg(feature = "enterprise")]
+        if let Some(remote) = outputs.remote.take() {
+            remote.commit(parts.iter().map(|part| part.file_size));
+        }
         Ok((
             file_size,
             NarthexSamplesMeta {
@@ -1398,14 +1411,7 @@ mod tests {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
         (
             Destination::Store {
-                outputs: Outputs {
-                    store: store.clone(),
-                    active: None,
-                    paths: Vec::new(),
-                    committed: false,
-                    upload: None,
-                    metrics: None,
-                },
+                outputs: Outputs::new(store.clone()),
                 parts: Default::default(),
             },
             store,

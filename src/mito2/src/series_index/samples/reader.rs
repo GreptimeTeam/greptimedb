@@ -39,6 +39,7 @@ use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
+    SliceKind, SliceSpans,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::read::scan_util::SamplesReadMetrics;
@@ -465,7 +466,7 @@ impl SamplesReader {
             metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
-                .read(start..part.file_size)
+                .read(SliceKind::Metadata, start..part.file_size)
                 .await
                 .context(OpenDalSnafu)?;
             metrics.samples_part_footer_read += started.elapsed();
@@ -622,7 +623,9 @@ impl SamplesFormatReader for SamplesReader {
                     let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
-                    let groups = if let Some(id) = point {
+                    // Aligned page reads can include the neighboring groups, so the
+                    // shared cache needs their byte boundaries even for a point lookup.
+                    let groups = if let Some(id) = point.filter(|_| !reader.has_shared_cache()) {
                         Arc::new(tail_groups[part.part_id as usize].point(id)?)
                     } else {
                         let tail_groups = tail_groups.clone();
@@ -632,7 +635,19 @@ impl SamplesFormatReader for SamplesReader {
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
-                    let area = PartArea::new(reader.clone(), cache.clone(), object, 0..samples.parts[part.part_id as usize].file_size);
+                    let spans = if reader.has_shared_cache() {
+                        let meta = &samples.parts[part.part_id as usize];
+                        SliceSpans::samples(&groups, meta.file_size, meta.tail_size)
+                    } else {
+                        SliceSpans::Uniform(SliceKind::Data)
+                    };
+                    let area = PartArea::with_spans(
+                        reader.clone(),
+                        cache.clone(),
+                        object,
+                        0..samples.parts[part.part_id as usize].file_size,
+                        spans,
+                    );
                     // A full sample scan can stream adjacent groups with one bounded read.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
@@ -664,7 +679,7 @@ impl SamplesFormatReader for SamplesReader {
                                     && reserve_scan(window_reservation.as_ref(), (end - start) as usize).is_ok()
                                 {
                                     let started = Instant::now();
-                                    let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
+                                    let bytes = area.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
                                     ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
                                     metrics.payload_reads += 1;
@@ -763,8 +778,20 @@ impl SamplesFormatReader for SamplesReader {
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
                     metrics.columnar_metadata_wall += elapsed;
                     let group = &groups[index];
-                    let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
-                    let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
+                    let payload = PartArea::new(
+                        reader.clone(),
+                        cache.clone(),
+                        object.clone(),
+                        group.start..group.payload_end,
+                        SliceKind::Data,
+                    );
+                    let keys = PartArea::new(
+                        reader.clone(),
+                        cache.clone(),
+                        object.clone(),
+                        group.payload_end..group.key_end,
+                        SliceKind::Index,
+                    );
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
                     let leaves = futures::stream::iter(
                         (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
@@ -1219,7 +1246,10 @@ async fn load_metadata_page(
                 return Err(unsupported("sample metadata codec"));
             }
             let bytes = reader
-                .read(reference.payload.offset..reference.payload.end()?)
+                .read(
+                    SliceKind::Index,
+                    reference.payload.offset..reference.payload.end()?,
+                )
                 .await
                 .context(OpenDalSnafu)?;
             Page::decode(
@@ -1870,11 +1900,7 @@ async fn fetch_ranges(
     // every range lies inside exactly one merged read.
     let merged = merge_read_ranges(ranges, max_gap);
     metrics.payload_reads += 1;
-    let fetched = reader
-        .reader
-        .fetch(merged.clone())
-        .await
-        .context(OpenDalSnafu)?;
+    let fetched = reader.fetch(merged.clone()).await.context(OpenDalSnafu)?;
     metrics.columnar_payload_fetch_wall += started.elapsed();
     require(
         fetched.len() == merged.len(),
