@@ -4236,6 +4236,89 @@ mod tests {
             .await
     }
 
+    #[tokio::test]
+    async fn merge_scan_serializes_explain_verbose_from_statement_context() {
+        let request_ctx = QueryContext::arc();
+        let verbose_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        verbose_ctx.set_explain_verbose(true);
+        let ordinary_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        ordinary_ctx.set_explain_verbose(false);
+        let region_one = RegionId::new(1024, 1);
+        let region_two = RegionId::new(1024, 2);
+        let batch = || {
+            record_batch(
+                int64_schema(&["a", "b"]),
+                vec![
+                    Arc::new(Int64Vector::from_slice([11])) as _,
+                    Arc::new(Int64Vector::from_slice([12])) as _,
+                ],
+            )
+        };
+        let handler = Arc::new(TestRegionQueryHandler::new([
+            (region_one, batch()),
+            (region_two, batch()),
+        ]));
+        let session_state = SessionStateBuilder::new().build();
+        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
+        let schema = expected_int64_schema();
+        let verbose_exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "table"),
+            vec![region_one],
+            plan.clone(),
+            &schema,
+            handler.clone(),
+            verbose_ctx,
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+        let ordinary_exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "table"),
+            vec![region_two],
+            plan,
+            &schema,
+            handler.clone(),
+            ordinary_ctx,
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // A multi-statement request resets only the request context between statements;
+        // each deferred stage keeps the context of its own statement across execution
+        // and first poll.
+        let ordinary_stream = ordinary_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        request_ctx.set_explain_verbose(true);
+        let verbose_stream = verbose_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        request_ctx.set_explain_verbose(false);
+        verbose_stream.try_collect::<Vec<_>>().await.unwrap();
+        ordinary_stream.try_collect::<Vec<_>>().await.unwrap();
+
+        let serialized_explain_verbose = handler
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                request
+                    .header
+                    .as_ref()
+                    .and_then(|header| header.query_context.as_ref())
+                    .and_then(|query_context| query_context.explain.as_ref())
+                    .is_some_and(|explain| explain.verbose)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(vec![true, false], serialized_explain_verbose);
+    }
+
     fn assert_int64_batch(batch: &DfRecordBatch, values: (i64, i64)) {
         assert_eq!(batch.schema().as_ref(), &expected_int64_schema());
         let a = batch

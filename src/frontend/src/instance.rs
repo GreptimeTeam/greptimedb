@@ -922,6 +922,7 @@ impl Instance {
         );
         let mut stmt = stmts.remove(0);
         validate_analyze_stream_statement(&mut stmt)?;
+        query_ctx.set_explain_verbose(true);
         query_ctx.set_explain_format(AnalyzeFormat::JSON.to_string());
 
         let query_ctx = self.check_sql_permission(&stmt, &query_ctx).await?;
@@ -1086,11 +1087,15 @@ impl Instance {
 
                 let mut results = Vec::with_capacity(stmts.len());
                 for mut stmt in stmts {
-                    if let Err(e) = self.bind_pg_catalog_reads(&mut stmt, &query_ctx).await {
+                    let stmt_ctx = Arc::new(query_ctx.with_isolated_explain_options());
+                    let explain_verbose = is_explain_analyze_verbose(&stmt);
+                    stmt_ctx.set_explain_verbose(explain_verbose);
+                    query_ctx.set_explain_verbose(explain_verbose);
+                    if let Err(e) = self.bind_pg_catalog_reads(&mut stmt, &stmt_ctx).await {
                         results.push(Err(e));
                         break;
                     }
-                    let stmt_ctx = match self.check_sql_permission(&stmt, &query_ctx).await {
+                    let stmt_ctx = match self.check_sql_permission(&stmt, &stmt_ctx).await {
                         Ok(stmt_ctx) => stmt_ctx,
                         Err(e) => {
                             results.push(Err(e));
@@ -1098,10 +1103,11 @@ impl Instance {
                         }
                     };
 
-                    match self.query_statement(stmt.clone(), stmt_ctx).await {
+                    let result = self.query_statement(stmt.clone(), stmt_ctx.clone()).await;
+                    query_ctx.set_explain_verbose(stmt_ctx.explain_verbose());
+                    match result {
                         Ok(output) => {
-                            let output_result =
-                                query_interceptor.post_execute(output, query_ctx.clone());
+                            let output_result = query_interceptor.post_execute(output, stmt_ctx);
                             results.push(output_result);
                         }
                         Err(e) => {
@@ -1139,6 +1145,11 @@ impl Instance {
         query_ctx: QueryContextRef,
     ) -> Result<Output> {
         ensure!(!self.is_suspended(), error::SuspendedSnafu);
+        let request_ctx = query_ctx;
+        let query_ctx = Arc::new(request_ctx.with_isolated_explain_options());
+        let explain_verbose = stmt.as_ref().is_some_and(is_explain_analyze_verbose);
+        query_ctx.set_explain_verbose(explain_verbose);
+        request_ctx.set_explain_verbose(explain_verbose);
         let query_ctx = self.attach_flow_memory_scope(query_ctx)?;
         if let Some(stmt) = &stmt {
             self.check_unselected_database(stmt, &query_ctx).await?;
@@ -1203,6 +1214,7 @@ impl Instance {
             exec_with_timeout(timeout, exec, None).await
         };
 
+        request_ctx.set_explain_verbose(query_ctx.explain_verbose());
         result.and_then(|output| query_interceptor.post_execute(output, query_ctx))
     }
 
@@ -2692,6 +2704,149 @@ mod tests {
         }
 
         fn close(&self) {}
+    }
+
+    struct RecordingExplainVerboseInterceptor {
+        flags: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl SqlQueryInterceptor for RecordingExplainVerboseInterceptor {
+        type Error = Error;
+
+        fn post_execute(&self, output: Output, query_ctx: QueryContextRef) -> Result<Output> {
+            self.flags.lock().unwrap().push(query_ctx.explain_verbose());
+            Ok(output)
+        }
+    }
+
+    struct CapturingStatementContextInterceptor {
+        contexts: Arc<std::sync::Mutex<Vec<QueryContextRef>>>,
+    }
+
+    impl SqlQueryInterceptor for CapturingStatementContextInterceptor {
+        type Error = Error;
+
+        fn pre_execute(
+            &self,
+            _statement: Option<&Statement>,
+            _plan: Option<&LogicalPlan>,
+            query_ctx: QueryContextRef,
+        ) -> Result<()> {
+            self.contexts.lock().unwrap().push(query_ctx);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_explain_analyze_verbose_is_scoped_to_statement() -> TestResult<()> {
+        let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let interceptor = Arc::new(RecordingExplainVerboseInterceptor {
+            flags: flags.clone(),
+        });
+        let plugins = Plugins::new();
+        plugins.insert::<SqlQueryInterceptorRef<Error>>(interceptor);
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let query_ctx = test_query_ctx(1);
+        let results = instance
+            .do_query_inner(
+                "EXPLAIN ANALYZE VERBOSE SELECT 1; SELECT 2",
+                query_ctx.clone(),
+            )
+            .await;
+        assert_eq!(2, results.len());
+        for result in results {
+            result.expect("multi-statement query should execute successfully");
+        }
+        assert_eq!(vec![true, false], *flags.lock().unwrap());
+        assert!(!query_ctx.explain_verbose());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_explain_analyze_verbose_resets_before_denied_statement() -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let query_ctx = test_query_ctx(1);
+        let mut results = instance
+            .do_query_inner(
+                "EXPLAIN ANALYZE VERBOSE SELECT 1; SELECT * FROM denied",
+                query_ctx.clone(),
+            )
+            .await;
+        assert_eq!(2, results.len());
+        results.remove(0).expect("verbose statement should execute");
+        let err = results.remove(0).unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, err.status_code());
+        assert!(!query_ctx.explain_verbose());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_multi_statement_explain_verbose_survives_deferred_execution() -> TestResult<()> {
+        for (sql, expected) in [
+            ("EXPLAIN ANALYZE VERBOSE SELECT 1; SELECT 2", [true, false]),
+            ("SELECT 1; EXPLAIN ANALYZE VERBOSE SELECT 2", [false, true]),
+        ] {
+            let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let plugins = Plugins::new();
+            plugins.insert::<SqlQueryInterceptorRef<Error>>(Arc::new(
+                CapturingStatementContextInterceptor {
+                    contexts: contexts.clone(),
+                },
+            ));
+            let instance = test_instance_with_plugins(
+                test_table(1024, "source")?,
+                test_table(1025, "target")?,
+                plugins,
+            )
+            .await?;
+
+            let request_ctx = test_query_ctx(1);
+            let results = instance.do_query_inner(sql, request_ctx.clone()).await;
+            assert_eq!(2, results.len(), "{sql}");
+            for result in results {
+                result.expect("multi-statement query should execute successfully");
+            }
+
+            let captured = contexts.lock().unwrap().clone();
+            assert_eq!(2, captured.len(), "{sql}");
+            assert_eq!(
+                expected.to_vec(),
+                captured
+                    .iter()
+                    .map(|query_ctx| query_ctx.explain_verbose())
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
+            assert_eq!(expected[1], request_ctx.explain_verbose(), "{sql}");
+
+            request_ctx.set_explain_verbose(!expected[1]);
+            assert_eq!(!expected[1], request_ctx.explain_verbose(), "{sql}");
+            assert_eq!(
+                expected.to_vec(),
+                captured
+                    .iter()
+                    .map(|query_ctx| query_ctx.explain_verbose())
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
+        }
+
+        Ok(())
     }
 
     #[test]
