@@ -443,19 +443,6 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         );
     }
 
-    // `COMMENT ON COLUMN` updates only the table info, so a region may still carry an
-    // older comment of the same column.
-    let stored_comments = column_schemas
-        .iter()
-        .enumerate()
-        .map(|(idx, c)| {
-            (
-                c.name.as_str(),
-                (table_meta.column_ids.get(idx).copied(), c.column_comment()),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-
     let mut ordered_column_metadatas = Vec::with_capacity(column_metadata.len());
     let mut existing_names = HashSet::with_capacity(column_schemas.len());
 
@@ -494,14 +481,19 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         }
 
         let mut column_schema = col.column_schema.clone();
-        if let Some((stored_id, stored_comment)) = stored_comments.get(column_schema.name.as_str())
-            && stored_id.is_none_or(|id| id == col.column_id)
+        // `COMMENT ON COLUMN` updates only the table info, so a region may still carry an
+        // older comment of the same column.
+        if let Some(stored_idx) = table_meta.schema.column_index_by_name(&column_schema.name)
+            && table_meta
+                .column_ids
+                .get(stored_idx)
+                .is_none_or(|id| *id == col.column_id)
         {
-            match stored_comment {
+            match column_schemas[stored_idx].column_comment() {
                 Some(comment) => {
                     column_schema
                         .mut_metadata()
-                        .insert(COMMENT_KEY.to_string(), (*comment).clone());
+                        .insert(COMMENT_KEY.to_string(), comment.clone());
                 }
                 None => {
                     column_schema.mut_metadata().remove(COMMENT_KEY);
@@ -1483,7 +1475,14 @@ mod tests {
         stored_columns[1]
             .mut_metadata()
             .insert(COMMENT_KEY.to_string(), "set by COMMENT ON".to_string());
+        // A dropped field whose name the region reuses for a new column.
+        let mut dropped = ColumnSchema::new("c", ConcreteDataType::int32_datatype(), true);
+        dropped
+            .mut_metadata()
+            .insert(COMMENT_KEY.to_string(), "dropped".to_string());
+        stored_columns.push(dropped);
         table_meta.schema = Arc::new(Schema::new(stored_columns));
+        table_meta.column_ids.push(9);
         let table_ref = TableReference::full("test_catalog", "test_schema", "test_table");
 
         let with_comment = |name: &str, data_type, comment: &str| {
