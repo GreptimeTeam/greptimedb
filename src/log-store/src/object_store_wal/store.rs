@@ -1117,7 +1117,7 @@ impl ObjectStoreLogStore {
     /// written, creates that have not completed are dropped, and every caller
     /// still waiting for the store fails. Returns once the actor has exited.
     pub async fn crash(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.mark_stopped();
         let (response_tx, response_rx) = oneshot::channel();
         if self
             .command_tx
@@ -8609,6 +8609,31 @@ mod tests {
             timeout(WAIT, ticket).await.unwrap().unwrap();
             wait_until(|| store.append_budget.available_permits() == size).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_store_crash_fails_the_appends_that_wait_for_the_budget() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let first = entry(&store, region_id, "a1");
+        leave_budget_for(&store, &first);
+        store.hold_creates();
+        let _ticket = store.submit_batch(vec![first]).await.unwrap();
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ahead = store.submit_batch(vec![entry(&store, region_id, "a2")]);
+        assert!(futures::poll!(&mut ahead).is_pending());
+        let mut behind = store.submit_batch(vec![entry(&store, region_id, "a3")]);
+        assert!(futures::poll!(&mut behind).is_pending());
+
+        store.crash().await;
+        // The bytes of the dropped create go to the append ahead, which is
+        // not polled, so the one behind it fails only if the crash fails it.
+        assert_stopped(&timeout(WAIT, behind).await.unwrap().err().unwrap());
+        assert_stopped(&timeout(WAIT, ahead).await.unwrap().err().unwrap());
     }
 
     #[tokio::test]
