@@ -834,6 +834,8 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let rewritten = crate::optimizer::share_percentiles::share_percentiles(logical_plan)?;
+        let logical_plan = rewritten.as_ref().unwrap_or(logical_plan);
         if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
             && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
         {
