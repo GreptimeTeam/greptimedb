@@ -1882,6 +1882,7 @@ mod tests {
                     primary_key_encoding: api::v1::PrimaryKeyEncoding::Sparse.into(),
                 });
                 request.check_primary_key_encoding(&metadata).unwrap();
+                request.check_sparse_time_index(&metadata).unwrap();
             }
         }
         let empty = RecordBatch::new_empty(Arc::new(datatypes::arrow::datatypes::Schema::empty()));

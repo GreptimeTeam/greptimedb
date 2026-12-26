@@ -805,12 +805,7 @@ async fn test_sparse_put_rejects_null_time_index() {
         )
         .await
         .unwrap();
-    let metadata = engine
-        .get_region(region_id)
-        .unwrap()
-        .version()
-        .metadata
-        .clone();
+    let metadata = engine.get_region(region_id).unwrap().metadata();
     let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
 
     // A put with a null time index, in the second column or swapped with the field.
