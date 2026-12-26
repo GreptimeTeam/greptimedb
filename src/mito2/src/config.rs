@@ -249,8 +249,8 @@ pub struct MitoConfig {
     /// (`region_engine.mito.sst_meta_cache_size`) is accounted separately from
     /// `region_engine.mito.scan_memory_limit` and `query.memory_pool_size`.
     /// Partial aggregates use captured source containers without a single-instant
-    /// snapshot across partitions. Only sequential scans can combine metadata
-    /// and scanned rows.
+    /// snapshot across partitions. Sequential scans and unordered scans of
+    /// append-only tables can combine metadata with scanned rows.
     pub experimental_metadata_aggr: bool,
 
     pub gc: GcConfig,

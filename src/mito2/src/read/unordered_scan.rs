@@ -63,7 +63,7 @@ use crate::read::{ScannerMetrics, scan_util};
 /// by position. `MitoEngine::scan_batch` keeps the full layout through
 /// `ScanRegion::keep_fixed_columns`.
 pub struct UnorderedScan {
-    /// Exact and residual sources prepared for a term COUNT, if any.
+    /// Exact and residual sources prepared for a scalar aggregate, if any.
     statistics_split: Option<StatisticsSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
@@ -421,7 +421,7 @@ impl RegionScanner for UnorderedScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
-            // Prepared counts did not see the dynamic predicate.
+            // Prepared statistics did not see the dynamic predicate.
             self.statistics_split = None;
         }
         matched

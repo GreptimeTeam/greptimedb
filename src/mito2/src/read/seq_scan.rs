@@ -88,7 +88,7 @@ pub(crate) enum FlatReadMode {
 pub struct SeqScan {
     /// Shares narthex candidate discovery across batch-output partitions.
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
-    /// Exact and residual sources prepared for a scalar COUNT, if any.
+    /// Exact and residual sources prepared for a scalar aggregate, if any.
     statistics_split: Option<StatisticsSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.

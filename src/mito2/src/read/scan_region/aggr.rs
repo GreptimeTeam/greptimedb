@@ -242,16 +242,6 @@ async fn count_term_rows(
     Some(())
 }
 
-/// Whether `request` asks for a row count that term postings can answer.
-/// Only a scanner that consumes a statistics split can merge such a count
-/// with the residual scan of the files and memtables the postings don't cover.
-pub(crate) fn counts_term_rows(metadata: &RegionMetadata, request: &ScanRequest) -> bool {
-    request.metadata_aggr_hint.as_ref().is_some_and(|hint| {
-        hint.need_exact_rows && hint.required_columns.values().all(|flags| !flags.any())
-    }) && AggrFilters::new(metadata, &request.filters)
-        .is_some_and(|filters| filters.terms.is_some())
-}
-
 /// Validates that `hint` requests only statistics supported by this stage
 /// (row counts and/or time-index extrema).
 fn validate_hint(
@@ -2189,6 +2179,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_metadata_aggr_unordered_residual_ranges() {
+        use std::time::Instant;
+
+        use crate::read::range::RangeMeta;
+        use crate::read::scan_region::StreamContext;
+
+        let files = [1, 2, 1, 0].map(|num_row_groups| {
+            FileHandle::new(
+                FileMeta {
+                    num_row_groups,
+                    ..file(0, 10, 3, true).meta_ref().clone()
+                },
+                new_noop_file_purger(),
+            )
+        });
+        let memtables = vec![memtable((0, 1), None, 2), memtable((5, 7), None, 3)];
+        let mut input = input_with_memtables(files.to_vec(), &[], memtables).await;
+        input.append_mode = true;
+        input.skip_fixed_columns = true;
+        let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+        let ctx = StreamContext::with_ranges(input, ranges, Instant::now());
+        let residual = ctx.residual(&[1, 3]).unwrap();
+        assert!(residual.input.skip_fixed_columns);
+        assert_eq!(residual.query_start, ctx.query_start);
+        assert_eq!(
+            residual.input.file_ids(),
+            [files[1].file_id(), files[3].file_id()]
+        );
+        let ids: Vec<_> = residual
+            .ranges
+            .iter()
+            .map(|range| {
+                let group = range.row_group_indices[0];
+                assert_eq!(range.indices[0].index, group.index);
+                (group.index, group.row_group_index)
+            })
+            .collect();
+        // Two memtable ranges, then both groups of file 1, then all of file 3.
+        assert_eq!(ids, [(0, 0), (1, 0), (2, 0), (2, 1), (3, -1)]);
+    }
+
     /// Memtable ranges are bounded by their containers, never by the rows
     /// they held when captured.
     #[tokio::test]
@@ -2402,15 +2434,25 @@ mod tests {
     #[case::compact_only(true)]
     #[tokio::test]
     async fn test_metadata_aggr_cold_footer_budget(#[case] compact_only: bool) {
+        use std::time::Instant;
+
         use api::v1::OpType;
-        use datatypes::arrow::array::{TimestampMillisecondArray, UInt8Array};
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+        use datatypes::arrow::array::{AsArray, TimestampMillisecondArray, UInt8Array};
+        use datatypes::arrow::datatypes::TimestampMillisecondType;
         use datatypes::arrow::record_batch::RecordBatch;
+        use store_api::region_engine::RegionScanner;
         use store_api::storage::consts::OP_TYPE_COLUMN_NAME;
+        use table::table::scan::RegionScanExec;
 
         use crate::access_layer::{Metrics, OperationType, SstWriteRequest, WriteType};
         use crate::cache::{
             CacheManager, CacheStrategy, SstMetaPreparation, prepare_sst_meta_sync,
         };
+        use crate::read::range::RangeMeta;
+        use crate::read::scan_region::StreamContext;
+        use crate::read::unordered_scan::UnorderedScan;
         use crate::region::options::MergeMode;
         use crate::sst::FormatType;
         use crate::sst::parquet::WriteOptions;
@@ -2463,7 +2505,10 @@ mod tests {
                         fulltext_index_config: Default::default(),
                         bloom_filter_index_config: Default::default(),
                     },
-                    &WriteOptions::default(),
+                    &WriteOptions {
+                        row_group_size: 1,
+                        ..Default::default()
+                    },
                     &mut Metrics::new(WriteType::Flush),
                 )
                 .await
@@ -2595,5 +2640,34 @@ mod tests {
                 .await
                 .is_none()
         );
+
+        // The two over-budget files retain their original rows, including the
+        // duplicate timestamps in files 0 and 2 of this append-only region.
+        input.statistics_split = Some(split);
+        let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+        let mut scanner =
+            UnorderedScan::new(StreamContext::with_ranges(input, ranges, Instant::now()));
+        let stats = scanner.statistics_split_stats().unwrap().clone();
+        let split = scanner.take_statistics_split().unwrap();
+        assert_eq!(split.stats, stats);
+        assert_eq!(split.residual.properties().partitions[0].len(), 4);
+        let plan = RegionScanExec::new(split.residual, request, None).unwrap();
+        let batches = collect(Arc::new(plan), SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        let mut timestamps: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        timestamps.sort_unstable();
+        assert_eq!(timestamps, [1_000, 2_000, 10_000, 11_000]);
     }
 }

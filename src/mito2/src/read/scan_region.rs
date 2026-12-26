@@ -526,15 +526,6 @@ impl ScanRegion {
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
 
-    /// Returns true if the request is a row count that the term postings of
-    /// an append-mode region's files may answer.
-    fn may_split_term_count(&self) -> bool {
-        self.use_unordered_scan()
-            && self.experimental_metadata_aggr
-            && !self.ignore_fulltext_index
-            && aggr::counts_term_rows(&self.version.metadata, &self.request)
-    }
-
     /// Returns true if the region can use series scan for current request.
     fn use_series_scan(&self) -> bool {
         self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
@@ -605,11 +596,8 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan, and UnorderedScan for term counts, consume a split.
-        // Other scanners can still use a full count when every source is
-        // covered.
-        let allow_partial =
-            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+        // SeqScan and UnorderedScan can both preserve the residual ranges.
+        let allow_partial = !self.use_series_scan();
         let time_range = self.build_time_range_predicate();
         #[cfg(feature = "enterprise")]
         let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
@@ -2574,6 +2562,8 @@ pub struct StreamContext {
 
 /// Properties of the residual scanner of a statistics split: its rows are no
 /// longer the whole result, and it keeps the region identity of `parent`.
+/// Even when its sources have fixed row counts, reporting those counts as exact
+/// could let AggregateStatistics fold the aggregate without the metadata state.
 pub(crate) fn residual_properties(
     residual: ScannerProperties,
     parent: &ScannerProperties,
