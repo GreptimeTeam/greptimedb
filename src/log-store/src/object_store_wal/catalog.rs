@@ -27,12 +27,25 @@ use crate::error::{
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, sequence_floor};
 use crate::object_store_wal::format::{FooterEntry, RELEASE_REGION_ID};
 
+/// The footer of an indexed object and its place among the
+/// [descriptors](ObjectCatalog::descriptors_from) of the index.
+#[derive(Debug)]
+struct IndexedObject {
+    footer: Vec<FooterEntry>,
+    /// The difference between the positions of two indexed objects is the
+    /// number of descriptors of the indexed objects from the lower one up to
+    /// the higher one, excluding the higher one.
+    descriptor_position: usize,
+}
+
 /// Indexes objects by sequence and, per region, the objects that hold entries
 /// of that region, and counts the live segments of every object under the
 /// obsolete watermarks.
 #[derive(Debug, Default)]
 pub(crate) struct ObjectCatalog {
-    objects: BTreeMap<u64, Vec<FooterEntry>>,
+    objects: BTreeMap<u64, IndexedObject>,
+    /// The descriptor position after the last indexed object.
+    descriptor_end: usize,
     /// The objects that hold a segment of the region, as the sequence and
     /// the footer entry of the segment, keyed by the largest entry id of the
     /// segment. The entry ranges of a region increase strictly with the
@@ -139,7 +152,22 @@ impl ObjectCatalog {
                 .and_modify(|max| *max = (*max).max(entry.max_entry_id))
                 .or_insert(entry.max_entry_id);
         }
-        self.objects.insert(object_seq, footer);
+        // Recovery and the writer index objects in sequence order, so no
+        // position moves.
+        let descriptors = 1 + footer.len();
+        let mut descriptor_position = self.descriptor_end;
+        for (_, above) in self.objects.range_mut(object_seq..).rev() {
+            descriptor_position = above.descriptor_position;
+            above.descriptor_position += descriptors;
+        }
+        self.descriptor_end += descriptors;
+        self.objects.insert(
+            object_seq,
+            IndexedObject {
+                footer,
+                descriptor_position,
+            },
+        );
         Ok(())
     }
 
@@ -147,7 +175,12 @@ impl ObjectCatalog {
     /// returns the footer it held, or `None` if it was not indexed. The
     /// largest entry id of every region it held is kept.
     pub(crate) fn remove_object(&mut self, object_seq: u64) -> Option<Vec<FooterEntry>> {
-        let footer = self.objects.remove(&object_seq)?;
+        let footer = self.objects.remove(&object_seq)?.footer;
+        // Deletes start in sequence order, so only objects whose delete is in
+        // flight or failed are below.
+        for (_, below) in self.objects.range_mut(..object_seq) {
+            below.descriptor_position += 1 + footer.len();
+        }
         self.live_segments.remove(&object_seq);
         for entry in &footer {
             if let Some(objects) = self.regions.get_mut(&entry.region_id) {
@@ -311,11 +344,26 @@ impl ObjectCatalog {
     }
 
     /// Returns live regions blocking reclamation of objects older than the
-    /// newest `limit` objects. Already reclaimable objects awaiting deletion
-    /// do not cause more flushes. Sequence gaps do not count as objects.
-    /// Regions are deduplicated in order of the oldest object they pin.
-    pub(crate) fn flush_candidates(&self, limit: usize) -> Vec<RegionId> {
-        let Some((&last, _)) = self.objects.iter().rev().nth(limit) else {
+    /// newest objects that number at most `max_objects` and hold at most
+    /// `max_descriptors` [descriptors](Self::descriptors_from) together.
+    /// Already reclaimable objects awaiting deletion do not cause more
+    /// flushes. Sequence gaps do not count as objects. Regions are
+    /// deduplicated in order of the oldest object they pin.
+    pub(crate) fn flush_candidates(
+        &self,
+        max_objects: usize,
+        max_descriptors: usize,
+    ) -> Vec<RegionId> {
+        let first_exceeding =
+            self.objects
+                .iter()
+                .rev()
+                .enumerate()
+                .find(|(newer_objects, (_, object))| {
+                    *newer_objects >= max_objects
+                        || self.descriptor_end - object.descriptor_position > max_descriptors
+                });
+        let Some((_, (&last, _))) = first_exceeding else {
             return Vec::new();
         };
         let mut seen = HashSet::new();
@@ -326,36 +374,24 @@ impl ObjectCatalog {
             .collect()
     }
 
-    /// Returns how many of the newest objects, `limit` at most, hold no more
-    /// than `descriptors` [descriptors](Self::descriptors_from) together.
-    pub(crate) fn newest_objects(&self, limit: usize, descriptors: usize) -> usize {
-        let mut held = 0;
-        self.objects
-            .values()
-            .rev()
-            .take(limit)
-            .take_while(|footer| {
-                held += 1 + footer.len();
-                held <= descriptors
-            })
-            .count()
-    }
-
     /// Returns the descriptors the index keeps in memory for the objects from
-    /// `object_seq` on: one per object and one per segment.
+    /// `object_seq` on: one per object and one per segment. This is a lookup,
+    /// whatever the number of objects.
     pub(crate) fn descriptors_from(&self, object_seq: u64) -> usize {
         self.objects
             .range(object_seq..)
-            .map(|(_, footer)| 1 + footer.len())
-            .sum()
+            .next()
+            .map_or(0, |(_, first)| {
+                self.descriptor_end - first.descriptor_position
+            })
     }
 
-    /// Returns the regions with a live segment in the object `object_seq`.
+    /// Returns the regions with a live segment in the indexed object
+    /// `object_seq`.
     pub(crate) fn live_regions_in(&self, object_seq: u64) -> impl Iterator<Item = RegionId> + '_ {
-        self.objects
-            .get(&object_seq)
-            .into_iter()
-            .flatten()
+        self.objects[&object_seq]
+            .footer
+            .iter()
             .filter(|entry| self.is_live(entry))
             .map(|entry| entry.region_id)
     }
@@ -363,14 +399,14 @@ impl ObjectCatalog {
     /// Returns the regions with a live segment in any indexed object, see
     /// [`is_live`](Self::is_live).
     pub(crate) fn live_regions(&self) -> Vec<RegionId> {
-        self.flush_candidates(0)
+        self.flush_candidates(0, 0)
     }
 
     /// Iterates over the indexed objects ordered by object sequence.
     pub(crate) fn objects_in_order(&self) -> impl Iterator<Item = (u64, &[FooterEntry])> + '_ {
         self.objects
             .iter()
-            .map(|(&object_seq, footer)| (object_seq, footer.as_slice()))
+            .map(|(&object_seq, object)| (object_seq, object.footer.as_slice()))
     }
 }
 
@@ -401,7 +437,7 @@ mod tests {
         let a = RegionId::new(1, 1);
         let b = RegionId::new(1, 2);
         let mut catalog = ObjectCatalog::default();
-        assert!(catalog.flush_candidates(2).is_empty());
+        assert!(catalog.flush_candidates(2, usize::MAX).is_empty());
         catalog
             .insert_object(100, vec![footer_entry(a, 1, 2), footer_entry(b, 1, 1)])
             .unwrap();
@@ -409,25 +445,25 @@ mod tests {
             .insert_object(1_000, vec![footer_entry(b, 3, 3)])
             .unwrap();
         // Sequence gaps are not objects, and equality does not trigger flush.
-        assert!(catalog.flush_candidates(2).is_empty());
+        assert!(catalog.flush_candidates(2, usize::MAX).is_empty());
         catalog
             .insert_object(10_000, vec![footer_entry(b, 4, 4)])
             .unwrap();
-        assert_eq!(vec![a, b], catalog.flush_candidates(2));
+        assert_eq!(vec![a, b], catalog.flush_candidates(2, usize::MAX));
         catalog.obsolete(b, 1);
-        assert_eq!(vec![a], catalog.flush_candidates(2));
+        assert_eq!(vec![a], catalog.flush_candidates(2, usize::MAX));
         // A partially obsolete segment still pins the oldest object.
         catalog.obsolete(a, 1);
-        assert_eq!(vec![a], catalog.flush_candidates(2));
+        assert_eq!(vec![a], catalog.flush_candidates(2, usize::MAX));
         catalog.obsolete(a, 2);
         // Three physical objects remain, but only two need retention.
-        assert!(catalog.flush_candidates(2).is_empty());
+        assert!(catalog.flush_candidates(2, usize::MAX).is_empty());
         catalog.obsolete(b, 4);
-        assert!(catalog.flush_candidates(0).is_empty());
+        assert!(catalog.flush_candidates(0, usize::MAX).is_empty());
         catalog
             .insert_object(20_000, vec![footer_entry(RELEASE_REGION_ID, 5, 5)])
             .unwrap();
-        assert!(catalog.flush_candidates(0).is_empty());
+        assert!(catalog.flush_candidates(0, usize::MAX).is_empty());
     }
 
     #[test]
@@ -435,8 +471,6 @@ mod tests {
         let pinning = RegionId::new(1, 100);
         let wide = (1..=9).map(|n| RegionId::new(1, n)).collect::<Vec<_>>();
         let mut catalog = ObjectCatalog::default();
-        let candidates =
-            |catalog: &ObjectCatalog| catalog.flush_candidates(catalog.newest_objects(1_200, 30));
         catalog
             .insert_object(1, vec![footer_entry(pinning, 1, 1)])
             .unwrap();
@@ -444,8 +478,7 @@ mod tests {
             // Two objects of ten descriptors and the first one stay below the
             // threshold.
             if seq == 4 {
-                assert_eq!(22, catalog.descriptors_from(0));
-                assert!(candidates(&catalog).is_empty());
+                assert!(catalog.flush_candidates(1_200, 30).is_empty());
             }
             let footer = wide
                 .iter()
@@ -457,18 +490,17 @@ mod tests {
         let expected = std::iter::once(pinning)
             .chain(wide.iter().copied())
             .collect::<Vec<_>>();
-        assert_eq!(expected, candidates(&catalog));
+        assert_eq!(expected, catalog.flush_candidates(1_200, 30));
         for region_id in &wide {
             catalog.obsolete(*region_id, 2);
         }
-        assert_eq!(vec![pinning], candidates(&catalog));
+        assert_eq!(vec![pinning], catalog.flush_candidates(1_200, 30));
 
-        // The limit on objects still applies, and an object is a descriptor
-        // of its own.
-        assert_eq!(2, catalog.newest_objects(2, 30));
-        assert_eq!(2, catalog.newest_objects(1_200, 29));
-        assert_eq!(42, catalog.descriptors_from(0));
-        assert_eq!(30, catalog.descriptors_from(3));
+        // An object is a descriptor of its own: the newest three objects
+        // exceed 29, so object 3 has to go as well.
+        assert_eq!(expected, catalog.flush_candidates(1_200, 29));
+        // The limit on objects applies below the limit on descriptors.
+        assert_eq!(expected, catalog.flush_candidates(2, 30));
     }
 
     #[test]
@@ -483,7 +515,6 @@ mod tests {
             .unwrap();
         catalog.obsolete(a, 1);
         assert_eq!(vec![b], catalog.live_regions_in(1).collect::<Vec<_>>());
-        assert_eq!(0, catalog.live_regions_in(3).count());
     }
 
     #[test]
@@ -500,19 +531,19 @@ mod tests {
         }
         // Only the newest two objects may remain. A and B pin different old
         // objects, while A appears twice and C only pins the retained suffix.
-        assert_eq!(vec![a, b], catalog.flush_candidates(2));
-        assert_eq!(vec![a, b, c], catalog.flush_candidates(0));
+        assert_eq!(vec![a, b], catalog.flush_candidates(2, usize::MAX));
+        assert_eq!(vec![a, b, c], catalog.flush_candidates(0, usize::MAX));
         // Once A releases its oldest segment, B must precede A.
         catalog.obsolete(a, 1);
-        assert_eq!(vec![b, a], catalog.flush_candidates(2));
-        assert_eq!(vec![b, a, c], catalog.flush_candidates(0));
+        assert_eq!(vec![b, a], catalog.flush_candidates(2, usize::MAX));
+        assert_eq!(vec![b, a, c], catalog.flush_candidates(0, usize::MAX));
         catalog.obsolete(a, 2);
-        assert_eq!(vec![b], catalog.flush_candidates(2));
+        assert_eq!(vec![b], catalog.flush_candidates(2, usize::MAX));
         catalog.obsolete(b, 1);
         // The old objects still exist until deletion completes.
-        assert!(catalog.flush_candidates(2).is_empty());
-        assert_eq!(vec![c], catalog.flush_candidates(1));
-        assert!(catalog.flush_candidates(usize::MAX).is_empty());
+        assert!(catalog.flush_candidates(2, usize::MAX).is_empty());
+        assert_eq!(vec![c], catalog.flush_candidates(1, usize::MAX));
+        assert!(catalog.flush_candidates(usize::MAX, usize::MAX).is_empty());
     }
 
     #[test]
@@ -847,8 +878,9 @@ mod tests {
 
     /// Random appends, watermark moves, releases, drops, collections and
     /// recoveries give the reclaim boundary that a scan of the footers from
-    /// `from` gives, whatever `from` is, and the objects of a region that a
-    /// scan finds for a range of entry ids.
+    /// `from` gives, whatever `from` is, the descriptors that a scan counts
+    /// from there on, and the objects of a region that a scan finds for a
+    /// range of entry ids.
     #[test]
     fn test_catalog_matches_a_scan_of_the_footers() {
         let regions = (1..=6)
@@ -958,6 +990,18 @@ mod tests {
                     "seed {seed}, step {step}, from {from}"
                 );
                 boundary = expected;
+                for from in [from, boundary] {
+                    let scanned = catalog
+                        .objects_in_order()
+                        .filter(|(object_seq, _)| *object_seq >= from)
+                        .map(|(_, footer)| 1 + footer.len())
+                        .sum::<usize>();
+                    assert_eq!(
+                        scanned,
+                        catalog.descriptors_from(from),
+                        "seed {seed}, step {step}, from {from}"
+                    );
+                }
 
                 for region_id in regions.iter().chain([&RELEASE_REGION_ID]) {
                     let ceiling = written.get(region_id).copied().unwrap_or(0) + 2;
