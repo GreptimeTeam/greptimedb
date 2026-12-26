@@ -23,9 +23,12 @@
 //! row rather than one per source chunk. A consumer rebuilds a chunk chain by concatenating rows up
 //! to the one that carries `is_last`, which is what these tests do.
 
+use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use common_error::ext::{BoxedError, ErrorExt, PlainError};
 use common_error::status_code::StatusCode;
@@ -46,13 +49,15 @@ use datatypes::series::samples::{
 };
 use datatypes::series::time::{GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 
 use super::super::{
-    SendableEvaluatedSeriesStream, pack_evaluated_series, series_frame_ordering,
-    unpack_evaluated_series, unpack_raw_series,
+    PENDING_FLUSH_DELAY, PendingBatching, SendableEvaluatedSeriesStream, pack_evaluated_series,
+    pack_evaluated_series_with, series_frame_ordering, unpack_evaluated_series, unpack_raw_series,
 };
-use super::{df_source, evaluated_grid, evaluated_schema, schema};
+use super::{
+    CountingWake, df_source, evaluated_grid, evaluated_schema, expect_batch, poll_packed, schema,
+};
 
 /// Complete labels of the `cpu` metric on one host.
 fn labels(host: &str) -> SeriesLabels {
@@ -108,6 +113,98 @@ fn source(items: Vec<(Series, bool)>) -> SendableEvaluatedSeriesStream {
     Box::pin(futures_util::stream::iter(
         items.into_iter().map(Ok::<_, BoxedError>),
     ))
+}
+
+/// An evaluated source whose readiness the test drives: it yields queued chunks, then reports
+/// `Pending` until the next send or close.
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Result<(Series, bool), BoxedError>>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+struct EvaluatedSource {
+    state: Arc<Mutex<QueueState>>,
+}
+
+impl EvaluatedSource {
+    fn send(&self, item: Result<(Series, bool), BoxedError>) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.items.push_back(item);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn send_chunk(&self, chunk: (Series, bool)) {
+        self.send(Ok(chunk));
+    }
+
+    fn close(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+struct EvaluatedChannel {
+    state: Arc<Mutex<QueueState>>,
+    polls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+}
+
+impl Drop for EvaluatedChannel {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Stream for EvaluatedChannel {
+    type Item = Result<(Series, bool), BoxedError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        this.polls.fetch_add(1, Ordering::SeqCst);
+        let mut state = this.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = state.items.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if state.closed {
+            return Poll::Ready(None);
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn hand_driven_evaluated() -> (
+    SendableEvaluatedSeriesStream,
+    EvaluatedSource,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    let state = Arc::new(Mutex::new(QueueState::default()));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    (
+        Box::pin(EvaluatedChannel {
+            state: Arc::clone(&state),
+            polls: polls.clone(),
+            drops: drops.clone(),
+        }),
+        EvaluatedSource { state },
+        polls,
+        drops,
+    )
 }
 
 /// A counted source whose guard records when the packer releases its upstream stream.
@@ -1475,5 +1572,266 @@ fn a_cursor_on_one_grid_cannot_fill_a_builder_declaring_another() {
     assert!(
         error.to_string().contains("schema mismatch"),
         "refused for another reason: {error}"
+    );
+}
+
+/// A later pending period holds buffered evaluated rows until the shared deadline while the first
+/// pending period still publishes at once, and every row keeps its values, order, and finality.
+#[tokio::test(start_paused = true)]
+async fn evaluated_deadline_publishes_first_pending_at_once_and_batches_later_rows() {
+    let (input, source, polls, drops) = hand_driven_evaluated();
+    let mut packed: DfSendableRecordBatchStream = Box::pin(
+        pack_evaluated_series_with(input, evaluated_schema(), PendingBatching::Deadline)
+            .expect("the evaluated deadline stream builds"),
+    );
+    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+
+    let a = labels("a");
+    source.send_chunk((
+        series(&[(0, 2)], vec![Some(1.0), Some(2.0)], a.clone()),
+        true,
+    ));
+    let first = expect_batch(&mut packed, &waker, "first pending");
+    assert_eq!(1, first.num_rows());
+    assert_eq!(2, polls.load(Ordering::SeqCst), "one chunk and one Pending");
+    assert_eq!(
+        0,
+        wake.0.load(Ordering::SeqCst),
+        "the first pending publishes without a timer wake"
+    );
+
+    let b = labels("b");
+    let c = labels("c");
+    source.send_chunk((series(&[(2, 1)], vec![Some(3.0)], b.clone()), true));
+    source.send_chunk((series(&[(3, 1)], vec![Some(4.0)], c.clone()), true));
+    let wakes = wake.0.load(Ordering::SeqCst);
+    assert!(matches!(poll_packed(&mut packed, &waker), Poll::Pending));
+    assert_eq!(
+        5,
+        polls.load(Ordering::SeqCst),
+        "two chunks and one Pending poll"
+    );
+    assert_eq!(
+        wakes,
+        wake.0.load(Ordering::SeqCst),
+        "no wake before the deadline"
+    );
+    tokio::time::advance(PENDING_FLUSH_DELAY).await;
+    assert_eq!(
+        wake.0.load(Ordering::SeqCst) - wakes,
+        1,
+        "the deadline wakes the stream by itself"
+    );
+    let polls_before = polls.load(Ordering::SeqCst);
+    let second = expect_batch(&mut packed, &waker, "deadline flush");
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        polls_before,
+        "the deadline flush polls no source"
+    );
+    assert_eq!(2, second.num_rows());
+
+    let declared = first.schema();
+    let rows = drain(unpack(vec![first, second], declared)).await;
+    assert_eq!(3, rows.len());
+    assert!(rows.iter().all(|(_, is_last)| *is_last));
+    assert_eq!(rows[0].0.metric, a);
+    assert_eq!(positions(&rows[0].0), vec![0, 1]);
+    assert_eq!(values(&rows[0].0), vec![Some(1.0), Some(2.0)]);
+    assert_eq!(rows[1].0.metric, b);
+    assert_eq!(positions(&rows[1].0), vec![2]);
+    assert_eq!(values(&rows[1].0), vec![Some(3.0)]);
+    assert_eq!(rows[2].0.metric, c);
+    assert_eq!(positions(&rows[2].0), vec![3]);
+    assert_eq!(values(&rows[2].0), vec![Some(4.0)]);
+
+    source.close();
+    assert!(matches!(
+        poll_packed(&mut packed, &waker),
+        Poll::Ready(None)
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+/// EOF publishes rows held for an armed deadline without waiting for it.
+#[tokio::test(start_paused = true)]
+async fn evaluated_deadline_flushes_buffered_rows_at_eof_without_a_timer() {
+    let (input, source, polls, drops) = hand_driven_evaluated();
+    let mut packed: DfSendableRecordBatchStream = Box::pin(
+        pack_evaluated_series_with(input, evaluated_schema(), PendingBatching::Deadline)
+            .expect("the evaluated deadline stream builds"),
+    );
+    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+
+    source.send_chunk((series(&[(0, 1)], vec![Some(1.0)], labels("first")), true));
+    let first = expect_batch(&mut packed, &waker, "first pending");
+    assert_eq!(1, first.num_rows());
+
+    let tail = labels("tail");
+    source.send_chunk((series(&[(1, 1)], vec![Some(2.0)], tail.clone()), true));
+    assert!(
+        matches!(poll_packed(&mut packed, &waker), Poll::Pending),
+        "the buffered tail arms the deadline before EOF"
+    );
+    let polls_before_eof = polls.load(Ordering::SeqCst);
+    source.close();
+    let second = expect_batch(&mut packed, &waker, "EOF flush");
+    assert_eq!(1, second.num_rows());
+    assert_eq!(
+        polls_before_eof + 1,
+        polls.load(Ordering::SeqCst),
+        "EOF is observed in one source poll without waiting on the deadline"
+    );
+    let declared = first.schema();
+    let rows = drain(unpack(vec![first, second], declared)).await;
+    assert_eq!(2, rows.len());
+    assert_eq!(rows[1].0.metric, tail);
+    assert_eq!(positions(&rows[1].0), vec![1]);
+    assert_eq!(values(&rows[1].0), vec![Some(2.0)]);
+    assert!(rows[1].1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        poll_packed(&mut packed, &waker),
+        Poll::Ready(None)
+    ));
+}
+
+/// A source error after buffered rows reports once an armed deadline is pending, drops the buffer,
+/// and leaves no timer wait or wake behind.
+#[tokio::test(start_paused = true)]
+async fn evaluated_deadline_error_drops_buffer_without_a_timer() {
+    let (input, source, polls, drops) = hand_driven_evaluated();
+    let mut packed: DfSendableRecordBatchStream = Box::pin(
+        pack_evaluated_series_with(input, evaluated_schema(), PendingBatching::Deadline)
+            .expect("the evaluated deadline stream builds"),
+    );
+    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+
+    source.send_chunk((series(&[(0, 1)], vec![Some(1.0)], labels("first")), true));
+    expect_batch(&mut packed, &waker, "first pending");
+
+    let owner: Arc<str> = Arc::from("buffered-owner");
+    let weak = Arc::downgrade(&owner);
+    let buffered = SeriesLabels::try_new(Some(owner.clone()), vec![]).unwrap();
+    drop(owner);
+    source.send_chunk((series(&[(1, 1)], vec![Some(2.0)], buffered), true));
+    assert!(
+        matches!(poll_packed(&mut packed, &waker), Poll::Pending),
+        "the buffered row arms the deadline before the error"
+    );
+    let polls_armed = polls.load(Ordering::SeqCst);
+    let error = BoxedError::new(PlainError::new(
+        "source failed".into(),
+        StatusCode::Unsupported,
+    ));
+    source.send(Err(error));
+    let wakes = wake.0.load(Ordering::SeqCst);
+    let error = match poll_packed(&mut packed, &waker) {
+        Poll::Ready(Some(Err(error))) => error,
+        other => panic!("the error must surface at once, got {other:?}"),
+    };
+    assert!(error.to_string().contains("source failed"));
+    assert_eq!(
+        polls_armed + 1,
+        polls.load(Ordering::SeqCst),
+        "the error is the only source poll after the armed deadline"
+    );
+    assert_eq!(
+        wakes,
+        wake.0.load(Ordering::SeqCst),
+        "the error does not wait for or accept a timer wake"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(weak.upgrade().is_none(), "the buffered row is dropped");
+    assert!(matches!(
+        poll_packed(&mut packed, &waker),
+        Poll::Ready(None)
+    ));
+}
+
+/// The row bound publishes a full batch before the deadline; only the remaining row waits.
+#[tokio::test(start_paused = true)]
+async fn evaluated_deadline_publishes_row_cap_batch_before_deadline_and_tail_at_deadline() {
+    let (input, source, _polls, _drops) = hand_driven_evaluated();
+    let mut packed: DfSendableRecordBatchStream = Box::pin(
+        pack_evaluated_series_with(input, evaluated_schema(), PendingBatching::Deadline)
+            .expect("the evaluated deadline stream builds"),
+    );
+    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+
+    source.send_chunk((series(&[(0, 1)], vec![Some(0.0)], labels("seed")), true));
+    let seed = expect_batch(&mut packed, &waker, "seed pending");
+    assert_eq!(1, seed.num_rows());
+
+    const ROWS: usize = SeriesFrameBuilder::DEFAULT_MAX_ROWS + 1;
+    for index in 0..ROWS {
+        source.send_chunk((
+            series(
+                &[(index + 1, 1)],
+                vec![Some((index + 1) as f64)],
+                labels(&format!("h{index}")),
+            ),
+            true,
+        ));
+    }
+    let full = expect_batch(&mut packed, &waker, "row bound");
+    assert_eq!(SeriesFrameBuilder::DEFAULT_MAX_ROWS, full.num_rows());
+    assert!(matches!(poll_packed(&mut packed, &waker), Poll::Pending));
+    let wakes = wake.0.load(Ordering::SeqCst);
+    tokio::time::advance(PENDING_FLUSH_DELAY).await;
+    assert_eq!(
+        wake.0.load(Ordering::SeqCst) - wakes,
+        1,
+        "the deadline wakes the stream for the tail"
+    );
+    let tail = expect_batch(&mut packed, &waker, "deadline tail");
+    assert_eq!(1, tail.num_rows());
+
+    let declared = seed.schema();
+    let rows = drain(unpack(vec![seed, full, tail], declared)).await;
+    assert_eq!(ROWS + 1, rows.len());
+    assert_eq!(rows[0].0.metric, labels("seed"));
+    assert_eq!(positions(&rows[0].0), vec![0]);
+    assert_eq!(values(&rows[0].0), vec![Some(0.0)]);
+    assert!(rows[0].1);
+    for index in 0..ROWS {
+        let row = &rows[index + 1];
+        assert_eq!(row.0.metric, labels(&format!("h{index}")));
+        assert_eq!(positions(&row.0), vec![index + 1]);
+        assert_eq!(values(&row.0), vec![Some((index + 1) as f64)]);
+        assert!(row.1);
+    }
+}
+
+/// The default evaluated packer publishes every buffered pending period immediately and never arms a
+/// timer; only the opt-in deadline batching holds rows across pending periods.
+#[tokio::test(start_paused = true)]
+async fn evaluated_immediate_publishes_each_pending_without_a_timer() {
+    let (input, source, polls, _drops) = hand_driven_evaluated();
+    let mut packed = pack_evaluated_series(input, evaluated_schema())
+        .expect("the evaluated immediate stream builds");
+    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+
+    source.send_chunk((series(&[(0, 1)], vec![Some(1.0)], labels("a")), true));
+    let first = expect_batch(&mut packed, &waker, "first immediate");
+    assert_eq!(1, first.num_rows());
+    source.send_chunk((series(&[(1, 1)], vec![Some(2.0)], labels("b")), true));
+    let wakes = wake.0.load(Ordering::SeqCst);
+    let second = expect_batch(&mut packed, &waker, "second immediate");
+    assert_eq!(1, second.num_rows());
+    assert_eq!(
+        wakes,
+        wake.0.load(Ordering::SeqCst),
+        "an immediate flush publishes without a timer wake"
+    );
+    assert_eq!(
+        4,
+        polls.load(Ordering::SeqCst),
+        "two chunks and two polls returning Pending"
     );
 }
