@@ -16,7 +16,7 @@ use common_error::ext::RetryHint;
 use common_error::status_code::StatusCode;
 
 /// Returns whether an rskafka client error represents a transient transport/timeout failure.
-pub fn is_transient_rskafka_error(error: &rskafka::client::error::Error) -> bool {
+fn is_transient_rskafka_error(error: &rskafka::client::error::Error) -> bool {
     use rskafka::ConnectionError;
     use rskafka::client::error::{Error, RequestError};
 
