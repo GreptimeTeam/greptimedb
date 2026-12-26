@@ -65,7 +65,8 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::{
-    ColumnId, ConcreteDataType, FileId, RegionId, ScanReadPolicy, TimeSeriesRowSelector,
+    ColumnId, ConcreteDataType, FileId, RegionId, ScanReadPolicy, SequenceNumber,
+    TimeSeriesRowSelector,
 };
 pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapperRef};
 
@@ -2197,6 +2198,9 @@ pub struct SelectorResultValue {
     /// JSON2 projection is query-driven; the same parquet columns can produce
     /// different cached batches under different type hints.
     pub json_target_types: JsonTargetTypes,
+    /// Sequence the reader wrote into the cached rows, which a reader with another
+    /// sequence must not reuse. A foreign SST gets the sequence of the region reading it.
+    pub override_sequence: Option<SequenceNumber>,
 }
 
 impl SelectorResultValue {
@@ -2206,6 +2210,7 @@ impl SelectorResultValue {
             result: SelectorResult::PrimaryKey(result),
             read_cols,
             json_target_types: Arc::default(),
+            override_sequence: None,
         }
     }
 
@@ -2214,11 +2219,13 @@ impl SelectorResultValue {
         result: Vec<RecordBatch>,
         read_cols: ParquetReadColumns,
         json_target_types: JsonTargetTypes,
+        override_sequence: Option<SequenceNumber>,
     ) -> SelectorResultValue {
         SelectorResultValue {
             result: SelectorResult::Flat(result),
             read_cols,
             json_target_types,
+            override_sequence,
         }
     }
 

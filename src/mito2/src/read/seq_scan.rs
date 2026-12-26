@@ -966,9 +966,9 @@ pub(crate) async fn build_flat_sources(
     if !file_scan_tasks.is_empty() {
         file_ranges.extend(futures::future::try_join_all(file_scan_tasks).await?);
     }
-    // Picking the last row of each series in a row group before the merge is wrong only if
-    // a delete in another row group hides that row. The delete has the key of that row, so
-    // both are in this partition range. Memtables and other ranges do not report deletes.
+    // A delete in another row group can hide the row picked before the merge and drop the
+    // older put under it. The delete has the key of that row, so both are in this partition
+    // range. Memtables and other ranges do not report deletes.
     let pre_merge_last_row = stream_ctx.input.append_mode
         || (matches!(
             stream_ctx.input.series_row_selector,

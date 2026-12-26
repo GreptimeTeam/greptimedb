@@ -27,6 +27,7 @@ use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
 use crate::cache::SelectorResultKey;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::manifest::action::RegionEdit;
 use crate::read::scan_region::Scanner;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
@@ -551,6 +552,78 @@ async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
             );
         }
     }
+}
+
+/// A region reading another region's SST gives its rows a local sequence. Selector
+/// results cached by the owner region must not carry the owner's sequences into that read.
+#[tokio::test]
+async fn test_pre_merge_last_row_cache_keeps_foreign_file_sequence() {
+    let (_env, engine, owner_id, schema, _delete_schema) = new_merge_last_row_engine(true).await;
+    // Several writes give the owner's row a sequence above the reader's local ones.
+    for value in [1.0, 2.0, 10.0] {
+        put_rows(
+            &engine,
+            owner_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![value_row("a", value, 1000)],
+            },
+        )
+        .await;
+    }
+    flush_region(&engine, owner_id, None).await;
+    let scanner = last_row_scanner(&engine, owner_id).await;
+    assert_eq!(
+        vec![("a".to_string(), 10.0, 1000)],
+        last_row_values(&scan_last_row_batches(&scanner).await)
+    );
+    let owner_file = engine
+        .get_region(owner_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .map(|file| file.meta_ref().clone())
+        .next()
+        .unwrap();
+
+    let reader_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("sst_format", "flat")
+        .build();
+    engine
+        .handle_request(reader_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            reader_id,
+            RegionEdit {
+                files_to_add: vec![owner_file.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        reader_id,
+        Rows {
+            schema,
+            rows: vec![value_row("a", 20.0, 1000)],
+        },
+    )
+    .await;
+    flush_region(&engine, reader_id, None).await;
+
+    let scanner = last_row_scanner(&engine, reader_id).await;
+    assert_eq!(2, scanner.num_files());
+    assert_eq!(
+        vec![("a".to_string(), 20.0, 1000)],
+        last_row_values(&scan_last_row_batches(&scanner).await)
+    );
 }
 
 #[tokio::test]
