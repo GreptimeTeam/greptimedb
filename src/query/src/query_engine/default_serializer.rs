@@ -26,13 +26,15 @@ use datafusion::common::{DFSchema, DataFusionError, TableReference, not_impl_err
 use datafusion::error::Result;
 use datafusion::execution::context::SessionState;
 use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
-use datafusion::logical_expr::{Extension, LogicalPlan};
+use datafusion::logical_expr::{Extension, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_expr::Expr;
 use greptime_proto::substrait_extension::MergeScan as PbMergeScan;
+use promql::extension_plan::RawSeriesSource;
 use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 pub use substrait::DefaultSerializer;
 #[cfg(test)]
 use substrait::SubstraitPlan;
@@ -66,6 +68,87 @@ impl MergeScanSubstraitConsumer<'_> {
         decode_plan(Bytes::from(payload), self.session_state, true)
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    /// Binds the metric names a [`RawSeriesSource`] takes from the logical tables its scan reads.
+    ///
+    /// Such a source arrives as the statement that it has no names of its own, not as the names:
+    /// the scan's `__table_id` constraint already says which tables it reads, so this resolves each
+    /// id once, in the catalog of the engine decoding the plan, and checks that the answer is the
+    /// table the constraint names.
+    async fn bind_scanned_names(
+        &self,
+        node: Arc<dyn UserDefinedLogicalNode>,
+    ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
+        let Some(source) = node.as_any().downcast_ref::<RawSeriesSource>() else {
+            return Ok(node);
+        };
+        if !source.names_from_scan() {
+            return Ok(node);
+        }
+        let Some(manager) = &self.catalog_manager else {
+            return Err(DataFusionError::Plan(format!(
+                "RawSeriesSource for metric {:?} names its series after the logical tables its \
+                 scan reads, and this decoder has no catalog to resolve them",
+                source.metric_name()
+            )));
+        };
+        let (scan_table, ids) = source.scanned_tables()?;
+        // A bare or partial scan name states only the table, so the namespace the plan was planned
+        // in is the request's own.
+        let query_ctx = self.query_ctx();
+        let scanned = scan_table
+            .clone()
+            .resolve(query_ctx.current_catalog(), &query_ctx.current_schema());
+        let infos = manager
+            .table_infos_by_ids(&ids)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(BoxedError::new(error))))?;
+        if infos.len() != ids.len() {
+            return Err(DataFusionError::Plan(format!(
+                "the catalog answered {} tables for the {} ids a raw series source names",
+                infos.len(),
+                ids.len()
+            )));
+        }
+        let mut bindings = Vec::with_capacity(ids.len());
+        for (id, info) in ids.into_iter().zip(infos) {
+            let Some(info) = info else {
+                return Err(DataFusionError::Plan(format!(
+                    "the scan of a raw series source names logical table {id}, which this catalog \
+                     does not have"
+                )));
+            };
+            // The `__table_id` of a metric-engine physical table names one logical metric table of
+            // that table, in the namespace the scan reads, so anything else means the plan and this
+            // catalog disagree about the id.
+            let on_physical_table = info
+                .meta
+                .options
+                .extra_options
+                .get(LOGICAL_TABLE_METADATA_KEY)
+                .map(String::as_str);
+            if info.table_id() != id
+                || info.is_physical_table()
+                || info.meta.engine != METRIC_ENGINE_NAME
+                || info.catalog_name.as_str() != scanned.catalog.as_ref()
+                || info.schema_name.as_str() != scanned.schema.as_ref()
+                || on_physical_table != Some(scanned.table.as_ref())
+            {
+                return Err(DataFusionError::Plan(format!(
+                    "the scan of a raw series source names logical table {id}, which is not the \
+                     table {scan_table} of engine {METRIC_ENGINE_NAME} that id names"
+                )));
+            }
+            bindings.push((id, Arc::from(info.name.as_str())));
+        }
+        let bound = RawSeriesSource::try_new_with_bindings(
+            bindings,
+            source.tags().to_vec(),
+            source.fields().to_vec(),
+            source.input().clone(),
+        )?;
+        Ok(Arc::new(bound))
     }
 }
 
@@ -190,6 +273,7 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         };
         let input_plan = self.consume_rel(input_rel).await?;
         let plan = plan.with_exprs_and_inputs(plan.expressions(), vec![input_plan])?;
+        let plan = self.bind_scanned_names(plan).await?;
         Ok(LogicalPlan::Extension(Extension { node: plan }))
     }
 
@@ -325,7 +409,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use catalog::error::Result as CatalogResult;
+    use catalog::memory::MemoryCatalogManager;
     use catalog::{CatalogManager, RegisterTableRequest};
+    use catalog_api::table_source::dummy_catalog::DummyCatalogList as RegionCatalogList;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};
     use common_function::aggrs::aggr_wrapper::StateWrapper;
     use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
@@ -333,6 +419,7 @@ mod tests {
     use common_query::native_histogram::native_histogram_value_type;
     use common_time::Timezone;
     use datafusion::catalog::TableProvider;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::MemTable;
     use datafusion::logical_expr::Extension;
     use datafusion::optimizer::AnalyzerRule;
@@ -345,6 +432,7 @@ mod tests {
         DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit,
     };
     use datatypes::data_type::DataType;
+    use datatypes::prelude::ConcreteDataType;
     use futures::stream::BoxStream;
     use promql::extension_plan::{RangeManipulate, SeriesNormalize, UnionDistinctOn};
     use promql::functions::{
@@ -352,6 +440,9 @@ mod tests {
         NativeHistogramDrop, PromqlFloatToString,
     };
     use session::context::QueryContext;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    };
     use table::TableRef;
     use table::metadata::{TableId, TableInfoRef};
     use table::table::numbers::{NUMBERS_TABLE_NAME, NumbersTable};
@@ -939,6 +1030,27 @@ mod tests {
             .unwrap()
     }
 
+    /// The decoder a region reads a request's plan with: the engine's state, under the catalog and
+    /// schema of the request rather than DataFusion's own defaults, resolving tables through the
+    /// engine's catalog manager.
+    fn region_plan_decoder(
+        engine: &dyn crate::QueryEngine,
+        query_ctx: &QueryContextRef,
+    ) -> SubstraitPlanDecoderRef {
+        let mut state = SessionStateBuilder::new_from_existing(
+            engine
+                .engine_context(query_ctx.clone())
+                .unwrap()
+                .state()
+                .clone(),
+        )
+        .build();
+        let catalog = &mut state.config_mut().options_mut().catalog;
+        catalog.default_catalog = query_ctx.current_catalog().to_string();
+        catalog.default_schema = query_ctx.current_schema();
+        Arc::new(DefaultPlanDecoder::new(state, query_ctx).unwrap())
+    }
+
     /// Request catalog that resolves any table to a provider payload resolution must not use.
     fn request_catalog_list() -> Arc<dyn CatalogProviderList> {
         Arc::new(DummyCatalogList::with_table_provider(Arc::new(
@@ -1487,6 +1599,297 @@ mod tests {
         assert_eq!(fields.len(), 3);
         assert_eq!(fields[1].name(), "number");
         assert!(fields[1].is_nullable());
+    }
+
+    /// A shared raw source arrives without names: the scan's own constraint states which logical
+    /// tables it reads, so the decoder names them from the catalog that owns them.
+    #[tokio::test]
+    async fn test_serializer_binds_the_logical_tables_a_scan_names() {
+        let manager = catalog::memory::new_memory_catalog_manager().unwrap();
+        let schema = register_shared_metric_tables(&manager);
+        let query_ctx = QueryContext::arc();
+        let engine = QueryEngineFactory::new(
+            manager.clone(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        // A region reads the merge scan's input, not the wrapper the frontend plans above it.
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(shared_raw_source(&schema, &[1025, 4096], bare_scan_table())),
+        });
+
+        let decoded = region_plan_decoder(engine.as_ref(), &query_ctx)
+            .decode(
+                encode_plan(&plan),
+                Arc::new(RegionCatalogList::new_with_query_ctx(
+                    manager,
+                    query_ctx.clone(),
+                )),
+                false,
+            )
+            .await
+            .expect("the region resolves the tables its scan names");
+
+        let decoded_source = first_raw_source(&decoded);
+        let source = decoded_source
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .expect("the region plan holds a raw series source");
+        assert!(!source.names_from_scan());
+        assert_eq!(
+            &[(1025, Arc::from("cpu_a")), (4096, Arc::from("cpu_b"))],
+            source.bindings()
+        );
+        // The names came from the child plan the source carried, not from a copy of the ids.
+        assert_eq!(vec![1025, 4096], source.scanned_tables().unwrap().1);
+        let inputs = UserDefinedLogicalNode::inputs(source);
+        let [child] = inputs.as_slice() else {
+            panic!("the source reads one scan: {decoded}");
+        };
+        let LogicalPlan::TableScan(scan) = *child else {
+            panic!("the source reads its scan: {child}");
+        };
+        assert_eq!(PHYSICAL_METRIC_TABLE, scan.table_name.table());
+        assert_eq!(None, scan.table_name.catalog());
+    }
+
+    /// An id the catalog cannot answer as that physical table's logical table leaves the source
+    /// unnamed, which fails rather than running on a name nobody resolved.
+    #[tokio::test]
+    async fn test_serializer_refuses_a_scan_naming_another_table() {
+        let manager = catalog::memory::new_memory_catalog_manager().unwrap();
+        let schema = register_shared_metric_tables(&manager);
+        // Table 4097 belongs to another physical table, so the scan that names it contradicts the
+        // catalog.
+        register_metric_table(
+            &manager,
+            DEFAULT_SCHEMA_NAME,
+            4097,
+            "cpu_c",
+            Some("other_physical"),
+        );
+        let query_ctx = QueryContext::arc();
+        let engine = QueryEngineFactory::new(
+            manager.clone(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        let decoder = region_plan_decoder(engine.as_ref(), &query_ctx);
+        let catalog_list: Arc<dyn CatalogProviderList> = Arc::new(
+            RegionCatalogList::new_with_query_ctx(manager.clone(), query_ctx.clone()),
+        );
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(shared_raw_source(&schema, &[4097], bare_scan_table())),
+        });
+
+        let error = decoder
+            .decode(encode_plan(&plan), Arc::clone(&catalog_list), false)
+            .await
+            .expect_err("4097 is not a table of the scanned physical table");
+        assert!(
+            format!("{error:?}").contains("is not the table"),
+            "{error:?}"
+        );
+
+        // A scan of the same table name in another schema reads another table's series, so the ids
+        // the plan states do not name it there.
+        manager
+            .register_schema_sync(catalog::RegisterSchemaRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: "other_schema".to_string(),
+            })
+            .unwrap();
+        register_metric_table(&manager, "other_schema", 1024, PHYSICAL_METRIC_TABLE, None);
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(shared_raw_source(
+                &schema,
+                &[1025],
+                TableReference::partial("other_schema", PHYSICAL_METRIC_TABLE),
+            )),
+        });
+        let error = decoder
+            .decode(encode_plan(&plan), Arc::clone(&catalog_list), false)
+            .await
+            .expect_err("table 1025 is not a table of the other schema");
+        assert!(
+            format!("{error:?}").contains("is not the table"),
+            "{error:?}"
+        );
+
+        // An id no table has is refused the same way.
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(shared_raw_source(&schema, &[70_001], bare_scan_table())),
+        });
+        let error = decoder
+            .decode(encode_plan(&plan), catalog_list, false)
+            .await
+            .expect_err("no table 70001");
+        assert!(
+            format!("{error:?}").contains("which this catalog does not have"),
+            "{error:?}"
+        );
+    }
+
+    const PHYSICAL_METRIC_TABLE: &str = "physical_metric_table";
+
+    /// The bare name a planner writes for the scanned physical table, which the request's own
+    /// namespace resolves.
+    fn bare_scan_table() -> TableReference {
+        TableReference::bare(PHYSICAL_METRIC_TABLE)
+    }
+
+    /// One physical metric table and the two logical tables the shared scans below name.
+    fn register_shared_metric_tables(manager: &MemoryCatalogManager) -> SchemaRef {
+        let schema = register_metric_table(
+            manager,
+            DEFAULT_SCHEMA_NAME,
+            1024,
+            PHYSICAL_METRIC_TABLE,
+            None,
+        );
+        register_metric_table(
+            manager,
+            DEFAULT_SCHEMA_NAME,
+            1025,
+            "cpu_a",
+            Some(PHYSICAL_METRIC_TABLE),
+        );
+        register_metric_table(
+            manager,
+            DEFAULT_SCHEMA_NAME,
+            4096,
+            "cpu_b",
+            Some(PHYSICAL_METRIC_TABLE),
+        );
+        schema
+    }
+
+    /// Registers a metric-engine table and returns the schema of the scan that reads it: the
+    /// physical table when `physical` is `None`, one of its logical tables otherwise.
+    fn register_metric_table(
+        manager: &MemoryCatalogManager,
+        in_schema: &str,
+        table_id: TableId,
+        name: &str,
+        physical: Option<&str>,
+    ) -> SchemaRef {
+        let schema = Arc::new(datatypes::schema::Schema::new(vec![
+            datatypes::schema::ColumnSchema::new(
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                ConcreteDataType::uint32_datatype(),
+                false,
+            ),
+            datatypes::schema::ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            datatypes::schema::ColumnSchema::new(
+                "value",
+                ConcreteDataType::float64_datatype(),
+                true,
+            ),
+        ]));
+        let mut options = table::requests::TableOptions::default();
+        match physical {
+            Some(physical) => {
+                options
+                    .extra_options
+                    .insert(LOGICAL_TABLE_METADATA_KEY.to_string(), physical.to_string());
+            }
+            None => {
+                options
+                    .extra_options
+                    .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+            }
+        }
+        let meta = table::metadata::TableMetaBuilder::empty()
+            .schema(schema)
+            .primary_key_indices(vec![0])
+            .value_indices(vec![2])
+            .engine(METRIC_ENGINE_NAME.to_string())
+            .options(options)
+            .next_column_id(1024)
+            .build()
+            .unwrap();
+        let info = table::metadata::TableInfoBuilder::default()
+            .table_id(table_id)
+            .name(name.to_string())
+            .catalog_name(DEFAULT_CATALOG_NAME)
+            .schema_name(in_schema)
+            .meta(meta)
+            .build()
+            .unwrap();
+        let arrow = info.meta.schema.arrow_schema().clone();
+        assert!(
+            manager
+                .register_table_sync(RegisterTableRequest {
+                    catalog: DEFAULT_CATALOG_NAME.to_string(),
+                    schema: in_schema.to_string(),
+                    table_name: name.to_string(),
+                    table_id,
+                    table: table::test_util::EmptyTable::from_table_info(&info),
+                })
+                .unwrap()
+        );
+        arrow
+    }
+
+    /// The region half of a shared selector, as the frontend encodes it: a source that names each
+    /// chunk after the logical table its `__table_id` selects, over the scan of `table` whose
+    /// constraint states those ids.
+    fn shared_raw_source(
+        schema: &SchemaRef,
+        ids: &[u32],
+        table: TableReference,
+    ) -> RawSeriesSource {
+        let scan = LogicalPlanBuilder::scan_with_filters(
+            table,
+            Arc::new(LogicalTableSource::new(Arc::clone(schema))),
+            None,
+            vec![
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .in_list(ids.iter().map(|id| lit(*id)).collect(), false),
+            ],
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        RawSeriesSource::try_new(
+            Arc::from("cpu_a"),
+            vec!["host".to_string(), "__name__".to_string()],
+            vec!["value".to_string()],
+            scan,
+        )
+        .unwrap()
+        .with_names_from_scan()
+    }
+
+    /// The one raw source a decoded region plan holds.
+    fn first_raw_source(plan: &LogicalPlan) -> Arc<dyn UserDefinedLogicalNode> {
+        let mut found = None;
+        // Visiting a logical plan has no fallible step of its own.
+        let _ = plan.apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && extension.node.as_any().is::<RawSeriesSource>()
+            {
+                found = Some(Arc::clone(&extension.node));
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        found.expect("the region plan holds a raw series source")
     }
 
     /// Type variation extensions keep being rejected while decoding.

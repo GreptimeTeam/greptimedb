@@ -280,6 +280,13 @@ fn plan_raw_series_source(
     target_partitions: usize,
     adaptive: bool,
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
+    if source.names_from_scan() && !source.restores_bound_names() {
+        return Err(DataFusionError::Plan(format!(
+            "RawSeriesSource for metric {:?} names its series after the logical tables its scan \
+             reads, and this plan names none of them",
+            source.metric_name()
+        )));
+    }
     let [input] = physical_inputs else {
         return Err(DataFusionError::Plan(
             "RawSeriesSource requires exactly one physical input".into(),
@@ -468,7 +475,7 @@ mod tests {
 
     use super::{
         METRIC_NAME, PromExtensionPlanner, SeriesScanExec, fused_scan_width, normalize_raw_union,
-        plan_fused_series, series_scan_width,
+        plan_fused_series, plan_raw_series_source, series_scan_width,
     };
     use crate::extension_plan::{
         FusedSeries, FusedSeriesBinding, RowSeriesSource, SeriesRepartitionExec, SeriesRouting,
@@ -761,6 +768,31 @@ mod tests {
             .expect_err("a region scan has no series to answer without the bound name");
         assert!(
             error.to_string().contains("binds no metric name"),
+            "the refusal names what is missing: {error}"
+        );
+    }
+
+    /// A source that names its series after its scan has no names until someone resolves them, so
+    /// a plan that reaches this planner without them is refused rather than run on the placeholder.
+    #[test]
+    fn scan_named_source_without_resolved_names_is_refused() {
+        let source = crate::extension_plan::RawSeriesSource::try_new(
+            Arc::from("cpu"),
+            vec![],
+            vec!["val".to_string()],
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::empty()),
+            }),
+        )
+        .expect("the source declares its frame")
+        .with_names_from_scan();
+        let child: Arc<dyn ExecutionPlan> = region_scan_with(vec![range(64)], 1);
+
+        let error = plan_raw_series_source(&source, &[child], 4, false)
+            .expect_err("the names of the scan are not resolved");
+        assert!(
+            error.to_string().contains("names none of them"),
             "the refusal names what is missing: {error}"
         );
     }

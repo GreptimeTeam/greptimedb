@@ -38,11 +38,12 @@ use common_query::series_frame::{
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{DFSchema, DFSchemaRef, ScalarValue, TableReference};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
-use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::utils::{split_binary, split_conjunction};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -65,6 +66,7 @@ use greptime_proto::substrait_extension::RawSeriesSource as RawSeriesSourceProto
 use mito_codec::error::InvalidDensePrimaryKeySnafu;
 use mito_codec::row_converter::{DensePrimaryKeyCodec, SortField, SparsePrimaryKeyCodec};
 use prost::Message;
+use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RawLabelSource, RawSeriesStream, SendableRawSeriesStream};
 use store_api::storage::consts::ReservedColumnId;
 use table::table::scan::SeriesScanExec;
@@ -83,6 +85,10 @@ use crate::source::materialize_raw_labels;
 /// contiguous, while the finer key-then-time order of the scan is not repeated here.
 const ORDERING: SeriesOrdering = SeriesOrdering::Contiguous;
 const WIRE_VERSION: u32 = 1;
+/// The binding version that carries no name: the runner of the plan names each chunk.
+const SCAN_NAMES_VERSION: u32 = 2;
+/// The reserved column a scan of a metric-engine physical table holds its logical table ids in.
+const TABLE_ID_COLUMN: &str = DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 const METRIC_NAME: &str = "__name__";
 
 /// The logical table-id to metric-name bindings of a source.
@@ -99,7 +105,7 @@ impl fmt::Debug for BoundNames {
 }
 
 /// The logical node: one table scan bound to one metric name or several bound metric names.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RawSeriesSource {
     metric_name: Arc<str>,
     /// Logical table id to metric name bindings sorted by table id, query-side only. Empty for a
@@ -117,6 +123,10 @@ pub struct RawSeriesSource {
     /// arrives; standalone passes the logical plan to the region without serializing it, so the
     /// flag would otherwise reach the region too.
     merges_label_sets: bool,
+    /// Whether each chunk's metric name is the name of the logical table its `__table_id` selects,
+    /// resolved where the plan runs; see [`Self::with_names_from_scan`]. Such a source crossed the
+    /// wire without a name or a binding, and physical planning refuses one that still has neither.
+    names_from_scan: bool,
     input: LogicalPlan,
     schema: DFSchemaRef,
 }
@@ -139,6 +149,7 @@ impl RawSeriesSource {
             tags,
             fields,
             merges_label_sets: false,
+            names_from_scan: false,
             input,
             schema,
         })
@@ -147,10 +158,11 @@ impl RawSeriesSource {
     /// Binds one scan to several logical metric tables on one physical table. Each chunk's
     /// primary key names its logical table id, which selects the metric name for its labels.
     ///
-    /// The binding list is kept query-side and is not part of the wire binding; a serialized source
-    /// carries the placeholder name and tags for the region scan, and a distributed planner puts
-    /// the restoring node above the merge scan. The caller lists `__name__` in `tags` when the
-    /// selector publishes the metric name.
+    /// The binding list is kept query-side and is not part of the wire binding; a distributed
+    /// planner either restores it above its merge scan ([`Self::for_regions`]) or, for a source a
+    /// proven cut hands a producer, encodes the scan's own names as a marker
+    /// ([`Self::with_names_from_scan`]). The caller lists `__name__` in `tags` when the selector
+    /// publishes the metric name.
     pub fn try_new_with_bindings(
         mut bindings: Vec<(u32, Arc<str>)>,
         tags: Vec<String>,
@@ -189,8 +201,21 @@ impl RawSeriesSource {
         self.merges_label_sets
     }
 
-    /// This source as a region runs it: the region answers its own stored series, and the label-set
-    /// merge stays with the planner above the regions.
+    /// Names each chunk after the logical table its `__table_id` selects, resolved by whoever runs
+    /// the scan from its catalog through the scan's own constraint. A source that stays in process
+    /// keeps its binding list, so a caller never resolves names the plan already states.
+    pub fn with_names_from_scan(mut self) -> Self {
+        self.names_from_scan = true;
+        self
+    }
+
+    /// Whether this source's names are the logical tables its scan reads.
+    pub fn names_from_scan(&self) -> bool {
+        self.names_from_scan
+    }
+
+    /// This source as a region runs it: the region answers its own stored series, and both the
+    /// label-set merge and the bound names stay with the planner above the regions.
     pub fn for_regions(&self) -> Self {
         Self {
             metric_name: Arc::clone(&self.metric_name),
@@ -198,6 +223,7 @@ impl RawSeriesSource {
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: false,
+            names_from_scan: false,
             input: self.input.clone(),
             schema: Arc::clone(&self.schema),
         }
@@ -245,23 +271,63 @@ impl RawSeriesSource {
         &self.input
     }
 
-    /// Encodes only the binding; Substrait carries the input plan separately.
+    /// The table the scan below this source reads, with the logical table ids its `__table_id`
+    /// constraint names, ascending and without duplicates.
+    ///
+    /// The constraint is the plan's only statement of which tables the scan reads, so the ids are
+    /// read from it rather than carried a second time.
+    pub fn scanned_tables(&self) -> DataFusionResult<(&TableReference, Vec<u32>)> {
+        let LogicalPlan::TableScan(scan) = &self.input else {
+            return Err(DataFusionError::Plan(format!(
+                "the raw series source for metric {:?} names its series after its scan, and its \
+                 input is not a table scan",
+                self.metric_name
+            )));
+        };
+        let mut ids = Vec::new();
+        for filter in &scan.filters {
+            ids.extend(table_ids_of(filter)?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Err(DataFusionError::Plan(format!(
+                "the scan below the raw series source for metric {:?} names no logical table id",
+                self.metric_name
+            )));
+        }
+        Ok((&scan.table_name, ids))
+    }
+
+    /// Encodes only the binding; Substrait carries the input plan separately. A source whose names
+    /// come from its scan states that in [`SCAN_NAMES_VERSION`] without a name, so neither side has
+    /// to agree on a placeholder.
     pub fn serialize(&self) -> Vec<u8> {
         RawSeriesSourceProto {
-            version: WIRE_VERSION,
-            metric_name: self.metric_name.to_string(),
+            version: if self.names_from_scan {
+                SCAN_NAMES_VERSION
+            } else {
+                WIRE_VERSION
+            },
+            metric_name: if self.names_from_scan {
+                String::new()
+            } else {
+                self.metric_name.to_string()
+            },
             tags: self.tags.clone(),
             fields: self.fields.clone(),
         }
         .encode_to_vec()
     }
 
-    /// Decodes a binding with a placeholder, replaced when Substrait restores the child.
+    /// Decodes a binding with a placeholder, replaced when Substrait restores the child. A
+    /// [`SCAN_NAMES_VERSION`] binding names itself from its scan and binds nothing yet, so a name in
+    /// that encoding contradicts its own statement and is refused.
     pub fn deserialize(bytes: &[u8]) -> DataFusionResult<Self> {
         let binding = RawSeriesSourceProto::decode(bytes).map_err(|error| {
             DataFusionError::Substrait(format!("Failed to deserialize RawSeriesSource: {error}"))
         })?;
-        if binding.version != WIRE_VERSION {
+        if binding.version != WIRE_VERSION && binding.version != SCAN_NAMES_VERSION {
             return Err(DataFusionError::Substrait(format!(
                 "Unsupported RawSeriesSource version: {}",
                 binding.version
@@ -271,6 +337,18 @@ impl RawSeriesSource {
             produce_one_row: false,
             schema: Arc::new(DFSchema::empty()),
         });
+        if binding.version == SCAN_NAMES_VERSION {
+            if !binding.metric_name.is_empty() {
+                return Err(DataFusionError::Substrait(
+                    "a scan-named RawSeriesSource binding carries a metric name".to_string(),
+                ));
+            }
+            // No name travels, and the scan whose table ids state the names arrives with the child.
+            return Ok(
+                Self::try_new(Arc::from(""), binding.tags, binding.fields, input)?
+                    .with_names_from_scan(),
+            );
+        }
         Self::try_new(
             Arc::from(binding.metric_name),
             binding.tags,
@@ -312,6 +390,98 @@ impl RawSeriesSource {
     }
 }
 
+/// The logical table ids `expr` states for the scan's rows.
+///
+/// An equality and a non-negated `IN` list of the reserved column state one id each, and a
+/// disjunction states the ids of all of its sides. A disjunction over other columns is the ordinary
+/// label predicate it looks like and states none; any other use of the column, and a disjunction
+/// whose sides do not all state ids, is refused rather than read as naming fewer tables.
+fn table_ids_of(expr: &Expr) -> DataFusionResult<Vec<u32>> {
+    match expr {
+        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+            let mut ids = Vec::new();
+            for conjunct in split_conjunction(expr) {
+                ids.extend(table_ids_of(conjunct)?);
+            }
+            Ok(ids)
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq && names_table_id(&binary.left) => {
+            Ok(vec![table_id_literal(&binary.right)?])
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq && names_table_id(&binary.right) => {
+            Ok(vec![table_id_literal(&binary.left)?])
+        }
+        Expr::InList(list) if names_table_id(&list.expr) => {
+            if list.negated {
+                return Err(DataFusionError::Plan(format!(
+                    "the scan's `{TABLE_ID_COLUMN}` constraint {expr} names the tables not to read"
+                )));
+            }
+            list.list.iter().map(table_id_literal).collect()
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+            let sides = split_binary(expr, Operator::Or);
+            let mut ids = Vec::new();
+            let mut stating = 0;
+            for side in &sides {
+                let side_ids = table_ids_of(side)?;
+                stating += usize::from(!side_ids.is_empty());
+                ids.extend(side_ids);
+            }
+            if stating == 0 || stating == sides.len() {
+                return Ok(ids);
+            }
+            Err(DataFusionError::Plan(format!(
+                "the scan's `{TABLE_ID_COLUMN}` constraint {expr} names the tables of only some \
+                 sides"
+            )))
+        }
+        // Another column's predicate says nothing about which tables the scan reads.
+        _ if !mentions_table_id(expr) => Ok(Vec::new()),
+        _ => Err(DataFusionError::Plan(format!(
+            "the scan's `{TABLE_ID_COLUMN}` constraint {expr} is not a form this source reads"
+        ))),
+    }
+}
+
+/// Whether `expr` is the reserved `__table_id` column.
+fn names_table_id(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(column) if column.name == TABLE_ID_COLUMN)
+}
+
+/// Whether `expr` mentions the reserved `__table_id` column at all.
+fn mentions_table_id(expr: &Expr) -> bool {
+    // Walking an expression has no fallible step of its own.
+    expr.exists(|expr| Ok(names_table_id(expr)))
+        .unwrap_or(false)
+}
+
+/// The logical table id a literal states.
+///
+/// The plan states the id in whichever integer type the side that wrote it used, so every integer
+/// literal is accepted and the value must fit the 32-bit logical table id.
+fn table_id_literal(expr: &Expr) -> DataFusionResult<u32> {
+    let id = match expr {
+        Expr::Literal(value, _) => match value {
+            ScalarValue::Int8(value) => value.map(i64::from),
+            ScalarValue::Int16(value) => value.map(i64::from),
+            ScalarValue::Int32(value) => value.map(i64::from),
+            ScalarValue::Int64(value) => *value,
+            ScalarValue::UInt8(value) => value.map(i64::from),
+            ScalarValue::UInt16(value) => value.map(i64::from),
+            ScalarValue::UInt32(value) => value.map(i64::from),
+            ScalarValue::UInt64(value) => value.and_then(|value| i64::try_from(value).ok()),
+            _ => None,
+        },
+        _ => None,
+    };
+    id.and_then(|id| u32::try_from(id).ok()).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "the scan's `{TABLE_ID_COLUMN}` constraint names {expr}, which is not a logical table id"
+        ))
+    })
+}
+
 fn series_schema(fields: &[String]) -> Arc<SeriesSchema> {
     Arc::new(SeriesSchema {
         fields: fields
@@ -342,6 +512,7 @@ impl PartialOrd for RawSeriesSource {
             &self.tags,
             &self.fields,
             self.merges_label_sets,
+            self.names_from_scan,
         )
             .partial_cmp(&(
                 &other.metric_name,
@@ -349,6 +520,7 @@ impl PartialOrd for RawSeriesSource {
                 &other.tags,
                 &other.fields,
                 other.merges_label_sets,
+                other.names_from_scan,
             ))
             .and_then(|ordering| match ordering {
                 std::cmp::Ordering::Equal => self.input.partial_cmp(&other.input),
@@ -385,6 +557,9 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
         if self.merges_label_sets {
             write!(f, ", identity=label_set")?;
         }
+        if self.names_from_scan {
+            write!(f, ", names=scan")?;
+        }
         if !self.bindings.0.is_empty() {
             write!(f, ", bindings={}", self.bindings.0.len())?;
         }
@@ -407,6 +582,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: self.merges_label_sets,
+            names_from_scan: self.names_from_scan,
             input: inputs.swap_remove(0),
             schema: Arc::clone(&self.schema),
         })
@@ -926,10 +1102,12 @@ pub(crate) mod tests {
     use common_recordbatch::EmptyRecordBatchStream;
     use datafusion::arrow::array::Float64Array;
     use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
-    use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
-    use datafusion::logical_expr::EmptyRelation;
+    use datafusion::logical_expr::{
+        EmptyRelation, LogicalPlanBuilder, LogicalTableSource, cast, col, lit,
+    };
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::execution_plan::{
@@ -966,6 +1144,8 @@ pub(crate) mod tests {
 
     const FIXTURE: &str =
         include_str!("../../../../tests/compatibility/wire/raw_series_source/v1_payload.hex");
+    const SCAN_NAMES_FIXTURE: &str =
+        include_str!("../../../../tests/compatibility/wire/raw_series_source/v2_payload.hex");
 
     /// The one field the fixtures below scan, which is also the field this node declares.
     const FIELD: &str = "value";
@@ -975,7 +1155,11 @@ pub(crate) mod tests {
     }
 
     fn fixture_bytes() -> Vec<u8> {
-        let hex = FIXTURE.trim().as_bytes();
+        hex_bytes(FIXTURE)
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let hex = hex.trim().as_bytes();
         assert_eq!(hex.len() % 2, 0);
         hex.as_chunks::<2>()
             .0
@@ -1030,10 +1214,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// Version 2 states that the scan names the series and carries no name of its own: what a
+    /// source bound to tables it resolves where it runs is encoded as, and how it re-encodes.
+    #[test]
+    fn scan_named_source_wire_fixture() {
+        let bytes = hex_bytes(SCAN_NAMES_FIXTURE);
+        let source = RawSeriesSource::deserialize(&bytes).expect("the fixture decodes");
+        assert!(source.names_from_scan());
+        assert!(!source.restores_bound_names());
+        assert_eq!("", source.metric_name());
+        assert_eq!(source.tags(), ["z", "a"]);
+        assert_eq!(source.fields(), ["value_b", "value_a"]);
+        assert_eq!(bytes, source.serialize());
+
+        // The same source bound to its tables and marked names nothing on the wire either, so the
+        // two fixtures differ only in the version byte.
+        let shared = RawSeriesSource::try_new_with_bindings(
+            vec![(1025, Arc::from("cpu_a")), (4096, Arc::from("cpu_b"))],
+            vec!["z".to_string(), "a".to_string()],
+            vec!["value_b".to_string(), "value_a".to_string()],
+            scan_with_ids(&[1025, 4096]),
+        )
+        .expect("the source binds two metrics")
+        .with_names_from_scan();
+        assert_eq!(bytes, shared.serialize());
+    }
+
     #[test]
     fn raw_series_source_wire_rejects_unsupported_and_truncated_payloads() {
         let fixture = fixture_bytes();
-        for version in [0, 2] {
+        for version in [0, 3] {
             let mut bytes = fixture.clone();
             bytes[1] = version;
             let error = RawSeriesSource::deserialize(&bytes).unwrap_err();
@@ -1043,6 +1253,16 @@ pub(crate) mod tests {
                     .contains("Unsupported RawSeriesSource version")
             );
         }
+        // Version 2 states that the scan names the series, which the fixture contradicts by
+        // carrying a name.
+        let mut bytes = fixture.clone();
+        bytes[1] = SCAN_NAMES_VERSION as u8;
+        let error = RawSeriesSource::deserialize(&bytes).unwrap_err();
+        assert!(
+            error.to_string().contains("carries a metric name"),
+            "{error}"
+        );
+
         let error = RawSeriesSource::deserialize(&fixture[..fixture.len() - 1]).unwrap_err();
         assert!(
             error
@@ -1054,6 +1274,215 @@ pub(crate) mod tests {
         let mut bytes = fixture;
         bytes.extend([0x28, 0x01]);
         assert!(RawSeriesSource::deserialize(&bytes).is_ok());
+    }
+
+    /// Names stay with the planner above the regions, so a source handed to a region carries
+    /// neither them nor the marker.
+    #[test]
+    fn for_regions_clears_the_scan_names() {
+        let source = RawSeriesSource::try_new_with_bindings(
+            vec![(1025, Arc::from("cpu_a")), (4096, Arc::from("cpu_b"))],
+            vec![METRIC_NAME.to_string()],
+            declared_fields(),
+            scan_with_ids(&[1025, 4096]),
+        )
+        .expect("the source binds two metrics")
+        .with_names_from_scan();
+
+        let region = source.for_regions();
+        assert!(!region.names_from_scan());
+        assert!(!region.restores_bound_names());
+        assert_eq!(
+            WIRE_VERSION,
+            RawSeriesSourceProto::decode(region.serialize().as_slice())
+                .expect("the binding encodes")
+                .version
+        );
+    }
+
+    /// The scan's own constraint states the logical tables, in the forms a planner writes and at
+    /// the widths a metric engine reaches.
+    #[test]
+    fn scanned_tables_read_the_scan_constraint() {
+        let ids_of = |filters: Vec<Expr>| {
+            source_over(scan_with_filters(filters))
+                .scanned_tables()
+                .map(|(_, ids)| ids)
+        };
+
+        assert_eq!(
+            vec![1025, 4096, 70_001],
+            ids_of(vec![col(TABLE_ID_COLUMN).in_list(
+                vec![lit(4096u32), lit(1025u32), lit(70_001u32)],
+                false
+            )])
+            .expect("an IN list names its tables")
+        );
+        // A list short enough is rewritten to a disjunction before it reaches a region.
+        assert_eq!(
+            vec![1025, 4096],
+            ids_of(vec![
+                col(TABLE_ID_COLUMN)
+                    .eq(lit(1025u32))
+                    .or(col(TABLE_ID_COLUMN).eq(lit(4096i64)))
+            ])
+            .expect("a disjunction of equalities names its tables")
+        );
+        // A side of a disjunction may state its id beside a tag predicate.
+        assert_eq!(
+            vec![1025, 4096],
+            ids_of(vec![
+                col(TABLE_ID_COLUMN)
+                    .eq(lit(1025u32))
+                    .and(col("host").eq(lit("web-1")))
+                    .or(col(TABLE_ID_COLUMN)
+                        .eq(lit(4096u32))
+                        .and(col("host").eq(lit("web-2")))),
+            ])
+            .expect("both sides name their table")
+        );
+        assert_eq!(
+            vec![70_001],
+            ids_of(vec![
+                col("host").eq(lit("web-1")),
+                col(TABLE_ID_COLUMN).eq(lit(70_001u32)),
+            ])
+            .expect("a tag predicate beside the constraint says nothing about the tables")
+        );
+        // A disjunction over another column is the ordinary label predicate it looks like: it
+        // states no table, so it leaves the ids of the constraint beside it alone.
+        assert_eq!(
+            vec![1025, 4096],
+            ids_of(vec![
+                col(TABLE_ID_COLUMN).in_list(vec![lit(1025u32), lit(4096u32)], false),
+                col("pod").is_null().or(col("pod").not_eq(lit("excluded"))),
+            ])
+            .expect("a label disjunction states no table")
+        );
+        // The same table twice is one table.
+        assert_eq!(
+            vec![1025],
+            ids_of(vec![
+                col(TABLE_ID_COLUMN).in_list(vec![lit(1025u32)], false),
+                col(TABLE_ID_COLUMN).eq(lit(1025u32)),
+            ])
+            .expect("both predicates name the same table")
+        );
+        assert_eq!(
+            "physical_metric",
+            source_over(scan_with_ids(&[1025]))
+                .scanned_tables()
+                .expect("the scan names its table")
+                .0
+                .table()
+        );
+    }
+
+    /// A scan that names no table, names one another way, or is not a scan at all leaves the names
+    /// unknown, which is refused rather than read as fewer tables.
+    #[test]
+    fn a_scan_constraint_this_source_cannot_read_is_refused() {
+        for (filters, message) in [
+            (
+                vec![col("host").eq(lit("web-1"))],
+                "names no logical table id",
+            ),
+            (
+                vec![col(TABLE_ID_COLUMN).not_eq(lit(1025u32))],
+                "is not a form this source reads",
+            ),
+            (
+                vec![col(TABLE_ID_COLUMN).in_list(vec![lit(1025u32)], true)],
+                "names the tables not to read",
+            ),
+            (
+                vec![col(TABLE_ID_COLUMN).eq(col("host"))],
+                "which is not a logical table id",
+            ),
+            // A disjunction names every table it can select. Reading only the recognized side
+            // would name a subset of them.
+            (
+                vec![
+                    col(TABLE_ID_COLUMN).eq(lit(1u32)).or(cast(
+                        col(TABLE_ID_COLUMN),
+                        DataType::Int64,
+                    )
+                    .eq(lit(2i64))),
+                ],
+                "is not a form this source reads",
+            ),
+            (
+                vec![
+                    col("host")
+                        .eq(lit("web-1"))
+                        .or(col(TABLE_ID_COLUMN).eq(lit(1025u32))),
+                ],
+                "names the tables of only some sides",
+            ),
+            // The id behind a cast is an id the constraint does not state as read.
+            (
+                vec![
+                    col(TABLE_ID_COLUMN)
+                        .eq(lit(1u32))
+                        .and(cast(col(TABLE_ID_COLUMN), DataType::Int64).eq(lit(2i64))),
+                ],
+                "is not a form this source reads",
+            ),
+            (
+                vec![col(TABLE_ID_COLUMN).eq(lit("1025"))],
+                "which is not a logical table id",
+            ),
+        ] {
+            let error = source_over(scan_with_filters(filters))
+                .scanned_tables()
+                .expect_err("the constraint is not one this source reads");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+
+        let not_a_scan = source_over(LogicalPlanBuilder::empty(false).build().unwrap());
+        assert!(
+            not_a_scan
+                .scanned_tables()
+                .unwrap_err()
+                .to_string()
+                .contains("is not a table scan")
+        );
+    }
+
+    /// The source that reads `plan`, declaring the frame these fixtures carry.
+    fn source_over(plan: LogicalPlan) -> RawSeriesSource {
+        RawSeriesSource::try_new(Arc::from("metric"), Vec::new(), declared_fields(), plan)
+            .expect("the source declares its frame")
+    }
+
+    /// The scan a shared source reads: one metric-engine physical table, its `__table_id` column
+    /// and the field the frames carry.
+    fn scan_with_filters(filters: Vec<Expr>) -> LogicalPlan {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(FIELD, DataType::Float64, true),
+        ]));
+        LogicalPlanBuilder::scan_with_filters(
+            "physical_metric",
+            Arc::new(LogicalTableSource::new(schema)),
+            None,
+            filters,
+        )
+        .expect("the scan is well formed")
+        .build()
+        .expect("the scan is well formed")
+    }
+
+    /// [`scan_with_filters`] narrowed to `ids` through the constraint a planner writes.
+    fn scan_with_ids(ids: &[u32]) -> LogicalPlan {
+        scan_with_filters(vec![
+            col(TABLE_ID_COLUMN).in_list(ids.iter().map(|id| lit(*id)).collect(), false),
+        ])
     }
 
     #[tokio::test]
