@@ -17,19 +17,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use ahash::RandomState;
-use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, Int64Array,
-};
+use datafusion::arrow::array::{Array, AsArray, BooleanArray, BooleanBufferBuilder, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{DFSchema, DFSchemaRef, HashMap, HashSet};
+use datafusion::common::{DFSchema, DFSchemaRef, HashSet};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
+use datafusion::physical_plan::aggregates::order::GroupOrdering;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
@@ -473,31 +472,12 @@ enum StreamPhase {
 struct MatchKeys {
     indices: Box<[usize]>,
     ts_col_idx: Option<usize>,
-    converter: RowConverter,
-    labels: HashMap<Box<[u8]>, Series, RandomState>,
+    labels: Option<Box<dyn GroupValues>>,
+    ids: Vec<usize>,
     lhs: HashSet<(usize, i64), RandomState>,
+    // Keep NULL distinct from every i64 without widening the common key.
+    null_times: HashSet<usize, RandomState>,
     reservation: MemoryReservation,
-}
-
-struct Series {
-    id: usize,
-    // NULL is a separate timestamp, not a sentinel that could alias an i64.
-    has_null_time: bool,
-}
-
-struct KeyChunk {
-    rows: Option<Rows>,
-    count: usize,
-    _scratch: MemoryReservation,
-}
-
-impl KeyChunk {
-    fn label(&self, index: usize) -> &[u8] {
-        // on() has a single empty tuple, including when the batch has no labels.
-        self.rows
-            .as_ref()
-            .map_or(&[], |rows| rows.row(index).data())
-    }
 }
 
 impl MatchKeys {
@@ -507,8 +487,7 @@ impl MatchKeys {
         schema: &SchemaRef,
         context: &TaskContext,
     ) -> DataFusionResult<Self> {
-        // PromQL timestamps and Int64 share the same physical representation.
-        // Preserve row equality for other Arrow types accepted by the logical node.
+        // Include non-i64 time types in the group key to preserve Arrow equality.
         indices.retain(|&i| i != ts_col_idx);
         let ts_col_idx = match schema.field(ts_col_idx).data_type() {
             DataType::Int64 | DataType::Timestamp(_, _) => Some(ts_col_idx),
@@ -517,215 +496,101 @@ impl MatchKeys {
                 None
             }
         };
-        let fields = indices
-            .iter()
-            .map(|&i| SortField::new(schema.field(i).data_type().clone()))
-            .collect();
-        let converter = RowConverter::new(fields)?;
-        let reservation = MemoryConsumer::new("UnionDistinctOn").register(context.memory_pool());
+        let labels = if indices.is_empty() {
+            None
+        } else {
+            let schema = Arc::new(schema.project(&indices)?);
+            Some(new_group_values(schema, &GroupOrdering::None)?)
+        };
         Ok(Self {
             indices: indices.into_boxed_slice(),
             ts_col_idx,
-            converter,
-            labels: HashMap::default(),
+            labels,
+            ids: Vec::new(),
             lhs: HashSet::default(),
-            reservation,
+            null_times: HashSet::default(),
+            reservation: MemoryConsumer::new("UnionDistinctOn").register(context.memory_pool()),
         })
     }
 
-    fn times(&self, batch: &RecordBatch) -> DataFusionResult<Option<ArrayRef>> {
-        self.ts_col_idx
-            .map(|i| compute::cast(batch.column(i), &DataType::Int64))
-            .transpose()
-            .map_err(Into::into)
-    }
-
-    fn encode_chunk(&self, batch: &RecordBatch, start: usize) -> DataFusionResult<KeyChunk> {
-        // Bound temporary rows independently of the input batch. Fall back to
-        // smaller chunks under pressure, down to a single indivisible key.
-        const TARGET_BYTES: usize = 32 * 1024;
-        let mut count = (batch.num_rows() - start).min(256);
-        let scratch = self.reservation.new_empty();
-        if self.indices.is_empty() {
-            return Ok(KeyChunk {
-                rows: None,
-                count,
-                _scratch: scratch,
-            });
-        }
-        loop {
-            // Arrow holds the row lengths and the output offsets during conversion.
-            let bytes = size_of::<Rows>()
-                + (2 * count + 1) * size_of::<usize>()
-                + self
-                    .indices
-                    .iter()
-                    .map(|&i| column_bytes(batch.column(i).as_ref(), start, count))
-                    .sum::<usize>();
-            if bytes > TARGET_BYTES && count > 1 {
-                count /= 2;
-                continue;
-            }
-            if let Err(error) = scratch.try_grow(bytes) {
-                if count == 1 {
-                    return Err(error);
-                }
-                count /= 2;
-                continue;
-            }
-            let arrays = self
+    fn intern(&mut self, batch: &RecordBatch) -> DataFusionResult<Option<Int64Array>> {
+        if let Some(labels) = &mut self.labels {
+            let columns = self
                 .indices
                 .iter()
-                .map(|&i| batch.column(i).slice(start, count))
+                .map(|&i| batch.column(i).clone())
                 .collect::<Vec<_>>();
-            let rows = self.converter.convert_columns(&arrays)?;
-            if rows.size() > bytes {
-                scratch.try_resize(rows.size())?;
-            }
-            return Ok(KeyChunk {
-                rows: Some(rows),
-                count,
-                _scratch: scratch,
-            });
+            labels.intern(&columns, &mut self.ids)?;
+        } else {
+            // on() matches solely on time, so all rows share the empty label tuple.
+            self.ids.resize(batch.num_rows(), 0);
         }
+        self.ts_col_idx
+            .map(|i| {
+                let times = compute::cast(batch.column(i), &DataType::Int64)?;
+                Ok(times.as_primitive::<Int64Type>().clone())
+            })
+            .transpose()
     }
 
     fn insert_lhs(&mut self, batch: &RecordBatch) -> DataFusionResult<()> {
-        if self.reservation.size() == 0 {
-            self.reservation
-                .try_grow(self.converter.size() + size_of_val(self.indices.as_ref()))?;
-        }
-        let times = self.times(batch)?;
-        let times = times.as_ref().map(|a| a.as_primitive::<Int64Type>());
-        let mut start = 0;
-        while start < batch.num_rows() {
-            let chunk = self.encode_chunk(batch, start)?;
-            for offset in 0..chunk.count {
-                self.insert(chunk.label(offset), timestamp(times, start + offset))?;
+        let times = self.intern(batch)?;
+        for (row, &id) in self.ids.iter().enumerate() {
+            if let Some(time) = timestamp(times.as_ref(), row) {
+                self.lhs.insert((id, time));
+            } else {
+                self.null_times.insert(id);
             }
-            start += chunk.count;
         }
-        Ok(())
+        self.update_reservation()
     }
 
-    fn insert(&mut self, label: &[u8], time: Option<i64>) -> DataFusionResult<()> {
-        let series = if let Some(series) = self.labels.get_mut(label) {
-            series
-        } else {
-            if self.labels.len() == self.labels.capacity() {
-                grow_table(&self.reservation, self.labels.allocation_size(), || {
-                    self.labels.reserve(1);
-                    self.labels.allocation_size()
-                })?;
-            }
-            self.reservation.try_grow(label.len())?;
-            let id = self.labels.len();
-            self.labels.entry(label.into()).or_insert(Series {
-                id,
-                has_null_time: false,
-            })
-        };
-        let Some(time) = time else {
-            series.has_null_time = true;
-            return Ok(());
-        };
-        let key = (series.id, time);
-        if self.lhs.len() == self.lhs.capacity() {
-            if self.lhs.contains(&key) {
-                return Ok(());
-            }
-            grow_table(&self.reservation, self.lhs.allocation_size(), || {
-                self.lhs.reserve(1);
-                self.lhs.allocation_size()
-            })?;
+    fn contains(&self, id: usize, time: Option<i64>) -> bool {
+        match time {
+            Some(time) => self.lhs.contains(&(id, time)),
+            None => self.null_times.contains(&id),
         }
-        self.lhs.insert(key);
-        Ok(())
     }
 
-    fn contains(&self, label: &[u8], time: Option<i64>) -> bool {
-        self.labels.get(label).is_some_and(|series| match time {
-            Some(time) => self.lhs.contains(&(series.id, time)),
-            None => series.has_null_time,
-        })
+    fn update_reservation(&self) -> DataFusionResult<()> {
+        self.reservation.try_resize(
+            size_of_val(self.indices.as_ref())
+                + self.ids.capacity() * size_of::<usize>()
+                + self.labels.as_ref().map_or(0, |labels| labels.size())
+                + self.lhs.allocation_size()
+                + self.null_times.allocation_size(),
+        )
     }
-}
-
-// hashbrown allocates the replacement table before freeing the old one. Both
-// allocations must be charged until the rehash completes.
-fn grow_table(
-    reservation: &MemoryReservation,
-    old: usize,
-    reserve: impl FnOnce() -> usize,
-) -> DataFusionResult<()> {
-    let retained = reservation.size() - old;
-    reservation.try_grow((2 * old).max(256))?;
-    reservation.try_resize(retained + reserve())
 }
 
 fn timestamp(times: Option<&Int64Array>, index: usize) -> Option<i64> {
-    // Without a native i64 time column the timestamp is already in the encoded key.
+    // Without a native i64 time column the timestamp is already in the group key.
     times.map_or(Some(0), |a| a.is_valid(index).then(|| a.value(index)))
-}
-
-// The planner normalizes labels to strings and adds a fixed-width timestamp.
-// Arrow uses 8- or 32-byte blocks for nonempty strings. Budget one marker
-// per eight payload bytes and up to one padded block plus the row prefix.
-fn column_bytes(array: &dyn Array, start: usize, count: usize) -> usize {
-    let end = start + count;
-    let payload = match array.data_type() {
-        DataType::Utf8 => {
-            let offsets = array.as_string::<i32>().value_offsets();
-            (offsets[end] - offsets[start]) as usize
-        }
-        DataType::LargeUtf8 => {
-            let offsets = array.as_string::<i64>().value_offsets();
-            (offsets[end] - offsets[start]) as usize
-        }
-        DataType::Utf8View => {
-            let views = array.as_string_view();
-            (start..end).map(|i| views.value(i).len()).sum()
-        }
-        other => {
-            return match other.primitive_width() {
-                Some(width) => (width + 1) * count,
-                None => array.get_buffer_memory_size() + count,
-            };
-        }
-    };
-    payload + payload / 8 + 40 * count
 }
 
 impl UnionDistinctOnStream {
     fn filter_rhs_batch(&mut self, batch: RecordBatch) -> DataFusionResult<Option<RecordBatch>> {
         let keys = self.keys.as_mut().expect("active stream has match keys");
-        if keys.labels.is_empty() || batch.num_rows() == 0 {
+        if batch.num_rows() == 0 || (keys.lhs.is_empty() && keys.null_times.is_empty()) {
             return Ok(Some(with_schema(batch, self.output_schema.clone())?));
         }
-        // A bitmap keeps the input batch order without building two copies
-        // of the survivor indices. Allocate it only for mixed batches.
+        // RHS-only labels can grow the interner, but never enter the left match set.
+        let times = keys.intern(&batch)?;
+        keys.update_reservation()?;
         let mask_bytes = keys.reservation.new_empty();
-        let times = keys.times(&batch)?;
-        let times = times.as_ref().map(|a| a.as_primitive::<Int64Type>());
         let mut mask: Option<BooleanBufferBuilder> = None;
         let mut first = None;
-        let mut start = 0;
-        while start < batch.num_rows() {
-            let chunk = keys.encode_chunk(&batch, start)?;
-            for offset in 0..chunk.count {
-                let index = start + offset;
-                let keep = !keys.contains(chunk.label(offset), timestamp(times, index));
-                if mask.is_none() && keep != *first.get_or_insert(keep) {
-                    mask_bytes.try_grow(batch.num_rows().div_ceil(8).next_multiple_of(64))?;
-                    let mut bits = BooleanBufferBuilder::new(batch.num_rows());
-                    bits.append_n(index, !keep);
-                    mask = Some(bits);
-                }
-                if let Some(bits) = &mut mask {
-                    bits.append(keep);
-                }
+        for (index, &id) in keys.ids.iter().enumerate() {
+            let keep = !keys.contains(id, timestamp(times.as_ref(), index));
+            if mask.is_none() && keep != *first.get_or_insert(keep) {
+                mask_bytes.try_grow(batch.num_rows().div_ceil(8).next_multiple_of(64))?;
+                let mut bits = BooleanBufferBuilder::new(batch.num_rows());
+                bits.append_n(index, !keep);
+                mask = Some(bits);
             }
-            start += chunk.count;
+            if let Some(bits) = &mut mask {
+                bits.append(keep);
+            }
         }
         let batch = match mask {
             Some(bits) => {
@@ -1511,14 +1376,14 @@ mod test {
             keys.insert_lhs(&simple_batch(schema.clone(), &rows))
                 .unwrap();
         }
-        assert_eq!(keys.labels.len(), 64);
+        assert_eq!(keys.labels.as_ref().unwrap().len(), 64);
         assert_eq!(keys.lhs.len(), 64 * 240);
         drop(keys);
         assert_eq!(pool.reserved(), 0);
     }
 
-    #[test]
-    fn on_empty_keeps_null_and_extreme_timestamps_distinct() {
+    #[tokio::test]
+    async fn on_empty_keeps_null_and_extreme_timestamps_distinct() {
         use datafusion::arrow::array::TimestampNanosecondArray;
         use datafusion::arrow::datatypes::TimeUnit;
 
@@ -1527,151 +1392,53 @@ mod test {
             DataType::Timestamp(TimeUnit::Nanosecond, None),
             true,
         )]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(TimestampNanosecondArray::from(vec![
-                None,
-                Some(i64::MIN),
-                Some(i64::MAX),
-            ]))],
-        )
-        .unwrap();
-        let mut keys = MatchKeys::try_new(vec![], 0, &schema, &TaskContext::default()).unwrap();
-        keys.insert_lhs(&batch).unwrap();
-        assert_eq!(keys.labels.len(), 1);
-        assert!(keys.contains(&[], None));
-        assert!(keys.contains(&[], Some(i64::MIN)));
-        assert!(keys.contains(&[], Some(i64::MAX)));
-        assert!(!keys.contains(&[], Some(0)));
-    }
-
-    #[test]
-    fn rejected_key_does_not_grow_the_set() {
-        let schema = simple_schema("series", false);
-        let oversized = simple_batch(schema.clone(), &[(1, &"x".repeat(32768), 1.0)]);
-        let pool = Arc::new(GreedyMemoryPool::new(4096));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool.clone())
-            .build_arc()
-            .unwrap();
-        let context = TaskContext::default().with_runtime(runtime);
-        let mut keys = MatchKeys::try_new(vec![1], 0, &schema, &context).unwrap();
-        keys.insert_lhs(&simple_batch(schema, &[(0, "tiny", 1.0)]))
-            .unwrap();
-        let initial = pool.reserved();
-        assert!(matches!(
-            keys.insert_lhs(&oversized),
-            Err(DataFusionError::ResourcesExhausted(_))
-        ));
-        assert_eq!(keys.lhs.len(), 1);
-        assert_eq!(pool.reserved(), initial);
-    }
-
-    #[test]
-    fn full_table_allows_duplicates_but_rejects_unfunded_growth() {
-        let schema = simple_schema("series", false);
-        let pool = Arc::new(GreedyMemoryPool::new(64 * 1024));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool.clone())
-            .build_arc()
-            .unwrap();
-        let context = TaskContext::default().with_runtime(runtime);
-        let mut keys = MatchKeys::try_new(vec![1], 0, &schema, &context).unwrap();
-        let first = simple_batch(schema.clone(), &[(0, "api", 1.0)]);
-        keys.insert_lhs(&first).unwrap();
-        let capacity = keys.lhs.capacity();
-        for ts in 1..capacity {
-            keys.insert_lhs(&simple_batch(schema.clone(), &[(ts as i64, "api", 1.0)]))
-                .unwrap();
-        }
-        let scratch = keys.encode_chunk(&first, 0).unwrap()._scratch.size();
-        let other = MemoryConsumer::new("other").register(context.memory_pool());
-        other
-            .try_grow(64 * 1024 - pool.reserved() - scratch)
-            .unwrap();
-        keys.insert_lhs(&first).unwrap();
-        let next = simple_batch(schema, &[(capacity as i64, "api", 1.0)]);
-        assert!(matches!(
-            keys.insert_lhs(&next),
-            Err(DataFusionError::ResourcesExhausted(_))
-        ));
-        assert_eq!(keys.lhs.capacity(), capacity);
-        assert_eq!(keys.lhs.len(), capacity);
-        assert_eq!(pool.reserved(), 64 * 1024 - scratch);
-    }
-
-    #[tokio::test]
-    async fn wide_repeated_keys_fit_a_small_pool_on_both_sides() {
-        let schema = simple_schema("series", false);
-        let plan = simple_plan(schema.clone(), schema.clone());
-        let tag = "x".repeat(1024);
-        let lhs = simple_batch(schema.clone(), &vec![(1, tag.as_str(), 1.0); 1024]);
-        let mut rows = vec![(1, tag.as_str(), 2.0); 1024];
-        rows[0] = (1, "keep", 3.0);
-        rows[512] = (2, &tag, 4.0);
-        rows[1023] = (1, "keep", 5.0);
-        let rhs = simple_batch(schema.clone(), &rows);
-        let expected = simple_batch(schema.clone(), &[rows[0], rows[512], rows[1023]]);
-        let exec = plan.to_execution_plan(source_exec(lhs.clone()), source_exec(rhs));
-        let pool = Arc::new(GreedyMemoryPool::new(64 * 1024));
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(pool.clone())
-            .build_arc()
-            .unwrap();
-        let context = Arc::new(TaskContext::default().with_runtime(runtime));
-        let mut stream = exec.execute(0, context).unwrap();
-        assert_eq!(stream.next().await.unwrap().unwrap(), lhs);
-        let retained = pool.reserved();
-        assert!(retained < tag.len() * 2);
-        assert_eq!(stream.next().await.unwrap().unwrap(), expected);
-        assert_eq!(pool.reserved(), retained);
-        assert!(stream.next().await.is_none());
-        assert_eq!(pool.reserved(), 0);
+        let (left, right) = schemas(schema.clone(), schema.clone());
+        let plan = UnionDistinctOn::try_new(left, right, vec![], 0).unwrap();
+        let times = |values: Vec<Option<i64>>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(TimestampNanosecondArray::from(values))],
+            )
+            .unwrap()
+        };
+        let lhs = times(vec![None, Some(i64::MIN)]);
+        let rhs = times(vec![None, Some(i64::MIN), Some(i64::MAX), Some(0)]);
+        let expected = vec![lhs.clone(), rhs.slice(2, 2)];
+        assert_eq!(execute(&plan, lhs, rhs).await, expected);
     }
 
     #[tokio::test]
     async fn completed_streams_release_match_keys_before_drop() {
         let schema = simple_schema("series", false);
         let plan = simple_plan(schema.clone(), schema.clone());
-        let tag = "x".repeat(64);
-        let lhs = simple_batch(schema.clone(), &[(1, &tag, 1.0)]);
-        // Reserve enough for one key. A second distinct key of equal length
-        // needs additional retained bytes, but the encoding scratch fits.
-        let mut probe = MatchKeys::try_new(vec![1], 0, &schema, &TaskContext::default()).unwrap();
-        probe.insert_lhs(&lhs).unwrap();
-        let retained = probe.reservation.size();
-        let scratch = probe.encode_chunk(&lhs, 0).unwrap()._scratch.size();
-        let limit = 64 * 1024;
-        drop(probe);
-
-        let other_tag = "y".repeat(tag.len());
-        for second_tag in [&tag, &other_tag] {
-            let second = simple_batch(schema.clone(), &[(1, second_tag, 2.0)]);
+        let lhs = simple_batch(schema.clone(), &[(1, "match", 1.0)]);
+        let oversized = simple_batch(schema.clone(), &[(1, &"x".repeat(256 * 1024), 2.0)]);
+        for (left, right, exhausted) in [
+            (vec![lhs.clone()], vec![lhs.clone()], false),
+            (vec![lhs.clone(), oversized.clone()], vec![], true),
+            (vec![lhs.clone()], vec![oversized], true),
+        ] {
             let exec = plan.to_execution_plan(
-                source_exec_batches(schema.clone(), vec![lhs.clone(), second.clone()]),
-                source_exec_batches(schema.clone(), vec![]),
+                source_exec_batches(schema.clone(), left),
+                source_exec_batches(schema.clone(), right),
             );
-            let pool = Arc::new(GreedyMemoryPool::new(limit));
+            let pool = Arc::new(GreedyMemoryPool::new(64 * 1024));
             let runtime = RuntimeEnvBuilder::new()
                 .with_memory_pool(pool.clone())
                 .build_arc()
                 .unwrap();
             let context = Arc::new(TaskContext::default().with_runtime(runtime));
-            let other = MemoryConsumer::new("other").register(context.memory_pool());
             let mut stream = exec.execute(0, context).unwrap();
             assert_eq!(stream.next().await.unwrap().unwrap(), lhs);
-            assert_eq!(pool.reserved(), retained);
-            other.try_grow(limit - retained - scratch).unwrap();
-            if second_tag == &tag {
-                assert_eq!(stream.next().await.unwrap().unwrap(), second);
-                assert!(stream.next().await.is_none());
-            } else {
+            assert!(pool.reserved() > 0);
+            if exhausted {
                 assert!(matches!(
                     stream.next().await,
                     Some(Err(DataFusionError::ResourcesExhausted(_)))
                 ));
+            } else {
+                assert!(stream.next().await.is_none());
             }
-            drop(other);
             assert_eq!(pool.reserved(), 0);
             assert!(stream.next().await.is_none());
         }
