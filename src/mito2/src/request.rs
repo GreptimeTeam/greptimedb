@@ -214,6 +214,24 @@ impl WriteRequest {
         Ok(())
     }
 
+    /// Rejects a null time index value in a sparse write, whose rows carry the time index in
+    /// the second column. `check_schema` rejects it for dense writes; sparse writes skip
+    /// that check.
+    pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        ensure!(
+            self.primary_key_encoding() != PrimaryKeyEncoding::Sparse
+                || self.has_null.get(1) != Some(&true),
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!(
+                    "column {} is not null but input has null",
+                    metadata.time_index_column().column_schema.name
+                ),
+            }
+        );
+        Ok(())
+    }
+
     /// Returns estimated size of the request.
     pub(crate) fn estimated_size(&self) -> usize {
         let row_size = self

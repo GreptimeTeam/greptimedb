@@ -603,6 +603,13 @@ impl<S> RegionWorkerLoop<S> {
                 sender_req.sender.send(Err(e));
                 continue;
             }
+            if let Err(e) = sender_req
+                .request
+                .check_sparse_time_index(&region_ctx.version().metadata)
+            {
+                sender_req.sender.send(Err(e));
+                continue;
+            }
             if region_ctx.version().options.sst_format == Some(FormatType::Narthex)
                 && let Err(e) = crate::series_index::samples::check_histogram_rows(
                     &region_ctx.version().metadata,

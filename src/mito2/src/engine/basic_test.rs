@@ -59,11 +59,13 @@ use super::*;
 use crate::engine::listener::{CompactionListener, EventListener};
 use crate::region::version::VersionControlData;
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
+use crate::test_util::sst_util::new_sparse_primary_key;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, TestEnv, build_delete_rows_for_key, build_rows,
     build_rows_for_key, delete_rows, delete_rows_schema, flush_region, kafka_log_store_factory,
     multiple_log_store_factories, prepare_test_for_kafka_log_store, put_rows,
-    raft_engine_log_store_factory, reopen_region, rows_schema,
+    raft_engine_log_store_factory, reopen_region, rows_schema, sparse_metric_create_request,
+    sparse_metric_put,
 };
 
 #[tokio::test]
@@ -789,6 +791,48 @@ async fn test_absent_and_invalid_columns_with_format(flat_format: bool) {
         .await
         .unwrap_err();
     assert_eq!(StatusCode::InvalidArguments, err.status_code());
+}
+
+#[tokio::test]
+async fn test_sparse_put_rejects_null_time_index() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("flat")),
+        )
+        .await
+        .unwrap();
+    let metadata = engine
+        .get_region(region_id)
+        .unwrap()
+        .version()
+        .metadata
+        .clone();
+    let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
+
+    let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+        unreachable!()
+    };
+    put.rows.rows[0].values[1].value_data = None;
+    let err = engine
+        .handle_request(region_id, RegionRequest::Put(put))
+        .await
+        .unwrap_err();
+    assert_eq!(StatusCode::InvalidArguments, err.status_code());
+    assert!(
+        err.to_string()
+            .contains("column ts is not null but input has null"),
+        "{err}"
+    );
+
+    // A null field is still accepted.
+    engine
+        .handle_request(region_id, sparse_metric_put(key, 0, None))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
