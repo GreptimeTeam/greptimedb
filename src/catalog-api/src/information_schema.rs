@@ -181,6 +181,8 @@ pub mod flows {
     pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
     pub const SOURCE_TABLE_NAMES: &str = "source_table_names";
     pub const FLOWNODE_ADDRS: &str = "flownode_addrs";
+    pub const LAST_EXECUTION_ERROR: &str = "last_execution_error";
+    pub const LAST_EXECUTION_ERROR_TIME: &str = "last_execution_error_time";
 }
 
 /// Column names of `information_schema.process_list`.

@@ -5016,3 +5016,442 @@ async fn test_fenced_incremental_delta_default_wrapper_rejects_before_dispatch()
     assert_eq!(state.checkpoints(), &BTreeMap::from([(1_u64, 10_u64)]));
     assert_eq!(state.checkpoint_mode(), CheckpointMode::Incremental);
 }
+
+#[tokio::test]
+async fn test_execute_once_records_and_overwrites_last_execution_error() {
+    let query = "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window \
+                 FROM numbers_with_ts GROUP BY time_window, number";
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_time_window_test_task_with_query(query).await;
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend_client = Arc::new(frontend_client);
+
+    assert_eq!(None, task.last_execution_error());
+
+    // 1. Unscheduled default execution fails on missing sink and records the error.
+    let before = common_time::util::current_time_millis();
+    let sink_err = task
+        .execute_once_serialized(&query_engine, &frontend_client, None)
+        .await
+        .expect_err("missing sink should fail execute_once_serialized")
+        .output_msg();
+    let after = common_time::util::current_time_millis();
+    assert!(sink_err.contains("missing_sink"), "{sink_err}");
+    let recorded_first = task
+        .last_execution_error()
+        .expect("missing sink error should be recorded");
+    assert_eq!(recorded_first.message, sink_err);
+    assert!(
+        recorded_first.occurred_at_millis >= before && recorded_first.occurred_at_millis <= after
+    );
+
+    // 2. Scheduled time overflow fails early before execute_once_with_guard and overwrites it.
+    let overflow_err = task
+        .execute_once_serialized_at_scheduled_time(&query_engine, &frontend_client, i64::MAX)
+        .await
+        .result
+        .unwrap_err();
+    assert!(
+        matches!(overflow_err, Error::Unexpected { .. }),
+        "{overflow_err:?}"
+    );
+    let overflow_msg = overflow_err.output_msg();
+    assert!(
+        overflow_msg.contains("Cannot convert scheduled time"),
+        "{overflow_msg}"
+    );
+    assert_ne!(overflow_msg, sink_err);
+    let recorded_overflow = task
+        .last_execution_error()
+        .expect("overflow error should overwrite previous error");
+    assert_eq!(recorded_overflow.message, overflow_msg);
+    assert!(recorded_overflow.occurred_at_millis >= recorded_first.occurred_at_millis);
+
+    // 3. Scheduled execution failing in execute_once_with_guard overwrites back to sink error.
+    let scheduled_sink_err = task
+        .execute_once_serialized_at_scheduled_time(&query_engine, &frontend_client, 1_700_000_000)
+        .await
+        .result
+        .unwrap_err()
+        .output_msg();
+    assert!(
+        scheduled_sink_err.contains("missing_sink"),
+        "{scheduled_sink_err}"
+    );
+    let recorded_scheduled = task
+        .last_execution_error()
+        .expect("scheduled execution error should overwrite previous error");
+    assert_eq!(recorded_scheduled.message, scheduled_sink_err);
+    assert!(recorded_scheduled.occurred_at_millis >= recorded_overflow.occurred_at_millis);
+
+    // 4. Once the sink table exists, an idle round with no dirty windows keeps the previously
+    // recorded execution error instead of treating a no-op round as a successful recovery.
+    register_twe_sink(&query_engine, "missing_sink", 9201);
+    assert_eq!(
+        task.execute_once_serialized(&query_engine, &frontend_client, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(Some(recorded_scheduled), task.last_execution_error());
+
+    // 5. Once dirty windows are present and a default round actually executes and succeeds,
+    // the error is cleared.
+    struct SucceedingHandler;
+
+    #[async_trait::async_trait]
+    impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for SucceedingHandler {
+        async fn do_query(
+            &self,
+            _query: api::v1::greptime_request::Request,
+            _ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            Ok(Output::new_with_affected_rows(1))
+        }
+    }
+
+    let ok_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        Arc::new(SucceedingHandler);
+    let ok_frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&ok_handler),
+        QueryOptions::default(),
+    ));
+    task.mark_all_windows_as_dirty().unwrap();
+    let res = task
+        .execute_once_serialized(&query_engine, &ok_frontend, None)
+        .await
+        .unwrap();
+    assert!(matches!(res, Some((1, _))));
+    assert_eq!(None, task.last_execution_error());
+}
+
+#[tokio::test]
+async fn test_execute_once_preserves_last_execution_error_on_skipped_incremental_round() {
+    // Non-aggregate SQL is rejected by `prepare_plan_for_incremental` and skipped with `Ok(None)`.
+    let query =
+        "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window FROM numbers_with_ts";
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_time_window_test_task_with_query(query).await;
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend_client = Arc::new(frontend_client);
+
+    // Put the task into incremental mode so the next round generates an incremental delta plan.
+    task.state
+        .write()
+        .unwrap()
+        .advance_checkpoints(HashMap::from([(1_u64, 10_u64)]));
+    assert_eq!(
+        task.state.read().unwrap().checkpoint_mode(),
+        CheckpointMode::Incremental
+    );
+    assert!(!task.state.read().unwrap().is_incremental_disabled());
+
+    // 1. Failed round: plan generation fails on missing sink and records the error.
+    let sink_err = task
+        .execute_once_serialized(&query_engine, &frontend_client, None)
+        .await
+        .expect_err("missing sink should fail execute_once_serialized")
+        .output_msg();
+    assert!(sink_err.contains("missing_sink"), "{sink_err}");
+    let recorded_err = task
+        .last_execution_error()
+        .expect("missing sink error should be recorded");
+    assert_eq!(recorded_err.message, sink_err);
+
+    // 2. Skipped round: register the sink table and mark windows dirty so plan generation
+    // produces an `IncrementalDelta` plan, then `prepare_plan_for_incremental` returns `Ok(None)`
+    // and skips execution without dispatching a query. The unresolved error must remain in place.
+    register_twe_sink(&query_engine, "missing_sink", 9202);
+    task.mark_all_windows_as_dirty().unwrap();
+    assert_eq!(
+        task.execute_once_serialized(&query_engine, &frontend_client, None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        task.state.read().unwrap().is_incremental_disabled(),
+        "skipped incremental round should have run prepare_plan_for_incremental"
+    );
+    assert_eq!(Some(recorded_err), task.last_execution_error());
+
+    // 3. Recovery round: once a subsequent round actually executes and succeeds (`Ok(Some(_))`),
+    // the error is cleared.
+    struct SucceedingHandler;
+
+    #[async_trait::async_trait]
+    impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for SucceedingHandler {
+        async fn do_query(
+            &self,
+            _query: api::v1::greptime_request::Request,
+            _ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            Ok(Output::new_with_affected_rows(1))
+        }
+    }
+
+    let ok_handler: Arc<dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError> =
+        Arc::new(SucceedingHandler);
+    let ok_frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&ok_handler),
+        QueryOptions::default(),
+    ));
+    let res = task
+        .execute_once_serialized(&query_engine, &ok_frontend, None)
+        .await
+        .unwrap();
+    assert!(matches!(res, Some((1, _))));
+    assert_eq!(None, task.last_execution_error());
+}
+
+#[test]
+fn test_limit_error_size() {
+    // 1. Message shorter than MAX_LAST_EXECUTION_ERROR_BYTES is preserved as-is.
+    let short_err = Error::Unexpected {
+        reason: "sink table missing".to_string(),
+        location: snafu::location!(),
+    };
+    assert_eq!(
+        limit_error_size(&short_err),
+        "Unexpected: sink table missing"
+    );
+
+    // 2. Message at the exact byte boundary is not truncated.
+    let prefix = "Unexpected: ";
+    let exact_reason = "a".repeat(MAX_LAST_EXECUTION_ERROR_BYTES - prefix.len());
+    let exact_err = Error::Unexpected {
+        reason: exact_reason.clone(),
+        location: snafu::location!(),
+    };
+    let exact_out = limit_error_size(&exact_err);
+    assert_eq!(exact_out.len(), MAX_LAST_EXECUTION_ERROR_BYTES);
+    assert_eq!(exact_out, format!("{prefix}{exact_reason}"));
+
+    // 3. Over-limit ASCII message is truncated to MAX_LAST_EXECUTION_ERROR_BYTES bytes.
+    let long_ascii_err = Error::Unexpected {
+        reason: "b".repeat(MAX_LAST_EXECUTION_ERROR_BYTES + 100),
+        location: snafu::location!(),
+    };
+    let long_ascii_out = limit_error_size(&long_ascii_err);
+    assert_eq!(long_ascii_out.len(), MAX_LAST_EXECUTION_ERROR_BYTES);
+    assert!(long_ascii_out.starts_with(prefix));
+    assert!(long_ascii_out[prefix.len()..].bytes().all(|b| b == b'b'));
+
+    // 4. Over-limit multi-byte UTF-8 messages (3-byte CJK and 4-byte emoji) at every byte
+    // alignment offset around MAX_LAST_EXECUTION_ERROR_BYTES truncate cleanly without panicking.
+    for (ch, width) in [('错', 3usize), ('🔥', 4usize)] {
+        for pad in 0..width {
+            let reason = format!(
+                "{}{}",
+                "x".repeat(pad),
+                ch.to_string().repeat(MAX_LAST_EXECUTION_ERROR_BYTES)
+            );
+            let err = Error::Unexpected {
+                reason,
+                location: snafu::location!(),
+            };
+            let full = err.output_msg();
+            let out = limit_error_size(&err);
+            assert!(out.len() <= MAX_LAST_EXECUTION_ERROR_BYTES);
+            assert!(out.len() > MAX_LAST_EXECUTION_ERROR_BYTES - width);
+            assert!(full.starts_with(&out));
+            // Next character after `out` would exceed MAX_LAST_EXECUTION_ERROR_BYTES.
+            let next_char = full[out.len()..].chars().next().unwrap();
+            assert!(out.len() + next_char.len_utf8() > MAX_LAST_EXECUTION_ERROR_BYTES);
+        }
+    }
+
+    // 5. Nested External error extracts the root cause via output_msg() and enforces the limit.
+    let external_err = Error::External {
+        source: BoxedError::new(Error::Unexpected {
+            reason: "z".repeat(MAX_LAST_EXECUTION_ERROR_BYTES + 50),
+            location: snafu::location!(),
+        }),
+        location: snafu::location!(),
+    };
+    let external_out = limit_error_size(&external_err);
+    assert_eq!(external_out.len(), MAX_LAST_EXECUTION_ERROR_BYTES);
+    assert!(external_out.starts_with(prefix));
+
+    // 6. Errors with StatusCode::Internal are masked by ErrorExt::output_msg().
+    let internal_err = Error::Internal {
+        reason: "secret internal detail".to_string(),
+        location: snafu::location!(),
+    };
+    assert_eq!(
+        limit_error_size(&internal_err),
+        format!("Internal error: {}", StatusCode::Internal as u32)
+    );
+}
+
+#[tokio::test]
+async fn test_concurrent_execution_serialization_clears_error_on_success() {
+    struct FailOnceThenSucceedHandler {
+        task: BatchingTask,
+        calls: std::sync::atomic::AtomicUsize,
+        first_started: Arc<tokio::sync::Notify>,
+        first_release: Arc<tokio::sync::Notify>,
+        error_seen_by_second: std::sync::Mutex<Option<LastExecutionError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError
+        for FailOnceThenSucceedHandler
+    {
+        async fn do_query(
+            &self,
+            _query: api::v1::greptime_request::Request,
+            _ctx: QueryContextRef,
+        ) -> std::result::Result<Output, BoxedError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.first_started.notify_one();
+                self.first_release.notified().await;
+                Err(BoxedError::new(Error::Unexpected {
+                    reason: "first round failed".to_string(),
+                    location: snafu::location!(),
+                }))
+            } else {
+                *self.error_seen_by_second.lock().unwrap() = self.task.last_execution_error();
+                Ok(Output::new_with_affected_rows(1))
+            }
+        }
+    }
+
+    let query = "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window \
+                 FROM numbers_with_ts GROUP BY time_window, number";
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_time_window_test_task_with_query(query).await;
+    register_twe_sink(&query_engine, "missing_sink", 9202);
+    task.mark_all_windows_as_dirty().unwrap();
+
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let handler = Arc::new(FailOnceThenSucceedHandler {
+        task: task.clone(),
+        calls: Default::default(),
+        first_started: first_started.clone(),
+        first_release: first_release.clone(),
+        error_seen_by_second: std::sync::Mutex::new(None),
+    });
+    let handler_dyn: Arc<
+        dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError,
+    > = handler.clone();
+    let frontend = Arc::new(FrontendClient::from_grpc_handler(
+        Arc::downgrade(&handler_dyn),
+        QueryOptions::default(),
+    ));
+
+    let first_task = task.clone();
+    let first_engine = query_engine.clone();
+    let first_frontend = frontend.clone();
+    let first = tokio::spawn(async move {
+        first_task
+            .execute_once_serialized(&first_engine, &first_frontend, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), first_started.notified())
+        .await
+        .expect("first execution should start and hold guard");
+
+    // While first holds the guard, second waits and no error is recorded yet.
+    let second = task.execute_once_serialized(&query_engine, &frontend, None);
+    futures::pin_mut!(second);
+    assert!(matches!(futures::poll!(second.as_mut()), Poll::Pending));
+    assert_eq!(task.last_execution_error(), None);
+
+    // Release first (returns Err and restores dirty windows); second then runs and succeeds,
+    // clearing the error recorded by the first round.
+    first_release.notify_one();
+    let first_err = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("first round should complete")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{first_err:?}").contains("first round failed"),
+        "{first_err:?}"
+    );
+    let second_res = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .expect("second round should complete after guard release")
+        .unwrap();
+    assert!(matches!(second_res, Some((1, _))));
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+
+    // First round must have recorded its error before releasing the execution guard so the
+    // second round observed it on entry, and the second round's success must clear it.
+    let seen_by_second = handler
+        .error_seen_by_second
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("first round error should be visible before second round finishes");
+    assert!(
+        seen_by_second.message.contains("first round failed"),
+        "{}",
+        seen_by_second.message
+    );
+    assert_eq!(task.last_execution_error(), None);
+}
+
+#[tokio::test]
+async fn test_start_scheduled_loop_abnormal_exit_leaves_no_execution_error() {
+    let query = "SELECT number, ts FROM numbers_with_ts";
+    let query_engine = create_test_query_engine();
+    let ctx = QueryContext::arc();
+    let plan = sql_to_df_plan(ctx.clone(), query_engine.clone(), query, true)
+        .await
+        .unwrap();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+
+    // `start_secs = i64::MIN` with `interval_secs = 10` causes `initial_schedule_cursor` to fail,
+    // exercising `start_scheduled_loop`'s abnormal early-exit path.
+    let invalid_schedule = EvalSchedule {
+        interval_secs: 10,
+        anchor_secs: 0,
+        start_secs: i64::MIN,
+        missed_tick_policy: FlowMissedTickPolicy::BoundedCatchUp,
+        max_runs: 1,
+        max_lag_secs: 60,
+    };
+    let task = BatchingTask::try_new(TaskArgs {
+        flow_id: 1,
+        query,
+        plan,
+        time_window_expr: None,
+        expire_after: None,
+        sink_table_name: [
+            "greptime".to_string(),
+            "public".to_string(),
+            "sink".to_string(),
+        ],
+        source_table_names: vec![[
+            "greptime".to_string(),
+            "public".to_string(),
+            "numbers_with_ts".to_string(),
+        ]],
+        query_ctx: ctx,
+        catalog_manager: query_engine.engine_state().catalog_manager().clone(),
+        shutdown_rx: rx,
+        batch_opts: Arc::new(BatchingModeOptions::default()),
+        flow_eval_interval: Some(Duration::from_secs(10)),
+        eval_schedule: Some(invalid_schedule),
+        max_memory_bytes: None,
+    })
+    .unwrap();
+    let (frontend, _handler) = FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        task.start_scheduled_loop(query_engine, Arc::new(frontend)),
+    )
+    .await
+    .expect("start_scheduled_loop should exit promptly on invalid schedule cursor");
+    assert_eq!(task.last_execution_error(), None);
+}

@@ -441,6 +441,7 @@ impl FlowStatProvider for BatchingEngine {
         let runtime = self.runtime.read().await;
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
+        let mut last_exec_error_map = BTreeMap::new();
 
         for (flow_id, task) in runtime.tasks.iter() {
             let id = *flow_id as u32;
@@ -450,12 +451,16 @@ impl FlowStatProvider for BatchingEngine {
             if let Some(ts) = task.start_time_millis() {
                 start_time_map.insert(id, ts);
             }
+            if let Some(err) = task.last_execution_error() {
+                last_exec_error_map.insert(id, err);
+            }
         }
 
         FlowStat {
             state_size: BTreeMap::new(),
             last_exec_time_map,
             start_time_map,
+            last_exec_error_map,
         }
     }
 }
@@ -2201,5 +2206,133 @@ GROUP BY l.number, time_window
             .await;
         assert!(!engine.flow_exist_inner(42).await);
         assert!(!engine.runtime.read().await.shutdown_txs.contains_key(&42));
+    }
+
+    #[tokio::test]
+    async fn test_flow_stat_collects_last_execution_error() {
+        use common_error::ext::{BoxedError, ErrorExt};
+        use common_query::Output;
+        use session::context::QueryContextRef;
+
+        struct SucceedingHandler;
+
+        #[async_trait::async_trait]
+        impl crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError for SucceedingHandler {
+            async fn do_query(
+                &self,
+                _query: api::v1::greptime_request::Request,
+                _ctx: QueryContextRef,
+            ) -> std::result::Result<Output, BoxedError> {
+                Ok(Output::new_with_affected_rows(1))
+            }
+        }
+
+        fn register_sink_on_catalog(catalog: &catalog::CatalogManagerRef, table_id: TableId) {
+            let schema = Arc::new(Schema::new(vec![
+                ColumnSchema::new("number", ConcreteDataType::uint32_datatype(), false),
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+            ]));
+            let recordbatch = RecordBatch::new(
+                schema,
+                vec![
+                    Arc::new(UInt32Vector::from_slice([1_u32])) as VectorRef,
+                    Arc::new(TimestampMillisecondVector::from_slice([0_i64])) as VectorRef,
+                ],
+            )
+            .unwrap();
+            catalog
+                .as_any()
+                .downcast_ref::<MemoryCatalogManager>()
+                .unwrap()
+                .register_table_sync(RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "public".to_string(),
+                    table_name: "sink".to_string(),
+                    table_id,
+                    table: table::test_util::MemTable::table("sink", recordbatch),
+                })
+                .unwrap();
+        }
+
+        let kv_backend = Arc::new(MemoryKvBackend::new());
+        let table_meta = Arc::new(TableMetadataManager::new(kv_backend.clone()));
+        table_meta.init().await.unwrap();
+        let flow_meta = Arc::new(FlowMetadataManager::new(kv_backend));
+        let catalog_manager = new_memory_catalog_manager().unwrap();
+        let query_engine = create_test_query_engine();
+        let ok_handler: Arc<
+            dyn crate::batching_mode::frontend_client::GrpcQueryHandlerWithBoxedError,
+        > = Arc::new(SucceedingHandler);
+        let frontend_client = Arc::new(FrontendClient::from_grpc_handler(
+            Arc::downgrade(&ok_handler),
+            QueryOptions::default(),
+        ));
+        let engine = BatchingEngine::new(
+            frontend_client,
+            query_engine,
+            flow_meta,
+            table_meta,
+            catalog_manager,
+            BatchingModeOptions::default(),
+        );
+        assert!(engine.flow_stat().await.last_exec_error_map.is_empty());
+
+        // Flow 1 uses the default execution path with a missing sink so flush fails and records
+        // the error; flow 2 has a valid sink and no dirty windows so flush succeeds with no error.
+        let twe = test_time_window_expr().await;
+        let (task_err, shutdown_tx1) =
+            new_test_task_with_time_window_expr(1, Some(twe.clone())).await;
+        let task_err_handle = task_err.clone();
+        let task_err_catalog = task_err.config.catalog_manager.clone();
+        let (task_ok, shutdown_tx2) = new_test_task_with_time_window_expr(2, Some(twe)).await;
+        register_sink_on_catalog(&task_ok.config.catalog_manager, 9010);
+        {
+            let mut runtime = engine.runtime.write().await;
+            runtime.insert(1, task_err, shutdown_tx1);
+            runtime.insert(2, task_ok, shutdown_tx2);
+        }
+
+        let before = common_time::util::current_time_millis();
+        let err_msg = engine
+            .flush_flow(1)
+            .await
+            .expect_err("flow 1 should fail")
+            .output_msg();
+        let after = common_time::util::current_time_millis();
+        assert_eq!(engine.flush_flow(2).await.unwrap(), 0);
+
+        let stat = engine.flow_stat().await;
+        assert_eq!(stat.last_exec_error_map.len(), 1);
+        let recorded = stat
+            .last_exec_error_map
+            .get(&1)
+            .expect("flow 1 error expected")
+            .clone();
+        assert_eq!(recorded.message, err_msg);
+        assert!(recorded.occurred_at_millis >= before && recorded.occurred_at_millis <= after);
+        assert!(!stat.last_exec_error_map.contains_key(&2));
+
+        // Once flow 1's sink becomes available, an idle flush with no dirty windows keeps the
+        // previously recorded error instead of treating a no-op round as recovery.
+        register_sink_on_catalog(&task_err_catalog, 9011);
+        assert_eq!(engine.flush_flow(1).await.unwrap(), 0);
+        assert_eq!(
+            engine.flow_stat().await.last_exec_error_map.get(&1),
+            Some(&recorded)
+        );
+
+        // Once dirty windows are present and flush actually executes and succeeds, the error is
+        // cleared.
+        task_err_handle.mark_all_windows_as_dirty().unwrap();
+        assert_eq!(engine.flush_flow(1).await.unwrap(), 1);
+        assert!(engine.flow_stat().await.last_exec_error_map.is_empty());
+
+        engine.remove_flow_inner(1).await.unwrap();
+        assert!(engine.flow_stat().await.last_exec_error_map.is_empty());
     }
 }

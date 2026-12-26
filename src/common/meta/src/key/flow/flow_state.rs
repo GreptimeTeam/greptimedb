@@ -322,7 +322,6 @@ impl FlowStateManager {
                     .or_insert(ts);
             }
         }
-
         // 3. Write the aggregated value to the global key.
         let aggregated = FlowStateValue::new(state_size, last_exec_time_map, start_time_map);
         let key = FlowStateKey::new().to_bytes();
@@ -343,6 +342,17 @@ pub struct FlowStat {
     /// For each flow, the time the flow first executed, in unix timestamp milliseconds.
     /// TODO(#7987-followup): not yet propagated via the heartbeat wire format in distributed mode.
     pub start_time_map: BTreeMap<FlowId, i64>,
+    /// For each flow, the last execution error used to report error to users and its timestamp recorded in unix milliseconds.
+    pub last_exec_error_map: BTreeMap<FlowId, LastExecutionError>,
+}
+
+/// The last execution error recorded for a flow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LastExecutionError {
+    /// User-facing, size-bounded error message.
+    pub message: String,
+    /// When the error occurred, in Unix timestamp milliseconds.
+    pub occurred_at_millis: i64,
 }
 
 impl From<FlowStateValue> for FlowStat {
@@ -351,6 +361,7 @@ impl From<FlowStateValue> for FlowStat {
             state_size: value.state_size,
             last_exec_time_map: value.last_exec_time_map,
             start_time_map: value.start_time_map,
+            last_exec_error_map: BTreeMap::new(), // last_exec_error_map is not yet propagated via the heartbeat wire format in distributed mode.
         }
     }
 }
@@ -414,6 +425,10 @@ mod tests {
 
         let decoded: FlowStateValue = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, value);
+
+        let stat = FlowStat::from(value.clone());
+        assert!(stat.last_exec_error_map.is_empty());
+        assert_eq!(FlowStateValue::from(stat), value);
     }
 
     use std::sync::Arc;
