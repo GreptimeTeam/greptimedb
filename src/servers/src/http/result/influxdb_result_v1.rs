@@ -16,7 +16,7 @@ use axum::Json;
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use common_query::{Output, OutputData};
-use common_recordbatch::{RecordBatch, util};
+use common_recordbatch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::http::header::{GREPTIME_DB_HEADER_EXECUTION_TIME, GREPTIME_DB_HEADER_FORMAT};
 use crate::http::result::HttpOutputWriter;
 use crate::http::result::error_result::ErrorResponse;
-use crate::http::{Epoch, HttpResponse, ResponseFormat};
+use crate::http::{Epoch, HttpResponse, ResponseFormat, response_memory};
 
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
 pub struct InfluxdbRecordsOutput {
@@ -143,7 +143,7 @@ impl InfluxdbV1Response {
                         }
                         OutputData::Stream(stream) => {
                             // TODO(sunng87): streaming response
-                            match util::collect(stream).await {
+                            match response_memory::collect(stream).await {
                                 Ok(rows) => match InfluxdbRecordsOutput::try_from((epoch, rows)) {
                                     Ok(rows) => {
                                         results.push(InfluxdbOutput {
@@ -161,6 +161,10 @@ impl InfluxdbV1Response {
                             }
                         }
                         OutputData::RecordBatches(rbs) => {
+                            if let Err(err) = rbs.iter().try_for_each(response_memory::charge_rows)
+                            {
+                                return HttpResponse::Error(ErrorResponse::from_error(err));
+                            }
                             match InfluxdbRecordsOutput::try_from((epoch, rbs.take())) {
                                 Ok(rows) => {
                                     results.push(InfluxdbOutput {

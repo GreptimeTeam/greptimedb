@@ -410,6 +410,24 @@ lazy_static! {
         "number of requests rejected due to memory limit",
         &["reason"]
     ).unwrap();
+
+    /// Estimated memory of the HTTP query responses being built.
+    pub static ref HTTP_RESPONSE_MEMORY_IN_USE: IntGauge = register_int_gauge!(
+        "greptime_servers_http_response_memory_in_use_bytes",
+        "estimated bytes of the http query responses being built"
+    ).unwrap();
+
+    /// Maximum configured memory for the HTTP query responses being built.
+    pub static ref HTTP_RESPONSE_MEMORY_LIMIT: IntGauge = register_int_gauge!(
+        "greptime_servers_http_response_memory_limit_bytes",
+        "maximum estimated bytes of the http query responses being built"
+    ).unwrap();
+
+    /// Total number of HTTP query responses rejected due to their memory.
+    pub static ref HTTP_RESPONSE_MEMORY_REJECTED: IntCounter = register_int_counter!(
+        "greptime_servers_http_response_memory_rejected_total",
+        "number of http query responses rejected due to memory limit"
+    ).unwrap();
 }
 
 // Based on https://github.com/hyperium/tonic/blob/master/examples/src/tower/server.rs

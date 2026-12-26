@@ -37,6 +37,11 @@ timeout = "0s"
 ## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
 ## Set to 0 to disable limit.
 body_limit = "64MB"
+## Limit of the estimated memory of all the HTTP query responses being built at the same time.
+## A query whose response does not fit fails.
+## The following units are supported: `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`, `PB`, `PiB`.
+## Set to 0 to disable limit.
+response_memory_limit = "0"
 
 ## HTTP server TLS options, using the same mode semantics as gRPC.
 [http.tls]

@@ -32,7 +32,7 @@ use common_error::status_code::StatusCode;
 use common_plugins::GREPTIME_EXEC_WRITE_COST;
 use common_query::{Output, OutputData};
 use common_recordbatch::error::Result as RecordBatchResult;
-use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, RecordBatches, util};
+use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, RecordBatches};
 use common_telemetry::tracing;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{FutureExt, StreamExt};
@@ -62,7 +62,7 @@ use crate::http::result::null_result::NullResponse;
 use crate::http::result::table_result::TableResponse;
 use crate::http::{
     ApiState, Epoch, GreptimeOptionsConfigState, GreptimeQueryOutput, HttpRecordsOutput,
-    HttpResponse, ResponseFormat,
+    HttpResponse, ResponseFormat, response_memory,
 };
 use crate::metrics_handler::MetricsHandler;
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
@@ -842,7 +842,7 @@ pub async fn from_output(
                 OutputData::Stream(stream) => {
                     let schema = stream.schema().clone();
                     // TODO(sunng87): streaming response
-                    let mut http_record_output = match util::collect(stream).await {
+                    let mut http_record_output = match response_memory::collect(stream).await {
                         Ok(rows) => match HttpRecordsOutput::try_new(schema, rows) {
                             Ok(rows) => rows,
                             Err(err) => {
@@ -867,6 +867,9 @@ pub async fn from_output(
                     results.push(GreptimeQueryOutput::Records(http_record_output))
                 }
                 OutputData::RecordBatches(rbs) => {
+                    if let Err(err) = rbs.iter().try_for_each(response_memory::charge_rows) {
+                        return Err(ErrorResponse::from_error(err));
+                    }
                     match HttpRecordsOutput::try_new(rbs.schema(), rbs.take()) {
                         Ok(rows) => {
                             results.push(GreptimeQueryOutput::Records(rows));
