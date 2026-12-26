@@ -86,13 +86,16 @@ pub struct ObjectStoreWalConfig {
     /// than 0 and at most
     /// [`flush_interval`](Self::flush_interval), at which no batch seals early
     /// whatever [`durable_batch_wait_adaptive`](Self::durable_batch_wait_adaptive)
-    /// says. Defaults to 6250us.
+    /// says. The size limit or the flush interval may seal the batch first.
+    /// Defaults to 6250us.
     #[serde(with = "humantime_serde")]
     pub durable_batch_wait: Duration,
-    /// Whether tests at run time decide if batches seal after
-    /// [`durable_batch_wait`](Self::durable_batch_wait), instead of always. A
-    /// test seals early part of the time, and one that finds more bytes with
-    /// early sealing keeps it on for a time. Defaults to true.
+    /// Whether tests at run time decide if batches may seal after
+    /// [`durable_batch_wait`](Self::durable_batch_wait). Early sealing switches
+    /// on for a time only after a test that measured more than 1.15 times the
+    /// bytes per second with it in three comparisons. When false, batches may
+    /// seal early at any time, whether or not that raises the throughput.
+    /// Defaults to true.
     pub durable_batch_wait_adaptive: bool,
     /// The max size of a single batch object, defaults to 8MiB.
     pub max_batch_bytes: ReadableSize,

@@ -251,14 +251,14 @@ overwrite_entry_start_id = false
 
 ## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
 ## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
-## A batch seals early only while fewer than four creates are in flight and fewer than four sealed batches are not indexed yet. Sealing early raises the throughput of writers that wait for each acknowledgement and creates more objects, so more object requests.
+## A batch seals early only while fewer than four creates are in flight and fewer than four sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait = "6250us"
 
-## Whether tests at run time decide if batches seal after `durable_batch_wait`, defaults to `true`.
-## - `true`: the WAL compares the throughput with and without early sealing in tests of a few seconds. Batches seal early during about half of each test. When a test finds that early sealing brings more bytes, it stays on for 8 to 64 seconds until the next test.
-## - `false`: batches always seal after `durable_batch_wait`.
-## The gauge `greptime_logstore_object_store_wal_early_seal` shows whether batches seal early.
+## Whether tests at run time decide if batches may seal after `durable_batch_wait`, defaults to `true`.
+## - `true`: the WAL compares the bytes appended per second with and without early sealing in short tests. Batches may seal early during about half of each test. Early sealing switches on only after a test that measured more than 1.15 times the bytes per second with it in three comparisons, and then stays on for 8 to 64 seconds until the next test. A smaller gain does not switch it on.
+## - `false`: batches may seal after `durable_batch_wait` at any time, within the limits described there, whether or not that raises the throughput.
+## The gauge `greptime_logstore_object_store_wal_early_seal` shows whether batches may seal early.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
 #+ durable_batch_wait_adaptive = true
 
