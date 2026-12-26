@@ -133,22 +133,27 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
             "sample number count exceeds bytes",
         )?;
         let mut previous = first;
-        let mut delta = 0u64;
-        for i in 1..rows {
-            let next = unzig(c.varint()?);
-            delta = if encoding == 4 || i == 1 {
-                next
-            } else {
-                delta.wrapping_add(next)
-            };
-            previous = previous.wrapping_add(delta);
-            values.push(previous);
+        if encoding == 4 {
+            c.varints(rows - 1, |value| {
+                previous = previous.wrapping_add(unzig(value));
+                values.push(previous);
+            })?;
+        } else {
+            let mut delta = 0u64;
+            c.varints(rows - 1, |value| {
+                delta = delta.wrapping_add(unzig(value));
+                previous = previous.wrapping_add(delta);
+                values.push(previous);
+            })?;
         }
     }
     c.end()?;
     if encoding == 2 {
         require(
-            values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
+            // Without an early exit the comparison vectorizes.
+            values
+                .windows(2)
+                .fold(true, |ordered, v| ordered & ((v[0] as i64) <= v[1] as i64)),
             "unordered sample timestamps",
         )?;
     }

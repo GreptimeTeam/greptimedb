@@ -18,7 +18,14 @@ use std::sync::Arc;
 use common_telemetry::debug;
 use datafusion::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result};
@@ -26,8 +33,9 @@ use store_api::region_engine::PartitionRange;
 use store_api::storage::ScanReadPolicy;
 pub use table::table::scan::assign_partition_ranges;
 use table::table::scan::{
-    DEFAULT_MIN_ROWS_PER_SCAN_PARTITION, RegionScanExec, assign_partition_ranges_with_min_rows,
-    effective_partition_range_weight, unknown_partition_range_weight,
+    AdaptiveScanParallelism, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION, RegionScanExec,
+    assign_partition_ranges_with_min_rows, effective_partition_range_weight,
+    series_scan_partitions, unknown_partition_range_weight,
 };
 
 use crate::optimizer::global_topk::filtered_scan_below_topk;
@@ -99,12 +107,30 @@ pub struct ScanParallelismPlan {
     pub scanner_target_partitions: usize,
 }
 
-/// Computes `(ranges, ScanParallelismPlan)` for `region_scan_exec`, or `None` when
-/// the scan already has assigned partitions or uses a single-partition scanner.
-pub fn plan_region_scan_parallelism(
+pub(crate) fn adaptive_scan_row_budget_target(
+    ranges: &[PartitionRange],
+    min_rows_per_partition: usize,
+    original: usize,
+    leaf_partitions: usize,
+) -> usize {
+    if ranges.iter().any(PartitionRange::has_unknown_rows) {
+        return original.max(1);
+    }
+    let total_rows = ranges
+        .iter()
+        .map(|range| range.num_rows)
+        .fold(0usize, usize::saturating_add);
+    total_rows
+        .div_ceil(min_rows_per_partition.max(1))
+        .max(leaf_partitions)
+        .min(original.max(1))
+}
+
+fn plan_region_scan_parallelism(
     region_scan_exec: &RegionScanExec,
     target_partitions: usize,
     min_rows_per_partition: usize,
+    adaptive_scan_parallelism: bool,
 ) -> Option<(Vec<PartitionRange>, ScanParallelismPlan)> {
     let scanner_type = region_scan_exec.scanner_type();
     if region_scan_exec.is_partition_set() || scanner_type.as_str() == "SinglePartition" {
@@ -113,17 +139,27 @@ pub fn plan_region_scan_parallelism(
 
     let t = target_partitions.max(1);
     let ranges = region_scan_exec.get_partition_ranges();
-    if scanner_type.as_str() == "SeriesScan"
+    let is_series_scan = scanner_type.as_str() == "SeriesScan";
+    if is_series_scan
         || matches!(
             region_scan_exec.properties().output_partitioning(),
             Partitioning::Hash(_, _)
         )
     {
+        let partitions = if !adaptive_scan_parallelism || !is_series_scan {
+            t
+        } else if region_scan_exec.distribution()
+            == Some(store_api::storage::TimeSeriesDistribution::PerSeries)
+        {
+            series_scan_partitions(&ranges, region_scan_exec.num_sst_files(), t)
+        } else {
+            adaptive_scan_row_budget_target(&ranges, min_rows_per_partition, t, 1)
+        };
         return Some((
             ranges,
             ScanParallelismPlan {
-                output_partitions: t,
-                scanner_target_partitions: t,
+                output_partitions: partitions,
+                scanner_target_partitions: partitions,
             },
         ));
     }
@@ -166,16 +202,28 @@ pub fn plan_region_scan_parallelism(
     ))
 }
 
-fn find_single_unassigned_scan_parallelism(
-    plan: &Arc<dyn ExecutionPlan>,
-    target_partitions: usize,
-    min_rows_per_partition: usize,
-) -> Option<usize> {
+pub(crate) fn single_input_region_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<&RegionScanExec> {
     let mut node = plan;
     loop {
         if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
-            return plan_region_scan_parallelism(scan, target_partitions, min_rows_per_partition)
-                .map(|(_, parallelism)| parallelism.output_partitions);
+            return Some(scan);
+        }
+        let is_grouped_aggregate = node
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|aggregate| {
+                !aggregate.group_expr().is_empty() && !aggregate.group_expr().has_grouping_set()
+            });
+        if !node.is::<FilterExec>()
+            && !node.is::<ProjectionExec>()
+            && !is_grouped_aggregate
+            && !node.is::<SortExec>()
+            && !node.is::<SortPreservingMergeExec>()
+            && !node.is::<CoalescePartitionsExec>()
+            && !node.is::<LocalLimitExec>()
+            && !node.is::<GlobalLimitExec>()
+            && !node.is::<OutputRequirementExec>()
+        {
+            return None;
         }
         let children = node.children();
         if children.len() != 1 {
@@ -218,21 +266,34 @@ impl ParallelizeScan {
                 opts.min_rows_per_scan_partition
             });
         let target_partitions = config.execution.target_partitions;
+        let adaptive_scan_parallelism = config
+            .extensions
+            .get::<AdaptiveScanParallelism>()
+            .is_some_and(|options| options.enabled);
+        let single_input_chain =
+            adaptive_scan_parallelism && single_input_region_scan(&plan).is_some();
 
         let mut first_order_expr = None;
         // Scans read by a TopK that keeps one heap, with whether the TopK is descending
-        // and whether `R > target_partitions` so `P = target_partitions` avoids a
-        // `RoundRobinBatch(target_partitions)` shuffle that would block `GlobalTopKOverFilteredScan`.
+        // and whether to force `P = target_partitions` so no `RoundRobinBatch` shuffle
+        // blocks `GlobalTopKOverFilteredScan`. Auto mode leaves a single-input chain at
+        // its budget because the requirement wrapper bounds the target itself.
         let mut global_topk_scans = Vec::new();
         plan.apply(|node| {
             if let Some(sort) = node.downcast_ref::<SortExec>() {
-                let effective_partitions = find_single_unassigned_scan_parallelism(
-                    sort.input(),
-                    target_partitions,
-                    min_rows_per_partition,
-                )
-                .unwrap_or(target_partitions);
+                let effective_partitions = single_input_region_scan(sort.input())
+                    .and_then(|scan| {
+                        plan_region_scan_parallelism(
+                            scan,
+                            target_partitions,
+                            min_rows_per_partition,
+                            single_input_chain,
+                        )
+                    })
+                    .map(|(_, parallelism)| parallelism.output_partitions)
+                    .unwrap_or(target_partitions);
                 let preserve_full_partitions = target_partitions > 1
+                    && !single_input_chain
                     && filtered_scan_below_topk(sort, target_partitions)?.is_some();
                 if let Some(scan) = filtered_scan_below_topk(sort, effective_partitions)? {
                     global_topk_scans.push((
@@ -255,6 +316,7 @@ impl ParallelizeScan {
                         region_scan_exec,
                         target_partitions,
                         min_rows_per_partition,
+                        single_input_chain,
                     ) else {
                         return Ok(Transformed::no(plan));
                     };
@@ -443,6 +505,7 @@ fn assign_ranges_to_partitions_with_min_rows(
 mod test {
     use common_time::Timestamp;
     use common_time::timestamp::TimeUnit;
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::union::UnionExec;
     use datafusion_physical_expr::expressions::Column;
     use store_api::region_engine::PartitionRange;
@@ -533,6 +596,88 @@ mod test {
             .map(|p| p.iter().filter(|r| r.num_rows == 1_000_000).count())
             .collect();
         assert_eq!(big_per_partition, vec![1, 1]);
+    }
+
+    #[test]
+    fn single_input_region_scan_allows_filtered_ordinary_grouped_aggregate() {
+        let filter = body_is_not_null(unassigned_log_region_scan(
+            time_ranges(&[1]),
+            ScanReadPolicy::Default,
+        ));
+        let aggregate = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::new_single(vec![(
+                    Arc::new(Column::new("ts", 1)) as _,
+                    "ts".to_string(),
+                )]),
+                vec![],
+                vec![],
+                filter,
+                unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default).schema(),
+            )
+            .unwrap(),
+        ) as Arc<dyn ExecutionPlan>;
+
+        assert!(single_input_region_scan(&aggregate).is_some());
+    }
+
+    #[test]
+    fn single_input_region_scan_rejects_global_and_grouping_set_aggregates() {
+        let make_aggregate = |group_by| {
+            let input = unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default);
+            Arc::new(
+                AggregateExec::try_new(
+                    AggregateMode::Single,
+                    group_by,
+                    vec![],
+                    vec![],
+                    input.clone(),
+                    input.schema(),
+                )
+                .unwrap(),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let global = make_aggregate(PhysicalGroupBy::new_single(vec![]));
+        let grouping_set = make_aggregate(PhysicalGroupBy::new(
+            vec![(Arc::new(Column::new("ts", 1)) as _, "ts".to_string())],
+            vec![],
+            vec![vec![false]],
+            true,
+        ));
+
+        assert!(single_input_region_scan(&global).is_none());
+        assert!(single_input_region_scan(&grouping_set).is_none());
+    }
+
+    #[test]
+    fn single_input_region_scan_rejects_row_expanding_operators() {
+        use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
+        use datafusion_common::DFSchema;
+        use promql::extension_plan::InstantManipulate;
+
+        let scan = unassigned_log_region_scan(time_ranges(&[1]), ScanReadPolicy::Default);
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from(scan.schema()).unwrap()),
+        });
+        // A single sample can cover every step within the lookback window.
+        let instant = InstantManipulate::new(
+            0,
+            60_000,
+            300_000,
+            1_000,
+            0,
+            "ts".into(),
+            vec![],
+            None,
+            input,
+        )
+        .to_execution_plan(Arc::clone(&scan));
+        assert!(single_input_region_scan(&instant).is_none());
+
+        let local_limit = Arc::new(LocalLimitExec::new(scan, 10)) as Arc<dyn ExecutionPlan>;
+        assert!(single_input_region_scan(&local_limit).is_some());
     }
 
     #[test]
@@ -802,15 +947,31 @@ mod test {
                 .with_total_rows_is_exact(total_rows_exact)
                 .with_num_sst_files(num_sst_files);
             let scanner = Box::new(StrictPartitionScanner {
-                name,
+                name: if name == "SeriesScanNoDistribution" {
+                    "SeriesScan"
+                } else {
+                    name
+                },
                 metadata,
                 properties,
             });
-            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap())
+            let mut request = ScanRequest::default();
+            if name == "SeriesScan" {
+                request.distribution = Some(store_api::storage::TimeSeriesDistribution::PerSeries);
+            }
+            Arc::new(RegionScanExec::new(scanner, request, None).unwrap())
         };
 
         let mut config = ConfigOptions::default();
         config.execution.target_partitions = 8;
+        let mut auto_config = config.clone();
+        let mut adaptive = AdaptiveScanParallelism::default();
+        adaptive.enabled = true;
+        auto_config.extensions.insert(adaptive);
+        let mut explicit_config = config.clone();
+        explicit_config
+            .extensions
+            .insert(AdaptiveScanParallelism::default());
         let task_ctx = Arc::new(TaskContext::default());
 
         // Case 1: 4 known large ranges (4 x 20,000 = 80,000 rows, M = 8,192, T = 8)
@@ -1014,11 +1175,31 @@ mod test {
             Precision::Exact(0)
         );
 
-        // Case 6: SeriesScan (both PerSeries and FormatType::Narthex) is exempted and keeps P = T, C = T.
+        // Case 6: Auto SeriesScan shares one P = C budget from its rows, sst files and target:
+        // 100 rows -> ceil(sqrt(ceil(100 / 8))) = 4 partitions, keeping every range.
+        let series_ranges = time_ranges(&[100]);
         let plan_series = ParallelizeScan
             .optimize(
-                make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
-                &config,
+                make_scan("SeriesScan", series_ranges.clone(), false, None, false, 1),
+                &auto_config,
+            )
+            .unwrap();
+        let scan_series = plan_series.downcast_ref::<RegionScanExec>().unwrap();
+        assert_eq!(
+            scan_series
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            4
+        );
+        assert_eq!(scan_series.scanner_target_partitions(), 4);
+        assert_eq!(scan_series.get_partition_ranges(), series_ranges);
+
+        // Case 6b: Explicitly disabled SeriesScan keeps P = T, C = T and its ranges.
+        let plan_series = ParallelizeScan
+            .optimize(
+                make_scan("SeriesScan", series_ranges.clone(), false, None, false, 1),
+                &explicit_config,
             )
             .unwrap();
         let scan_series = plan_series.downcast_ref::<RegionScanExec>().unwrap();
@@ -1030,6 +1211,61 @@ mod test {
             8
         );
         assert_eq!(scan_series.scanner_target_partitions(), 8);
+        assert_eq!(scan_series.get_partition_ranges(), series_ranges);
+
+        let no_distribution = make_scan(
+            "SeriesScanNoDistribution",
+            time_ranges(&[25_000]),
+            false,
+            None,
+            false,
+            1,
+        );
+        let adaptive_no_distribution = ParallelizeScan
+            .optimize(no_distribution.clone(), &auto_config)
+            .unwrap();
+        let adaptive_scan = adaptive_no_distribution
+            .downcast_ref::<RegionScanExec>()
+            .unwrap();
+        assert_eq!(
+            adaptive_scan
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            4
+        );
+        assert_eq!(adaptive_scan.scanner_target_partitions(), 4);
+        let explicit_no_distribution = ParallelizeScan
+            .optimize(no_distribution, &explicit_config)
+            .unwrap();
+        let explicit_scan = explicit_no_distribution
+            .downcast_ref::<RegionScanExec>()
+            .unwrap();
+        assert_eq!(
+            explicit_scan
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            8
+        );
+        assert_eq!(explicit_scan.scanner_target_partitions(), 8);
+
+        let multi_input = UnionExec::try_new(vec![
+            make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
+            make_scan("SeriesScan", time_ranges(&[100]), false, None, false, 1),
+        ])
+        .unwrap();
+        assert!(single_input_region_scan(&multi_input).is_none());
+        let plan = ParallelizeScan.optimize(multi_input, &auto_config).unwrap();
+        let mut series_partitions = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                series_partitions.push(scan.properties().output_partitioning().partition_count());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(series_partitions, vec![8, 8]);
     }
 
     #[test]
@@ -1092,13 +1328,20 @@ mod test {
             .unwrap();
         assert_eq!(leaf_partitions, vec![1]);
 
-        // Shape 2a: Filtered time-index TopK with R > T (12 ranges x 2,048 rows = 24,576 rows, T=8)
-        // -> keeps P = 8 so EnforceDistribution inserts no RoundRobinBatch, deals newest 8 ranges first,
-        //    and GlobalTopKOverFilteredScan collapses to a single global heap!
+        // Shape 2a: Filtered time-index TopK with R > T (12 ranges x 2,048 rows = 24,576 rows,
+        // M = 8,192, T = 8, 0 SST files) -> auto leaves P = C = 3, deals newest 3 ranges first,
+        // keeps one global heap, and inserts no RoundRobinBatch.
+        const TOPK_RANGES: usize = 12;
+        let topk_ranges = time_ranges(&[2_048; TOPK_RANGES]);
+        let expected_topk_p = (TOPK_RANGES * 2_048)
+            .div_ceil(DEFAULT_MIN_ROWS_PER_SCAN_PARTITION)
+            .min(TOPK_RANGES)
+            .clamp(1, 8);
+        assert_eq!(expected_topk_p, 3);
         let multi_range_topk = Arc::new(
             sort_by(
                 body_is_not_null(unassigned_log_region_scan(
-                    time_ranges(&[2_048; 12]),
+                    topk_ranges,
                     ScanReadPolicy::Default,
                 )),
                 Column::new("ts", 1),
@@ -1124,8 +1367,8 @@ mod test {
                     sorted_firsts.sort_unstable();
                     assert_eq!(
                         sorted_firsts,
-                        (4..12).collect::<Vec<_>>(),
-                        "newest 8 ranges must lead each partition"
+                        (TOPK_RANGES - expected_topk_p..TOPK_RANGES).collect::<Vec<_>>(),
+                        "newest {expected_topk_p} ranges must lead each partition"
                     );
                 }
                 if node.is::<RepartitionExec>() {
@@ -1142,9 +1385,42 @@ mod test {
                 Ok(TreeNodeRecursion::Continue)
             })
             .unwrap();
-        assert_eq!(topk_leaf_p, 8);
+        assert_eq!(topk_leaf_p, expected_topk_p);
         assert!(!has_repartition_in_2a);
         assert!(has_spm && has_single_heap_coalesce);
+
+        // Shape 2c: Filtered time-index TopK with R > T but tiny rows (12 ranges x 10 rows)
+        // -> auto keeps P = 1 with the newest range leading and no RoundRobinBatch.
+        let tiny_topk = Arc::new(
+            sort_by(
+                body_is_not_null(unassigned_log_region_scan(
+                    time_ranges(&[10; 12]),
+                    ScanReadPolicy::Default,
+                )),
+                Column::new("ts", 1),
+                true,
+            )
+            .with_fetch(Some(10)),
+        );
+        let optimized_tiny_topk = run_pipeline(tiny_topk);
+        let mut tiny_topk_leaf_p = 0;
+        let mut tiny_round_robin = false;
+        optimized_tiny_topk
+            .apply(|node| {
+                if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                    tiny_topk_leaf_p = scan.properties().output_partitioning().partition_count();
+                    assert_eq!(scan.get_uncollapsed_partition_ranges()[0][0].identifier, 11);
+                }
+                if let Some(repart) = node.downcast_ref::<RepartitionExec>()
+                    && matches!(repart.partitioning(), Partitioning::RoundRobinBatch(_))
+                {
+                    tiny_round_robin = true;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(tiny_topk_leaf_p, 1);
+        assert!(!tiny_round_robin);
 
         // Shape 2b: Small filtered time-index TopK (1 range x 500 rows, R <= T) -> leaf scan shrinks to P = 1.
         let small_filtered_topk = Arc::new(
@@ -1171,7 +1447,7 @@ mod test {
         assert_eq!(small_topk_leaf_p, 1);
 
         // Shape 3: Residual FilterExec over an Absent-statistics scan (100 rows, non-append)
-        // -> leaf RegionScanExec shrinks to P = 1 while EnsureRequirements inserts RoundRobinBatch(8) above it.
+        // -> leaf RegionScanExec shrinks to P = 1 and no RoundRobinBatch is inserted.
         let filtered_absent = body_is_not_null(unassigned_log_region_scan(
             time_ranges(&[100]),
             ScanReadPolicy::Default,
@@ -1185,7 +1461,7 @@ mod test {
                     shape3_leaf_p = scan.properties().output_partitioning().partition_count();
                 }
                 if let Some(repart) = node.downcast_ref::<RepartitionExec>()
-                    && matches!(repart.partitioning(), Partitioning::RoundRobinBatch(8))
+                    && matches!(repart.partitioning(), Partitioning::RoundRobinBatch(_))
                 {
                     has_round_robin = true;
                 }
@@ -1193,6 +1469,6 @@ mod test {
             })
             .unwrap();
         assert_eq!(shape3_leaf_p, 1);
-        assert!(has_round_robin);
+        assert!(!has_round_robin);
     }
 }

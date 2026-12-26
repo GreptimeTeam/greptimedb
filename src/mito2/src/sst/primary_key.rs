@@ -831,7 +831,9 @@ mod tests {
                 output_level: 1,
                 inputs: vec![FileHandle::new(raw.clone(), new_noop_file_purger())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
+                unselected_ranges: None,
             }],
             ..Default::default()
         };

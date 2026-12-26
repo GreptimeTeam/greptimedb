@@ -25,7 +25,7 @@ CREATE TABLE alter_skip_wal (
 
 INSERT INTO alter_skip_wal VALUES ('host1', 1, 1000);
 
-ALTER TABLE alter_skip_wal SET 'skip_wal' = 'true';
+ALTER TABLE alter_skip_wal SET 'Skip_Wal' = 'TRUE';
 
 SHOW CREATE TABLE alter_skip_wal;
 

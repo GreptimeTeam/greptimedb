@@ -23,10 +23,10 @@ use std::time::{Duration, Instant};
 
 use async_stream::try_stream;
 use common_telemetry::debug;
-use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{Array, ArrayRef, BinaryBuilder, UInt32Array, UInt64Array};
 
 use datatypes::arrow::compute::interleave;
-use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
+use datatypes::arrow::datatypes::{ArrowNativeType, SchemaRef};
 use datatypes::arrow::error::ArrowError;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::BinaryArray;
@@ -48,62 +48,6 @@ use crate::sst::parquet::flat_format::{
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray};
 
 pub(crate) mod raw_output;
-
-/// Checks whether interleaving the selected rows from byte columns would overflow
-/// i32 offsets. Similar to arrow-rs `interleave_bytes()`, accumulates offsets and
-/// returns an error if the capacity exceeds `i32::MAX`.
-///
-/// TODO(yingwen): Remove this after upgrading to arrow >= 58.1.0, which handles
-/// offset overflow in `interleave_bytes()` natively.
-///
-/// See: <https://github.com/apache/arrow-rs/blob/65ad652f2410fc51ad77da1805e85c0a76d9a7ea/arrow-select/src/interleave.rs#L208-L225>
-fn check_interleave_bytes_overflow<T: datatypes::arrow::datatypes::ByteArrayType>(
-    batches: &[(usize, RecordBatch)],
-    col_idx: usize,
-    indices: &[(usize, usize)],
-) -> std::result::Result<(), ArrowError> {
-    // Quick check: if concatenating all value data won't overflow, interleaving
-    // a subset of rows definitely won't either.
-    let total: usize = batches
-        .iter()
-        .map(|(_, batch)| batch.column(col_idx).as_bytes::<T>().value_data().len())
-        .sum();
-    if T::Offset::from_usize(total).is_some() {
-        return Ok(());
-    }
-    // Total exceeds the offset limit, do the precise per-row check.
-    let mut capacity: usize = 0;
-    for &(a, b) in indices {
-        let array = batches[a].1.column(col_idx).as_bytes::<T>();
-        let o = array.value_offsets();
-        let element_len = o[b + 1].as_usize() - o[b].as_usize();
-        capacity += element_len;
-        T::Offset::from_usize(capacity).ok_or(ArrowError::OffsetOverflowError(capacity))?;
-    }
-    Ok(())
-}
-
-/// Checks whether `interleave()` would overflow i32 offsets for `Utf8` or `Binary` columns.
-fn check_interleave_overflow(
-    batches: &[(usize, RecordBatch)],
-    schema: &SchemaRef,
-    indices: &[(usize, usize)],
-) -> Result<()> {
-    for (col_idx, field) in schema.fields.iter().enumerate() {
-        match field.data_type() {
-            DataType::Utf8 => {
-                check_interleave_bytes_overflow::<Utf8Type>(batches, col_idx, indices)
-                    .context(ComputeArrowSnafu)?;
-            }
-            DataType::Binary => {
-                check_interleave_bytes_overflow::<BinaryType>(batches, col_idx, indices)
-                    .context(ComputeArrowSnafu)?;
-            }
-            _ => continue,
-        }
-    }
-    Ok(())
-}
 
 /// Interleaves the non-null internal primary-key column from globally sorted rows.
 fn interleave_primary_key(
@@ -366,8 +310,6 @@ impl BatchBuilder {
         if self.is_empty() {
             return Ok(None);
         }
-
-        check_interleave_overflow(&self.batches, &self.schema, &self.indices)?;
 
         let columns = (0..self.schema.fields.len())
             .map(|column_idx| {
@@ -1861,13 +1803,6 @@ mod tests {
         assert!(!cursor.is_last_row());
     }
 
-    /// Helper function to check if two record batches are equivalent.
-    fn assert_record_batches_eq(expected: &[RecordBatch], actual: &[RecordBatch]) {
-        for (exp, act) in expected.iter().zip(actual.iter()) {
-            assert_eq!(exp, act,);
-        }
-    }
-
     /// Helper function to collect all batches from a FlatMergeIterator.
     fn collect_merge_iterator_batches(iter: FlatMergeIterator) -> Vec<RecordBatch> {
         iter.map(|result| result.unwrap()).collect()
@@ -1912,7 +1847,7 @@ mod tests {
         let result = collect_merge_iterator_batches(merge_iter);
 
         assert_eq!(result.len(), 1);
-        assert_record_batches_eq(&[batch], &result);
+        assert_eq!(vec![batch], result);
     }
 
     #[test]
@@ -1948,7 +1883,7 @@ mod tests {
 
         // Results should be sorted by primary key, timestamp, sequence desc
         let expected = vec![batch1, batch2, batch3];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -1987,7 +1922,7 @@ mod tests {
             create_test_record_batch(&[b"k1"], &[2000], &[22], &[OpType::Put], &[12]),
             create_test_record_batch(&[b"k1"], &[2500], &[32], &[OpType::Put], &[25]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -2026,7 +1961,7 @@ mod tests {
             ),
             create_test_record_batch(&[b"k1"], &[1000], &[10], &[OpType::Put], &[2]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
