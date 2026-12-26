@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, classify_builtin_stat_aggr};
 use common_function::function_registry::FUNCTION_REGISTRY;
 use common_time::Timestamp;
@@ -50,6 +51,7 @@ use store_api::storage::{
 };
 use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 
+use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::{CacheManager, CacheStrategy};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
@@ -4144,7 +4146,7 @@ async fn test_metadata_aggr_counts_term_postings() {
     input.files = vec![file.clone()];
     assert!(matches!(
         topk_select(&input, &file).await,
-        FileSelection::Rows(_)
+        FileSelection::Read { rows: Some(_), .. }
     ));
     let stale_keys = FileHandle::new_with_primary_key_range(
         file.meta_ref().clone(),
@@ -4159,9 +4161,54 @@ async fn test_metadata_aggr_counts_term_postings() {
         input.files = vec![stale.clone()];
         assert!(matches!(
             topk_select(&input, &stale).await,
-            FileSelection::All
+            FileSelection::Read { rows: None, .. }
         ));
     }
+
+    // The decision's footer read warms the metadata cache, so the proven part
+    // still downloads a file whose footer missed it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    );
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        select_request.clone(),
+        CacheStrategy::EnableAll(cold),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut ReaderMetrics::default())
+        .await
+        .unwrap();
+    let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// A file whose postings fail to read once stays residual for the whole scan,

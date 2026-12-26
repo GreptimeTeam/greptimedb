@@ -269,11 +269,18 @@ pub(crate) struct TermDecision {
     cache_strategy: CacheStrategy,
     /// Files with a native index on the column; the others are never proven.
     files: Vec<FileHandle>,
-    /// The decision of each of `files`: its proven rows, or `None` if the
-    /// residual part reads it. Kept for the whole scan and not charged to its
-    /// memory; a roaring bitmap takes at most about one bit per row of its
-    /// file.
-    rows: HashMap<FileId, OnceCell<Option<Arc<RoaringBitmap>>>>,
+    /// The decision of each of `files`. Kept for the whole scan and not
+    /// charged to its memory; a roaring bitmap takes at most about one bit per
+    /// row of its file.
+    rows: HashMap<FileId, OnceCell<FileDecision>>,
+}
+
+struct FileDecision {
+    /// The proven rows, or `None` if the residual part reads the file.
+    rows: Option<Arc<RoaringBitmap>>,
+    /// Whether the footer read for the decision missed the metadata cache,
+    /// so the part reading the file still downloads it.
+    footer_cache_miss: bool,
 }
 
 impl TermDecision {
@@ -321,50 +328,72 @@ impl TermDecision {
     /// Returns the proven rows of `file`, or `None` if the residual part
     /// reads it, including when its postings can't be read or its footer
     /// contradicts its manifest bounds.
+    #[cfg(test)]
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
+        self.decide(file).await?.rows.clone()
+    }
+
+    async fn decide(&self, file: &FileHandle) -> Option<&FileDecision> {
         let cell = self.rows.get(&file.file_id().file_id())?;
-        cell.get_or_init(|| async {
-            // A proven or narrowed file is read with a row selection, which
-            // loads the page index, so the footer read here brings it along.
-            let sst = self
-                .access_layer
-                .read_sst(file.clone())
-                .cache(self.cache_strategy.clone())
-                .page_index_policy(PageIndexPolicy::Optional)
-                .read_statistics()
-                .await
-                .inspect_err(|err| {
-                    warn!(err; "Failed to read footer of {}", file.file_id());
-                })
-                .ok()?;
-            // Top-K proves the other filters of a file from its manifest
-            // bounds, which an older sst-replace can leave stale while a
-            // rebuild writes correct postings.
-            if !sst_has_string_column(&sst, self.column_id)
-                || !bounds_match(file, &sst, self.time_id, true)
-            {
-                return None;
-            }
-            let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
-            let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
-            self.applier
-                .exact_term_rows(
-                    file.index_id(),
-                    Some(file.meta_ref().index_file_size()),
-                    file.num_rows(),
-                    self.column_id,
-                    &positives,
-                    &negatives,
-                )
-                .await
-                .unwrap_or_else(|err| {
-                    warn!(err; "Failed to read term postings of {}", file.file_id());
-                    None
-                })
-                .map(Arc::new)
-        })
-        .await
-        .clone()
+        let decision = cell
+            .get_or_init(|| async {
+                // A proven or narrowed file is read with a row selection, which
+                // loads the page index, so the footer read here brings it along.
+                let footer = self
+                    .access_layer
+                    .read_sst(file.clone())
+                    .cache(self.cache_strategy.clone())
+                    .page_index_policy(PageIndexPolicy::Optional)
+                    .read_statistics_with_miss()
+                    .await;
+                match footer {
+                    Ok((sst, footer_cache_miss)) => FileDecision {
+                        rows: self.proven_rows(file, &sst).await,
+                        footer_cache_miss,
+                    },
+                    Err(err) => {
+                        warn!(err; "Failed to read footer of {}", file.file_id());
+                        FileDecision {
+                            rows: None,
+                            footer_cache_miss: false,
+                        }
+                    }
+                }
+            })
+            .await;
+        Some(decision)
+    }
+
+    async fn proven_rows(
+        &self,
+        file: &FileHandle,
+        sst: &CachedSstMeta,
+    ) -> Option<Arc<RoaringBitmap>> {
+        // Top-K proves the other filters of a file from its manifest bounds,
+        // which an older sst-replace can leave stale while a rebuild writes
+        // correct postings.
+        if !sst_has_string_column(sst, self.column_id)
+            || !bounds_match(file, sst, self.time_id, true)
+        {
+            return None;
+        }
+        let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
+        let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
+        self.applier
+            .exact_term_rows(
+                file.index_id(),
+                Some(file.meta_ref().index_file_size()),
+                file.num_rows(),
+                self.column_id,
+                &positives,
+                &negatives,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                warn!(err; "Failed to read term postings of {}", file.file_id());
+                None
+            })
+            .map(Arc::new)
     }
 }
 
@@ -420,19 +449,33 @@ impl TimeTopKRows {
         })
     }
 
-    /// Returns the rows of `file` to read, or `None` if it isn't narrowed.
-    async fn select(&self, file: &FileHandle) -> Option<TimeTopKSelection> {
-        if !self.files.contains(&file.file_id().file_id()) {
-            return None;
-        }
-        let rows = self.decision.rows(file).await?;
+    async fn select(&self, file: &FileHandle) -> FileSelection {
+        let decision = match self.files.contains(&file.file_id().file_id()) {
+            true => self.decision.decide(file).await,
+            false => None,
+        };
+        let Some(decision) = decision else {
+            return FileSelection::Read {
+                rows: None,
+                footer_cache_miss: false,
+            };
+        };
         // A file with at most `fetch` proven rows has nothing to narrow, so it
         // keeps read-ahead and the lazy page index.
-        (rows.len() > self.fetch as u64).then_some(TimeTopKSelection {
-            rows,
-            fetch: self.fetch,
-            descending: self.descending,
-        })
+        let rows = decision
+            .rows
+            .as_ref()
+            .filter(|rows| rows.len() > self.fetch as u64);
+        FileSelection::Read {
+            rows: rows.map(|rows| {
+                ProvenRows::TimeTopK(TimeTopKSelection {
+                    rows: rows.clone(),
+                    fetch: self.fetch,
+                    descending: self.descending,
+                })
+            }),
+            footer_cache_miss: decision.footer_cache_miss,
+        }
     }
 }
 
@@ -452,25 +495,35 @@ pub(crate) enum FileRows {
 /// How a scan reads one file.
 pub(crate) enum FileSelection {
     Skip,
-    All,
-    Rows(ProvenRows),
+    Read {
+        /// The rows to read, or `None` for all of them.
+        rows: Option<ProvenRows>,
+        /// Whether a footer read before the scan missed the metadata cache.
+        footer_cache_miss: bool,
+    },
 }
 
 impl FileRows {
     pub(crate) async fn select(&self, file: &FileHandle) -> FileSelection {
         match self {
-            FileRows::Proven(decision) => match decision.rows(file).await {
-                Some(rows) => FileSelection::Rows(ProvenRows::Exact(rows)),
-                None => FileSelection::Skip,
+            FileRows::Proven(decision) => match decision.decide(file).await {
+                Some(FileDecision {
+                    rows: Some(rows),
+                    footer_cache_miss,
+                }) => FileSelection::Read {
+                    rows: Some(ProvenRows::Exact(rows.clone())),
+                    footer_cache_miss: *footer_cache_miss,
+                },
+                _ => FileSelection::Skip,
             },
-            FileRows::Residual(decision) => match decision.rows(file).await {
-                Some(_) => FileSelection::Skip,
-                None => FileSelection::All,
+            FileRows::Residual(decision) => match decision.decide(file).await {
+                Some(FileDecision { rows: Some(_), .. }) => FileSelection::Skip,
+                decision => FileSelection::Read {
+                    rows: None,
+                    footer_cache_miss: decision.is_some_and(|d| d.footer_cache_miss),
+                },
             },
-            FileRows::TimeTopK(topk) => match topk.select(file).await {
-                Some(selection) => FileSelection::Rows(ProvenRows::TimeTopK(selection)),
-                None => FileSelection::All,
-            },
+            FileRows::TimeTopK(topk) => topk.select(file).await,
         }
     }
 }

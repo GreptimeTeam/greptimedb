@@ -23,8 +23,8 @@ use api::v1::SemanticType;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
 };
-use common_recordbatch::QueryMemoryTracker;
 use common_recordbatch::filter::{SimpleFilterEvaluator, TimestampUnitCast};
+use common_recordbatch::{QueryMemoryReservation, QueryMemoryTracker};
 use common_telemetry::{debug, error, tracing, warn};
 use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
@@ -339,6 +339,8 @@ pub struct ParquetReaderBuilder {
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     proven_rows: Option<ProvenRows>,
+    /// Whether an earlier read of the footer missed the metadata cache.
+    footer_cache_miss: bool,
     /// Remote-cache settings of the scan that opened this reader.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -381,6 +383,7 @@ impl ParquetReaderBuilder {
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
             proven_rows: None,
+            footer_cache_miss: false,
             #[cfg(feature = "enterprise")]
             remote_read: None,
         }
@@ -390,6 +393,15 @@ impl ParquetReaderBuilder {
     #[must_use]
     pub(crate) fn proven_rows(mut self, rows: Option<ProvenRows>) -> Self {
         self.proven_rows = rows;
+        self
+    }
+
+    /// Downloads the file in the background, as a miss of the reader's own
+    /// footer read would, if an earlier footer read that warmed the metadata
+    /// cache missed it.
+    #[must_use]
+    pub(crate) fn footer_cache_miss(mut self, miss: bool) -> Self {
+        self.footer_cache_miss = miss;
         self
     }
 
@@ -603,6 +615,7 @@ impl ParquetReaderBuilder {
                 footer.as_mut(),
             )
             .await?;
+        cache_miss |= self.footer_cache_miss;
         let mut parquet_meta = sst_meta.parquet_metadata();
         let mut parquet_metadata_size = sst_meta.parquet_metadata_size();
         let region_meta = sst_meta.region_metadata();
@@ -957,13 +970,17 @@ impl ParquetReaderBuilder {
     /// row group statistics. Uses the same metadata caches as scans and skips
     /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
+        Ok(self.read_statistics_with_miss().await?.0)
+    }
+
+    /// Like [Self::read_statistics], also returning whether the read missed
+    /// the metadata cache.
+    pub(crate) async fn read_statistics_with_miss(&self) -> Result<(Arc<CachedSstMeta>, bool)> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
-        let (metadata, _) = self
-            .read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
-            .await?;
-        Ok(metadata)
+        self.read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
+            .await
     }
 
     /// Reads parquet metadata of specific file.
@@ -1614,6 +1631,21 @@ impl ParquetReaderBuilder {
     }
 }
 
+/// Keeps `reservation` until `stream` is dropped.
+fn hold(
+    stream: ProjectedRecordBatchStream,
+    reservation: Option<QueryMemoryReservation>,
+) -> ProjectedRecordBatchStream {
+    match reservation {
+        Some(reservation) => stream
+            .inspect(move |_| {
+                let _held = &reservation;
+            })
+            .boxed(),
+        None => stream,
+    }
+}
+
 fn has_row_level_selection(selection: &RowGroupSelection, parquet_meta: &ParquetMetaData) -> bool {
     selection.iter().any(|(row_group_idx, row_selection)| {
         let Some(row_group) = parquet_meta.row_groups().get(*row_group_idx) else {
@@ -2028,10 +2060,12 @@ impl RowGroupReaderBuilder {
         &self,
         mut build_ctx: RowGroupBuildContext<'_>,
     ) -> Result<ProjectedRecordBatchStream> {
+        let mut selectors = None;
         if let Some(topk) = &self.time_topk
-            && let Some(selection) = self.select_time_topk(topk, &build_ctx).await?
+            && let Some((selection, reservation)) = self.select_time_topk(topk, &build_ctx).await?
         {
             build_ctx.row_selection = Some(selection);
+            selectors = reservation;
         }
         let prefilter_ctx = self
             .prefilter_builder
@@ -2049,7 +2083,7 @@ impl RowGroupReaderBuilder {
                     build_ctx.prefetched,
                 )
                 .await?;
-            return self.make_projected_stream(stream);
+            return Ok(hold(self.make_projected_stream(stream)?, selectors));
         };
 
         let prefilter_start = Instant::now();
@@ -2072,7 +2106,7 @@ impl RowGroupReaderBuilder {
                 build_ctx.prefetched,
             )
             .await?;
-        self.make_projected_stream(stream)
+        Ok(hold(self.make_projected_stream(stream)?, selectors))
     }
 
     fn make_projected_stream(
@@ -2187,12 +2221,13 @@ impl RowGroupReaderBuilder {
     /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
     /// that satisfy every filter, so it can't be among the first `fetch`.
     /// Ties are kept for the other sort keys. Returns `None` to keep the
-    /// selection.
+    /// selection, or the narrowed selection with the memory its selectors
+    /// hold.
     async fn select_time_topk(
         &self,
         topk: &TimeTopKRead,
         build_ctx: &RowGroupBuildContext<'_>,
-    ) -> Result<Option<RowSelection>> {
+    ) -> Result<Option<(RowSelection, Option<QueryMemoryReservation>)>> {
         let selection = &topk.selection;
         let row_group_idx = build_ctx.row_group_idx;
         let start: u64 = (0..row_group_idx)
@@ -2210,20 +2245,22 @@ impl RowGroupReaderBuilder {
         if proven <= selection.fetch {
             return Ok(None);
         }
-        // At its peak the scratch space holds, per proven row of the row
-        // group, its offset, time and sorted time, and the selectors of the
-        // row selection being built. A fragmented selection has a skip and a
-        // select per row plus a trailing skip, and `from_consecutive_ranges`
-        // grows its buffer to up to twice that. The Top-K only saves reads,
-        // so without the memory the row group is read in full.
-        let scratch = proven * (size_of::<usize>() + 2 * size_of::<i64>())
-            + (4 * proven + 2) * size_of::<RowSelector>();
-        let _reservation = match &self.memory_tracker {
-            Some(tracker) => match tracker.try_reserve_optional(scratch) {
-                Some(reservation) => Some(reservation),
-                None => return Ok(None),
-            },
-            None => None,
+        // Per proven row of the row group, the scratch space holds its offset,
+        // time and sorted time, and the selection holds a skip and a select
+        // for a fragmented selection, plus a trailing skip, in a buffer
+        // `from_consecutive_ranges` can grow to twice that. The selection
+        // outlives this call, so its share stays reserved until the reader
+        // drops it. The Top-K only saves reads, so without the memory the row
+        // group is read in full.
+        let reserve = |bytes| match &self.memory_tracker {
+            Some(tracker) => tracker.try_reserve_optional(bytes).map(Some),
+            None => Some(None),
+        };
+        let Some(selectors) = reserve((4 * proven + 2) * size_of::<RowSelector>()) else {
+            return Ok(None);
+        };
+        let Some(_scratch) = reserve(proven * (size_of::<usize>() + 2 * size_of::<i64>())) else {
+            return Ok(None);
         };
         let offsets = selected_proven_offsets(
             build_ctx.row_selection.as_ref(),
@@ -2310,7 +2347,7 @@ impl RowGroupReaderBuilder {
         if let Some(metrics) = build_ctx.fetch_metrics {
             metrics.data.lock().unwrap().time_topk_filtered_rows += count - kept.row_count();
         }
-        Ok(Some(kept))
+        Ok(Some((kept, selectors)))
     }
 
     /// Builds a parquet record batch stream with a custom projection mask.

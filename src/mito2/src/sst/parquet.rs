@@ -1666,6 +1666,7 @@ mod tests {
         object_store: ObjectStore,
         value_bytes: usize,
         tracker: Option<QueryMemoryTracker>,
+        proven_rows: Option<crate::sst::parquet::reader::ProvenRows>,
     ) -> smallvec::SmallVec<[file_range::FileRange; 2]> {
         use crate::read::range::FileRangeBuilder;
 
@@ -1712,6 +1713,7 @@ mod tests {
             ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
                 .memory_tracker(tracker)
                 .cache(CacheStrategy::Disabled)
+                .proven_rows(proven_rows)
                 .build_reader_input(&mut ReaderMetrics::default())
                 .await
                 .unwrap()
@@ -1739,7 +1741,7 @@ mod tests {
             .unwrap();
         let mut env = TestEnv::new().await.with_mock_layer(layer);
         let object_store = env.init_object_store_manager();
-        let ranges = read_ahead_test_ranges(object_store, 2048, None).await;
+        let ranges = read_ahead_test_ranges(object_store, 2048, None, None).await;
         assert_eq!(ranges.len(), 4);
 
         // A new read-ahead keeps one row group ahead, so a scan that stops early
@@ -1789,6 +1791,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_time_topk_selection_stays_charged_while_read() {
+        use crate::sst::parquet::reader::{ProvenRows, TimeTopKSelection};
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
+            .optional_percent(50)
+            .build();
+        // Every other row is proven, so each row group of 64 has 32 candidates
+        // for the latest one.
+        let proven = ProvenRows::TimeTopK(TimeTopKSelection {
+            rows: Arc::new((0..256).step_by(2).collect()),
+            fetch: 1,
+            descending: true,
+        });
+        let ranges = read_ahead_test_ranges(store, 8, Some(tracker.clone()), Some(proven)).await;
+
+        let mut reader = ranges[0].flat_reader(None, None).await.unwrap().unwrap();
+        assert!(tracker.optional_current() > 0);
+        let mut rows = 0;
+        while let Some(batch) = reader.next_batch().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 1);
+        assert!(tracker.optional_current() > 0);
+        drop(reader);
+        assert_eq!(tracker.optional_current(), 0);
+    }
+
+    #[tokio::test]
     async fn test_read_ahead_uses_its_own_memory_share() {
         use crate::read::read_ahead::ReadAhead;
 
@@ -1797,7 +1829,7 @@ mod tests {
         let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
             .optional_percent(50)
             .build();
-        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone())).await;
+        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone()), None).await;
 
         // Required work holding its whole share doesn't stop reading ahead.
         let required = tracker.reserve(tracker.limit()).unwrap();
