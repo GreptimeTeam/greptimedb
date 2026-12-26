@@ -871,9 +871,7 @@ impl FirstRoundCapture {
 
     fn apply_rpc_failure(&mut self, attempts: &[PreparedAttempt], indices: &[usize], error: Error) {
         let hint = error.retry_hint();
-        let disposition = error
-            .submission_disposition()
-            .unwrap_or(SubmissionDisposition::PotentiallySubmitted);
+        let disposition = error.submission_disposition();
         // A whole-RPC failure cannot confirm success for any entry. A retryable
         // hint means the write may have been submitted; only a non-retryable
         // hint lets the whole batch be treated as terminally rejected.

@@ -32,7 +32,7 @@ use api::v1::{ResponseHeader, Status as PbStatus};
 use catalog::information_schema::NoopInformationExtension;
 use catalog::kvbackend::KvBackendCatalogManagerBuilder;
 use client::client_manager::NodeClients;
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint, SubmissionDisposition};
 use common_error::status_code::StatusCode;
 use common_grpc::channel_manager::ChannelConfig;
 use common_grpc::flight::{self, FlightDecoder};
@@ -3425,7 +3425,7 @@ fn meta_error_with_hint(err_msg: &str, hint: RetryHint) -> common_meta::error::E
 }
 
 fn capture_transport_error(
-    disposition: Option<SubmissionDisposition>,
+    disposition: SubmissionDisposition,
     hint: RetryHint,
     err_msg: &str,
 ) -> common_meta::error::Error {
@@ -3434,18 +3434,20 @@ fn capture_transport_error(
         RetryHint::RetryAfterRouteRefresh => StatusCode::Cancelled,
         RetryHint::NonRetryable => StatusCode::InvalidArguments,
     };
-    let source = BoxedError::new(client::Error::Server {
-        code,
-        msg: err_msg.to_string(),
-        retry_hint: hint,
+    let region_error = client::Error::RegionServer {
+        addr: "127.0.0.1:1".to_string(),
+        code: Code::Unknown,
+        submission_disposition: disposition,
+        source: BoxedError::new(client::Error::Server {
+            code,
+            msg: err_msg.to_string(),
+            retry_hint: hint,
+            location: snafu::location!(),
+        }),
         location: snafu::location!(),
-    });
-    let source = match disposition {
-        Some(disposition) => source.with_submission_disposition(disposition),
-        None => source,
     };
     common_meta::error::Error::External {
-        source,
+        source: BoxedError::new(region_error),
         location: snafu::location!(),
     }
 }
@@ -3479,7 +3481,7 @@ impl MockDatanodeHandler for PartialFailureHandler {
 
 #[derive(Clone)]
 struct WholeFailureHandler {
-    disposition: Option<SubmissionDisposition>,
+    disposition: SubmissionDisposition,
     hint: RetryHint,
 }
 
@@ -3790,7 +3792,7 @@ async fn test_capture_rejects_mismatched_and_all_failed_acknowledgements() {
 async fn test_capture_maps_submission_disposition_with_retry_hints() {
     let cases = [
         (
-            Some(SubmissionDisposition::NotSubmitted),
+            SubmissionDisposition::NotSubmitted,
             RetryHint::Retryable,
             FirstRoundOutcome::Unknown {
                 hint: RetryHint::Retryable,
@@ -3800,7 +3802,7 @@ async fn test_capture_maps_submission_disposition_with_retry_hints() {
             true,
         ),
         (
-            Some(SubmissionDisposition::NotSubmitted),
+            SubmissionDisposition::NotSubmitted,
             RetryHint::NonRetryable,
             FirstRoundOutcome::Unknown {
                 hint: RetryHint::NonRetryable,
@@ -3810,7 +3812,7 @@ async fn test_capture_maps_submission_disposition_with_retry_hints() {
             true,
         ),
         (
-            Some(SubmissionDisposition::PotentiallySubmitted),
+            SubmissionDisposition::PotentiallySubmitted,
             RetryHint::Retryable,
             FirstRoundOutcome::Unknown {
                 hint: RetryHint::Retryable,
@@ -3820,27 +3822,7 @@ async fn test_capture_maps_submission_disposition_with_retry_hints() {
             true,
         ),
         (
-            Some(SubmissionDisposition::PotentiallySubmitted),
-            RetryHint::NonRetryable,
-            FirstRoundOutcome::Terminal {
-                hint: RetryHint::NonRetryable,
-            },
             SubmissionDisposition::PotentiallySubmitted,
-            None,
-            false,
-        ),
-        (
-            None,
-            RetryHint::Retryable,
-            FirstRoundOutcome::Unknown {
-                hint: RetryHint::Retryable,
-            },
-            SubmissionDisposition::PotentiallySubmitted,
-            Some(QueueOutcome::Unknown),
-            true,
-        ),
-        (
-            None,
             RetryHint::NonRetryable,
             FirstRoundOutcome::Terminal {
                 hint: RetryHint::NonRetryable,
@@ -4069,7 +4051,7 @@ async fn test_capture_retains_requests_only_for_replay_candidates() {
     assert!(entries[2].take_request().is_none());
 
     let dispatcher = capture_dispatcher_with_handler(WholeFailureHandler {
-        disposition: Some(SubmissionDisposition::PotentiallySubmitted),
+        disposition: SubmissionDisposition::PotentiallySubmitted,
         hint: RetryHint::Retryable,
     })
     .await;
