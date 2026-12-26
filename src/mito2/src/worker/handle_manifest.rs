@@ -287,24 +287,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
-        if let Some(expected) = &request.staging_partition_expr
-            && region
-                .manifest_ctx
-                .staging_partition_info()
-                .as_ref()
-                .and_then(|info| info.partition_expr())
-                != Some(expected.as_str())
-        {
-            let state = region.state();
-            request.waiters.reply_with(|| {
-                RegionStateSnafu {
-                    region_id,
-                    state,
-                    expect: RegionState::Leader(LeaderState::STAGING),
-                }
-                .fail()
-            });
-            return RegionEditDispatch::Rejected;
+        let mut import_sequence = None;
+        if let Some(expected) = &request.staging_partition_expr {
+            let info = region.manifest_ctx.staging_partition_info();
+            if info.as_ref().and_then(|info| info.partition_expr()) != Some(expected.as_str()) {
+                let state = region.state();
+                request.waiters.reply_with(|| {
+                    RegionStateSnafu {
+                        region_id,
+                        state,
+                        expect: RegionState::Leader(LeaderState::STAGING),
+                    }
+                    .fail()
+                });
+                return RegionEditDispatch::Rejected;
+            }
+            import_sequence = info.and_then(|info| info.import_sequence);
         }
 
         #[cfg(test)]
@@ -341,7 +339,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             preload_sst_cache,
             staging_partition_expr: staging_binding,
         } = request;
-        let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind) {
+        let ingested_bytes = match prepare_region_edit(&region, &mut edit, kind, import_sequence) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let error = Arc::new(error);
@@ -856,10 +854,12 @@ fn reject_busy_edit(request: RegionEditRequest) -> RegionEditDispatch {
 }
 
 /// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.
+/// New files take `import_sequence` if staging reserved one, else the region's next sequence.
 fn prepare_region_edit(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
     kind: RegionEditKind,
+    import_sequence: Option<SequenceNumber>,
 ) -> Result<u64> {
     let external = match kind {
         RegionEditKind::Import { external } => external,
@@ -952,7 +952,7 @@ fn prepare_region_edit(
     let single_file = edit.files_to_add.len() == 1;
     let mut seen = HashSet::new();
     let mut ingested_bytes = 0u64;
-    let next_sequence = current.last_sequence.checked_add(1);
+    let next_sequence = import_sequence.or(current.last_sequence.checked_add(1));
     let mut assigns_sequence = false;
     edit.files_to_add.retain_mut(|file| {
         // The proof is a statement about the bytes, so a visible object keeps whatever it already
@@ -971,11 +971,16 @@ fn prepare_region_edit(
         if let Some(visible) = visible {
             let existing = visible.meta_ref();
             file.row_sequence_provenance = existing.row_sequence_provenance;
-            if matches!(file.format, file::FileFormat::NarthexSamples(_)) {
+            // A repartition also lists the files the region already has. Raising their sequence
+            // would put their rows above newer rows of the region.
+            let is_samples = matches!(file.format, file::FileFormat::NarthexSamples(_));
+            if !external || is_samples {
                 file.sequence = existing.sequence;
                 file.preserve_row_sequence = existing.preserve_row_sequence;
                 file.copied_row_sequence = existing.copied_row_sequence;
-                file.dedup_marker_trusted = existing.dedup_marker_trusted;
+                if is_samples {
+                    file.dedup_marker_trusted = existing.dedup_marker_trusted;
+                }
                 return true;
             }
         } else if external {
@@ -1126,6 +1131,7 @@ mod tests {
             &region,
             &mut external,
             RegionEditKind::Import { external: true },
+            None,
         )
         .unwrap();
         assert!(!proved(&external), "an external caller proves nothing");
@@ -1141,6 +1147,7 @@ mod tests {
             &region,
             &mut inventory,
             RegionEditKind::Import { external: false },
+            None,
         )
         .unwrap();
         assert!(
