@@ -1070,6 +1070,13 @@ fn grid_times_round_trip_and_refuse_damage() {
             assert!(decode(&damaged).is_err());
         }
     }
+    // With a zero step these times stay in order and keep both ends of the block.
+    let mut times: Vec<_> = (0..256).collect();
+    times.push(300);
+    let (encoding, mut bytes) = codec::encode_time(&times);
+    assert_eq!(GRID_TIME_ENCODING, encoding);
+    bytes[0] = 0;
+    assert!(codec::decode_numbers(&bytes, encoding, times.len()).is_err());
     // Times without a grid keep the older encoding.
     let bursts: Vec<_> = (0..700i64).map(|row| row * row * 977).collect();
     assert_eq!(2, codec::encode_time(&bursts).0);
@@ -1172,6 +1179,12 @@ fn decimal_float_restores_every_range() {
             );
         }
     }
+    // The smallest delta is in range, the values it leads to are not.
+    let values: Vec<_> = (0..32).map(|i| f64::from(i + i / 2)).collect();
+    let mut bytes = Vec::new();
+    codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes);
+    bytes[15] ^= 0x10;
+    assert!(codec::decode_decimal_float(&bytes, 32, 2..3).is_err());
     // Each field is in range, the last value is not.
     let mut linear = Vec::new();
     codec::pack_decimal_float(&[0.0, 1e15], &mut Vec::new(), &mut linear);

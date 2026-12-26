@@ -172,10 +172,9 @@ Dense null-free Float64 chunks of at least 32 rows use encoding 10 or 9.
 
 Encoding 10 applies when one exponent from 0 to 12 turns every value into an
 integer below 9e15 that restores the exact bits after division by that power of
-ten. The writer picks it unless encoding 9 is estimated or measured to be smaller.
-It is stored without Zstd. The exponent
-byte is followed by one header per run of 256 rows, then by the packed deltas of
-all runs:
+ten. The writer keeps the smaller of the two encodings, and always uses encoding
+10 for a constant delta. Encoding 10 is stored without Zstd. The exponent byte is
+followed by one header per run of 256 rows, then by the packed deltas of all runs:
 
 | Part | Fields in byte order |
 | --- | --- |
@@ -186,9 +185,8 @@ all runs:
 With bit 7 set, one header with bit width 0 covers the whole chunk and no deltas
 follow. A run decodes without the others.
 
-Other chunks use encoding 9, which stores eight little-endian byte planes. Each
-plane contains one byte per row, ordered from the least to the most significant
-byte.
+Encoding 9 stores eight little-endian byte planes. Each plane contains one byte
+per row, ordered from the least to the most significant byte.
 
 ### Arrow IPC pages
 

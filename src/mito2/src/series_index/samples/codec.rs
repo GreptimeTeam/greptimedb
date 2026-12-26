@@ -113,6 +113,7 @@ fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
 fn decode_grid_time(bytes: &[u8], rows: usize) -> Result<Vec<u64>> {
     let mut cursor = Cursor::new(bytes);
     let step = cursor.u64()?;
+    require(step as i64 > 0, "invalid sample timestamp step")?;
     let mut values = Vec::with_capacity(rows);
     // Zero bytes behind the longest run keep the eight-byte reads of its last rows in bounds.
     let mut packed = [0u8; TIME_RUN * MAX_DELTA_BITS / 8 + 8];
@@ -563,6 +564,10 @@ pub(crate) fn decode_decimal_float(
             value = value.wrapping_add(min).wrapping_add(delta as i64);
             *slot = value;
         }
+        let largest = run[..end - start]
+            .iter()
+            .fold(0, |largest, value| value.unsigned_abs().max(largest));
+        require(largest < MAX_DECIMAL, "decimal samples float out of range")?;
         let run = &run[selected.start.max(start) - start..selected.end.min(end) - start];
         if scale == 1.0 {
             values.extend(run.iter().map(|&value| value as f64));
