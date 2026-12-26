@@ -265,6 +265,186 @@ ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
 
+-- The group of key 10 below is unbalanced across the two probe regions and spans both of them:
+-- the probe rows `p_id` 2 and 6 are in the region `p_id < 100` and join both build rows of key
+-- 10 (601, 602 and 701, 702), while `p_id` 101 is in the region `100 <= p_id < 200` and joins the
+-- same two build rows (601, 602). The six values sum to 3809, so AVG(p.p_val + b.b_val) is
+-- 3809/6 = 634.8333333333334; averaging the two region averages instead would give 626.5.
+--
+-- Without the session opt-in the join runs on the frontend and the aggregate runs above it.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = false;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- Casting the naive 1002 ms probe timestamp to `Timestamp(ns, +08:00)` keeps its wall clock, so
+-- `avg_hour` is 0 and the raw value is -28798998000000 ns rather than 1002000000 ns.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour,
+       MIN(arrow_cast(p.ts_tz, 'Int64')) AS min_ns
+FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The minimum probe timestamp of the group below is 1002 ms, and shifting it by 2^32 seconds
+-- yields 2106-02-07 06:28:17.002. The interval seconds exceed the i32 seconds field of the
+-- Substrait producer, so the aggregate must stay above the broadcast stage instead of letting
+-- the regions narrow the interval and return a different timestamp.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- With the opt-in the join is broadcast and the partial state aggregate runs in the regions
+-- above the join, while the merge aggregate runs on the frontend over the state of both probe
+-- regions: AVG is a steppable aggregate, so its lower state is absorbed into the remote join
+-- template of the `MaterializeBroadcastJoin` stage.
+-- SQLNESS PROTOCOL MYSQL
+SET experimental_dist_join = true;
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (Hash.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same average as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same `avg_val`, `avg_hour`, and `min_ns`: an hour can look
+-- right while the raw timestamp value is wrong, so both are projected.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, AVG(date_part('hour', p.ts_tz)) AS avg_hour,
+       MIN(arrow_cast(p.ts_tz, 'Int64')) AS min_ns
+FROM (SELECT p_id, p_key, p_val, arrow_cast(ts, 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- With the opt-in the join still broadcasts but the aggregate stays on the frontend, so the
+-- shifted timestamp is computed from the un-narrowed interval.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (partitioning=Hash.*) partitioning=REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The rewritten plan returns the same shifted timestamp as the plain one.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(p.ts + INTERVAL '4294967296' SECOND) AS shifted_ts
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The enabled left outer join null-extends the unmatched probe row `p_id` 1 to one NULL-key row
+-- and splits the key 10 group into four joined rows in the first probe region and two in the
+-- second, so the merged AVG and COUNT are 3809/6 = 634.8333333333334 and 6; the NULL key gives
+-- NULL and 1.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(p.p_val + b.b_val) AS avg_val, COUNT(*) AS joined_rows
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key
+ORDER BY b.b_key NULLS LAST;
+
+-- The `arrow_cast` of the literal timestamp below folds to one constant, so every probe row
+-- carries the same `ts_tz`; `MIN` reports the timestamp itself, not only an hour that can look
+-- right while the raw nanosecond value is wrong.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, AVG(date_part('hour', p.ts_tz)) AS avg_hour, MIN(p.ts_tz) AS min_ts_tz
+FROM (SELECT p_id, p_key, p_val,
+             arrow_cast('1970-01-01 08:00:01.002', 'Timestamp(Nanosecond, Some("+08:00"))') AS ts_tz
+      FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The ordered aggregates sort by `p.p_val + b.b_val` and then `p.p_id`, a total order on the
+-- group of key 10, so their results do not depend on the order the two probe regions deliver.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key,
+       FIRST_VALUE(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS first_id,
+       LAST_VALUE(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS last_id,
+       ARRAY_AGG(p.p_id ORDER BY p.p_val + b.b_val, p.p_id) AS p_ids
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- The inner cast avoids parsing lowercase `utc` as a zone on the naive timestamp, so the test
+-- isolates the exact timezone spelling `utc` during transport.
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, MIN(arrow_cast(p.ts AT TIME ZONE 'UTC', 'Timestamp(Nanosecond, Some("utc"))')) AS min_utc
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key, ARRAY_AGG(p.p_id ORDER BY p.ord, p.p_id) AS p_ids
+FROM (SELECT p_id, p_key, p_val AS ord FROM dist_join_probe) p
+INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT b.b_key,
+       AVG((CASE WHEN p.p_val > 650 THEN named_struct('v', p.p_val)
+                 ELSE named_struct('v', CAST(0 AS INT)) END)['v'] + b.b_val) AS avg_val
+FROM dist_join_probe p INNER JOIN dist_join_build b
+ON p.p_key = b.b_key
+WHERE p.p_id < 200 AND p.p_key = 10
+GROUP BY b.b_key;
+
 DROP TABLE dist_join_probe;
 
 DROP TABLE dist_join_build;
