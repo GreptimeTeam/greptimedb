@@ -22,6 +22,7 @@ use datafusion_common::config::SpillCompression;
 
 use crate::options::{QueryOptions, QuerySpillCompression, QuerySpillMode};
 use crate::query_engine::state::MetricsMemoryPool;
+use crate::query_engine::unbounded_pool::StripedUnboundedPool;
 
 /// Reference-counted query runtime provider.
 pub type QueryRuntimeProviderRef = Arc<dyn QueryRuntimeProvider>;
@@ -72,13 +73,14 @@ impl DefaultQueryRuntimeProvider {
         let mut builder = RuntimeEnvBuilder::new();
 
         // Attach the bounded metrics memory pool only when a limit is set
-        // (>0). When unbounded (0), keep the DataFusion default
-        // (UnboundedMemoryPool).
+        // (>0).
         if ctx.resolved_memory_pool_size > 0 {
             builder = builder.with_memory_pool(Arc::new(MetricsMemoryPool::new(
                 ctx.resolved_memory_pool_size,
                 ctx.query_options.experimental_memory_pool_policy,
             )));
+        } else {
+            builder = builder.with_memory_pool(Arc::new(StripedUnboundedPool::default()));
         }
 
         match ctx.query_options.experimental_spill_mode {
