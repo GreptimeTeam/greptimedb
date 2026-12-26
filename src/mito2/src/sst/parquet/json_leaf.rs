@@ -74,6 +74,10 @@ impl JsonLeafBinding {
         self.root_column_id
     }
 
+    pub(crate) fn path(&self) -> &[String] {
+        &self.path
+    }
+
     pub(crate) fn leaf_index(&self) -> usize {
         self.leaf_index
     }

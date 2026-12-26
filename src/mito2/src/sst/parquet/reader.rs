@@ -2878,8 +2878,8 @@ mod tests {
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
-        build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
-        prefilter_read_projection,
+        build_reader_filter_plan, eval_simple_filter_mask, evaluate_physical_mask,
+        execute_prefilter, prefilter_read_projection,
     };
     use crate::sst::parquet::read_columns::{
         ParquetReadColumn, ParquetReadColumns, find_json_leaf_index,
@@ -6770,6 +6770,116 @@ mod tests {
                     .iter()
                     .any(|filter| filter.semantic_type() == SemanticType::Timestamp)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bound_json_leaf_prefilter_rejects_missing_or_incompatible_batch() {
+        let sst = json_leaf_behavior_no_stats_sst().await;
+        let file_meta = sst.parquet_meta.file_metadata();
+        let parquet_schema = file_meta.schema_descr();
+        let file_schema = Arc::new(
+            parquet_to_arrow_schema(parquet_schema, file_meta.key_value_metadata()).unwrap(),
+        );
+        let read_format = FlatReadFormat::new(
+            sst.metadata.clone(),
+            json_leaf_full_read_columns(&sst),
+            Some(file_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        let predicate = Predicate::new(vec![
+            json_leaf_i("i").eq(lit(ScalarValue::Int64(Some(50)))),
+            json_leaf_i("i").between(
+                lit(ScalarValue::Int64(Some(30))),
+                lit(ScalarValue::Int64(Some(60))),
+            ),
+        ]);
+        let bound = bind_json_leaf_predicate(
+            &predicate,
+            &sst.metadata,
+            Some(sst.metadata.as_ref()),
+            &read_format,
+            parquet_schema,
+        )
+        .unwrap();
+        let simple = SimpleFilterContext::new_opt_with_bindings(
+            &sst.metadata,
+            Some(sst.metadata.as_ref()),
+            &bound.predicate.exprs()[0],
+            Some(&bound.bindings),
+        )
+        .unwrap();
+        let physical = PhysicalFilterContext::new_opt_with_bindings(
+            &sst.metadata,
+            Some(sst.metadata.as_ref()),
+            &read_format,
+            &bound.predicate.exprs()[1],
+            Some(&bound.bindings),
+        )
+        .unwrap();
+        assert!(simple.leaf_binding().is_some());
+        assert!(physical.leaf_binding().is_some());
+
+        let values = Arc::new(Int64Array::from(vec![Some(50), None, Some(70)])) as ArrayRef;
+        let root = Arc::new(StructArray::new(
+            Fields::from(vec![Arc::new(Field::new("i", DataType::Int64, true))]),
+            vec![values],
+            None,
+        )) as ArrayRef;
+        let batch = RecordBatch::try_from_iter(vec![("j", root)]).unwrap();
+        let simple_mask = eval_simple_filter_mask(&batch, &simple, "test.parquet").unwrap();
+        let physical_mask = evaluate_physical_mask(
+            &batch,
+            &physical,
+            physical.filter().unwrap(),
+            "test.parquet",
+        )
+        .unwrap();
+        assert_eq!(
+            vec![true, false, false],
+            simple_mask.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(simple_mask, physical_mask);
+
+        let missing_root = RecordBatch::try_from_iter(vec![(
+            "other",
+            Arc::new(Int64Array::from(vec![50])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut malformed = vec![missing_root];
+        for (name, values) in [
+            ("other", Arc::new(Int64Array::from(vec![50])) as ArrayRef),
+            ("i", Arc::new(StringArray::from(vec!["50"])) as ArrayRef),
+        ] {
+            let field = Arc::new(Field::new(name, values.data_type().clone(), true));
+            let root = Arc::new(StructArray::new(
+                Fields::from(vec![field]),
+                vec![values],
+                None,
+            )) as ArrayRef;
+            malformed.push(RecordBatch::try_from_iter(vec![("j", root)]).unwrap());
+        }
+        for batch in malformed {
+            for error in [
+                eval_simple_filter_mask(&batch, &simple, "bad.parquet").unwrap_err(),
+                evaluate_physical_mask(
+                    &batch,
+                    &physical,
+                    physical.filter().unwrap(),
+                    "bad.parquet",
+                )
+                .unwrap_err(),
+            ] {
+                let crate::error::Error::Unexpected { reason, .. } = error else {
+                    panic!("expected Unexpected");
+                };
+                assert!(reason.contains("bad.parquet"), "{reason}");
+                assert!(reason.contains("column 'j' (id 0)"), "{reason}");
+                assert!(reason.contains(r#"path ["i"]"#), "{reason}");
+                assert!(reason.contains("Int64"), "{reason}");
+            }
         }
     }
 
