@@ -376,6 +376,16 @@ fn expired_float_tail(timestamps: &[i64], lower: i64) -> usize {
     start + timestamps[start..end].partition_point(|&timestamp| timestamp <= lower)
 }
 
+/// The first position from `from` on whose timestamp is after `bound`, if that is `stride`
+/// positions ahead. Evenly spaced samples move both ends of a window by the same count at every
+/// step, so the previous step's count is tried before searching.
+fn predict_boundary(timestamps: &[i64], from: usize, stride: usize, bound: i128) -> Option<usize> {
+    let bound = i64::try_from(bound).ok()?;
+    let at = from + stride;
+    let next = *timestamps.get(at)?;
+    (next > bound && (stride == 0 || timestamps[at - 1] <= bound)).then_some(at)
+}
+
 /// Records a contiguous run of ready windows for one float field without a range modifier.
 /// When a gap is found, the cursor skips it and the caller publishes the run before resuming.
 fn accumulate_float_points(
@@ -392,9 +402,14 @@ fn accumulate_float_points(
     let mut head = field.head;
     let mut end = pending.ends[0];
     let mut positioned = pending.positioned[0];
+    let (mut head_stride, mut end_stride) = (0, 0);
     while *cursor < grid.len() && spans.len() < EVALUATION_BATCH {
         let eval_ts = grid[*cursor];
-        head += expired_float_samples(&times[head..], i128::from(eval_ts) - range);
+        let lower = i128::from(eval_ts) - range;
+        let previous = head;
+        head = predict_boundary(times, head, head_stride, lower)
+            .unwrap_or_else(|| head + expired_float_samples(&times[head..], lower));
+        head_stride = head - previous;
         let Some(&earliest) = times.get(head) else {
             *cursor = grid.len();
             break;
@@ -409,16 +424,21 @@ fn accumulate_float_points(
             start = *cursor;
             continue;
         }
+        let previous = end;
         end = end.max(head);
-        if positioned {
-            while end < times.len() && timestamp_le(times[end], eval_ts) {
-                end += 1;
-            }
-        } else {
+        let ahead = (previous + end_stride).saturating_sub(end);
+        if !positioned {
             end =
                 head + times[head..].partition_point(|&timestamp| timestamp_le(timestamp, eval_ts));
             positioned = true;
+        } else if let Some(at) = predict_boundary(times, end, ahead, i128::from(eval_ts)) {
+            end = at;
+        } else {
+            while end < times.len() && timestamp_le(times[end], eval_ts) {
+                end += 1;
+            }
         }
+        end_stride = end - previous;
         spans.push(head..end);
         *cursor += 1;
     }
