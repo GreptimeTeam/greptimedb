@@ -46,6 +46,7 @@ pub(crate) struct ShapedVariantBuilder {
     value_offsets: Vec<usize>,
     nulls: NullBufferBuilder,
     shape_buffers: Option<(UInt32Builder, BinaryBuilder)>,
+    shape_scratch: Vec<u8>,
     shape_capacity: usize,
     shape_index: HashMap<u64, Vec<u32>>,
     shape_hasher: RandomState,
@@ -60,6 +61,7 @@ impl ShapedVariantBuilder {
             value_offsets: Vec::with_capacity(capacity),
             nulls: NullBufferBuilder::new(capacity),
             shape_buffers: None,
+            shape_scratch: Vec::new(),
             shape_capacity: capacity,
             shape_index: HashMap::new(),
             shape_hasher: RandomState::new(),
@@ -101,7 +103,7 @@ impl ShapedVariantBuilder {
             &RefCell<Option<Vec<u8>>>,
         ) -> std::result::Result<(), ArrowError>,
     ) -> std::result::Result<(), ArrowError> {
-        let shape = RefCell::new((!empty).then(Vec::new));
+        let shape = RefCell::new((!empty).then(|| std::mem::take(&mut self.shape_scratch)));
         let metadata_start = self.metadata.offset();
         let result = {
             let mut metadata = ShapedMetadataBuilder {
@@ -116,32 +118,33 @@ impl ShapedVariantBuilder {
             };
             append(&mut row, &shape)
         };
-        if let Err(error) = result {
-            // Rollback truncates field names but does not reset the metadata sort flag.
-            self.metadata.finish();
-            return Err(error);
-        }
-        self.metadata_ranges
-            .push((metadata_start, self.metadata.finish()));
-        if empty {
-            if self.shape_buffers.is_some() {
+        // Rollback truncates field names but does not reset the metadata sort flag.
+        let metadata_end = self.metadata.finish();
+        let shape = shape.into_inner();
+        if result.is_ok() {
+            self.metadata_ranges.push((metadata_start, metadata_end));
+            if empty {
                 self.append_shape(Some(&[0]));
-            }
-        } else {
-            if self.shape_buffers.is_none() {
-                let prefix_len = self.nulls.len() - 1;
-                self.shape_buffers = Some((
-                    UInt32Builder::with_capacity(self.shape_capacity.max(self.nulls.len())),
-                    BinaryBuilder::new(),
-                ));
-                for index in 0..prefix_len {
-                    let shape = self.nulls.is_valid(index).then_some(&[0][..]);
-                    self.append_shape(shape);
+            } else {
+                if self.shape_buffers.is_none() {
+                    let prefix_len = self.nulls.len() - 1;
+                    self.shape_buffers = Some((
+                        UInt32Builder::with_capacity(self.shape_capacity.max(self.nulls.len())),
+                        BinaryBuilder::new(),
+                    ));
+                    for index in 0..prefix_len {
+                        let shape = self.nulls.is_valid(index).then_some(&[0][..]);
+                        self.append_shape(shape);
+                    }
                 }
+                self.append_shape(shape.as_deref());
             }
-            self.append_shape(shape.into_inner().as_deref());
         }
-        Ok(())
+        if let Some(mut shape) = shape {
+            shape.clear();
+            self.shape_scratch = shape;
+        }
+        result
     }
 
     fn append_shape(&mut self, shape: Option<&[u8]>) {
@@ -835,6 +838,7 @@ mod tests {
                 }
                 assert!(builder.shape_buffers.is_none());
                 assert!(builder.shape_index.is_empty());
+                assert_eq!(builder.shape_scratch.capacity(), 0);
             }
             assert!(builder.append(&invalid).is_err());
             assert!(builder.shape_buffers.is_none());
@@ -872,22 +876,70 @@ mod tests {
             for (index, expected) in expected.into_iter().enumerate() {
                 assert_eq!(shape_row(shape, index), expected, "row {index}");
             }
-
-            let mut all_empty = ShapedVariantBuilder::new(4);
-            all_empty.append_null();
-            all_empty.append(&empty).unwrap();
-            assert!(all_empty.append(&invalid).is_err());
-            let json_value = JsonValue::from(empty.clone());
-            all_empty.append_ref(json_value.as_ref().variant()).unwrap();
-            all_empty.append_null();
-            assert!(all_empty.shape_buffers.is_none());
-            let (actual, shape) = all_empty.build();
-            let baseline =
-                json_variants_to_variant(&[None, Some(empty.clone()), Some(empty.clone()), None])
-                    .unwrap();
-            assert_eq!(actual.as_ref(), baseline.as_ref());
-            assert!(shape.is_none());
         }
+
+        let mut all_empty = ShapedVariantBuilder::new(4);
+        all_empty.append_null();
+        all_empty.append(&empty).unwrap();
+        assert!(all_empty.append(&invalid).is_err());
+        let json_value = JsonValue::from(empty.clone());
+        all_empty.append_ref(json_value.as_ref().variant()).unwrap();
+        all_empty.append_null();
+        assert!(all_empty.shape_buffers.is_none());
+        let (actual, shape) = all_empty.build();
+        let baseline =
+            json_variants_to_variant(&[None, Some(empty.clone()), Some(empty.clone()), None])
+                .unwrap();
+        assert_eq!(actual.as_ref(), baseline.as_ref());
+        assert!(shape.is_none());
+    }
+
+    #[test]
+    fn test_shaped_variant_reuses_scratch_across_rows_and_error() {
+        let first = JsonVariant::from(json!({"a": [1, {"b": 2}, 3]}));
+        let last = JsonVariant::from(json!({"z": 9}));
+        let invalid = JsonVariant::Object(std::collections::BTreeMap::from([
+            ("a".to_string(), JsonVariant::from(1i64)),
+            ("b".to_string(), JsonVariant::Variant(b"not-json".to_vec())),
+        ]));
+        let baseline = json_variants_to_variant(&[
+            Some(first.clone()),
+            None,
+            Some(JsonVariant::from(json!({}))),
+            Some(last.clone()),
+        ])
+        .unwrap();
+        let mut builder = ShapedVariantBuilder::new(4);
+        builder.append(&first).unwrap();
+        let capacity = builder.shape_scratch.capacity();
+        let ptr = builder.shape_scratch.as_ptr();
+        assert!(capacity > 0);
+        assert!(builder.shape_scratch.is_empty());
+        builder.append_null();
+        builder.append(&JsonVariant::from(json!({}))).unwrap();
+        assert!(builder.append(&invalid).is_err());
+        assert_eq!(builder.shape_scratch.capacity(), capacity);
+        assert_eq!(builder.shape_scratch.as_ptr(), ptr);
+        assert!(builder.shape_scratch.is_empty());
+        builder.append(&last).unwrap();
+        assert_eq!(builder.shape_scratch.capacity(), capacity);
+        assert_eq!(builder.shape_scratch.as_ptr(), ptr);
+        assert!(builder.shape_scratch.is_empty());
+
+        let (variant, shape) = builder.build();
+        assert_eq!(variant.as_ref(), baseline.as_ref());
+        let shape = shape.unwrap();
+        let shape = shape
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(
+            shape_row(shape, 0),
+            Some(&[2, 1, 0, 3, 3, 0, 2, 1, 1, 0, 0][..])
+        );
+        assert_eq!(shape_row(shape, 1), None);
+        assert_eq!(shape_row(shape, 2), Some(&[0][..]));
+        assert_eq!(shape_row(shape, 3), Some(&[2, 1, 0, 0][..]));
     }
 
     #[test]
