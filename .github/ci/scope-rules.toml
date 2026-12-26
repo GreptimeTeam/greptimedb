@@ -94,6 +94,7 @@ server = [
   "src/partition/**",
   "src/index/**",
   "src/object-store/**",
+  "src/opendal-secure-fs/**",
   "src/cache/**",
   "src/puffin/**",
   "src/auth/**",

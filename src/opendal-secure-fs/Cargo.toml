@@ -1,0 +1,21 @@
+[package]
+name = "opendal-secure-fs"
+version.workspace = true
+edition.workspace = true
+description = "A capability-rooted filesystem service for OpenDAL"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-std.workspace = true
+common-runtime.workspace = true
+opendal-core = { workspace = true, features = ["internal-tokio-rt"] }
+tokio.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+futures.workspace = true
+tempfile.workspace = true
