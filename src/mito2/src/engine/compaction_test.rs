@@ -1179,19 +1179,18 @@ async fn remote_narthex_compaction_and_series_merge_share_their_outputs() {
     engine.stop().await.unwrap();
 }
 
-/// A merge that proves no other SST overlaps it can drop row sequences. One that proves nothing
-/// must keep them, or an old row could beat a newer version outside the merge.
+/// A merge that no other SST overlaps drops row sequences.
 #[tokio::test]
-async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
+async fn test_narthex_compaction_drops_row_sequences_without_overlaps() {
     use datatypes::arrow::datatypes::Float64Type;
 
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
 
-    for (region_id, proves_no_overlap, remote) in [
-        (RegionId::new(1, 1), true, false),
-        (RegionId::new(1, 2), false, false),
-        (RegionId::new(1, 3), true, true),
+    for (region_id, strict_window, remote) in [
+        (RegionId::new(1, 1), false, false),
+        (RegionId::new(1, 2), true, false),
+        (RegionId::new(1, 3), false, true),
     ] {
         let mut env = TestEnv::new().await;
         let engine = env
@@ -1226,13 +1225,13 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
             let picked = serialized_pick_of_all_files(&engine, region_id);
             compact_remotely(&env, &engine, region_id, &create, picked).await;
             region = engine.get_region(region_id).unwrap();
-        } else if proves_no_overlap {
-            compact(&engine, region_id).await;
-        } else {
+        } else if strict_window {
             engine
                 .handle_request(region_id, strict_window_request(3600, None))
                 .await
                 .unwrap();
+        } else {
+            compact(&engine, region_id).await;
         }
 
         let version = region.version();
@@ -1248,11 +1247,7 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
         let file_sequence = file.meta_ref().sequence.unwrap().get();
         let sequences = narthex_row_sequences(&region, file).await;
         let sequences = sequences.into_values().collect::<HashSet<_>>();
-        if proves_no_overlap {
-            assert_eq!(HashSet::from([file_sequence]), sequences);
-        } else {
-            assert_eq!(3, sequences.len());
-        }
+        assert_eq!(HashSet::from([file_sequence]), sequences);
 
         // A later write still replaces the merged row.
         put(2000, 20.0).await;

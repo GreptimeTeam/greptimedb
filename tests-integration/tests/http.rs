@@ -6111,6 +6111,13 @@ pub async fn test_prometheus_remote_write(store_type: StorageType) {
 
     let expected = "[[\"demo\"],[\"demo_metrics\"],[\"demo_metrics_with_nanos\"],[\"greptime_physical_table\"],[\"metric1\"],[\"metric2\"],[\"metric3\"],[\"mito\"],[\"multi_labels\"],[\"numbers\"],[\"phy\"],[\"phy2\"],[\"phy_ns\"]]";
     validate_data("prometheus_remote_write", &client, "show tables;", expected).await;
+    validate_data(
+        "prometheus_remote_write_default_partitions",
+        &client,
+        "select count(*) from information_schema.partitions where table_name = 'greptime_physical_table'",
+        "[[16]]",
+    )
+    .await;
 
     let table_val = "[[1000,3.0,\"z001\",\"test_host1\"],[2000,4.0,\"z001\",\"test_host1\"]]";
     validate_data(
@@ -11275,6 +11282,14 @@ pub async fn test_prometheus_narthex_metadata_without_samples(store_type: Storag
     .build()
     .await;
     let client = prom_client(&instance).await;
+    // The test hides one series index, so every metric must share a region.
+    let response = execute_sql(
+        &client,
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
 
     prom_write(
         &client,

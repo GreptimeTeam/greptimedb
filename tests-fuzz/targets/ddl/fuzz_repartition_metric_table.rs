@@ -90,6 +90,12 @@ fn generate_create_physical_table_expr<R: Rng + 'static>(
     partitions: usize,
     rng: &mut R,
 ) -> Result<CreateTableExpr> {
+    // An unpartitioned physical table has to opt out of the default partitions.
+    let with_clause = if partitions <= 1 {
+        HashMap::from([("metric_table_partitions".to_string(), "1".to_string())])
+    } else {
+        HashMap::new()
+    };
     CreatePhysicalTableExprGeneratorBuilder::default()
         .name_generator(Box::new(ConstGenerator::new(Ident::new(
             "fuzz_repartition_metric_physical",
@@ -97,6 +103,7 @@ fn generate_create_physical_table_expr<R: Rng + 'static>(
         .if_not_exists(rng.random_bool(0.5))
         .partition(partitions)
         .partition_column(partitions <= 1)
+        .with_clause(with_clause)
         .build()
         .unwrap()
         .generate(rng)

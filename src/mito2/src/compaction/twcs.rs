@@ -35,7 +35,9 @@ use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::CompactionRegion;
 #[cfg(test)]
 use crate::compaction::compactor::CompactionRegionBase;
-use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
+use crate::compaction::picker::{
+    Picker, PickerOutput, coalesce_time_ranges, get_expired_ssts, uses_unselected_ranges,
+};
 use crate::compaction::run::{
     Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
     find_sorted_runs_by_time_range, merge_primary_key_ranges, primary_key_ranges_overlap,
@@ -228,6 +230,7 @@ struct WindowOutputContext {
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
     flushed_sequence: SequenceNumber,
     narthex: bool,
+    narthex_last_row: bool,
 }
 
 /// A mixed L0/L1 compaction may rewrite at most this many L1 rows per L0 row.
@@ -338,6 +341,7 @@ impl TwcsPicker {
             primary_key_mapper,
             flushed_sequence,
             narthex,
+            narthex_last_row,
         } = context;
         let region_sequence = time_windows
             .values()
@@ -457,7 +461,7 @@ impl TwcsPicker {
             region_id,
             append_mode: self.append_mode,
             narthex,
-            narthex_last_row: narthex && !self.append_mode && self.merge_mode == MergeMode::LastRow,
+            narthex_last_row,
             max_output_file_size: self.max_output_file_size,
             flushed_sequence,
             all_windows_inactive: self.all_windows_inactive,
@@ -1175,18 +1179,11 @@ fn overlapping_unselected_ranges(
     windows: &BTreeMap<i64, Window>,
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<FileTimeRange> {
-    let mut ranges = overlapping_unselected_files(selected, windows.values(), mapper)
-        .map(Ranged::range)
-        .collect::<Vec<_>>();
-    ranges.sort_unstable();
-    ranges.dedup_by(|next, last| {
-        let overlaps = next.0 <= last.1;
-        if overlaps {
-            last.1 = last.1.max(next.1);
-        }
-        overlaps
-    });
-    ranges
+    coalesce_time_ranges(
+        overlapping_unselected_files(selected, windows.values(), mapper)
+            .map(Ranged::range)
+            .collect(),
+    )
 }
 
 fn log_pick_result(
@@ -1428,6 +1425,7 @@ impl TwcsPicker {
                 primary_key_mapper,
                 flushed_sequence: compaction_region.current_version.flushed_sequence,
                 narthex: region_options.sst_format == Some(FormatType::Narthex),
+                narthex_last_row: uses_unselected_ranges(region_options),
             },
         )
         .await
@@ -1847,6 +1845,7 @@ mod tests {
                     primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                     flushed_sequence: 0,
                     narthex: false,
+                    narthex_last_row: false,
                 },
             )
             .await?
@@ -1875,6 +1874,7 @@ mod tests {
                         primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
                         flushed_sequence: 0,
                         narthex: false,
+                        narthex_last_row: false,
                     },
                 )
                 .await?;
@@ -2124,7 +2124,10 @@ mod tests {
                 ..Default::default()
             };
             let picker = new_twcs_picker(&region.region_options, None, None, false);
-            let outputs = picker.pick(&region).await.unwrap().unwrap().outputs;
+            let before = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let output = picker.pick(&region).await.unwrap().unwrap();
+            let after = align_window_start(Timestamp::current_millis(), 100).unwrap();
+            let outputs = output.outputs;
             assert_eq!(1, outputs.len());
             assert_eq!(2, outputs[0].inputs.len());
             assert_eq!(
@@ -2132,6 +2135,19 @@ mod tests {
                 outputs[0].unselected_ranges,
                 "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
             );
+            if sst_format == FormatType::Narthex {
+                let window = output.cache_window_start.expect("narthex natural window");
+                assert!(
+                    (before..=after).contains(&window) && window > 200,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}, window: {window}"
+                );
+            } else {
+                assert_eq!(
+                    Some(200),
+                    output.cache_window_start,
+                    "{sst_format:?}, append: {append_mode}, {merge_mode:?}"
+                );
+            }
         }
     }
 

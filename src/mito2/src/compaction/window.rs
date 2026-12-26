@@ -21,16 +21,18 @@ use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use common_time::timestamp_millis::BucketAligned;
 use snafu::ResultExt;
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::compaction::CompactionOutput;
 use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::{CompactionRegion, CompactionVersion};
 use crate::compaction::last_non_null::inputs_precede_memtables;
-use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
+use crate::compaction::picker::{
+    Picker, PickerOutput, coalesce_time_ranges, get_expired_ssts, uses_unselected_ranges,
+};
 use crate::error::{JoinSnafu, Result};
 use crate::region::options::{CompactionOptions, MergeMode};
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, FileTimeRange};
 
 /// Compaction picker that splits input files into disjoint time windows and merges the
 /// segments within each window. Outputs may be split further by the configured file size
@@ -130,7 +132,10 @@ impl WindowedCompactionPicker {
             return (vec![], expired_ssts, time_window);
         }
 
-        (build_output(windows), expired_ssts, time_window)
+        let unselected_ranges = uses_unselected_ranges(&current_version.options)
+            .then(|| unselected_ranges(&windows, current_version));
+        let outputs = build_output(windows, current_version.flushed_sequence, unselected_ranges);
+        (outputs, expired_ssts, time_window)
     }
 }
 
@@ -229,25 +234,60 @@ fn filter_time_windows(
     windows
 }
 
-fn build_output(windows: BTreeMap<i64, (i64, Vec<FileHandle>)>) -> Vec<CompactionOutput> {
+/// Returns the time ranges of the SSTs that are in no window, such as busy and expired ones or
+/// those outside the requested time range.
+fn unselected_ranges(
+    windows: &BTreeMap<i64, (i64, Vec<FileHandle>)>,
+    current_version: &CompactionVersion,
+) -> Vec<FileTimeRange> {
+    let selected = windows
+        .values()
+        .flat_map(|(_, files)| files)
+        .map(|file| file.file_id())
+        .collect::<HashSet<_>>();
+    coalesce_time_ranges(
+        current_version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .filter(|file| !selected.contains(&file.file_id()))
+            .map(|file| file.time_range())
+            .collect(),
+    )
+}
+
+fn build_output(
+    windows: BTreeMap<i64, (i64, Vec<FileHandle>)>,
+    flushed_sequence: SequenceNumber,
+    unselected_ranges: Option<Vec<FileTimeRange>>,
+) -> Vec<CompactionOutput> {
     let mut outputs = Vec::with_capacity(windows.len());
     for (lower_bound, (upper_bound, files)) in windows {
-        // safety: the upper bound must > lower bound.
-        let output_time_range = Some(
-            TimestampRange::new(
-                Timestamp::new_second(lower_bound),
-                Timestamp::new_second(upper_bound),
-            )
-            .unwrap(),
+        let (start, end) = (
+            Timestamp::new_second(lower_bound),
+            Timestamp::new_second(upper_bound),
         );
+        // An output only holds rows of its window, so it does not need the other ranges. The
+        // ranges are sorted and disjoint.
+        let unselected_ranges = unselected_ranges.as_ref().map(|ranges| {
+            let skipped = ranges.partition_point(|(_, last)| *last < start);
+            ranges[skipped..]
+                .iter()
+                .take_while(|(first, _)| *first < end)
+                .copied()
+                .collect()
+        });
+        // safety: the upper bound must > lower bound.
+        let output_time_range = Some(TimestampRange::new(start, end).unwrap());
 
         let output = CompactionOutput {
             output_level: 1,
             inputs: files,
             filter_deleted: false,
-            flushed_sequence: 0,
+            flushed_sequence,
             output_time_range,
-            unselected_ranges: None,
+            unselected_ranges,
         };
         outputs.push(output);
     }
@@ -323,6 +363,7 @@ mod tests {
     use crate::compaction::test_util::compaction_region_with_ssts;
     use crate::compaction::window::{WindowedCompactionPicker, file_time_bucket_span};
     use crate::region::options::{CompactionOptions, MergeMode, RegionOptions};
+    use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, Level};
     use crate::sst::file_purger::NoopFilePurger;
     use crate::sst::version::SstVersion;
@@ -574,6 +615,62 @@ mod tests {
         assert!(expired_ssts.is_empty());
         assert_eq!(HOUR / 1000, window_seconds);
         assert!(outputs.is_empty());
+    }
+
+    #[test]
+    fn test_outputs_carry_unselected_ranges_of_their_window() {
+        let [a, b, busy, expired, out_of_range] = std::array::from_fn(|_| FileId::random());
+        let files = [
+            (a, -3 * HOUR / 2, 2 * HOUR - 1, 0),
+            (b, HOUR, 2 * HOUR - 1, 0),
+            // At the bound that the last two windows share.
+            (busy, HOUR, HOUR, 1),
+            (expired, -2 * HOUR, -2 * HOUR, 0),
+            (out_of_range, 5 * HOUR, 6 * HOUR - 1, 0),
+        ];
+        let mut version = build_version(&files, Some(Duration::from_millis(3 * HOUR as u64)));
+        version.flushed_sequence = 7;
+        let busy = version.ssts.levels()[1].files().next().unwrap();
+        busy.set_compacting(true);
+        let range = |start, end| {
+            (
+                Timestamp::new_millisecond(start),
+                Timestamp::new_millisecond(end),
+            )
+        };
+        for (sst_format, append_mode, has_ranges) in [
+            (FormatType::Narthex, false, true),
+            (FormatType::Narthex, true, false),
+            (FormatType::Flat, false, false),
+        ] {
+            version.options.sst_format = Some(sst_format);
+            version.options.append_mode = append_mode;
+            let picker = WindowedCompactionPicker::new(Some(HOUR / 1000)).with_time_range(
+                TimestampRange::new(
+                    Timestamp::new_millisecond(0),
+                    Timestamp::new_millisecond(HOUR),
+                ),
+            );
+            let (outputs, _, _) = picker.pick_inner(
+                version.metadata.region_id,
+                &version,
+                Timestamp::new_millisecond(2 * HOUR),
+            );
+            assert_eq!(4, outputs.len());
+            for (output, ranges) in outputs.into_iter().zip([
+                vec![range(-2 * HOUR, -2 * HOUR)],
+                vec![],
+                vec![],
+                vec![range(HOUR, HOUR)],
+            ]) {
+                assert_eq!(7, output.flushed_sequence);
+                assert_eq!(
+                    has_ranges.then_some(ranges),
+                    output.unselected_ranges,
+                    "{sst_format:?}, append: {append_mode}"
+                );
+            }
+        }
     }
 
     #[rstest::rstest]

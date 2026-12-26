@@ -72,7 +72,7 @@ ALTER TABLE write_buffer_size_options SET 'write_buffer_size' = '128MiB';
 
 SHOW CREATE TABLE write_buffer_size_options;
 
-ALTER TABLE ato SET 'compaction.twcs.remote_compaction'='true';
+ALTER TABLE ato SET 'COMPACTION.twcs.REMOTE_COMPACTION'='TrUe';
 
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE ato;
@@ -106,7 +106,7 @@ SHOW CREATE TABLE write_buffer_size_options;
 
 DROP TABLE write_buffer_size_options;
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 ALTER TABLE phy set ttl='2years';
 

@@ -3956,15 +3956,15 @@ pub(crate) const MAX_DISCOVERED_SCANS: usize = 1024;
 /// What the groups must agree on is what is read: an alternative's `__field__` selection and its
 /// `__name__` / `__schema__` / `__database__` are its own, so one scan refuses what they disagree on.
 #[derive(Debug, Clone)]
-struct AlternativeFilters {
-    shared: Matchers,
+pub(crate) struct AlternativeFilters {
+    pub(crate) shared: Matchers,
     /// One per alternative; empty when the selector states no alternatives.
-    groups: Vec<AlternativeGroup>,
+    pub(crate) groups: Vec<AlternativeGroup>,
     alternative_names_a_table: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct AlternativeGroup {
+pub(crate) struct AlternativeGroup {
     rows: Matchers,
     /// The `__field__` matchers this group states; `None` reads every field.
     fields: Option<Vec<Matcher>>,
@@ -3996,7 +3996,7 @@ fn merge_into_selection(selection: &mut Vec<Matcher>, matcher: &Matcher) -> Opti
 
 impl AlternativeFilters {
     /// Splits `selector`'s matchers into what it reads and the rows each group keeps.
-    fn of_selector(selector: &VectorSelector) -> Option<Self> {
+    pub(crate) fn of_selector(selector: &VectorSelector) -> Option<Self> {
         if selector.matchers.or_matchers.is_empty() {
             return Some(Self {
                 shared: selector.matchers.clone(),
@@ -4039,7 +4039,7 @@ impl AlternativeFilters {
         })
     }
 
-    fn merge_refusal(&self) -> Option<&'static str> {
+    pub(crate) fn merge_refusal(&self) -> Option<&'static str> {
         if self.alternative_names_a_table {
             return Some("or_alternatives_name_a_table");
         }
@@ -4057,7 +4057,10 @@ impl AlternativeFilters {
 /// The conjuncts a selector's alternatives add to its scan.
 ///
 /// A group with no row filter keeps every row the shared matchers keep, so nothing narrows the scan.
-fn alternative_conjuncts(groups: &[AlternativeGroup], schema: &DFSchemaRef) -> Result<Vec<DfExpr>> {
+pub(crate) fn alternative_conjuncts(
+    groups: &[AlternativeGroup],
+    schema: &DFSchemaRef,
+) -> Result<Vec<DfExpr>> {
     let conjunctions = groups
         .iter()
         .map(|group| {
