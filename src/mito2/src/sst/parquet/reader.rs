@@ -1190,6 +1190,14 @@ impl ParquetReaderBuilder {
             return output;
         }
 
+        // The proven rows answer the term filters, which the fulltext index
+        // would only look up again.
+        if let Some(rows) = self.exact_rows() {
+            let proven = exact_row_selection(rows, parquet_meta);
+            apply_selection_and_update_metrics(&mut output, &proven, metrics, INDEX_TYPE_FULLTEXT);
+            return output;
+        }
+
         self.prune_row_groups_by_fulltext_bloom(
             read_format.metadata(),
             row_group_size,
@@ -1199,14 +1207,7 @@ impl ParquetReaderBuilder {
             skip_fields,
         )
         .await;
-        // The proven rows answer the term filters the predicate no longer
-        // carries; the indexes have pruned by the others.
-        match self.exact_rows() {
-            Some(rows) if !output.is_empty() => {
-                exact_row_selection(rows, parquet_meta).intersect(&output)
-            }
-            _ => output,
-        }
+        output
     }
 
     /// Applies index to prune row groups.
@@ -2110,9 +2111,16 @@ impl RowGroupReaderBuilder {
         mut row_selection: Option<RowSelection>,
         max_len: u64,
     ) -> Option<PrefetchedRanges> {
-        // Reading ahead would fetch the rows the Top-K selection drops.
-        if self.time_topk.is_some() {
-            return None;
+        // Reading ahead would fetch the rows the Top-K selection drops, unless
+        // the selection holds no more than the `fetch` rows it keeps.
+        if let Some(topk) = &self.time_topk {
+            let selected = row_selection.as_ref().map_or(
+                self.parquet_meta.row_group(row_group_idx).num_rows() as usize,
+                RowSelection::row_count,
+            );
+            if selected > topk.selection.fetch {
+                return None;
+            }
         }
         let projection = match &self.prefilter_builder {
             Some(builder) => {
