@@ -650,7 +650,7 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
             codec.encode_internal(1, row + 1, &mut key).unwrap();
             let filter_value = if row % 2 == 0 { "keep" } else { "drop" };
             let values = (4_u32..84)
-                .filter(|id| (id + (row / 2) as u32) % 8 != 0)
+                .filter(|id| !(id + (row / 2) as u32).is_multiple_of(8))
                 .map(|id| (id, format!("value_{id:03}_row_{row}")))
                 .collect::<Vec<_>>();
             assert!(values.len() > 65);
@@ -799,7 +799,7 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
                             _ => {
                                 let id: u64 = name[6..].parse().unwrap();
                                 let values = column.as_any().downcast_ref::<StringArray>().unwrap();
-                                if (id + (tsid - 1) / 2) % 8 == 0 {
+                                if (id + (tsid - 1) / 2).is_multiple_of(8) {
                                     assert!(values.is_null(row), "{name}, TSID {tsid}");
                                 } else {
                                     assert_eq!(
