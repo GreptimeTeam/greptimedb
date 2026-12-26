@@ -12,13 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fmt::{self, Display};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use common_base::readable_size::ReadableSize;
@@ -29,16 +30,19 @@ use datafusion_common::Result as DfResult;
 use datafusion_common::arrow::compute::cast;
 use datafusion_common::arrow::datatypes::SchemaRef as DfSchemaRef;
 use datafusion_common::arrow::error::ArrowError;
-use datafusion_common::{DataFusionError, ToDFSchema};
+use datafusion_common::stats::Precision;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{DataFusionError, Statistics, ToDFSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::utils::conjunction;
 use datafusion_physical_expr::create_physical_expr;
+use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, CustomMetricValue, MetricValue};
 use datafusion_physical_plan::{
-    DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
-    RecordBatchStream as DfRecordBatchStream, accept,
+    ChildStats, DisplayFormatType, ExecutionPlan, ExecutionPlanVisitor, PhysicalExpr,
+    RecordBatchStream as DfRecordBatchStream, StatisticsArgs, accept,
 };
 use datatypes::arrow::array::Array;
 use datatypes::arrow::datatypes::DataType as ArrowDataType;
@@ -221,6 +225,170 @@ impl Stream for DfRecordBatchStreamAdapter {
     }
 }
 
+const LOCKED_REGION_SCAN_PLAN: &str = "RegionScanExec <locked>";
+
+/// Lightweight generation stamp of dynamic expressions owned by a single [`ExecutionPlan`] node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DynamicExprStamp {
+    expr_count: u32,
+    resolved_subqueries: u32,
+    generation_sum: u64,
+    expr_id_xor: u64,
+}
+
+impl DynamicExprStamp {
+    fn record_if_dynamic(&mut self, expr: &Arc<dyn PhysicalExpr>) {
+        let generation = expr.snapshot_generation();
+        if generation != 0 {
+            self.expr_count = self.expr_count.saturating_add(1);
+            self.generation_sum = self.generation_sum.wrapping_add(generation);
+            if let Some(expr_id) = expr.expression_id() {
+                self.expr_id_xor ^= expr_id.rotate_left(self.expr_count % 64);
+            }
+            return;
+        }
+        if let Some(subquery) = expr.downcast_ref::<ScalarSubqueryExpr>() {
+            self.expr_count = self.expr_count.saturating_add(1);
+            #[allow(deprecated)]
+            if subquery.results().get(subquery.index()).is_some() {
+                self.resolved_subqueries = self.resolved_subqueries.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn collect_tracked_dynamic_exprs(plan: &dyn ExecutionPlan) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut tracked = Vec::new();
+    let _ = plan.apply_expressions(&mut |root| {
+        root.apply(|expr| {
+            if expr.snapshot_generation() != 0 || expr.is::<ScalarSubqueryExpr>() {
+                tracked.push(Arc::clone(expr));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    });
+    tracked
+}
+
+fn stamp_from_tracked_exprs(tracked_exprs: &[Arc<dyn PhysicalExpr>]) -> DynamicExprStamp {
+    let mut stamp = DynamicExprStamp::default();
+    for expr in tracked_exprs {
+        stamp.record_if_dynamic(expr);
+    }
+    stamp
+}
+
+fn inspect_plan_dynamic_stamp(plan: &dyn ExecutionPlan) -> DynamicExprStamp {
+    let mut stamp = DynamicExprStamp::default();
+    let _ = plan.apply_expressions(&mut |root| {
+        root.apply(|expr| {
+            stamp.record_if_dynamic(expr);
+            Ok(TreeNodeRecursion::Continue)
+        })
+    });
+    stamp
+}
+
+enum CompactPlanCache {
+    /// Plan node has fixed expressions with no dynamic state; format once and reuse.
+    Static(OnceLock<String>),
+    /// Plan node has pre-discovered dynamic expressions; refresh only when their stamp changes.
+    Dynamic {
+        tracked_exprs: Box<[Arc<dyn PhysicalExpr>]>,
+        cached: Mutex<Option<(DynamicExprStamp, String)>>,
+    },
+    /// Plan node may attach dynamic filters via interior mutability (e.g. `RegionScanExec`);
+    /// inspect its live expressions for stamp changes and avoid freezing transient `<locked>` text.
+    LiveExpressions {
+        cached: Mutex<Option<(DynamicExprStamp, String)>>,
+    },
+}
+
+impl CompactPlanCache {
+    fn for_plan(plan: &dyn ExecutionPlan) -> Self {
+        if plan.name() == REGION_SCAN_EXEC_NAME {
+            return Self::LiveExpressions {
+                cached: Mutex::new(None),
+            };
+        }
+        let tracked_exprs = collect_tracked_dynamic_exprs(plan);
+        if tracked_exprs.is_empty() {
+            Self::Static(OnceLock::new())
+        } else {
+            Self::Dynamic {
+                tracked_exprs: tracked_exprs.into_boxed_slice(),
+                cached: Mutex::new(None),
+            }
+        }
+    }
+
+    fn format_compact(&self, plan: &dyn ExecutionPlan) -> String {
+        match self {
+            Self::Static(cached) => cached
+                .get_or_init(|| one_line(plan, false).to_string())
+                .clone(),
+            Self::Dynamic {
+                tracked_exprs,
+                cached,
+            } => {
+                let stamp = stamp_from_tracked_exprs(tracked_exprs);
+                if let Some((cached_stamp, cached_plan)) = cached.lock().unwrap().as_ref()
+                    && *cached_stamp == stamp
+                {
+                    return cached_plan.clone();
+                }
+                let formatted = one_line(plan, false).to_string();
+                *cached.lock().unwrap() = Some((stamp, formatted.clone()));
+                formatted
+            }
+            Self::LiveExpressions { cached } => {
+                let stamp = inspect_plan_dynamic_stamp(plan);
+                if let Some((cached_stamp, cached_plan)) = cached.lock().unwrap().as_ref()
+                    && *cached_stamp == stamp
+                {
+                    return cached_plan.clone();
+                }
+                let formatted = one_line(plan, false).to_string();
+                if formatted.trim_end() != LOCKED_REGION_SCAN_PLAN {
+                    let post_stamp = inspect_plan_dynamic_stamp(plan);
+                    *cached.lock().unwrap() = Some((post_stamp, formatted.clone()));
+                }
+                formatted
+            }
+        }
+    }
+}
+
+/// Cached compact (`verbose = false`) node descriptors in pre-order so mid-stream
+/// `EXPLAIN ANALYZE` snapshots reuse formatted descriptions for static nodes while
+/// refreshing nodes whose dynamic expressions change between batches.
+struct CachedCompactPlanNode {
+    compact_plan: CompactPlanCache,
+    plan_name: String,
+    level: usize,
+}
+
+fn collect_compact_plan_nodes(root: &dyn ExecutionPlan) -> Arc<[CachedCompactPlanNode]> {
+    let mut nodes = Vec::new();
+    collect_compact_plan_nodes_preorder(root, 0, &mut nodes);
+    Arc::from(nodes)
+}
+
+fn collect_compact_plan_nodes_preorder(
+    plan: &dyn ExecutionPlan,
+    level: usize,
+    out: &mut Vec<CachedCompactPlanNode>,
+) {
+    out.push(CachedCompactPlanNode {
+        compact_plan: CompactPlanCache::for_plan(plan),
+        plan_name: plan.name().to_string(),
+        level,
+    });
+    for child in plan.children() {
+        collect_compact_plan_nodes_preorder(child.as_ref(), level + 1, out);
+    }
+}
+
 /// DataFusion [SendableRecordBatchStream](DfSendableRecordBatchStream) -> Greptime [RecordBatchStream].
 /// The reverse one is [DfRecordBatchStreamAdapter].
 /// It can collect metrics from DataFusion execution plan.
@@ -230,8 +398,13 @@ pub struct RecordBatchStreamAdapter {
     metrics: Option<BaselineMetrics>,
     /// Aggregated plan-level metrics. Resolved after an [ExecutionPlan] is finished.
     metrics_2: Metrics,
+    /// Cached compact (`verbose = false`) plan descriptions reused across mid-stream
+    /// `EXPLAIN ANALYZE` snapshots so `fmt_as` is not re-executed on every batch.
+    compact_plan_nodes: OnceLock<Arc<[CachedCompactPlanNode]>>,
     query_load_region_id: Option<u64>,
     query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Pre-execution estimated row counts captured once for `EXPLAIN ANALYZE`.
+    estimated_rows: Option<Arc<[Option<EstimatedRows>]>>,
     /// Display plan and metrics in verbose mode.
     explain_verbose: bool,
     span: Span,
@@ -263,8 +436,10 @@ impl RecordBatchStreamAdapter {
             stream,
             metrics: None,
             metrics_2: Metrics::Unavailable,
+            compact_plan_nodes: OnceLock::new(),
             query_load_region_id: None,
             query_stat_counters: None,
+            estimated_rows: None,
             explain_verbose: false,
             span: Span::current(),
         })
@@ -279,15 +454,18 @@ impl RecordBatchStreamAdapter {
             stream,
             metrics: None,
             metrics_2: Metrics::Unavailable,
+            compact_plan_nodes: OnceLock::new(),
             query_load_region_id: None,
             query_stat_counters: None,
+            estimated_rows: None,
             explain_verbose: false,
             span: subspan,
         })
     }
 
     pub fn set_metrics2(&mut self, plan: Arc<dyn ExecutionPlan>) {
-        self.metrics_2 = Metrics::Unresolved(plan)
+        self.metrics_2 = Metrics::Unresolved(plan);
+        self.compact_plan_nodes = OnceLock::new();
     }
 
     fn record_query_stats_on_drop(&self) {
@@ -318,65 +496,64 @@ impl RecordBatchStreamAdapter {
         self.query_stat_counters = counters;
     }
 
+    /// Attaches pre-execution estimated row counts captured before `execute`.
+    pub fn set_estimated_rows(&mut self, estimated_rows: Option<Arc<[Option<EstimatedRows>]>>) {
+        self.estimated_rows = estimated_rows;
+    }
+
     /// Set the verbose mode for displaying plan and metrics.
     pub fn set_explain_verbose(&mut self, verbose: bool) {
         self.explain_verbose = verbose;
     }
 
-    fn collect_plan_metrics(&self, df_plan: &Arc<dyn ExecutionPlan>) -> RecordBatchMetrics {
+    fn collect_plan_metrics(
+        &self,
+        df_plan: &dyn ExecutionPlan,
+        verbose: bool,
+    ) -> RecordBatchMetrics {
         collect_full_metrics(
-            df_plan.as_ref(),
-            self.explain_verbose,
+            df_plan,
+            verbose,
             self.query_load_region_id,
+            self.estimated_rows.clone(),
         )
     }
 
-    fn collect_partial_metrics(
+    fn collect_cached_compact_plan_metrics(
+        &self,
         df_plan: &dyn ExecutionPlan,
-        explain_verbose: bool,
-        query_load_region_id: Option<u64>,
     ) -> RecordBatchMetrics {
-        if explain_verbose {
-            // Verbose in-progress snapshots have the same complete topology as
-            // the final snapshot, but use compact (Default) plan formatting.
-            collect_full_metrics(df_plan, false, query_load_region_id)
-        } else {
-            collect_lightweight_query_load_metrics(df_plan, query_load_region_id)
-        }
+        let cached_nodes = self
+            .compact_plan_nodes
+            .get_or_init(|| collect_compact_plan_nodes(df_plan));
+        let mut metric_collector = MetricCollector::with_compact_plan_cache(
+            self.estimated_rows.clone(),
+            Arc::clone(cached_nodes),
+        );
+        accept(df_plan, &mut metric_collector).unwrap();
+        metric_collector.record_batch_metrics.query_load_region_id = self.query_load_region_id;
+        metric_collector.record_batch_metrics
     }
 
     fn update_plan_metrics(&mut self, final_metrics: bool) {
+        let plan = match &self.metrics_2 {
+            Metrics::Unresolved(plan) | Metrics::PartialResolved(plan, _) => plan,
+            Metrics::Unavailable | Metrics::Resolved(_) => return,
+        };
         if final_metrics {
-            let df_plan = match &self.metrics_2 {
-                Metrics::Unresolved(df_plan) | Metrics::PartialResolved(df_plan, _) => {
-                    df_plan.clone()
-                }
-                Metrics::Unavailable | Metrics::Resolved(_) => return,
-            };
-            let metrics = self.collect_plan_metrics(&df_plan);
-            self.metrics_2 = Metrics::Resolved(metrics);
-        } else {
-            let explain_verbose = self.explain_verbose;
-            let query_load_region_id = self.query_load_region_id;
-            match &mut self.metrics_2 {
-                Metrics::Unresolved(df_plan) => {
-                    let df_plan = df_plan.clone();
-                    let metrics = Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        explain_verbose,
-                        query_load_region_id,
-                    );
-                    self.metrics_2 = Metrics::PartialResolved(df_plan, metrics);
-                }
-                Metrics::PartialResolved(df_plan, metrics) => {
-                    *metrics = Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        explain_verbose,
-                        query_load_region_id,
-                    );
-                }
-                Metrics::Unavailable | Metrics::Resolved(_) => {}
+            self.metrics_2 =
+                Metrics::Resolved(self.collect_plan_metrics(plan.as_ref(), self.explain_verbose));
+            return;
+        }
+
+        // Cache only query load for drop. ANALYZE samples the live plan in metrics().
+        let load = collect_lightweight_query_load_metrics(plan.as_ref(), self.query_load_region_id);
+        match &mut self.metrics_2 {
+            Metrics::Unresolved(plan) => {
+                self.metrics_2 = Metrics::PartialResolved(plan.clone(), load);
             }
+            Metrics::PartialResolved(_, metrics) => *metrics = load,
+            Metrics::Unavailable | Metrics::Resolved(_) => {}
         }
     }
 }
@@ -405,13 +582,15 @@ fn record_query_stats(counters: &RegionQueryStatCounters, metrics: &RecordBatchM
         .fetch_add(region_scan_output_bytes(metrics) as u64, Ordering::Relaxed);
 }
 
-/// Collects the complete plan metrics used by terminal metrics and verbose analyze output.
+/// Collects the complete plan metrics used by terminal metrics and ANALYZE snapshots.
 fn collect_full_metrics(
     df_plan: &dyn ExecutionPlan,
     explain_verbose: bool,
     query_load_region_id: Option<u64>,
+    estimated_rows: Option<Arc<[Option<EstimatedRows>]>>,
 ) -> RecordBatchMetrics {
-    let mut metric_collector = MetricCollector::new(explain_verbose);
+    let mut metric_collector =
+        MetricCollector::with_estimated_rows(explain_verbose, estimated_rows);
     accept(df_plan, &mut metric_collector).unwrap();
     metric_collector.record_batch_metrics.query_load_region_id = query_load_region_id;
     metric_collector.record_batch_metrics
@@ -471,6 +650,7 @@ fn collect_lightweight_query_load_metrics_inner(
             level,
             metrics: vec![("output_bytes".to_string(), output_bytes)],
             native: None,
+            estimated_rows: None,
         });
     }
 
@@ -494,24 +674,18 @@ impl RecordBatchStream for RecordBatchStreamAdapter {
 
     fn metrics(&self) -> Option<RecordBatchMetrics> {
         match &self.metrics_2 {
-            Metrics::Unresolved(df_plan) => {
-                if self.explain_verbose {
-                    Some(Self::collect_partial_metrics(
-                        df_plan.as_ref(),
-                        true,
-                        self.query_load_region_id,
-                    ))
-                } else {
-                    None
-                }
+            // A LIMIT can stop MergeScan before EOF, making this the last Stage 1
+            // snapshot. Reuse cached compact descriptions and pre-execution estimates
+            // while refreshing only live runtime counters.
+            Metrics::Unresolved(plan) | Metrics::PartialResolved(plan, _)
+                if self.explain_verbose || self.estimated_rows.is_some() =>
+            {
+                Some(self.collect_cached_compact_plan_metrics(plan.as_ref()))
             }
-            Metrics::PartialResolved(df_plan, metrics) => Some(if self.explain_verbose {
-                Self::collect_partial_metrics(df_plan.as_ref(), true, self.query_load_region_id)
-            } else {
-                metrics.clone()
-            }),
-            Metrics::Resolved(metrics) => Some(metrics.clone()),
-            Metrics::Unavailable => None,
+            Metrics::PartialResolved(_, metrics) | Metrics::Resolved(metrics) => {
+                Some(metrics.clone())
+            }
+            Metrics::Unresolved(_) | Metrics::Unavailable => None,
         }
     }
 
@@ -561,19 +735,148 @@ impl Drop for RecordBatchStreamAdapter {
     }
 }
 
+/// Marker error returned when physical plan statistics evaluation fails for a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanStatisticsEvalError;
+
+/// Dual-state memoized physical-plan statistics evaluator.
+///
+/// Mirrors DataFusion [`datafusion::physical_plan::StatisticsContext`] semantics
+/// (`child_stats_requests`, `ChildStats::Skip` placeholders, and mandatory-child
+/// error propagation) while caching both `Ok` and `Err` outcomes so pre-order
+/// projection over every node runs in `O(N)`.
+#[derive(Default)]
+pub struct MemoizedPlanStatistics {
+    cache: HashMap<
+        (usize, Option<usize>),
+        std::result::Result<Arc<Statistics>, PlanStatisticsEvalError>,
+    >,
+}
+
+impl MemoizedPlanStatistics {
+    /// Creates an empty per-walk statistics memoizer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluates statistics for `(plan, partition)`, caching both `Ok` and `Err`.
+    pub fn compute(
+        &mut self,
+        plan: &dyn ExecutionPlan,
+        partition: Option<usize>,
+    ) -> std::result::Result<Arc<Statistics>, PlanStatisticsEvalError> {
+        let key = (
+            plan as *const dyn ExecutionPlan as *const () as usize,
+            partition,
+        );
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+
+        if let Some(idx) = partition {
+            let partition_count = plan.properties().partitioning.partition_count();
+            if idx >= partition_count {
+                self.cache.insert(key, Err(PlanStatisticsEvalError));
+                return Err(PlanStatisticsEvalError);
+            }
+        }
+
+        let children = plan.children();
+        let requests = plan.child_stats_requests(partition);
+        if requests.len() != children.len() {
+            self.cache.insert(key, Err(PlanStatisticsEvalError));
+            return Err(PlanStatisticsEvalError);
+        }
+
+        let mut child_stats = Vec::with_capacity(children.len());
+        for (child, directive) in children.into_iter().zip(requests) {
+            match directive {
+                ChildStats::At(p) => match self.compute(child.as_ref(), p) {
+                    Ok(stats) => child_stats.push(stats),
+                    Err(PlanStatisticsEvalError) => {
+                        self.cache.insert(key, Err(PlanStatisticsEvalError));
+                        return Err(PlanStatisticsEvalError);
+                    }
+                },
+                ChildStats::Skip => {
+                    child_stats.push(Arc::new(Statistics::new_unknown(child.schema().as_ref())));
+                }
+            }
+        }
+
+        let args = StatisticsArgs::new().with_partition(partition);
+        let outcome = plan
+            .statistics_from_inputs(&child_stats, &args)
+            .map_err(|_| PlanStatisticsEvalError);
+        self.cache.insert(key, outcome.clone());
+        outcome
+    }
+}
+
+/// Captures pre-order estimated row counts for `root` and all descendants.
+pub fn collect_plan_estimated_rows(root: &dyn ExecutionPlan) -> Vec<Option<EstimatedRows>> {
+    let mut memo = MemoizedPlanStatistics::new();
+    let mut out = Vec::new();
+    collect_plan_estimated_rows_preorder(root, &mut memo, &mut out);
+    out
+}
+
+fn collect_plan_estimated_rows_preorder(
+    plan: &dyn ExecutionPlan,
+    memo: &mut MemoizedPlanStatistics,
+    out: &mut Vec<Option<EstimatedRows>>,
+) {
+    let estimated = match memo.compute(plan, None) {
+        Ok(stats) => EstimatedRows::from_precision(stats.num_rows),
+        Err(PlanStatisticsEvalError) => None,
+    };
+    out.push(estimated);
+    for child in plan.children() {
+        collect_plan_estimated_rows_preorder(child.as_ref(), memo, out);
+    }
+}
+
 /// An [ExecutionPlanVisitor] to collect metrics from a [ExecutionPlan].
 pub struct MetricCollector {
     current_level: usize,
+    visit_index: usize,
+    estimated_rows: Option<Arc<[Option<EstimatedRows>]>>,
+    compact_plan_nodes: Option<Arc<[CachedCompactPlanNode]>>,
     pub record_batch_metrics: RecordBatchMetrics,
     verbose: bool,
 }
 
 impl MetricCollector {
     pub fn new(verbose: bool) -> Self {
+        Self::with_estimated_rows(verbose, None)
+    }
+
+    /// Creates a [`MetricCollector`] with optional pre-order estimated row counts.
+    pub fn with_estimated_rows(
+        verbose: bool,
+        estimated_rows: Option<Arc<[Option<EstimatedRows>]>>,
+    ) -> Self {
         Self {
             current_level: 0,
+            visit_index: 0,
+            estimated_rows,
+            compact_plan_nodes: None,
             record_batch_metrics: RecordBatchMetrics::default(),
             verbose,
+        }
+    }
+
+    fn with_compact_plan_cache(
+        estimated_rows: Option<Arc<[Option<EstimatedRows>]>>,
+        compact_plan_nodes: Arc<[CachedCompactPlanNode]>,
+    ) -> Self {
+        Self {
+            current_level: 0,
+            visit_index: 0,
+            estimated_rows,
+            compact_plan_nodes: Some(compact_plan_nodes),
+            record_batch_metrics: RecordBatchMetrics::default(),
+            verbose: false,
         }
     }
 }
@@ -582,14 +885,36 @@ impl ExecutionPlanVisitor for MetricCollector {
     type Error = std::convert::Infallible;
 
     fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> std::result::Result<bool, Self::Error> {
-        // skip if no metric available
+        let node_index = self.visit_index;
+        let node_estimated_rows = self
+            .estimated_rows
+            .as_ref()
+            .and_then(|rows| rows.get(node_index).copied().flatten());
+        let cached_node = self
+            .compact_plan_nodes
+            .as_ref()
+            .and_then(|nodes| nodes.get(node_index));
+        self.visit_index += 1;
+
+        let plan_name = cached_node
+            .map(|node| node.plan_name.clone())
+            .unwrap_or_else(|| plan.name().to_string());
+        let level = cached_node
+            .map(|node| {
+                debug_assert_eq!(node.level, self.current_level);
+                node.level
+            })
+            .unwrap_or(self.current_level);
+
+        // skip runtime metrics if unavailable, while preserving precomputed estimates
         let Some(metric) = plan.metrics() else {
             self.record_batch_metrics.plan_metrics.push(PlanMetrics {
-                plan: plan.name().to_string(),
-                plan_name: plan.name().to_string(),
-                level: self.current_level,
+                plan: plan_name.clone(),
+                plan_name,
+                level,
                 metrics: vec![],
                 native: None,
+                estimated_rows: node_estimated_rows,
             });
             self.current_level += 1;
             return Ok(true);
@@ -600,12 +925,17 @@ impl ExecutionPlanVisitor for MetricCollector {
             .aggregate_by_name()
             .sorted_for_display()
             .timestamps_removed();
+        let formatted_plan = match cached_node {
+            Some(node) if !self.verbose => node.compact_plan.format_compact(plan),
+            _ => one_line(plan, self.verbose).to_string(),
+        };
         let mut plan_metric = PlanMetrics {
-            plan: one_line(plan, self.verbose).to_string(),
-            plan_name: plan.name().to_string(),
-            level: self.current_level,
+            plan: formatted_plan,
+            plan_name,
+            level,
             metrics: Vec::with_capacity(metric.iter().size_hint().0),
             native: None,
+            estimated_rows: node_estimated_rows,
         };
         for m in metric.iter() {
             // An operator that runs nodes inside itself registers the tree as one of its metric
@@ -741,6 +1071,65 @@ pub fn format_metric(label: &str, value: usize) -> String {
     }
 }
 
+impl RecordBatchMetrics {
+    /// Formats `plan_metrics` for `EXPLAIN ANALYZE` (`verbose = false`) or
+    /// `EXPLAIN ANALYZE VERBOSE` (`verbose = true`).
+    pub fn display_with_verbose(&self, verbose: bool) -> impl fmt::Display + '_ {
+        struct VerboseDisplay<'a> {
+            metrics: &'a RecordBatchMetrics,
+            verbose: bool,
+        }
+
+        impl fmt::Display for VerboseDisplay<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                for metric in &self.metrics.plan_metrics {
+                    let indent = metric.level * 2;
+                    let mut lines = metric.plan.trim_end().lines();
+                    write!(
+                        f,
+                        "{:indent$}{} metrics=[",
+                        " ",
+                        lines.next().unwrap_or_default(),
+                    )?;
+                    let estimated_str = match metric.estimated_rows {
+                        Some(est) if self.verbose || !metric.metrics.is_empty() => {
+                            Some(est.to_string())
+                        }
+                        None if self.verbose && !metric.metrics.is_empty() => {
+                            Some("Absent".to_string())
+                        }
+                        _ => None,
+                    };
+                    let mut emitted_estimated = false;
+                    for (label, value) in &metric.metrics {
+                        write!(f, "{}, ", format_metric(label, *value))?;
+                        if !emitted_estimated && label == "elapsed_compute" {
+                            if let Some(est) = &estimated_str {
+                                write!(f, "estimated_rows: {est}, ")?;
+                            }
+                            emitted_estimated = true;
+                        }
+                    }
+                    if !emitted_estimated && let Some(est) = &estimated_str {
+                        write!(f, "estimated_rows: {est}, ")?;
+                    }
+                    writeln!(f, "]")?;
+                    for line in lines {
+                        writeln!(f, "{:indent$}{line}", " ")?;
+                    }
+                }
+
+                Ok(())
+            }
+        }
+
+        VerboseDisplay {
+            metrics: self,
+            verbose,
+        }
+    }
+}
+
 /// Only display `plan_metrics` with indent `  ` (2 spaces).
 ///
 /// An operator's own figures go at the end of its own line, which is the line that names it. An
@@ -749,25 +1138,35 @@ pub fn format_metric(label: &str, value: usize) -> String {
 /// drew keep the figures and the indentation they were rendered with, shifted to sit under it.
 impl Display for RecordBatchMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for metric in &self.plan_metrics {
-            let indent = metric.level * 2;
-            let mut lines = metric.plan.trim_end().lines();
-            write!(
-                f,
-                "{:indent$}{} metrics=[",
-                " ",
-                lines.next().unwrap_or_default(),
-            )?;
-            for (label, value) in &metric.metrics {
-                write!(f, "{}, ", format_metric(label, *value))?;
-            }
-            writeln!(f, "]")?;
-            for line in lines {
-                writeln!(f, "{:indent$}{line}", " ")?;
-            }
-        }
+        write!(f, "{}", self.display_with_verbose(false))
+    }
+}
 
-        Ok(())
+/// Planner row-count estimate attached to one physical operator in [`PlanMetrics`].
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "precision", content = "rows", rename_all = "lowercase")]
+pub enum EstimatedRows {
+    Exact(usize),
+    Inexact(usize),
+}
+
+impl EstimatedRows {
+    /// Converts a DataFusion row-count [`Precision`] into an optional [`EstimatedRows`].
+    pub fn from_precision(precision: Precision<usize>) -> Option<Self> {
+        match precision {
+            Precision::Exact(rows) => Some(Self::Exact(rows)),
+            Precision::Inexact(rows) => Some(Self::Inexact(rows)),
+            Precision::Absent => None,
+        }
+    }
+}
+
+impl Display for EstimatedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(rows) => write!(f, "Exact({rows})"),
+            Self::Inexact(rows) => write!(f, "Inexact({rows})"),
+        }
     }
 }
 
@@ -790,6 +1189,9 @@ pub struct PlanMetrics {
     /// operator, and for a record written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeTreeMetrics>,
+    /// Pre-execution estimated output row count captured for `EXPLAIN ANALYZE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_rows: Option<EstimatedRows>,
 }
 
 /// One node of a tree an operator runs inside itself, with the figures that node recorded.
@@ -1113,7 +1515,6 @@ mod test {
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
     use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
     use datafusion::physical_plan::{DisplayAs, PlanProperties};
-    use datafusion_common::tree_node::TreeNodeRecursion;
     use datatypes::arrow::array::{ArrayRef, MapArray, StringArray, StructArray};
     use datatypes::arrow::buffer::OffsetBuffer;
     use datatypes::arrow::datatypes::Field;
@@ -1257,7 +1658,7 @@ mod test {
         assert_eq!(region_scan_output_bytes(&metrics), 42);
         assert_eq!(metrics.plan_metrics[0].plan_name, SERIES_SCAN_EXEC_NAME);
 
-        let full_metrics = collect_full_metrics(&plan, false, Some(42));
+        let full_metrics = collect_full_metrics(&plan, false, Some(42), None);
         assert_eq!(region_scan_output_bytes(&full_metrics), 42);
     }
 
@@ -1356,15 +1757,23 @@ mod test {
         let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
         adapter.set_metrics2(plan);
         adapter.set_explain_verbose(true);
+        let estimate = Some(EstimatedRows::Inexact(42));
+        adapter.set_estimated_rows(Some(Arc::from([estimate])));
 
+        assert_eq!(
+            adapter.metrics().unwrap().plan_metrics[0].estimated_rows,
+            estimate
+        );
         adapter.next().await.unwrap().unwrap();
         let partial = adapter.metrics().unwrap();
         assert_eq!(partial.plan_metrics.len(), 1);
+        assert_eq!(partial.plan_metrics[0].estimated_rows, estimate);
         assert_eq!(partial.plan_metrics[0].plan.trim_end(), "RegionScanExec");
         assert!(!partial.plan_metrics[0].plan.contains("files"));
 
         assert!(adapter.next().await.is_none());
         let final_metrics = adapter.metrics().unwrap();
+        assert_eq!(final_metrics.plan_metrics[0].estimated_rows, estimate);
         assert!(final_metrics.plan_metrics[0].plan.contains("files"));
     }
 
@@ -1393,6 +1802,7 @@ mod test {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 2)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -1404,8 +1814,10 @@ mod test {
                 Arc::new(TestMetricsExec::new(schema.arrow_schema().clone())),
                 stale_metrics,
             ),
+            compact_plan_nodes: OnceLock::new(),
             query_load_region_id: None,
             query_stat_counters: Some(counters.clone()),
+            estimated_rows: None,
             explain_verbose: false,
             span: Span::current(),
         };
@@ -1763,6 +2175,7 @@ mod test {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -1798,6 +2211,7 @@ mod test {
                 level: 0,
                 metrics: vec![("output_bytes".to_string(), 42)],
                 native: None,
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -1806,8 +2220,10 @@ mod test {
             stream: df_stream,
             metrics: None,
             metrics_2: Metrics::Resolved(metrics),
+            compact_plan_nodes: OnceLock::new(),
             query_load_region_id: None,
             query_stat_counters: Some(counters.clone()),
+            estimated_rows: None,
             explain_verbose: false,
             span: Span::current(),
         };
@@ -1887,6 +2303,7 @@ mod test {
                 .map(|(label, value)| (label.to_string(), *value))
                 .collect(),
             native: None,
+            estimated_rows: None,
         }
     }
 
@@ -1969,6 +2386,7 @@ mod test {
                 level: 0,
                 metrics: vec![],
                 native: Some(tree.clone()),
+                estimated_rows: None,
             }],
             ..Default::default()
         };
@@ -2004,5 +2422,898 @@ mod test {
     fn test_recordbatch_metrics_skips_empty_region_watermarks_on_serialize() {
         let value = serde_json::to_value(RecordBatchMetrics::default()).unwrap();
         assert!(value.get("region_watermarks").is_none());
+    }
+
+    #[test]
+    fn test_record_batch_metrics_estimated_rows_wire_compatibility() {
+        #[derive(serde::Deserialize)]
+        struct LegacyRecordBatchMetrics {
+            elapsed_compute: usize,
+            memory_usage: usize,
+            plan_metrics: Vec<LegacyPlanMetrics>,
+            #[serde(default)]
+            query_load_region_id: Option<u64>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct LegacyPlanMetrics {
+            plan: String,
+            #[serde(default)]
+            plan_name: String,
+            level: usize,
+            metrics: Vec<(String, usize)>,
+        }
+
+        let legacy_bytes = include_bytes!(
+            "../../../../tests/compatibility/wire/record_batch_metrics_estimated_rows/legacy_record_batch_metrics.json"
+        );
+        let decoded_legacy: RecordBatchMetrics = serde_json::from_slice(legacy_bytes).unwrap();
+        assert_eq!(decoded_legacy.plan_metrics.len(), 2);
+        assert_eq!(decoded_legacy.plan_metrics[0].estimated_rows, None);
+        assert_eq!(decoded_legacy.plan_metrics[1].estimated_rows, None);
+        let reencoded_legacy = serde_json::to_vec(&decoded_legacy).unwrap();
+        assert_eq!(reencoded_legacy.as_slice(), legacy_bytes.as_slice());
+
+        let new_bytes = include_bytes!(
+            "../../../../tests/compatibility/wire/record_batch_metrics_estimated_rows/estimated_rows_record_batch_metrics.json"
+        );
+        let decoded_new: RecordBatchMetrics = serde_json::from_slice(new_bytes).unwrap();
+        assert_eq!(
+            decoded_new.plan_metrics[0].estimated_rows,
+            Some(EstimatedRows::Inexact(10))
+        );
+        assert_eq!(
+            decoded_new.plan_metrics[1].estimated_rows,
+            Some(EstimatedRows::Exact(3))
+        );
+        let reencoded_new = serde_json::to_vec(&decoded_new).unwrap();
+        assert_eq!(reencoded_new.as_slice(), new_bytes.as_slice());
+
+        // Forward compatibility: an older Frontend without `estimated_rows` decodes new Datanode payloads.
+        let legacy_view: LegacyRecordBatchMetrics = serde_json::from_slice(new_bytes).unwrap();
+        assert_eq!(legacy_view.elapsed_compute, 1500);
+        assert_eq!(legacy_view.memory_usage, 4096);
+        assert_eq!(legacy_view.query_load_region_id, Some(4398046511105));
+        assert_eq!(legacy_view.plan_metrics.len(), 2);
+        assert_eq!(legacy_view.plan_metrics[0].plan_name, "ProjectionExec");
+        assert_eq!(legacy_view.plan_metrics[0].level, 0);
+        assert_eq!(legacy_view.plan_metrics[1].plan_name, "RegionScanExec");
+        assert_eq!(legacy_view.plan_metrics[1].metrics.len(), 3);
+        assert!(!legacy_view.plan_metrics[1].plan.is_empty());
+    }
+
+    #[test]
+    fn test_memoized_plan_statistics_matches_native_context_and_avoids_quadratic_recompute() {
+        use std::sync::atomic::AtomicUsize;
+
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_plan::coop::CooperativeExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::{
+            ChildrenPropertiesMode, DisplayAs, Partitioning, PlanProperties,
+            ReplaceChildrenOptions, StatisticsContext,
+        };
+        use datafusion_common::tree_node::TreeNodeRecursion;
+
+        #[derive(Debug)]
+        struct CountingStatsLeaf {
+            schema: DfSchemaRef,
+            properties: Arc<PlanProperties>,
+            calls: Arc<AtomicUsize>,
+            outcome: std::result::Result<Precision<usize>, ()>,
+        }
+
+        impl CountingStatsLeaf {
+            fn new(
+                schema: DfSchemaRef,
+                calls: Arc<AtomicUsize>,
+                outcome: std::result::Result<Precision<usize>, ()>,
+            ) -> Arc<Self> {
+                let properties = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    datafusion::physical_plan::execution_plan::EmissionType::Incremental,
+                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+                ));
+                Arc::new(Self {
+                    schema,
+                    properties,
+                    calls,
+                    outcome,
+                })
+            }
+        }
+
+        impl DisplayAs for CountingStatsLeaf {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "CountingStatsLeaf")
+            }
+        }
+
+        impl ExecutionPlan for CountingStatsLeaf {
+            fn name(&self) -> &str {
+                "CountingStatsLeaf"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+            ) -> DfResult<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn replace_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+                _options: ReplaceChildrenOptions,
+            ) -> DfResult<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DfResult<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<datafusion::execution::TaskContext>,
+            ) -> DfResult<DfSendableRecordBatchStream> {
+                unimplemented!()
+            }
+
+            fn statistics_from_inputs(
+                &self,
+                _inputs: &[Arc<Statistics>],
+                _args: &StatisticsArgs,
+            ) -> DfResult<Arc<Statistics>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                match self.outcome {
+                    Ok(num_rows) => Ok(Arc::new(Statistics {
+                        num_rows,
+                        total_byte_size: Precision::Absent,
+                        column_statistics: Statistics::unknown_column(&self.schema),
+                    })),
+                    Err(()) => Err(DataFusionError::Internal("stats error".to_string())),
+                }
+            }
+        }
+
+        #[derive(Debug)]
+        struct SkipSecondChildExec {
+            first: Arc<dyn ExecutionPlan>,
+            skipped: Arc<dyn ExecutionPlan>,
+            properties: Arc<PlanProperties>,
+        }
+
+        impl DisplayAs for SkipSecondChildExec {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "SkipSecondChildExec")
+            }
+        }
+
+        impl ExecutionPlan for SkipSecondChildExec {
+            fn name(&self) -> &str {
+                "SkipSecondChildExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.first, &self.skipped]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+            ) -> DfResult<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn replace_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+                _options: ReplaceChildrenOptions,
+            ) -> DfResult<Arc<dyn ExecutionPlan>> {
+                let skipped = children.pop().unwrap();
+                let first = children.pop().unwrap();
+                Ok(Arc::new(Self {
+                    properties: first.properties().clone(),
+                    first,
+                    skipped,
+                }))
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> DfResult<Arc<dyn ExecutionPlan>> {
+                self.replace_children(
+                    children,
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<datafusion::execution::TaskContext>,
+            ) -> DfResult<DfSendableRecordBatchStream> {
+                unimplemented!()
+            }
+
+            fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+                vec![ChildStats::At(partition), ChildStats::Skip]
+            }
+
+            fn statistics_from_inputs(
+                &self,
+                inputs: &[Arc<Statistics>],
+                _args: &StatisticsArgs,
+            ) -> DfResult<Arc<Statistics>> {
+                assert_eq!(inputs[1].num_rows, Precision::Absent);
+                Ok(Arc::clone(&inputs[0]))
+            }
+        }
+
+        let schema = Arc::new(datatypes::arrow::datatypes::Schema::new(vec![Field::new(
+            "a",
+            ArrowDataType::Int32,
+            false,
+        )]));
+
+        // 1. GlobalLimitExec(10) over an Err leaf MUST propagate Err -> Absent (never fake Inexact(10)),
+        //    and a deep chain over that Err leaf must invoke the leaf's statistics_from_inputs ONLY ONCE.
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_leaf: Arc<dyn ExecutionPlan> =
+            CountingStatsLeaf::new(schema.clone(), err_calls.clone(), Err(()));
+        let mut chain: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(err_leaf, 0, Some(10)));
+        for _ in 0..16 {
+            chain = Arc::new(CooperativeExec::new(chain));
+        }
+
+        let native_ctx = StatisticsContext::new();
+        assert!(
+            native_ctx
+                .compute(chain.as_ref(), &StatisticsArgs::new())
+                .is_err()
+        );
+        err_calls.store(0, Ordering::Relaxed);
+
+        let preorder = collect_plan_estimated_rows(chain.as_ref());
+        assert_eq!(preorder.len(), 18);
+        assert!(
+            preorder.iter().all(Option::is_none),
+            "Err under GlobalLimitExec(10) must never fabricate Inexact(10): {preorder:?}"
+        );
+        assert_eq!(
+            err_calls.load(Ordering::Relaxed),
+            1,
+            "Dual-state cache must evaluate failing leaf only once across the entire chain"
+        );
+
+        // 2. ChildStats::Skip must evaluate the skipped child 0 times at the root.
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let skipped_calls = Arc::new(AtomicUsize::new(0));
+        let first_leaf: Arc<dyn ExecutionPlan> =
+            CountingStatsLeaf::new(schema.clone(), first_calls.clone(), Ok(Precision::Exact(7)));
+        let skipped_leaf: Arc<dyn ExecutionPlan> =
+            CountingStatsLeaf::new(schema, skipped_calls.clone(), Err(()));
+        let skip_parent = SkipSecondChildExec {
+            properties: first_leaf.properties().clone(),
+            first: first_leaf,
+            skipped: skipped_leaf,
+        };
+        let mut memo = MemoizedPlanStatistics::new();
+        let root_stats = memo
+            .compute(&skip_parent, None)
+            .expect("skipped Err child must not fail parent");
+        assert_eq!(root_stats.num_rows, Precision::Exact(7));
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_record_batch_metrics_display_estimated_rows_modes() {
+        let mut exact_scan = plan_metrics(
+            1,
+            "RegionScanExec",
+            &[
+                ("output_rows", 3),
+                ("elapsed_compute", 1_000_000),
+                ("output_bytes", 1024),
+            ],
+        );
+        exact_scan.estimated_rows = Some(EstimatedRows::Exact(3));
+
+        let absent_filter = plan_metrics(
+            0,
+            "FilterExec: a > 1",
+            &[("output_rows", 2), ("elapsed_compute", 500_000)],
+        );
+        let metricless_coop = plan_metrics(0, "CooperativeExec", &[]);
+        let mut metricless_empty = plan_metrics(0, "EmptyExec", &[]);
+        metricless_empty.estimated_rows = Some(EstimatedRows::Exact(0));
+
+        let metrics = RecordBatchMetrics {
+            plan_metrics: vec![metricless_coop, metricless_empty, absent_filter, exact_scan],
+            ..Default::default()
+        };
+
+        // Non-verbose EXPLAIN ANALYZE: metricless operators stay metrics=[], Absent omitted, Exact rendered after elapsed_compute.
+        assert_eq!(
+            metrics.display_with_verbose(false).to_string(),
+            concat!(
+                " CooperativeExec metrics=[]\n",
+                " EmptyExec metrics=[]\n",
+                " FilterExec: a > 1 metrics=[output_rows: 2, elapsed_compute: 500us, ]\n",
+                "  RegionScanExec metrics=[output_rows: 3, elapsed_compute: 1.0ms, estimated_rows: Exact(3), output_bytes: 1.0KiB, ]\n",
+            )
+        );
+
+        // Verbose EXPLAIN ANALYZE VERBOSE: CooperativeExec without estimate stays metrics=[],
+        // metricless EmptyExec renders its known Exact(0), operators with metrics output Exact/Inexact/Absent.
+        assert_eq!(
+            metrics.display_with_verbose(true).to_string(),
+            concat!(
+                " CooperativeExec metrics=[]\n",
+                " EmptyExec metrics=[estimated_rows: Exact(0), ]\n",
+                " FilterExec: a > 1 metrics=[output_rows: 2, elapsed_compute: 500us, estimated_rows: Absent, ]\n",
+                "  RegionScanExec metrics=[output_rows: 3, elapsed_compute: 1.0ms, estimated_rows: Exact(3), output_bytes: 1.0KiB, ]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_metric_collector_preserves_estimated_rows_without_runtime_metrics() {
+        use datafusion::physical_plan::empty::EmptyExec;
+
+        let schema = Arc::new(datatypes::arrow::datatypes::Schema::new(vec![Field::new(
+            "a",
+            ArrowDataType::Int32,
+            false,
+        )]));
+        let empty = EmptyExec::new(schema);
+        assert!(empty.metrics().is_none());
+
+        let estimated = Arc::from(collect_plan_estimated_rows(&empty));
+        let mut collector = MetricCollector::with_estimated_rows(true, Some(estimated));
+        accept(&empty, &mut collector).unwrap();
+
+        let collected = collector.record_batch_metrics;
+        assert_eq!(collected.plan_metrics.len(), 1);
+        assert!(collected.plan_metrics[0].metrics.is_empty());
+        assert_eq!(
+            collected.plan_metrics[0].estimated_rows,
+            Some(EstimatedRows::Exact(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mid_stream_analyze_metrics_cache_compact_plan_formatting() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct CountingFmtExec {
+            properties: Arc<PlanProperties>,
+            metrics: ExecutionPlanMetricsSet,
+            output_rows: datafusion::physical_plan::metrics::Count,
+            default_fmt_calls: Arc<AtomicUsize>,
+            verbose_fmt_calls: Arc<AtomicUsize>,
+        }
+
+        impl CountingFmtExec {
+            fn new(schema: DfSchemaRef) -> Self {
+                let metrics = ExecutionPlanMetricsSet::new();
+                let output_rows = MetricBuilder::new(&metrics).output_rows(0);
+                Self {
+                    properties: Arc::new(PlanProperties::new(
+                        EquivalenceProperties::new(schema),
+                        Partitioning::UnknownPartitioning(1),
+                        EmissionType::Incremental,
+                        Boundedness::Bounded,
+                    )),
+                    metrics,
+                    output_rows,
+                    default_fmt_calls: Arc::new(AtomicUsize::new(0)),
+                    verbose_fmt_calls: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+        }
+
+        impl DisplayAs for CountingFmtExec {
+            fn fmt_as(
+                &self,
+                t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                match t {
+                    DisplayFormatType::Verbose => {
+                        self.verbose_fmt_calls.fetch_add(1, Ordering::Relaxed);
+                        write!(f, "RegionScanExec: files=[file-1.parquet]")
+                    }
+                    DisplayFormatType::Default | DisplayFormatType::TreeRender => {
+                        self.default_fmt_calls.fetch_add(1, Ordering::Relaxed);
+                        write!(f, "RegionScanExec")
+                    }
+                }
+            }
+        }
+
+        impl ExecutionPlan for CountingFmtExec {
+            fn name(&self) -> &str {
+                REGION_SCAN_EXEC_NAME
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn PhysicalExpr>,
+                ) -> datafusion_common::Result<TreeNodeRecursion>,
+            ) -> datafusion_common::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
+                unreachable!("the test supplies a stream directly to RecordBatchStreamAdapter")
+            }
+
+            fn metrics(&self) -> Option<MetricsSet> {
+                Some(self.metrics.clone_inner())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+
+        let make_batches = |count: usize| -> Vec<DfResult<DfRecordBatch>> {
+            (0..count)
+                .map(|i| {
+                    Ok(RecordBatch::new(
+                        schema.clone(),
+                        vec![Arc::new(Int32Vector::from_slice([i as i32])) as _],
+                    )
+                    .unwrap()
+                    .into_df_record_batch())
+                })
+                .collect()
+        };
+
+        // 1. Non-verbose EXPLAIN ANALYZE with precomputed estimated_rows across 5 batches:
+        //    fmt_as(Default) must run only once across all mid-stream metrics() calls while
+        //    live output_rows counters still update per batch.
+        let plan = Arc::new(CountingFmtExec::new(schema.arrow_schema().clone()));
+        let df_stream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema.arrow_schema().clone(),
+                futures::stream::iter(make_batches(5)),
+            ),
+        );
+        let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        adapter.set_metrics2(plan.clone());
+        let estimate = Some(EstimatedRows::Inexact(5));
+        adapter.set_estimated_rows(Some(Arc::from([estimate])));
+
+        // Pre-batch snapshot initializes the compact cache once.
+        let pre_batch = adapter.metrics().unwrap();
+        assert_eq!(pre_batch.plan_metrics[0].plan.trim_end(), "RegionScanExec");
+        assert_eq!(pre_batch.plan_metrics[0].estimated_rows, estimate);
+        assert_eq!(plan.default_fmt_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(plan.verbose_fmt_calls.load(Ordering::Relaxed), 0);
+
+        for expected_rows in 1..=5 {
+            adapter.next().await.unwrap().unwrap();
+            plan.output_rows.add(1);
+            let snapshot = adapter.metrics().unwrap();
+            assert_eq!(snapshot.plan_metrics[0].plan.trim_end(), "RegionScanExec");
+            assert_eq!(snapshot.plan_metrics[0].estimated_rows, estimate);
+            assert!(
+                snapshot.plan_metrics[0]
+                    .metrics
+                    .iter()
+                    .any(|(name, value)| name == "output_rows" && *value == expected_rows),
+                "live output_rows must refresh on batch {expected_rows}: {:?}",
+                snapshot.plan_metrics[0].metrics
+            );
+            assert_eq!(
+                plan.default_fmt_calls.load(Ordering::Relaxed),
+                1,
+                "mid-stream metrics() must not re-run fmt_as on batch {expected_rows}"
+            );
+        }
+
+        // Terminal EOF resolves final metrics once.
+        assert!(adapter.next().await.is_none());
+        let terminal = adapter.metrics().unwrap();
+        assert_eq!(terminal.plan_metrics[0].estimated_rows, estimate);
+        assert_eq!(plan.default_fmt_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(plan.verbose_fmt_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Verbose EXPLAIN ANALYZE across 3 batches:
+        //    mid-stream snapshots cache compact Default formatting (1 call total),
+        //    and terminal EOF formats Verbose once.
+        let verbose_plan = Arc::new(CountingFmtExec::new(schema.arrow_schema().clone()));
+        let df_stream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema.arrow_schema().clone(),
+                futures::stream::iter(make_batches(3)),
+            ),
+        );
+        let mut verbose_adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+        verbose_adapter.set_metrics2(verbose_plan.clone());
+        verbose_adapter.set_explain_verbose(true);
+        verbose_adapter.set_estimated_rows(Some(Arc::from([estimate])));
+
+        let _ = verbose_adapter.metrics().unwrap();
+        for _ in 0..3 {
+            verbose_adapter.next().await.unwrap().unwrap();
+            verbose_plan.output_rows.add(1);
+            let mid = verbose_adapter.metrics().unwrap();
+            assert!(!mid.plan_metrics[0].plan.contains("files"));
+            assert_eq!(verbose_plan.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(verbose_plan.verbose_fmt_calls.load(Ordering::Relaxed), 0);
+        }
+
+        assert!(verbose_adapter.next().await.is_none());
+        let final_verbose = verbose_adapter.metrics().unwrap();
+        assert!(final_verbose.plan_metrics[0].plan.contains("files"));
+        assert_eq!(verbose_plan.default_fmt_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(verbose_plan.verbose_fmt_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_mid_stream_analyze_metrics_refresh_dynamic_filters_before_eof() {
+        use std::sync::atomic::AtomicUsize;
+
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{
+            BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
+        };
+        use datafusion::physical_plan::apply_expression_roots;
+
+        #[derive(Debug)]
+        struct CountingStaticParentExec {
+            plan_name: &'static str,
+            input: Arc<dyn ExecutionPlan>,
+            properties: Arc<PlanProperties>,
+            metrics: ExecutionPlanMetricsSet,
+            output_rows: datafusion::physical_plan::metrics::Count,
+            default_fmt_calls: Arc<AtomicUsize>,
+        }
+
+        impl CountingStaticParentExec {
+            fn new(plan_name: &'static str, input: Arc<dyn ExecutionPlan>) -> Self {
+                let metrics = ExecutionPlanMetricsSet::new();
+                let output_rows = MetricBuilder::new(&metrics).output_rows(0);
+                let properties = Arc::clone(input.properties());
+                Self {
+                    plan_name,
+                    input,
+                    properties,
+                    metrics,
+                    output_rows,
+                    default_fmt_calls: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+        }
+
+        impl DisplayAs for CountingStaticParentExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                self.default_fmt_calls.fetch_add(1, Ordering::Relaxed);
+                write!(f, "{}: static", self.plan_name)
+            }
+        }
+
+        impl ExecutionPlan for CountingStaticParentExec {
+            fn name(&self) -> &str {
+                self.plan_name
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![&self.input]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn PhysicalExpr>,
+                ) -> datafusion_common::Result<TreeNodeRecursion>,
+            ) -> datafusion_common::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                mut children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(Arc::new(Self::new(self.plan_name, children.swap_remove(0))))
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
+                unreachable!("the test supplies a stream directly to RecordBatchStreamAdapter")
+            }
+
+            fn metrics(&self) -> Option<MetricsSet> {
+                Some(self.metrics.clone_inner())
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingDynamicFilterExec {
+            plan_name: &'static str,
+            properties: Arc<PlanProperties>,
+            metrics: ExecutionPlanMetricsSet,
+            output_rows: datafusion::physical_plan::metrics::Count,
+            dyn_filter: Arc<DynamicFilterPhysicalExpr>,
+            default_fmt_calls: Arc<AtomicUsize>,
+        }
+
+        impl CountingDynamicFilterExec {
+            fn new(
+                plan_name: &'static str,
+                schema: DfSchemaRef,
+                dyn_filter: Arc<DynamicFilterPhysicalExpr>,
+            ) -> Self {
+                let metrics = ExecutionPlanMetricsSet::new();
+                let output_rows = MetricBuilder::new(&metrics).output_rows(0);
+                Self {
+                    plan_name,
+                    properties: Arc::new(PlanProperties::new(
+                        EquivalenceProperties::new(schema),
+                        Partitioning::UnknownPartitioning(1),
+                        EmissionType::Incremental,
+                        Boundedness::Bounded,
+                    )),
+                    metrics,
+                    output_rows,
+                    dyn_filter,
+                    default_fmt_calls: Arc::new(AtomicUsize::new(0)),
+                }
+            }
+        }
+
+        impl DisplayAs for CountingDynamicFilterExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                self.default_fmt_calls.fetch_add(1, Ordering::Relaxed);
+                write!(
+                    f,
+                    "{}: \"dyn_filters\": [\"{}\"]",
+                    self.plan_name, self.dyn_filter
+                )
+            }
+        }
+
+        impl ExecutionPlan for CountingDynamicFilterExec {
+            fn name(&self) -> &str {
+                self.plan_name
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(
+                &self,
+                f: &mut dyn FnMut(
+                    &Arc<dyn PhysicalExpr>,
+                ) -> datafusion_common::Result<TreeNodeRecursion>,
+            ) -> datafusion_common::Result<TreeNodeRecursion> {
+                let filter: Arc<dyn PhysicalExpr> = self.dyn_filter.clone();
+                apply_expression_roots([&filter], f)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
+                unreachable!("the test supplies a stream directly to RecordBatchStreamAdapter")
+            }
+
+            fn metrics(&self) -> Option<MetricsSet> {
+                Some(self.metrics.clone_inner())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+
+        let make_batches = |count: usize| -> Vec<DfResult<DfRecordBatch>> {
+            (0..count)
+                .map(|i| {
+                    Ok(RecordBatch::new(
+                        schema.clone(),
+                        vec![Arc::new(Int32Vector::from_slice([i as i32])) as _],
+                    )
+                    .unwrap()
+                    .into_df_record_batch())
+                })
+                .collect()
+        };
+
+        // Exercise both `RegionScanExec` (`LiveExpressions` path) and generic `FilterExec`
+        // (`Dynamic` tracked-expression path) nested under static parent operators.
+        for leaf_name in [REGION_SCAN_EXEC_NAME, "FilterExec"] {
+            let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+            let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::clone(&col_a)],
+                lit(true),
+            ));
+            let leaf = Arc::new(CountingDynamicFilterExec::new(
+                leaf_name,
+                schema.arrow_schema().clone(),
+                Arc::clone(&dyn_filter),
+            ));
+            let coalesce = Arc::new(CountingStaticParentExec::new(
+                "CoalesceBatchesExec",
+                leaf.clone(),
+            ));
+            let projection = Arc::new(CountingStaticParentExec::new(
+                "ProjectionExec",
+                coalesce.clone(),
+            ));
+
+            let df_stream = Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema.arrow_schema().clone(),
+                    futures::stream::iter(make_batches(4)),
+                ),
+            );
+            let mut adapter = RecordBatchStreamAdapter::try_new(df_stream).unwrap();
+            adapter.set_metrics2(projection.clone());
+            let estimate = Some(EstimatedRows::Inexact(4));
+            adapter.set_estimated_rows(Some(Arc::from([estimate, estimate, estimate])));
+
+            // Pre-batch and Batch 1 snapshots share generation 1 (`DynamicFilter [ empty ]`),
+            // so both static parents and the dynamic leaf format once.
+            let pre_batch = adapter.metrics().unwrap();
+            assert!(
+                pre_batch.plan_metrics[2]
+                    .plan
+                    .contains("DynamicFilter [ empty ]"),
+                "unexpected pre-batch leaf plan: {}",
+                pre_batch.plan_metrics[2].plan
+            );
+
+            adapter.next().await.unwrap().unwrap();
+            leaf.output_rows.add(1);
+            coalesce.output_rows.add(1);
+            projection.output_rows.add(1);
+            let first_snapshot = adapter.metrics().unwrap();
+            assert!(
+                first_snapshot.plan_metrics[2]
+                    .plan
+                    .contains("DynamicFilter [ empty ]")
+            );
+            assert!(
+                first_snapshot.plan_metrics[2]
+                    .metrics
+                    .contains(&("output_rows".to_string(), 1))
+            );
+            assert_eq!(projection.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(coalesce.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(leaf.default_fmt_calls.load(Ordering::Relaxed), 1);
+
+            // Tighten the dynamic filter after the first mid-stream snapshot.
+            dyn_filter
+                .update(Arc::new(BinaryExpr::new(
+                    Arc::clone(&col_a),
+                    Operator::Gt,
+                    lit(10_i32),
+                )))
+                .unwrap();
+
+            // Next mid-stream snapshot (Batch 2, before EOF): leaf description refreshes to the
+            // tightened predicate alongside `output_rows = 2`, while static parents stay cached.
+            adapter.next().await.unwrap().unwrap();
+            leaf.output_rows.add(1);
+            coalesce.output_rows.add(1);
+            projection.output_rows.add(1);
+            let second_snapshot = adapter.metrics().unwrap();
+            assert!(
+                second_snapshot.plan_metrics[2]
+                    .plan
+                    .contains("DynamicFilter [ a@0 > 10 ]"),
+                "expected tightened dynamic filter before EOF for {leaf_name}, got: {}",
+                second_snapshot.plan_metrics[2].plan
+            );
+            assert!(
+                second_snapshot.plan_metrics[2]
+                    .metrics
+                    .contains(&("output_rows".to_string(), 2))
+            );
+            assert_eq!(second_snapshot.plan_metrics[2].estimated_rows, estimate);
+            assert_eq!(projection.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(coalesce.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(leaf.default_fmt_calls.load(Ordering::Relaxed), 2);
+
+            // Batch 3 without another filter update, then early stop before Batch 4 / EOF
+            // (simulating a parent LIMIT terminating polling early): no redundant re-format.
+            adapter.next().await.unwrap().unwrap();
+            leaf.output_rows.add(1);
+            coalesce.output_rows.add(1);
+            projection.output_rows.add(1);
+            let early_stop_snapshot = adapter.metrics().unwrap();
+            assert!(
+                early_stop_snapshot.plan_metrics[2]
+                    .plan
+                    .contains("DynamicFilter [ a@0 > 10 ]")
+            );
+            assert!(
+                early_stop_snapshot.plan_metrics[2]
+                    .metrics
+                    .contains(&("output_rows".to_string(), 3))
+            );
+            assert_eq!(projection.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(coalesce.default_fmt_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(leaf.default_fmt_calls.load(Ordering::Relaxed), 2);
+            drop(adapter);
+        }
     }
 }

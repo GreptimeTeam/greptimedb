@@ -472,7 +472,7 @@ fn partial_label_projection_support_requires_logical_metric_scan() {
     let (mut scan, state, _) = named_fixture();
     assert!(!scan.supports_partial_label_projection());
 
-    scan.scanner.lock().unwrap().set_logical_region(true);
+    scan.scanner.write().unwrap().set_logical_region(true);
     assert!(!scan.supports_partial_label_projection());
 
     state.lock().unwrap().identity_encoding = SeriesIdentityEncoding::MetricId;
@@ -978,7 +978,7 @@ async fn malformed_returned_stream_binding_fails_before_poll_even_when_empty() {
         .unwrap();
     state.lock().unwrap().stream_source = Some(RawLabelSource::PrimaryKey {
         metric_name: Arc::from("other"),
-        physical_metadata: scan.scanner.lock().unwrap().metadata(),
+        physical_metadata: scan.scanner.read().unwrap().metadata(),
         logical_tags: Arc::from([]),
     });
     assert!(plan.execute(0, context()).is_err());
@@ -1360,7 +1360,7 @@ fn native_series_scan_forwards_query_load_region_id() {
     let (scan, _) = fixture(Some(schema), vec![]);
     let region_id = RegionId::new(1, 99);
     scan.scanner
-        .lock()
+        .write()
         .unwrap()
         .set_query_load_region_id(region_id);
     let plan = scan
@@ -1430,7 +1430,7 @@ async fn bound_source_can_declare_explicit_labels_and_detect_representation_chan
     let (scan, state) = fixture(Some(schema.clone()), vec![chunk(&schema)]);
     let source = RawLabelSource::PrimaryKey {
         metric_name: Arc::from("cpu_usage"),
-        physical_metadata: scan.scanner.lock().unwrap().metadata(),
+        physical_metadata: scan.scanner.read().unwrap().metadata(),
         logical_tags: Arc::from([]),
     };
     state.lock().unwrap().explicit_labels = true;

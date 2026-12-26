@@ -89,6 +89,15 @@ the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates 
 cargo nextest run -p common-query -E 'test(scan_bounds)'
 ```
 
+The [`RecordBatchMetrics` estimated-rows fixtures](wire/record_batch_metrics_estimated_rows/README.md)
+check that Flight Stage 1 metrics payloads without `PlanMetrics::estimated_rows` decode and
+re-encode byte-for-byte unchanged, and that payloads carrying `Exact`/`Inexact` row estimates
+remain readable by older Frontends:
+
+```shell
+cargo nextest run -p common-recordbatch -E 'test(test_record_batch_metrics_estimated_rows_wire)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in

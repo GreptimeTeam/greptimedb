@@ -16,7 +16,7 @@ mod partial_stat_aggr;
 
 use std::collections::{BinaryHeap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -91,7 +91,7 @@ pub const REGION_SCAN_EXEC_NAME: &str = "RegionScanExec";
 /// A plan to read multiple partitions from a region of a table.
 #[derive(Clone)]
 pub struct RegionScanExec {
-    scanner: Arc<Mutex<RegionScannerRef>>,
+    scanner: Arc<RwLock<RegionScannerRef>>,
     arrow_schema: ArrowSchemaRef,
     /// The expected output ordering for the plan.
     output_ordering: Option<Vec<PhysicalSortExpr>>,
@@ -443,7 +443,7 @@ impl RegionScanExec {
         let total_rows = scanner_props.total_rows();
 
         Ok(Self {
-            scanner: Arc::new(Mutex::new(scanner)),
+            scanner: Arc::new(RwLock::new(scanner)),
             arrow_schema,
             output_ordering: None,
             metric: ExecutionPlanMetricsSet::new(),
@@ -462,7 +462,7 @@ impl RegionScanExec {
     /// Get the partition ranges of the scanner. This method will collapse the ranges into
     /// a single vector.
     pub fn get_partition_ranges(&self) -> Vec<PartitionRange> {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         let raw_ranges = &scanner.properties().partitions;
 
         // collapse the ranges
@@ -476,13 +476,13 @@ impl RegionScanExec {
 
     /// Similar to [`Self::get_partition_ranges`] but don't collapse the ranges.
     pub fn get_uncollapsed_partition_ranges(&self) -> Vec<Vec<PartitionRange>> {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         scanner.properties().partitions.clone()
     }
 
     /// Returns the progress of the scan if its ranges are numbered in key order.
     pub fn table_progress(&self) -> Option<Arc<TableScanProgress>> {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         scanner.properties().table_progress().cloned()
     }
 
@@ -493,14 +493,14 @@ impl RegionScanExec {
     /// Returns true when this logical-region scan may be planned with only the logical tags its
     /// own output schema projects.
     pub fn supports_partial_label_projection(&self) -> bool {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         scanner.properties().is_logical_region()
             && scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId
     }
 
     /// Returns the number of distinct SST files scanned by this scanner.
     pub fn num_sst_files(&self) -> usize {
-        self.scanner.lock().unwrap().properties().num_sst_files()
+        self.scanner.read().unwrap().properties().num_sst_files()
     }
 
     pub fn request(&self) -> &ScanRequest {
@@ -508,13 +508,13 @@ impl RegionScanExec {
     }
 
     pub fn scanner_metadata(&self) -> RegionMetadataRef {
-        self.scanner.lock().unwrap().metadata()
+        self.scanner.read().unwrap().metadata()
     }
 
     /// Returns true if the scan reads a metric engine region, either a logical region or
     /// the physical region shared by logical regions.
     pub fn reads_metric_region(&self) -> bool {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         scanner.properties().is_logical_region()
             || scanner
                 .metadata()
@@ -529,18 +529,18 @@ impl RegionScanExec {
 
     /// See [store_api::region_engine::RegionScanner::time_range_fingerprints].
     pub fn time_range_fingerprints(&self, ranges: &[(Timestamp, Timestamp)]) -> Vec<TimeRangeRows> {
-        self.scanner.lock().unwrap().time_range_fingerprints(ranges)
+        self.scanner.read().unwrap().time_range_fingerprints(ranges)
     }
 
     pub fn scanner_type(&self) -> String {
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         scanner.name().to_string()
     }
 
     /// Returns the internal concurrency target configured on the underlying scanner.
     pub fn scanner_target_partitions(&self) -> usize {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .properties()
             .target_partitions()
@@ -551,7 +551,7 @@ impl RegionScanExec {
         if self.has_pushed_dyn_filters() {
             return false;
         }
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         let rows = scanner.properties().exact_num_rows().or_else(|| {
             (self.append_mode
                 && scanner.properties().total_rows_is_exact()
@@ -586,7 +586,7 @@ impl RegionScanExec {
         properties.partitioning = new_partitioning;
 
         {
-            let mut scanner = self.scanner.lock().unwrap();
+            let mut scanner = self.scanner.write().unwrap();
             scanner.prepare(
                 PrepareRequest::default()
                     .with_ranges(partitions)
@@ -631,7 +631,7 @@ impl RegionScanExec {
         properties.partitioning = new_partitioning;
 
         {
-            let mut scanner = self.scanner.lock().unwrap();
+            let mut scanner = self.scanner.write().unwrap();
             scanner.prepare(
                 PrepareRequest::default()
                     .with_ranges(partitions)
@@ -661,7 +661,7 @@ impl RegionScanExec {
     }
 
     pub fn with_distinguish_partition_range(&self, distinguish_partition_range: bool) {
-        let mut scanner = self.scanner.lock().unwrap();
+        let mut scanner = self.scanner.write().unwrap();
         // set distinguish_partition_range won't fail
         let _ = scanner.prepare(
             PrepareRequest::default().with_distinguish_partition_range(distinguish_partition_range),
@@ -670,7 +670,7 @@ impl RegionScanExec {
 
     pub fn time_index(&self) -> String {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .metadata()
             .time_index_column()
@@ -681,7 +681,7 @@ impl RegionScanExec {
 
     pub fn tag_columns(&self) -> Vec<String> {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .metadata()
             .primary_key_columns()
@@ -697,7 +697,7 @@ impl RegionScanExec {
     /// metadata snapshot.
     pub fn column_id_by_name(&self, name: &str) -> Option<ColumnId> {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .metadata()
             .column_by_name(name)
@@ -711,7 +711,7 @@ impl RegionScanExec {
         if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return None;
         }
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         if scanner.statistics_split_stats().is_some() {
             return None;
         }
@@ -725,7 +725,7 @@ impl RegionScanExec {
             return None;
         }
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .statistics_split_stats()
             .cloned()
@@ -740,7 +740,7 @@ impl RegionScanExec {
         if self.is_partition_set || !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(None);
         }
-        let Some(split) = self.scanner.lock().unwrap().take_statistics_split() else {
+        let Some(split) = self.scanner.write().unwrap().take_statistics_split() else {
             return Ok(None);
         };
         // `new` only reads the distribution from the request.
@@ -764,14 +764,14 @@ impl RegionScanExec {
         filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Vec<bool> {
         self.scanner
-            .lock()
+            .write()
             .unwrap()
             .add_dyn_filter_to_predicate(filter_exprs)
     }
 
     pub fn query_load_region_id(&self) -> Option<u64> {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .properties()
             .query_load_region_id()
@@ -780,7 +780,7 @@ impl RegionScanExec {
 
     pub fn query_stat_counters(&self) -> Option<RegionQueryStatCounters> {
         self.scanner
-            .lock()
+            .read()
             .unwrap()
             .properties()
             .query_stat_counters()
@@ -805,7 +805,7 @@ impl RegionScanExec {
             return Ok(None);
         }
         let (metadata, expected_field_ids, fields, tags) = {
-            let scanner = self.scanner.lock().unwrap();
+            let scanner = self.scanner.read().unwrap();
             let metadata = scanner.metadata();
             let primary_key_ids = metadata
                 .primary_key_columns()
@@ -916,7 +916,7 @@ impl RegionScanExec {
         if !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(None);
         }
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         let Some(schema) = scanner
             .raw_series_schema(&label_source)
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1015,7 +1015,7 @@ impl SeriesScanExec {
     pub fn is_logical_region(&self) -> bool {
         self.scan
             .scanner
-            .lock()
+            .read()
             .unwrap()
             .properties()
             .is_logical_region()
@@ -1107,7 +1107,7 @@ impl SeriesScanExec {
             explain_verbose: self.scan.explain_verbose,
             memory_pool: context.memory_pool().clone(),
         };
-        let scanner = self.scan.scanner.lock().unwrap();
+        let scanner = self.scan.scanner.read().unwrap();
         let current = scanner
             .raw_series_schema(&self.scan_binding)
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1347,7 +1347,7 @@ impl ExecutionPlan for SeriesScanExec {
         Some(self.scan.metric.clone_inner())
     }
     fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        self.scan.scanner.lock().unwrap().reset_state();
+        self.scan.scanner.write().unwrap().reset_state();
         self.scan.pushed_dyn_filters.lock().unwrap().clear();
         Ok(self)
     }
@@ -1404,11 +1404,21 @@ impl ExecutionPlan for RegionScanExec {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
         let pushed_dyn_filters = self.pushed_dyn_filters.lock().unwrap().clone();
+        let scanner_dyn_filters = self
+            .scanner
+            .try_read()
+            .map(|scanner| scanner.dyn_filters())
+            .unwrap_or_default();
         apply_expression_roots(
             self.output_ordering
                 .iter()
                 .flat_map(|ordering| ordering.iter().map(|sort_expr| &sort_expr.expr))
-                .chain(pushed_dyn_filters.iter()),
+                .chain(pushed_dyn_filters.iter())
+                .chain(
+                    scanner_dyn_filters.iter().filter(|expr| {
+                        !pushed_dyn_filters.iter().any(|existing| existing == *expr)
+                    }),
+                ),
             f,
         )
     }
@@ -1438,7 +1448,7 @@ impl ExecutionPlan for RegionScanExec {
         };
         let stream = self
             .scanner
-            .lock()
+            .read()
             .unwrap()
             .scan_partition(&ctx, &self.metric, partition)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -1483,7 +1493,7 @@ impl ExecutionPlan for RegionScanExec {
     }
 
     fn reset_state(self: Arc<Self>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        self.scanner.lock().unwrap().reset_state();
+        self.scanner.write().unwrap().reset_state();
         self.pushed_dyn_filters.lock().unwrap().clear();
         Ok(self)
     }
@@ -1497,7 +1507,7 @@ impl ExecutionPlan for RegionScanExec {
             return Ok(Arc::new(Statistics::new_unknown(self.schema().as_ref())));
         }
 
-        let scanner = self.scanner.lock().unwrap();
+        let scanner = self.scanner.read().unwrap();
         let metadata = scanner.metadata();
         let prepared = scanner.properties().metadata_aggr_stats();
         let rows = prepared.and_then(|stats| stats.exact_rows).or_else(|| {
@@ -1630,9 +1640,14 @@ impl ExecutionPlan for RegionScanExec {
 impl DisplayAs for RegionScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         // The scanner contains all information needed to display the plan.
-        match self.scanner.try_lock() {
+        // `execute()` holds only a shared read lock while starting a partition,
+        // so `try_read()` stays non-blocking during scanner startup without
+        // emitting `<locked>`, while still avoiding blocking if a mutating
+        // planner or reset call holds the write lock.
+        match self.scanner.try_read() {
             Ok(scanner) => scanner.fmt_as(t, f),
-            Err(_) => write!(f, "RegionScanExec <locked>"),
+            Err(TryLockError::WouldBlock) => write!(f, "RegionScanExec <locked>"),
+            Err(TryLockError::Poisoned(_)) => write!(f, "RegionScanExec <poisoned>"),
         }
     }
 }
@@ -1820,6 +1835,15 @@ mod test {
                         false
                     }
                 })
+                .collect()
+        }
+
+        fn dyn_filters(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+            self.dynamic_filters
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|filter| Arc::clone(filter) as Arc<dyn PhysicalExpr>)
                 .collect()
         }
 
@@ -2498,7 +2522,7 @@ mod test {
                 observed_pool.lock().unwrap().as_ref().unwrap(),
                 &pool
             ));
-            plan.scanner.lock().unwrap().reset_state();
+            plan.scanner.write().unwrap().reset_state();
         }
     }
 
@@ -2775,6 +2799,55 @@ mod test {
             plan.apply_expressions(&mut |_| Ok(TreeNodeRecursion::Stop))
                 .unwrap(),
             TreeNodeRecursion::Stop
+        );
+
+        // Direct scanner dynamic filter installation (`add_dyn_filters_to_predicate`)
+        // must also be exposed by `apply_expressions` without duplicating filters
+        // already present in `pushed_dyn_filters`.
+        let (schema, batch, metadata) = dynamic_filter_test_data(5686, false);
+        let scanner = RepeatableScanner {
+            batches: RecordBatches::try_new(schema, vec![batch]).unwrap(),
+            properties: ScannerProperties::default(),
+            metadata,
+            dynamic_filters: Arc::new(Mutex::new(Vec::new())),
+            observed_pool: Default::default(),
+        };
+        let repeatable_plan =
+            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None).unwrap();
+        let _ = repeatable_plan
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: dynamic_filter.clone(),
+                        child_results: vec![PushedDown::No],
+                    }],
+                    self_filters: vec![],
+                },
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .unwrap();
+        let direct_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0))],
+            lit(true),
+        ));
+        assert_eq!(
+            repeatable_plan.add_dyn_filters_to_predicate(vec![direct_filter.clone()]),
+            vec![true]
+        );
+        let mut visited_ids = Vec::new();
+        repeatable_plan
+            .apply_expressions(&mut |expr| {
+                visited_ids.push(expr.expression_id());
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(
+            visited_ids,
+            vec![
+                dynamic_filter.expression_id(),
+                direct_filter.expression_id()
+            ]
         );
     }
 
@@ -3338,5 +3411,161 @@ mod test {
         let narrowed = Arc::new(reordered.with_new_partitions(vec![vec![r0]], 1).unwrap());
         let reset_narrowed = narrowed.reset_state().unwrap();
         assert_eq!(num_rows(reset_narrowed.as_ref()), Precision::Absent);
+    }
+
+    #[test]
+    fn test_region_scan_exec_fmt_as_non_blocking_during_concurrent_scan_partition() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        #[derive(Debug)]
+        struct BlockingScanScanner {
+            schema: SchemaRef,
+            metadata: store_api::metadata::RegionMetadataRef,
+            properties: ScannerProperties,
+            entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl DisplayAs for BlockingScanScanner {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "BlockingScanScanner")
+            }
+        }
+
+        impl RegionScanner for BlockingScanScanner {
+            fn name(&self) -> &str {
+                "BlockingScanScanner"
+            }
+
+            fn properties(&self) -> &ScannerProperties {
+                &self.properties
+            }
+
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn metadata(&self) -> store_api::metadata::RegionMetadataRef {
+                self.metadata.clone()
+            }
+
+            fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+                self.properties.prepare(request);
+                Ok(())
+            }
+
+            fn scan_partition(
+                &self,
+                _ctx: &QueryScanContext,
+                _metrics_set: &ExecutionPlanMetricsSet,
+                _partition: usize,
+            ) -> Result<SendableRecordBatchStream, BoxedError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(RecordBatches::try_new(self.schema.clone(), vec![])
+                    .unwrap()
+                    .as_stream())
+            }
+
+            fn has_predicate_without_region(&self) -> bool {
+                false
+            }
+
+            fn add_dyn_filter_to_predicate(
+                &mut self,
+                filters: Vec<Arc<dyn PhysicalExpr>>,
+            ) -> Vec<bool> {
+                vec![false; filters.len()]
+            }
+
+            fn set_logical_region(&mut self, logical_region: bool) {
+                self.properties.set_logical_region(logical_region);
+            }
+
+            fn set_query_load_region_id(&mut self, region_id: RegionId) {
+                self.properties.set_query_load_region_id(region_id);
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+            ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+        ]));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(100, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("a", ConcreteDataType::int32_datatype(), false),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .primary_key(vec![1]);
+        let metadata = Arc::new(builder.build().unwrap());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let scanner = Box::new(BlockingScanScanner {
+            schema,
+            metadata,
+            properties: ScannerProperties::new(vec![vec![]], false, 0),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let plan = Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+
+        let exec_plan = Arc::clone(&plan);
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let exec_thread = std::thread::spawn(move || exec_plan.execute(0, task_ctx).unwrap());
+
+        // Wait until `execute()` holds `plan.scanner`'s shared read lock inside `scan_partition()`.
+        entered_rx.recv().unwrap();
+
+        let (formatted_tx, formatted_rx) = mpsc::channel();
+        let fmt_plan = Arc::clone(&plan);
+        let fmt_thread = std::thread::spawn(move || {
+            let rendered = datafusion::physical_plan::displayable(fmt_plan.as_ref())
+                .one_line()
+                .to_string();
+            formatted_tx.send(rendered).unwrap();
+        });
+
+        // `fmt_as` must complete immediately without waiting for `scan_partition`
+        // AND without falling back to `RegionScanExec <locked>`.
+        let rendered = formatted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(rendered.trim(), "BlockingScanScanner");
+
+        release_tx.send(()).unwrap();
+        let _stream = exec_thread.join().unwrap();
+        fmt_thread.join().unwrap();
+
+        // While a mutating caller holds the exclusive write lock, `fmt_as` remains
+        // non-blocking and falls back to the `<locked>` placeholder.
+        let _write_guard = plan.scanner.write().unwrap();
+        let locked_rendered = datafusion::physical_plan::displayable(plan.as_ref())
+            .one_line()
+            .to_string();
+        assert_eq!(locked_rendered.trim(), "RegionScanExec <locked>");
     }
 }

@@ -2325,6 +2325,10 @@ impl store_api::region_engine::RegionScanner for CountingScanner {
         self.inner.add_dyn_filter_to_predicate(filter_exprs)
     }
 
+    fn dyn_filters(&self) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+        self.inner.dyn_filters()
+    }
+
     fn reset_state(&mut self) {
         self.inner.reset_state();
     }

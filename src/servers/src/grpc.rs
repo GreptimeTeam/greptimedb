@@ -561,4 +561,381 @@ mod flight_tests {
         let output = request.await.unwrap().unwrap();
         assert!(matches!(output.data, OutputData::AffectedRows(1)));
     }
+
+    #[tokio::test]
+    async fn test_flight_explain_analyze_limit_stops_after_first_batch_preserves_stage1_estimates()
+    {
+        use std::fmt;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use arrow_flight::{FlightData, Ticket};
+        use client::region::RegionRequester;
+        use common_meta::node_manager::Datanode;
+        use common_meta::peer::Peer;
+        use common_recordbatch::adapter::EstimatedRows;
+        use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
+        use common_telemetry::tracing_context::TracingContext;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::EquivalenceProperties;
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter as DfStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+        };
+        use datafusion::prelude::SessionContext;
+        use datafusion_common::Statistics;
+        use datafusion_common::tree_node::TreeNodeRecursion;
+        use prost::Message;
+        use query::datafusion::DatafusionQueryEngine;
+        use query::dist_plan::MergeScanExec;
+        use query::executor::QueryExecutor;
+        use query::options::QueryOptions;
+        use query::query_engine::{QueryEngine, QueryEngineFactory};
+        use query::region_query::{RegionQueryHandler, RegionQueryTarget};
+        use servers_api::grpc::TonicResult;
+        use servers_api::grpc::flight::{
+            FlightCraft, FlightRecordBatchSource, FlightRecordBatchStream,
+            FlightRecordBatchStreamInput, TonicStream,
+        };
+        use session::ReadPreference;
+        use session::context::QueryContext;
+        use store_api::storage::RegionId;
+        use table::table_name::TableName;
+        use tonic::{Request, Response};
+
+        /// Multi-batch Stage 1 source that yields one 5-row batch immediately and then stays
+        /// pending forever on its second batch so EOF is guaranteed never to be reached.
+        #[derive(Debug)]
+        struct OneBatchThenPendingExec {
+            schema: datatypes::arrow::datatypes::SchemaRef,
+            first_batch: DfRecordBatch,
+            properties: Arc<PlanProperties>,
+            metrics: ExecutionPlanMetricsSet,
+        }
+
+        impl OneBatchThenPendingExec {
+            fn new(first_batch: DfRecordBatch) -> Self {
+                let schema = first_batch.schema();
+                let properties = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                ));
+                Self {
+                    schema,
+                    first_batch,
+                    properties,
+                    metrics: ExecutionPlanMetricsSet::new(),
+                }
+            }
+        }
+
+        impl DisplayAs for OneBatchThenPendingExec {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "OneBatchThenPendingExec")
+            }
+        }
+
+        impl ExecutionPlan for OneBatchThenPendingExec {
+            fn name(&self) -> &str {
+                "OneBatchThenPendingExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.properties
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+                ) -> datafusion_common::Result<TreeNodeRecursion>,
+            ) -> datafusion_common::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+                Some(self.metrics.clone_inner())
+            }
+
+            fn partition_statistics(
+                &self,
+                _partition: Option<usize>,
+            ) -> datafusion_common::Result<Arc<Statistics>> {
+                Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+            }
+
+            fn execute(
+                &self,
+                partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
+                struct OneThenPendingStream {
+                    first: Option<DfRecordBatch>,
+                    metrics: BaselineMetrics,
+                }
+                impl futures::Stream for OneThenPendingStream {
+                    type Item = datafusion_common::Result<DfRecordBatch>;
+
+                    fn poll_next(
+                        mut self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<Option<Self::Item>> {
+                        if let Some(batch) = self.first.take() {
+                            self.metrics.record_output(batch.num_rows());
+                            Poll::Ready(Some(Ok(batch)))
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }
+
+                let stream = OneThenPendingStream {
+                    first: Some(self.first_batch.clone()),
+                    metrics: BaselineMetrics::new(&self.metrics, partition),
+                };
+                Ok(Box::pin(DfStreamAdapter::new(self.schema.clone(), stream)))
+            }
+        }
+
+        struct RemoteRegionFlightHandler {
+            df_engine: Arc<DatafusionQueryEngine>,
+            first_batch: DfRecordBatch,
+        }
+
+        #[async_trait]
+        impl FlightCraft for RemoteRegionFlightHandler {
+            async fn do_get(
+                &self,
+                request: Request<Ticket>,
+            ) -> TonicResult<Response<TonicStream<FlightData>>> {
+                let ticket = request.into_inner().ticket;
+                let region_req = api::v1::region::QueryRequest::decode(ticket.as_ref()).unwrap();
+                let query_ctx =
+                    Arc::new(QueryContext::try_from(region_req.header.as_ref().unwrap()).unwrap());
+                let engine_ctx = self.df_engine.engine_context(query_ctx.clone()).unwrap();
+                let stage1_plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+                    Arc::new(OneBatchThenPendingExec::new(self.first_batch.clone())),
+                    0,
+                    Some(20),
+                ));
+                let recordbatches = self
+                    .df_engine
+                    .execute_stream(&engine_ctx, &stage1_plan)
+                    .unwrap();
+                let stream = Box::pin(FlightRecordBatchStream::new(
+                    FlightRecordBatchStreamInput::ready(FlightRecordBatchSource::RecordBatches(
+                        recordbatches,
+                    )),
+                    TracingContext::default(),
+                    FlightCompression::default(),
+                    query_ctx,
+                ));
+                Ok(Response::new(stream))
+            }
+        }
+
+        struct FlightRegionQueryHandler {
+            requester: RegionRequester,
+            peer: Peer,
+        }
+
+        #[async_trait]
+        impl RegionQueryHandler for FlightRegionQueryHandler {
+            async fn select_target(
+                &self,
+                _read_preference: ReadPreference,
+                _region_id: RegionId,
+            ) -> query::error::Result<RegionQueryTarget> {
+                Ok(RegionQueryTarget::new(self.peer.clone()))
+            }
+
+            async fn do_get(
+                &self,
+                _target: &RegionQueryTarget,
+                request: common_query::request::QueryRequest,
+            ) -> query::error::Result<common_recordbatch::SendableRecordBatchStream> {
+                self.requester.handle_query(request).await.map_err(|e| {
+                    query::error::Error::RegionQuery {
+                        source: common_error::ext::BoxedError::new(e),
+                        location: snafu::location!(),
+                    }
+                })
+            }
+
+            async fn handle_remote_dyn_filter_update(
+                &self,
+                _target: &RegionQueryTarget,
+                _query_id: String,
+                _update: api::v1::region::RemoteDynFilterUpdate,
+            ) -> query::error::Result<()> {
+                Ok(())
+            }
+
+            async fn handle_remote_dyn_filter_unregister(
+                &self,
+                _target: &RegionQueryTarget,
+                _query_id: String,
+                _unregister: api::v1::region::RemoteDynFilterUnregister,
+            ) -> query::error::Result<()> {
+                Ok(())
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "value",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let arrow_schema = schema.arrow_schema().clone();
+        let first_batch = DfRecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(datatypes::arrow::array::Int32Array::from(vec![
+                1, 2, 3, 4, 5,
+            ]))],
+        )
+        .unwrap();
+
+        let catalog_list = catalog::memory::MemoryCatalogManager::with_default_setup();
+        let engine = QueryEngineFactory::new(
+            catalog_list,
+            None,
+            None,
+            None,
+            None,
+            false,
+            QueryOptions::default(),
+        )
+        .query_engine();
+        let df_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let df_engine = Arc::new(df_engine.clone());
+
+        let flight_handler = Arc::new(RemoteRegionFlightHandler {
+            df_engine,
+            first_batch,
+        });
+        let mut server =
+            GrpcServerBuilder::new(GrpcServerConfig::default(), common_runtime::query_runtime())
+                .flight_handler(flight_handler)
+                .build();
+        server
+            .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = server.bind_addr().unwrap().to_string();
+
+        let client = Client::with_query_and_control_managers(
+            Default::default(),
+            Default::default(),
+            vec![addr.clone()],
+        );
+        let region_handler = Arc::new(FlightRegionQueryHandler {
+            requester: RegionRequester::new(client, false, false),
+            peer: Peer::new(1, addr),
+        });
+
+        let session_state = SessionContext::new().state();
+        let remote_logical_plan = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(
+                    datafusion_common::DFSchema::try_from(arrow_schema.clone()).unwrap(),
+                ),
+            },
+        );
+
+        for verbose in [false, true] {
+            let query_ctx = QueryContext::arc();
+            query_ctx.set_explain_verbose(verbose);
+            assert!(query_ctx.is_explain_analyze());
+
+            let merge_scan = Arc::new(
+                MergeScanExec::new(
+                    &session_state,
+                    TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "t"),
+                    vec![RegionId::new(1024, 0)],
+                    remote_logical_plan.clone(),
+                    arrow_schema.as_ref(),
+                    region_handler.clone(),
+                    query_ctx,
+                    1,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            // Frontend LIMIT 5 stops polling MergeScan immediately after batch 1 (5 rows),
+            // never waiting for the pending second batch or EOF.
+            let limited_plan: Arc<dyn ExecutionPlan> =
+                Arc::new(GlobalLimitExec::new(merge_scan.clone(), 0, Some(5)));
+
+            let mut stream = limited_plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap();
+            let mut rows = 0usize;
+            while let Some(batch) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("parent LIMIT must stop after first batch without waiting for EOF")
+            {
+                rows += batch.unwrap().num_rows();
+            }
+            assert_eq!(rows, 5);
+
+            // Stage 1 metrics and pre-captured estimates must survive across Flight even though
+            // the stream never reached EOF.
+            let sub_stage = merge_scan.sub_stage_metrics();
+            assert_eq!(
+                sub_stage.len(),
+                1,
+                "verbose={verbose}: MergeScan must receive Stage 1 metrics before EOF"
+            );
+            assert_eq!(
+                sub_stage[0].plan_metrics[0].estimated_rows,
+                Some(EstimatedRows::Inexact(20)),
+                "verbose={verbose}: Stage 1 GlobalLimitExec(20) estimate must cross Flight: {:?}",
+                sub_stage[0]
+            );
+            assert!(
+                sub_stage[0].plan_metrics.iter().any(|pm| pm
+                    .metrics
+                    .iter()
+                    .any(|(k, v)| k == "output_rows" && *v == 5)),
+                "verbose={verbose}: Stage 1 runtime output_rows must cross Flight: {:?}",
+                sub_stage[0]
+            );
+
+            // Verify periodic vs terminal HTTP JSON snapshots on the exact Flight-delivered Stage 1.
+            let periodic = query::analyze_plan_metrics_to_json_value(&limited_plan, false).unwrap();
+            assert!(
+                periodic[1]["plan"].get("estimated_rows").is_none(),
+                "verbose={verbose}: periodic snapshot must omit Stage 1 estimated_rows: {periodic}"
+            );
+            let terminal = query::analyze_plan_metrics_to_json_value(&limited_plan, true).unwrap();
+            assert_eq!(
+                terminal[1]["plan"]["estimated_rows"],
+                serde_json::json!({"rows": 20, "precision": "inexact"}),
+                "verbose={verbose}: terminal snapshot must preserve Flight Stage 1 estimated_rows: {terminal}"
+            );
+        }
+
+        server.shutdown().await.unwrap();
+    }
 }
