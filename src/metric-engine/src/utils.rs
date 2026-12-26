@@ -236,7 +236,7 @@ impl<L> Drop for RegionLockLease<L> {
             return;
         };
         let weak = Arc::downgrade(&lock);
-        // Release this lease before pruning; concurrent drops must not observe
+        // Releases this lease before pruning so concurrent drops do not observe
         // each other's strong refs.
         drop(lock);
 

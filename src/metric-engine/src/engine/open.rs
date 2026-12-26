@@ -64,7 +64,7 @@ impl MetricEngineInner {
             physical_region_ids.insert(region_id, physical_region_options);
         }
 
-        // Acquire per-region lifecycle locks in ascending order to prevent deadlocks across
+        // Acquires per-region lifecycle locks in ascending order to prevent deadlocks across
         // overlapping batch opens while serializing against concurrent creates and cleanups.
         let lock_region_ids = physical_region_ids
             .keys()

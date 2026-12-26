@@ -78,10 +78,7 @@ pub struct MetadataRegion {
     cache: Cache<RegionId, RegionMetadataCacheEntry>,
     /// Serializes cache fills with metadata writes and invalidation per metadata region.
     ///
-    /// Holds weak references only; strong references live in [`RegionLockLease`]s
-    /// returned by [`Self::cache_access_lock`]. The last lease dropped for a region
-    /// removes its entry, so the map self-cleans on success, error, or cancellation
-    /// without coupling cleanup to region drop.
+    /// See [`RegionLockRegistry`] for weak-reference lifetime and self-cleaning semantics.
     cache_access_locks: RegionLockRegistry<RwLock<()>>,
     /// Logical lock for operations that need to be serialized. Like update & read region columns.
     ///

@@ -2571,7 +2571,7 @@ mod test {
                 .unwrap();
         }
 
-        // Hold `r1` while launching `[r1, r2]` and `[r2, r1]` concurrently. Ascending lock
+        // Holds `r1` while launching `[r1, r2]` and `[r2, r1]` concurrently. Ascending lock
         // acquisition requires both batches to wait on `r1` first without locking `r2`.
         let hold_r1 = engine.inner.lock_physical_region_lifecycle(r1).await;
         let mut batch_asc = tokio::spawn({

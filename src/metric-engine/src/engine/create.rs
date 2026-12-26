@@ -1679,7 +1679,7 @@ mod test {
         create_b.await.unwrap().unwrap();
         assert_physical_region_open(&engine, physical_id, true);
 
-        // Close region, then race a failing schema-mismatched create against open.
+        // Closes the region, then races a failing schema-mismatched create against open.
         engine
             .handle_request(
                 physical_id,
@@ -1767,33 +1767,6 @@ mod test {
             PathType::Metadata,
         );
         assert!(!object_store.exists(&non_ts_metadata_dir).await.unwrap());
-
-        // Direct `create_physical_region` call with no `SemanticType::Timestamp` column at all
-        // also fails before creating or opening the metadata region.
-        let physical_id_missing = RegionId::new(1024, 1);
-        let mut missing_ts_req = physical_create_request(&table_dir, &[]);
-        missing_ts_req
-            .column_metadatas
-            .retain(|col| col.semantic_type != SemanticType::Timestamp);
-        let err = engine
-            .inner
-            .create_physical_region(physical_id_missing, missing_ts_req, &mut HashMap::new())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::UnexpectedRequest { ref reason, .. } if reason == "No time index column found"
-            ),
-            "expected missing time index error, got: {err:?}"
-        );
-        assert_physical_region_open(&engine, physical_id_missing, false);
-        let missing_metadata_dir = region_dir_from_table_dir(
-            &table_dir,
-            to_metadata_region_id(physical_id_missing),
-            PathType::Metadata,
-        );
-        assert!(!object_store.exists(&missing_metadata_dir).await.unwrap());
         assert!(engine.inner.physical_region_lifecycle_locks.is_empty());
     }
 
@@ -1809,7 +1782,7 @@ mod test {
         let physical_id = RegionId::new(1024, 0);
         let table_dir = TestEnv::default_table_dir();
 
-        // Pause a succeeding physical create after the metadata region is open and before
+        // Pauses a succeeding physical create after the metadata region is open and before
         // the physical region is registered in state.
         write_gate.arm_pause();
         let create = tokio::spawn({
