@@ -503,11 +503,12 @@ async fn test_pre_merge_last_row_returns_older_put_after_newest_delete() {
     }
 }
 
-/// Without deletes among overlapping SSTs, each row group still picks its last row before
-/// the merge, so the selector results are cached per row group.
+/// Without deletes among overlapping SSTs and memtables, each row group still picks its last
+/// row before the merge, so the selector results are cached per row group. The mutable
+/// memtable of the primary key format reads live series, so it never reports `put_only`.
 #[tokio::test]
 async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
-    for flat_format in [false, true] {
+    for (flat_format, memtable_put) in [(false, false), (true, false), (true, true)] {
         let (_env, engine, region_id, schema, _delete_schema) =
             new_merge_last_row_engine(flat_format).await;
         put_rows(
@@ -524,18 +525,30 @@ async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
             &engine,
             region_id,
             Rows {
-                schema,
+                schema: schema.clone(),
                 rows: vec![value_row("a", 3.0, 2000), value_row("a", 4.0, 4000)],
             },
         )
         .await;
         flush_region(&engine, region_id, None).await;
+        if memtable_put {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema,
+                    rows: vec![value_row("a", 5.0, 2500)],
+                },
+            )
+            .await;
+        }
 
         let scanner = last_row_scanner(&engine, region_id).await;
+        assert_eq!(usize::from(memtable_put), scanner.num_memtables());
         assert_eq!(
             vec![("a".to_string(), 4.0, 4000)],
             last_row_values(&scan_last_row_batches(&scanner).await),
-            "flat_format: {flat_format}"
+            "flat_format: {flat_format}, memtable_put: {memtable_put}"
         );
         let file_ids = scanner.file_ids();
         assert_eq!(2, file_ids.len());
@@ -548,7 +561,7 @@ async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
             };
             assert!(
                 cache_manager.get_selector_result(&key).is_some(),
-                "flat_format: {flat_format}, file: {file_id}"
+                "flat_format: {flat_format}, memtable_put: {memtable_put}, file: {file_id}"
             );
         }
     }

@@ -898,12 +898,12 @@ pub(crate) async fn build_flat_sources(
     ordered_sources.resize_with(num_indices, || None);
     let mut file_scan_tasks = Vec::new();
     let mut file_ranges = Vec::new();
-    let mut has_other_sources = false;
+    let mut may_have_delete_sources = false;
     let pre_filter_mode = stream_ctx.range_pre_filter_mode(part_range);
 
     for (position, index) in range_meta.row_group_indices.iter().enumerate() {
         if stream_ctx.is_mem_range_index(*index) {
-            has_other_sources = true;
+            may_have_delete_sources |= !stream_ctx.input.memtables[index.index].stats().put_only;
             let stream = scan_flat_mem_ranges(
                 stream_ctx.clone(),
                 part_metrics.clone(),
@@ -951,7 +951,7 @@ pub(crate) async fn build_flat_sources(
                 file_ranges.push((position, ranges));
             }
         } else {
-            has_other_sources = true;
+            may_have_delete_sources = true;
             let stream = scan_util::maybe_scan_flat_other_ranges(
                 stream_ctx,
                 *index,
@@ -968,12 +968,12 @@ pub(crate) async fn build_flat_sources(
     }
     // A delete in another row group can hide the row picked before the merge and drop the
     // older put under it. The delete has the key of that row, so both are in this partition
-    // range. Memtables and other ranges do not report deletes.
+    // range. Other ranges do not report deletes.
     let pre_merge_last_row = stream_ctx.input.append_mode
         || (matches!(
             stream_ctx.input.series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: false })
-        ) && !has_other_sources
+        ) && !may_have_delete_sources
             && file_ranges
                 .iter()
                 .all(|(_, ranges)| !ranges.may_contain_delete()));

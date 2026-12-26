@@ -227,6 +227,7 @@ impl BulkPart {
             max_sequence: self.sequence,
             min_sequence: self.min_sequence,
             series_count: self.estimated_series_count(),
+            put_only: false,
         }
     }
 
@@ -1631,6 +1632,7 @@ impl EncodedBulkPart {
             max_sequence: meta.max_sequence,
             min_sequence: meta.min_sequence,
             series_count: meta.num_series as usize,
+            put_only: false,
         }
     }
 
@@ -2524,6 +2526,7 @@ impl MultiBulkPart {
             max_sequence: self.max_sequence,
             min_sequence: self.min_sequence,
             series_count: self.series_count,
+            put_only: false,
         }
     }
 }
