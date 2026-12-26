@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["METRIC_NAME","ORDERING"],"fn":["boxed","duplicate_order","frame_schema","is_histogram","series_schema"],"struct":["OpenSeries","RowColumns","RowSeriesSource","RowSeriesSourceExec","RowSeriesStream"]};

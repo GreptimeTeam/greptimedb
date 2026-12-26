@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COLUMN_MIN_BYTES","HEADER_SIZE","MAGIC","PAGE_LIMIT","PAGE_REFERENCE_BYTES","PAGE_STORED_LIMIT","PAGE_TARGET","PAYLOAD_BYTES","ROOT_CAPACITY","TRAILER_MAGIC","TRAILER_SIZE"],"enum":["Page"],"fn":["block_min_bytes","header","pack","validate_header"],"struct":["Block","Column","PageReference","PayloadReference","Trailer"]};

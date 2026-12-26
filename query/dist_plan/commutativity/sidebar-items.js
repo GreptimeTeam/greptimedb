@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Commutativity"],"fn":["has_subquery","paired_isolated_candidate","requires_single_region_route","step_aggr_to_upper_aggr"],"struct":["Categorizer","TransformerAction"],"type":["StageTransformer","Transformer"]};

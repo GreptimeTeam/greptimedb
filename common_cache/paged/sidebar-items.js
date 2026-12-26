@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PageEvent","PageRead"],"fn":["check_file_size","check_response_length","invalid_request","read_missing","unique_requested_bytes"],"struct":["CachedPage","PageCacheObserver","PageFetchStats","PagedCache"]};

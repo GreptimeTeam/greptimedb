@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["legacy_manifest_key","local_remap_manifest","run_remap_targets","stage_manifest","stage_manifests","stream_manifest","upload_manifest_chunks"],"struct":["ManifestChunkWriter"]};

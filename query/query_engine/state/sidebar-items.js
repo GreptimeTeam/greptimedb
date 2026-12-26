@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["AGGREGATE_FUNCTION_ALIASES","POOL_TOP_CONSUMERS","SCALAR_FUNCTION_ALIASES"],"fn":["adaptive_target_partitions","bounded_memory_pool","inspect_query_extension","register_function_aliases","register_pg_catalog_compat"],"struct":["AdaptiveEnsureRequirements","DfQueryPlanner","MetricsMemoryPool","NestedMemoryPool","QueryEngineState"]};

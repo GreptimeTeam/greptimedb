@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ManifestTarget"],"fn":["checkpoint_cache_capacity","checkpoint_cache_idle_timeout"],"struct":["CachedCheckpoint","CheckpointKey","DecodedCheckpointCache","RegionManifestManager","RegionManifestOptions","RemoveFileOptions","StagedActions"]};

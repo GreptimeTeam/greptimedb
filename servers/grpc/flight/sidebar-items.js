@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FlightRecordBatchSource","FlightRecordBatchStreamInput"],"struct":["FlightCraftWrapper","FlightRecordBatchStream","PutRecordBatchRequest","PutRecordBatchRequestStream"],"trait":["FlightCraft"],"type":["FlightCraftRef","TonicStream"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FETCH_PARALLELISM","MERGE_GAP"],"fn":["fetch","fetch_from_reader"]};

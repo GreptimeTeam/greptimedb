@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["HdfsWriterInner"],"fn":["abort_and_delete","copy_via_read_write","delete_path","writer_unavailable"],"struct":["HdfsCompatibilityLayer","HdfsCompatibilityService","HdfsWriter"]};

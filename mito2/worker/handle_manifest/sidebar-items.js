@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RegionEditDispatch"],"fn":["edit_region","prepare_region_edit","reject_busy_edit"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["WorkerCommand"],"fn":["dispatch_flush","drain_batch","start_worker"],"struct":["BatchIdentity","PendingWorker"]};

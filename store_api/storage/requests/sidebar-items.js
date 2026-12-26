@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["MetadataTagScan","ReplicaRequirement","ScanReadPolicy","StatAggrKind","TimeSeriesDistribution","TimeSeriesRowSelector"],"struct":["ColumnStatFlags","MetadataAggrHint","ScanRequest"]};

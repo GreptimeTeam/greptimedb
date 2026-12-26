@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["inferred_window_seconds","region_progress","window_entries","window_seconds"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["is_reserved_column","tag_columns","validate_metadata"]};

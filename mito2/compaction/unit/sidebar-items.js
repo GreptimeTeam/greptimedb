@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["max_row_group_bytes","may_write_into_window","output_memory_bytes","root","widest_rows_bytes"],"struct":["CompactionUnit","RowGroupShape"]};

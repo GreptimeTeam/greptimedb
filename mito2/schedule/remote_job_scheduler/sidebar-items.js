@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["RemoteJob","RemoteJobResult","SeriesIndexMergeError","SubmissionFailure"],"struct":["CompactionJob","CompactionJobResult","DefaultNotifier","JobId","RemoteJobSchedulerError","RemoteJobSchedulerSnafu"],"trait":["Notifier","RemoteJobScheduler","RemoteSeriesIndexMerger"],"type":["RemoteJobSchedulerRef"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FlatDedupMode","FlatReadMode"],"fn":["build_flat_sources","compaction_input_channel_size","get_scanner_type","partition_semaphore_permits","read_ahead_across_ranges"],"struct":["SeqScan"]};

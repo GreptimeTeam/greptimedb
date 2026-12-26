@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DEFINITIONS","SQL_MODE","VERSION_COMMENT"],"fn":["compatibility_variables","normalize_name","value_of"],"struct":["Definition"]};

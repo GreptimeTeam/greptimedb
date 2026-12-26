@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["flush_batch_physical"],"struct":["LogicalTablePendingRowsBatcher","PhysicalTableMetadata","RecordBatchWithTsIdx","TableBatch"],"trait":["PendingRowsSchemaAlterer","PhysicalFlushCatalogProvider","PhysicalFlushPartitionProvider","PhysicalFlushWriteDispatcher"],"type":["PendingRowsSchemaAltererRef"]};

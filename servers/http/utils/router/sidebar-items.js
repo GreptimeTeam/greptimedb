@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["scope_v1_routes"],"struct":["RouterConfigurator"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["COMPACTION_PROGRESS","IS_COMPACTING","L0_BYTES","L0_FILES","L1_BYTES","L1_FILES","NODE_ID","REGION_ID","REGION_ROLE","TABLE_ID","WINDOW_END","WINDOW_SECONDS","WINDOW_START","WINDOW_START_SECONDS"],"fn":["l1_byte_ratio","window_seconds_to_nanos"],"struct":["CompactionProgressBatchBuilder","CompactionProgressEntry"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["LeaderMode","RegionOperation","RegionState","RoleTransition","WriteAdmission"],"fn":["next_state"],"struct":["AtomicRegionState","LeaderState","Snapshot"]};

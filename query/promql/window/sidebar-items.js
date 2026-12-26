@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["WINDOWABLE_FUNCTIONS"],"enum":["WindowError"],"fn":["grid_spec","millis","named_selector","range_millis","step_millis","system_time","windowed_eval_stmt","windowed_source_tables"],"struct":["WindowGrid","WindowInputs"]};

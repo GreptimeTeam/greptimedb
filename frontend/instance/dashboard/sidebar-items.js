@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DASHBOARD_TABLE_CREATED_AT_COLUMN_NAME","DASHBOARD_TABLE_DEFINITION_COLUMN_NAME"],"fn":["storage_scan"],"struct":["StoredTableReaderImpl"]};

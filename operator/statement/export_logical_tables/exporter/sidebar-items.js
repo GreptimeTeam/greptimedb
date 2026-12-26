@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["TableState"],"fn":["encode_estimate","next_row_group","open_file","plan_row_groups","spill_queue"],"struct":["OpenFile","PlannedRowGroup","RowBuffer","SmallTable","SpilledTable","StreamingTable","TableExporter","TableProgress"],"type":["SharedFile"]};

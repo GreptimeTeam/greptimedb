@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["bloom_filter"],"struct":["BloomFilterFulltextIndexCreator"],"trait":["FulltextIndexCreator"]};

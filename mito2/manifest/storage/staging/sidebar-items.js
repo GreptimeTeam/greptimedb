@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["into_contiguous_bytes","staging_blob_path","staging_manifest_path"],"struct":["StagingBlobStorage","StagingStorage"]};

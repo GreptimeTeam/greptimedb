@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PENDING_DDLS_PER_REGION","MAX_PENDING_EDITS_PER_REGION"],"enum":["PendingRequest"],"struct":["PendingRequests","RegionQueue"]};

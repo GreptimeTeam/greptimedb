@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["admin_axum_router","builtin_admin_router","make_admin_service"],"mod":["datanode","health","heartbeat","leader","maintenance","node_lease","procedure","recovery","sequencer","util"],"struct":["Admin"]};

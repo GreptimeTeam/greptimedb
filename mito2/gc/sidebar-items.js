@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["NARTHEX_DELETE_CONCURRENCY","NARTHEX_GC_BATCH_SIZE"],"fn":["gen_partition_from_concurrency","is_deferred_unknown_file","narthex_object_dir","should_delete_file"],"struct":["DeletableFiles","DeletedFileCounts","GcConfig","GcLimiter","LocalGcWorker","ManifestOpenConfig","RegionGcOutcome"],"type":["GcLimiterRef","NarthexParts"]};

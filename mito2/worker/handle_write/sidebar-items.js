@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DrainReason","Submitted"],"fn":["check_op_type","complete_wal","fail_region_ctxs","new_region_write_ctx","observe_write_wal","reject_region_write_requests","reject_write_requests","submit_wal","write_region_ids"],"struct":["Charge","InFlightWrite","InFlightWrites"],"type":["CompletedWrite"]};

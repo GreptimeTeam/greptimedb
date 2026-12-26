@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["Difference","TableDefinition","TableRole"],"fn":["compare","not_null","primary_key","role","same_type","time_index"]};

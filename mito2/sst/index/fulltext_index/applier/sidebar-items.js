@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_OR_GROUP_CLAUSES"],"enum":["NativeSource"],"fn":["intersect_rows","is_invalid_native_index"],"mod":["builder"],"struct":["FulltextIndexApplier","FulltextIndexApplyMetrics","IndexSource"],"type":["FulltextIndexApplierRef"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["TERM_ENTRY_BYTES","TERM_RESERVE_BYTES"],"fn":["compress_frame"],"struct":["Block","NativeIndexWriter"]};

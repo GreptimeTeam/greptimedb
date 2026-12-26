@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"struct":["SstLayoutPublication","Version","VersionBuilder","VersionControl","VersionControlData"],"type":["VersionControlRef","VersionRef"]};

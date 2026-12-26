@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["json2_physical_data_type","json2_physical_data_type_with_strings"],"mod":["array","builder","variant"]};

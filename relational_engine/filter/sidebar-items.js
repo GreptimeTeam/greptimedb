@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CmpOp","SqlPred"],"fn":["column_data_type","is_non_pushable_float","is_string_type","translate","translate_binary","translate_cmp","translate_in_list","translate_null_test"]};

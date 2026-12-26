@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["SYSTEM_SCHEMAS"],"fn":["extract_optional_string","extract_string","parse_options","parse_quoted_option_line","select_schemas"],"struct":["SchemaExtractor"]};

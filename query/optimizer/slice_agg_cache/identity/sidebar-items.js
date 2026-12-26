@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["has_non_immutable_expr","plan_exprs","plan_identity","write_config","write_expr_literals","write_literals","write_operators","write_scan"],"struct":["DigestWriter"],"type":["PlanDigest"]};

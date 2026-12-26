@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["instant_upper_bound_covers_range","native_instant_selection","replace_scan","scan_under_term_filter","single_evaluation_node_allowed","single_evaluation_projection_expr_allowed"],"struct":["FusedSeriesInputHint","NativeInstantSelection","ScanHintRewriter","ScanHintRule"]};

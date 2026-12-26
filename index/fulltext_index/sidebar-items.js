@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KEY_FULLTEXT_CONFIG"],"enum":["Analyzer"],"mod":["create","error","native","tokenizer"],"struct":["Config"]};

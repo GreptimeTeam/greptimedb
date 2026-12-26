@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["decompress","read_exact"],"struct":["NativeIndexReader"]};

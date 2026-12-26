@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["IN_LIST_COLUMN"],"enum":["SimplePredicate"],"fn":["datafusion_error_to_arrow","regexp_is_match_dictionary","regexp_is_match_scalar"],"struct":["CompiledRegex","InList","RegexProgram"],"type":["CacheFactory","CachePool"]};

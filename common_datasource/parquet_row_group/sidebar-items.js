@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ColumnChunk","ColumnWriter"],"fn":["append_row_group","build_row_group_encoder","has_mostly_distinct_floats","leaf_count","write_column"],"struct":["CompactPageStore","CompactPageStoreFactory","EncodedRowGroup","KeyRuns","PartBuffer","RowGroupBatchWriter","RowGroupEncoder","RowGroupFile"]};
