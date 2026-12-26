@@ -153,13 +153,30 @@ stored length equals its logical length and Zstd-compressed otherwise.
 | --- | --- |
 | Timestamp | 1 constant step, 2 delta of delta |
 | Sequence | 3 constant, 4 delta |
-| Float64 | 5 nullable XOR, 9 byte-shuffled |
+| Float64 | 5 nullable XOR, 9 byte-shuffled, 10 packed decimal deltas |
 | Operation | 6 constant, 7 raw |
 | Native histogram | 8 Arrow struct encoded by child |
 
-Dense null-free Float64 chunks of at least 32 rows use encoding 9. The
-chunk stores eight little-endian byte planes. Each plane contains one byte
-per row, ordered from the least to the most significant byte.
+Dense null-free Float64 chunks of at least 32 rows use encoding 10 or 9.
+
+Encoding 10 applies when one exponent from 0 to 6 turns every value into an
+integer that restores the exact bits after division by that power of ten, and the
+chunk takes at most four bytes per row. It is stored without Zstd. The exponent
+byte is followed by one header per run of 256 rows, then by the packed deltas of
+all runs:
+
+| Part | Fields in byte order |
+| --- | --- |
+| Exponent | u8, bit 7 set for a constant delta |
+| Run header | First integer i64, smallest delta i64, bit width u8 (up to 56) |
+| Run deltas | `rows - 1` deltas minus the smallest one, lowest bit first, padded to a byte |
+
+With bit 7 set, one header with bit width 0 covers the whole chunk and no deltas
+follow. A run decodes without the others.
+
+Other chunks use encoding 9, which stores eight little-endian byte planes. Each
+plane contains one byte per row, ordered from the least to the most significant
+byte.
 
 ### Arrow IPC pages
 
