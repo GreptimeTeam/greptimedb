@@ -66,7 +66,7 @@ impl SharedTimes {
         payload: &PayloadReference,
         stored: &[u8],
         rows: usize,
-        pool: Option<&Arc<dyn MemoryPool>>,
+        pool: &Arc<dyn MemoryPool>,
         decode: impl FnOnce() -> Result<ScalarBuffer<i64>>,
     ) -> Result<ScalarBuffer<i64>> {
         let hash = XxHash64::oneshot(0, stored);
@@ -96,20 +96,18 @@ impl SharedTimes {
         if shard.bytes + bytes > limit || shard.entries.contains_key(&hash) {
             return Ok(times);
         }
-        if let Some(pool) = pool {
-            // Leave the rest of a limited pool to reservations a query cannot do without.
-            if let MemoryLimit::Finite(limit) = pool.memory_limit()
-                && pool.reserved().saturating_add(bytes) > limit / 2
-            {
-                return Ok(times);
-            }
-            let reservation = shard
-                .reservation
-                .get_or_insert_with(|| MemoryConsumer::new("NarthexSharedTimes").register(pool));
-            // Sharing is optional, so a denied reservation only forgoes it.
-            if reservation.try_grow(bytes).is_err() {
-                return Ok(times);
-            }
+        // Leave the rest of a limited pool to reservations a query cannot do without.
+        if let MemoryLimit::Finite(limit) = pool.memory_limit()
+            && pool.reserved().saturating_add(bytes) > limit / 2
+        {
+            return Ok(times);
+        }
+        let reservation = shard
+            .reservation
+            .get_or_insert_with(|| MemoryConsumer::new("NarthexSharedTimes").register(pool));
+        // Sharing is optional, so a denied reservation only forgoes it.
+        if reservation.try_grow(bytes).is_err() {
+            return Ok(times);
         }
         shard.bytes += bytes;
         shard.entries.insert(
@@ -147,7 +145,7 @@ mod tests {
                     compression: 1,
                 };
                 let actual = times
-                    .get_or_decode(&payload, &stored, ROWS, Some(pool), || {
+                    .get_or_decode(&payload, &stored, ROWS, pool, || {
                         decoded += 1;
                         Ok(ScalarBuffer::from(vec![id as i64; ROWS]))
                     })

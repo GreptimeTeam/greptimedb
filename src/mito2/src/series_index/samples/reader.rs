@@ -1792,22 +1792,20 @@ async fn read_block(
             let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
             SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
         } else {
-            require(column.role == 1, "invalid sample time column")?;
-            let stored = scratch
-                .buffers
-                .get(&column.payload.offset)
-                .ok_or_else(|| invalid("missing prefetched sample column"))?;
-            SampleTimestamps::Explicit(shared_times.get_or_decode(
-                &column.payload,
-                stored,
-                rows,
-                request.memory_pool.as_ref(),
-                || {
-                    let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
-                    let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
-                    Ok(ScalarBuffer::from(Buffer::from_vec(decoded)))
-                },
-            )?)
+            let stored = scratch.buffers.get(&column.payload.offset);
+            let mut decode = || {
+                let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+                let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
+                Ok(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            };
+            // Reads without a pool, such as compaction, could not account for the shared columns.
+            let times = match (&request.memory_pool, stored, column.payload.encoding) {
+                (Some(pool), Some(stored), 2) => {
+                    shared_times.get_or_decode(&column.payload, stored, rows, pool, decode)?
+                }
+                _ => decode()?,
+            };
+            SampleTimestamps::Explicit(times)
         };
         let timestamps = values.view();
         require(
