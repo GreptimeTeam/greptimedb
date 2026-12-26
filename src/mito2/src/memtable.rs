@@ -381,6 +381,8 @@ pub struct MemtableStats {
     pub min_sequence: SequenceNumber,
     /// Number of estimated timeseries in memtable.
     pub series_count: usize,
+    /// Whether the rows are known to contain no deletes. False when unknown.
+    pub put_only: bool,
 }
 
 impl MemtableStats {
@@ -513,6 +515,10 @@ pub trait Memtable: Send + Sync + fmt::Debug {
 
     /// Turns a mutable memtable into an immutable memtable.
     fn freeze(&self) -> Result<()>;
+
+    /// Records that rows with deletes are about to be written. Writers call it before the
+    /// write, so a range that reads the deletes also sees the mark.
+    fn mark_delete(&self) {}
 
     /// Marks that a flush may have published this memtable's encoded SSTs.
     ///

@@ -487,6 +487,7 @@ pub struct BulkMemtable {
     compacting: Arc<AtomicBool>,
     /// Whether an ambiguous flush may have published this memtable's encoded SSTs.
     possibly_flushed: AtomicBool,
+    has_delete: AtomicBool,
     /// Whether the append mode is enabled
     append_mode: bool,
     /// Mode to handle duplicate rows while merging
@@ -520,6 +521,10 @@ impl Memtable for BulkMemtable {
 
     fn is_possibly_flushed(&self) -> bool {
         self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
+    fn mark_delete(&self) {
+        self.has_delete.store(true, Ordering::SeqCst);
     }
 
     fn write(&self, _kvs: &KeyValues) -> Result<()> {
@@ -627,6 +632,9 @@ impl Memtable for BulkMemtable {
         // Adds ranges for regular parts and encoded parts
         {
             let bulk_parts = self.parts.read().unwrap();
+            // Loaded under the parts lock: a delete in these parts was marked before it was
+            // installed.
+            let put_only = !self.has_delete.load(Ordering::SeqCst);
             let has_fixed_rows = self.append_mode && sequence.is_none();
             let pk_codec: Option<Arc<dyn PrimaryKeyCodec>> = (has_fixed_rows
                 && self.metadata.primary_key_encoding == PrimaryKeyEncoding::Dense)
@@ -655,11 +663,12 @@ impl Memtable for BulkMemtable {
                     if part.num_rows() == 0 {
                         continue;
                     }
-                    let part_stats = part.stats_with_sizes(
+                    let mut part_stats = part.stats_with_sizes(
                         &self.metadata,
                         tracked.memory.retained,
                         tracked.memory.decoded,
                     );
+                    part_stats.put_only = put_only;
                     let captured = part_stats.time_range;
                     let range = MemtableRange::new(
                         Arc::new(MemtableRangeContext::new(
@@ -687,7 +696,7 @@ impl Memtable for BulkMemtable {
                     bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
             {
                 // Sorting a single part returns its original batch.
-                let part_stats = match bulk_parts.unordered_part.parts() {
+                let mut part_stats = match bulk_parts.unordered_part.parts() {
                     [one] => unordered_bulk_part.stats_with_sizes(
                         &self.metadata,
                         one.memory.retained,
@@ -695,6 +704,7 @@ impl Memtable for BulkMemtable {
                     ),
                     _ => unordered_bulk_part.to_memtable_stats(&self.metadata),
                 };
+                part_stats.put_only = put_only;
                 let captured = part_stats.time_range;
                 let matches_region_partition = has_fixed_rows
                     && predicate.region_partition_expr().is_some_and(|expr| {
@@ -746,9 +756,10 @@ impl Memtable for BulkMemtable {
                     continue;
                 }
 
-                let part_stats = part_wrapper
+                let mut part_stats = part_wrapper
                     .part
                     .to_memtable_stats(&self.metadata, &part_wrapper.charge);
+                part_stats.put_only = put_only;
                 let charges = vec![part_wrapper.charge.clone()];
                 let captured = part_stats.time_range;
                 let matches_region_partition = has_fixed_rows
@@ -844,6 +855,7 @@ impl Memtable for BulkMemtable {
                 max_sequence: 0,
                 min_sequence: 0,
                 series_count: 0,
+                put_only: false,
             };
         }
 
@@ -867,6 +879,7 @@ impl Memtable for BulkMemtable {
             max_sequence: self.max_sequence.load(Ordering::Relaxed),
             min_sequence: self.min_sequence.load(Ordering::Relaxed),
             series_count: self.estimated_series_count(),
+            put_only: !self.has_delete.load(Ordering::SeqCst),
         }
     }
 
@@ -974,6 +987,7 @@ impl BulkMemtable {
             compact_dispatcher,
             compacting: Arc::new(AtomicBool::new(false)),
             possibly_flushed: AtomicBool::new(false),
+            has_delete: AtomicBool::new(false),
             append_mode,
             merge_mode,
             row_group_size,

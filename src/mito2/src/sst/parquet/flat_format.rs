@@ -281,6 +281,11 @@ impl FlatReadFormat {
         self.override_sequence = sequence;
     }
 
+    /// Returns the sequence that replaces the sequence column of read batches.
+    pub(crate) fn override_sequence(&self) -> Option<SequenceNumber> {
+        self.override_sequence
+    }
+
     /// Enables wrapping binary `__primary_key` batches back to a dictionary in [`Self::convert_batch`].
     pub(crate) fn set_pk_as_binary(&mut self, output_schema: SchemaRef) {
         self.pk_dict_wrap_schema = Some(output_schema);

@@ -116,6 +116,14 @@ impl FileRange {
         self.prefetched = Some(prefetched);
     }
 
+    /// Returns whether the row group may contain deletes. Undecodable statistics count
+    /// as deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.context
+            .contains_delete(self.row_group_idx)
+            .unwrap_or(true)
+    }
+
     pub(crate) fn take_prefetched(&mut self) -> Option<PrefetchedRanges> {
         self.prefetched.take()
     }
@@ -251,6 +259,7 @@ impl FileRange {
                 cache_strategy,
                 self.context.read_format().parquet_read_columns(),
                 self.context.read_format().json_target_types().clone(),
+                self.context.read_format().override_sequence(),
                 flat_row_group_reader,
             );
             FlatPruneReader::new_with_last_row_reader(self.context.clone(), reader, skip_fields)
