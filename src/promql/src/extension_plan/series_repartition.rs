@@ -215,7 +215,8 @@ pub enum IdentityCompletion {
 /// cannot disagree about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputRead {
-    /// The consumer reads frames: the child is executed and its frames are decoded here.
+    /// The consumer reads frames: an evaluated or raw child that can hand its chunks over is read
+    /// that way, and every other child is executed and its frames are decoded here.
     Frames,
     /// The consumer reads chunks: the child is asked for its chunks when it can hand them over, and
     /// decoded here only when it cannot.
@@ -1245,9 +1246,13 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // Raw frames can be packed from the merged chunks. Aggregate-state frame
-        // output forwards the child's state batches directly.
-        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+        // Evaluated and raw publications are both values this node routes and re-declares as
+        // frames, so a child that can hand its chunks over is read that way even when this output
+        // publishes frames. Aggregate-state frame output forwards the child's state batches
+        // directly.
+        let hand_over = if read == InputRead::Chunks
+            || matches!(content, FrameContent::Raw | FrameContent::Evaluated)
+        {
             series_execution_plan(input.as_ref())
         } else {
             None
