@@ -45,7 +45,7 @@ use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
-use crate::sst::index::fulltext_index::{FULLTEXT_BLOOM_VERSION, FULLTEXT_NATIVE_VERSION};
+use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
 use crate::sst::location;
 use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::writer::SstWriteGuard;
@@ -568,18 +568,14 @@ pub struct ColumnIndexMetadata {
     pub json_path: Option<Vec<String>>,
     /// Index types successfully created for this target.
     pub created_indexes: IndexTypes,
-    /// Format version of the column's fulltext index: [`FULLTEXT_NATIVE_VERSION`] for
-    /// native postings, [`FULLTEXT_BLOOM_VERSION`] or above for Bloom. `0` means not
-    /// recorded: the column has no fulltext index, or its index is a Tantivy or legacy
-    /// Bloom index, which `ssts_index_meta` reports as Bloom version 1.
+    /// Version of the column's fulltext bloom index. `0` means not recorded: the column
+    /// has no bloom index, or its index is the legacy format, which `ssts_index_meta`
+    /// reports as version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
 }
 
 /// A configured JSON path index that could not be built for this SST.
-///
-/// An empty `path` marks a whole-column native full-text index skipped because the
-/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -788,9 +784,8 @@ impl FileMeta {
     /// - Each required whole-column index must be present. Extra whole-column indexes are allowed.
     /// - Each configured JSON path index must be present or have a matching [`JsonPathIndexSkip`]
     ///   for the same column, path, and index type.
-    /// - A built full-text index must meet the minimum Bloom format version, or be native
-    ///   postings for other backends, even if the SST also records a skip for that target.
-    /// - A whole-column skip satisfies only a native full-text index.
+    /// - When the configuration requires Bloom full-text indexing, a built index must meet the
+    ///   minimum Bloom format version, even if the SST also records a skip for that target.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -825,13 +820,11 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
-                let native = fulltext
-                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
                     } else {
-                        FULLTEXT_NATIVE_VERSION
+                        0
                     }
                 });
                 for (kind, required) in [
@@ -849,21 +842,9 @@ impl FileMeta {
                             .filter(|index| index.created_indexes.contains(&kind))
                             .map(|index| index.fulltext_bloom_version),
                     };
-                    // Native and Bloom versions share one field, and every Bloom
-                    // version is above the native one.
-                    let exact = native && kind == IndexType::FulltextIndex;
                     match version {
-                        Some(version) if version == required || (!exact && version > required) => {
-                            continue;
-                        }
+                        Some(version) if version >= required => continue,
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
-                            continue;
-                        }
-                        None if path.is_none()
-                            && native
-                            && kind == IndexType::FulltextIndex
-                            && skipped.contains(&(id, &[], kind)) =>
-                        {
                             continue;
                         }
                         _ => {}
@@ -2491,37 +2472,8 @@ mod tests {
             file_meta(FULLTEXT_BLOOM_VERSION)
                 .is_index_consistent_with_region(&bloom, &IndexOptions::default())
         );
-        // A newer Bloom blob still serves the Bloom backend; native requires an exact match.
-        assert!(
-            file_meta(FULLTEXT_BLOOM_VERSION + 1)
-                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
-        );
-        // Tantivy blobs record 0 and must be rebuilt.
+        // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
-        assert!(!file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
-        assert!(
-            file_meta(FULLTEXT_NATIVE_VERSION)
-                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
-        );
-        // Switching the backend either way rebuilds the index.
-        assert!(
-            !file_meta(FULLTEXT_NATIVE_VERSION)
-                .is_index_consistent_with_region(&bloom, &IndexOptions::default())
-        );
-        assert!(
-            !file_meta(FULLTEXT_BLOOM_VERSION)
-                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
-        );
-
-        let skipped = FileMeta {
-            json_path_index_skips: vec![JsonPathIndexSkip {
-                column_id: 1,
-                path: Vec::new(),
-                index_type: IndexType::FulltextIndex,
-            }],
-            ..Default::default()
-        };
-        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
-        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
+        assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
     }
 }

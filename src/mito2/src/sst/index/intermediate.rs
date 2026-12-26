@@ -26,7 +26,7 @@ use index::error::Result as IndexResult;
 use index::external_provider::ExternalTempFileProvider;
 use object_store::util::{self, normalize_dir};
 use snafu::ResultExt;
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{ColumnId, FileId, RegionId};
 use uuid::Uuid;
 
 use crate::access_layer::new_fs_cache_store;
@@ -43,6 +43,7 @@ const INTERMEDIATE_DIR: &str = "__intm";
 /// `IntermediateManager` provides store to access to intermediate files.
 #[derive(Clone)]
 pub struct IntermediateManager {
+    base_dir: PathBuf,
     store: InstrumentedStore,
 }
 
@@ -77,7 +78,10 @@ impl IntermediateManager {
         let store = new_fs_cache_store(&normalize_dir(aux_path.as_ref())).await?;
         let store = InstrumentedStore::new(store);
 
-        Ok(Self { store })
+        Ok(Self {
+            base_dir: PathBuf::from(aux_path.as_ref()),
+            store,
+        })
     }
 
     /// Set the write buffer size for the store.
@@ -89,6 +93,22 @@ impl IntermediateManager {
     /// Returns the store to access to intermediate files.
     pub(crate) fn store(&self) -> &InstrumentedStore {
         &self.store
+    }
+
+    /// Returns the intermediate directory path for building fulltext index.
+    /// The format is `{aux_path}/__intm/{region_id}/{sst_file_id}/fulltext-{column_id}-{uuid}`.
+    pub(crate) fn fulltext_path(
+        &self,
+        region_id: &RegionId,
+        sst_file_id: &FileId,
+        column_id: ColumnId,
+    ) -> PathBuf {
+        let uuid = Uuid::new_v4();
+        self.base_dir
+            .join(INTERMEDIATE_DIR)
+            .join(region_id.as_u64().to_string())
+            .join(sst_file_id.to_string())
+            .join(format!("fulltext-{column_id}-{uuid}"))
     }
 
     /// Prunes the intermediate directory for SST files.
@@ -256,6 +276,7 @@ impl TempFileProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
 
     use common_test_util::temp_dir;
     use futures::{AsyncReadExt, AsyncWriteExt};
@@ -374,6 +395,32 @@ mod tests {
         );
 
         assert_eq!(location.im_file_id_from_path(&file_path), im_file_id);
+    }
+
+    #[tokio::test]
+    async fn test_fulltext_intm_path() {
+        let temp_dir = temp_dir::create_temp_dir("test_fulltext_intm_path_");
+        let aux_path = temp_dir.path().to_string_lossy().to_string();
+
+        let manager = IntermediateManager::init_fs(&aux_path).await.unwrap();
+        let region_id = RegionId::new(0, 0);
+        let sst_file_id = FileId::random();
+        let column_id = 1;
+        let fulltext_path = manager.fulltext_path(&region_id, &sst_file_id, column_id);
+
+        let mut pi = fulltext_path.iter();
+        for a in temp_dir.path().iter() {
+            assert_eq!(a, pi.next().unwrap());
+        }
+        assert_eq!(pi.next().unwrap(), INTERMEDIATE_DIR);
+        assert_eq!(pi.next().unwrap(), "0"); // region id
+        assert_eq!(pi.next().unwrap(), OsStr::new(&sst_file_id.to_string())); // sst file id
+        assert!(
+            Regex::new(r"fulltext-1-\w{8}-\w{4}-\w{4}-\w{4}-\w{12}")
+                .unwrap()
+                .is_match(&pi.next().unwrap().to_string_lossy())
+        ); // fulltext path
+        assert!(pi.next().is_none());
     }
 
     #[tokio::test]

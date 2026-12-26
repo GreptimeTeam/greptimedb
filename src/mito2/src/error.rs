@@ -1349,6 +1349,13 @@ pub enum Error {
         column_name: String,
     },
 
+    #[snafu(display("Failed to create fulltext index creator"))]
+    CreateFulltextCreator {
+        source: index::fulltext_index::error::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to cast vector of {from} to {to}"))]
     CastVector {
         #[snafu(implicit)]
@@ -1907,6 +1914,7 @@ impl ErrorExt for Error {
 
             IndexOptions { source, .. } => source.status_code(),
             CompressionOptions { source, .. } => source.status_code(),
+            CreateFulltextCreator { source, .. } => source.status_code(),
             CastVector { source, .. } => source.status_code(),
             FulltextPushText { source, .. }
             | FulltextFinish { source, .. }
@@ -2062,7 +2070,8 @@ impl ErrorExt for Error {
             | PuffinBuildReader { source, .. }
             | PuffinPurgeStager { source, .. } => source.retry_hint(),
 
-            FulltextPushText { source, .. }
+            CreateFulltextCreator { source, .. }
+            | FulltextPushText { source, .. }
             | FulltextFinish { source, .. }
             | ApplyFulltextIndex { source, .. } => source.retry_hint(),
 

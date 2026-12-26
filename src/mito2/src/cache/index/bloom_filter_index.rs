@@ -19,7 +19,6 @@ use std::time::Instant;
 use api::v1::index::{BloomFilterLoc, BloomFilterMeta};
 use async_trait::async_trait;
 use bytes::Bytes;
-use common_base::range_read::{Metadata, RangeReader};
 use index::bloom_filter::error::{Error, IoSnafu, Result, SharedReadSnafu};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReader};
 use index::target::IndexTarget;
@@ -38,8 +37,6 @@ const INDEX_TYPE_BLOOM_FILTER_INDEX: &str = "bloom_filter_index";
 pub enum Tag {
     Skipping,
     Fulltext,
-    /// Native postings of a fulltext target; see `INDEX_BLOB_TYPE_NATIVE`.
-    FulltextNative,
 }
 
 pub type BloomFilterIndexKey = (PuffinFileKey<RegionIndexId>, Arc<IndexTarget>, Tag);
@@ -84,60 +81,6 @@ fn bloom_filter_index_metadata_weight(k: &BloomFilterIndexKey, meta: &Arc<BloomF
 /// Calculates weight for bloom filter index content.
 fn bloom_filter_index_content_weight((k, _): &(BloomFilterIndexKey, u64), v: &Bytes) -> u32 {
     (k.0.estimated_size() + k.1.approx_mem_size() + v.len()) as u32
-}
-
-/// Reads a native fulltext postings blob through the cache. Offsets are
-/// relative to the blob, and the key holds the target, so blobs of different
-/// targets in one file never share pages.
-pub(crate) struct CachedFulltextNativeReader<R> {
-    key: BloomFilterIndexKey,
-    blob_size: u64,
-    inner: R,
-    cache: BloomFilterIndexCacheRef,
-}
-
-impl<R> CachedFulltextNativeReader<R> {
-    pub(crate) fn new(
-        file_key: PuffinFileKey<RegionIndexId>,
-        target: IndexTarget,
-        blob_size: u64,
-        inner: R,
-        cache: BloomFilterIndexCacheRef,
-    ) -> Self {
-        Self {
-            key: (file_key, Arc::new(target), Tag::FulltextNative),
-            blob_size,
-            inner,
-            cache,
-        }
-    }
-}
-
-#[async_trait]
-impl<R: RangeReader> RangeReader for CachedFulltextNativeReader<R> {
-    async fn metadata(&self) -> std::io::Result<Metadata> {
-        Ok(Metadata {
-            content_length: self.blob_size,
-        })
-    }
-
-    async fn read(&self, range: Range<u64>) -> std::io::Result<Bytes> {
-        let size =
-            u32::try_from(range.end.saturating_sub(range.start)).map_err(std::io::Error::other)?;
-        let inner = &self.inner;
-        let (bytes, _) = self
-            .cache
-            .get_or_load(
-                self.key.clone(),
-                self.blob_size,
-                range.start,
-                size,
-                move |ranges| async move { inner.read_vec(&ranges).await },
-            )
-            .await
-            .map_err(std::io::Error::other)?;
-        Ok(bytes)
-    }
 }
 
 /// Bloom filter index blob reader with cache.
@@ -309,77 +252,6 @@ mod test {
             format!("{file_id}.{version}.puffin"),
             RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), file_id), version),
         )
-    }
-
-    /// Two targets' blobs with the same length and layout but different rows, read
-    /// alternately through one cache with tiny pages, must each return their own
-    /// rows; so must a new index version of the same file and target.
-    #[tokio::test]
-    async fn test_native_pages_isolate_targets_tags_and_versions() {
-        use index::fulltext_index::native::{
-            MIN_TERM_BUDGET, NativeIndexReader, NativeIndexWriter,
-        };
-        use roaring::RoaringBitmap;
-
-        let blob = |texts: [&str; 2]| {
-            let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
-            for text in texts {
-                writer.push(text).unwrap();
-            }
-            writer.finish().unwrap()
-        };
-        let first = blob(["alpha beta", "beta"]);
-        let second = blob(["beta", "alpha beta"]);
-        assert_eq!(first.len(), second.len());
-        assert_ne!(first, second);
-
-        let cache = Arc::new(BloomFilterIndexCache::new(1024 * 1024, 1024 * 1024, 16));
-        let file_id = FileId::random();
-        let target = |path: &str| IndexTarget::new_json_path(1, vec![path.into()]).unwrap();
-        let find_alpha = |version, target, blob: &Vec<u8>| {
-            let reader = CachedFulltextNativeReader::new(
-                file_key(file_id, version),
-                target,
-                blob.len() as u64,
-                blob.clone(),
-                cache.clone(),
-            );
-            async move {
-                let index = NativeIndexReader::open(&reader, 2).await.unwrap();
-                index.find("alpha").await.unwrap()
-            }
-        };
-        // A skipping index on the same target shares the file's page cache.
-        cache
-            .get_or_load(
-                (file_key(file_id, 0), Arc::new(target("a")), Tag::Skipping),
-                second.len() as u64,
-                0,
-                second.len() as u32,
-                |ranges| {
-                    let pages: Vec<_> = ranges
-                        .iter()
-                        .map(|r| Bytes::copy_from_slice(&second[r.start as usize..r.end as usize]))
-                        .collect();
-                    async move { Ok::<_, std::io::Error>(pages) }
-                },
-            )
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            assert_eq!(
-                find_alpha(0, target("a"), &first).await,
-                RoaringBitmap::from_iter([0])
-            );
-            assert_eq!(
-                find_alpha(0, target("b"), &second).await,
-                RoaringBitmap::from_iter([1])
-            );
-        }
-        assert_eq!(
-            find_alpha(1, target("a"), &second).await,
-            RoaringBitmap::from_iter([1])
-        );
     }
 
     #[tokio::test]

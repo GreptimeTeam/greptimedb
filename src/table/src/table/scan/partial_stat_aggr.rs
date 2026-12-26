@@ -34,19 +34,14 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_execution::TaskContext;
-use datafusion_expr::{AggregateUDF, Expr};
+use datafusion_expr::AggregateUDF;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::expressions::NotExpr;
-use datafusion_physical_expr::{
-    EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr, split_conjunction,
-};
+use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion_physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion_physical_plan::expressions::{Column, Literal};
-use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::projection::ProjectionExec;
-use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -217,184 +212,6 @@ impl PartialStatAggrRule {
         }
         let scan = projection.input().downcast_ref::<RegionScanExec>()?;
         Some((scan, Some(projection)))
-    }
-
-    /// Returns the region scan under a filter that the scan's term count
-    /// answers: `[empty projection] -> filter -> [projection] -> scan`, where
-    /// the filter is exactly the `matches_term` leaves pushed into the scan
-    /// and every aggregate argument is a literal. The projection under the
-    /// filter is the one common subexpression elimination adds for a shared
-    /// `lower(column)`.
-    fn term_filtered_scan(aggregate: &AggregateExec) -> Option<&RegionScanExec> {
-        if aggregate
-            .aggr_expr()
-            .iter()
-            .any(|expr| expr.expressions().iter().any(|arg| !arg.is::<Literal>()))
-        {
-            return None;
-        }
-        let input = aggregate.input();
-        let child = match input.downcast_ref::<ProjectionExec>() {
-            Some(projection) if projection.expr().is_empty() => projection.input(),
-            _ => input,
-        };
-        let filter = child.downcast_ref::<FilterExec>()?;
-        if filter.fetch().is_some() {
-            return None;
-        }
-        let mut chain = Vec::new();
-        let mut plan = filter.input();
-        let scan = loop {
-            if let Some(scan) = plan.downcast_ref::<RegionScanExec>() {
-                break scan;
-            }
-            // Only row-preserving operators may sit between the filter and
-            // the scan.
-            if !plan.is::<ProjectionExec>() && !plan.is::<RepartitionExec>() {
-                return None;
-            }
-            chain.push(plan.as_ref());
-            let [child] = plan.children()[..] else {
-                return None;
-            };
-            plan = child;
-        };
-        Self::is_term_filter(scan, &chain, filter.predicate()).then_some(scan)
-    }
-
-    /// Whether `predicate` is the conjunction of the scan's function filters,
-    /// each a `[NOT] matches_term(lower(column), literal)`, with nothing else:
-    /// any other condition would be dropped with the filter. Other pushed
-    /// filters are applied by the scan itself.
-    fn is_term_filter(
-        scan: &RegionScanExec,
-        chain: &[&dyn ExecutionPlan],
-        predicate: &Arc<dyn PhysicalExpr>,
-    ) -> bool {
-        let mut leaves = Vec::new();
-        for expr in &scan.request().filters {
-            for expr in datafusion_expr::utils::split_conjunction(expr) {
-                match expr {
-                    Expr::ScalarFunction(func) => leaves.push((false, func)),
-                    Expr::Not(inner) => match inner.as_ref() {
-                        Expr::ScalarFunction(func) => leaves.push((true, func)),
-                        _ => return false,
-                    },
-                    _ => {}
-                }
-            }
-        }
-        let conjuncts = split_conjunction(predicate);
-        if conjuncts.len() != leaves.len() || leaves.iter().all(|(negated, _)| *negated) {
-            return false;
-        }
-        let mut used = vec![false; conjuncts.len()];
-        for (negated, func) in leaves {
-            let found = conjuncts.iter().enumerate().position(|(i, conjunct)| {
-                let leaf = match conjunct.downcast_ref::<NotExpr>() {
-                    Some(not) if negated => not.arg(),
-                    None if !negated => *conjunct,
-                    _ => return false,
-                };
-                !used[i] && Self::is_term_leaf(scan, chain, func, leaf)
-            });
-            let Some(i) = found else {
-                return false;
-            };
-            used[i] = true;
-        }
-        true
-    }
-
-    /// Whether the physical `predicate` is the logical `func`, which must be
-    /// `matches_term(lower(column), literal)` on a scan column.
-    fn is_term_leaf(
-        scan: &RegionScanExec,
-        chain: &[&dyn ExecutionPlan],
-        func: &datafusion_expr::expr::ScalarFunction,
-        predicate: &Arc<dyn PhysicalExpr>,
-    ) -> bool {
-        let [Expr::ScalarFunction(lower), Expr::Literal(term, _)] = func.args.as_slice() else {
-            return false;
-        };
-        let [Expr::Column(column)] = lower.args.as_slice() else {
-            return false;
-        };
-        let Some(physical) = predicate.downcast_ref::<ScalarFunctionExpr>() else {
-            return false;
-        };
-        let [arg, literal] = physical.args() else {
-            return false;
-        };
-        // `lower(column)` may be computed by a projection in the chain.
-        let Some((arg, level)) = Self::source_expr(arg, chain, 0) else {
-            return false;
-        };
-        let Some(physical_lower) = arg.downcast_ref::<ScalarFunctionExpr>() else {
-            return false;
-        };
-        let [field] = physical_lower.args() else {
-            return false;
-        };
-        let field = Self::source_expr(field, chain, level)
-            .filter(|(_, level)| *level == chain.len())
-            .and_then(|(field, _)| field.downcast_ref::<Column>());
-        func.name() == "matches_term"
-            && lower.name() == "lower"
-            && physical.fun() == func.func.as_ref()
-            && physical_lower.fun() == lower.func.as_ref()
-            && field.is_some_and(|field| {
-                field.name() == column.name
-                    && scan.schema().index_of(&column.name).ok() == Some(field.index())
-            })
-            && literal
-                .downcast_ref::<Literal>()
-                .is_some_and(|literal| !literal.value().is_null() && literal.value() == term)
-    }
-
-    /// Follows `expr`, evaluated on the output of `chain[level]`, down the
-    /// chain while it is a column that a projection computes. Returns the
-    /// expression and the level whose output it is evaluated on; the chain's
-    /// length means the scan's output.
-    fn source_expr<'a>(
-        mut expr: &'a Arc<dyn PhysicalExpr>,
-        chain: &[&'a dyn ExecutionPlan],
-        mut level: usize,
-    ) -> Option<(&'a Arc<dyn PhysicalExpr>, usize)> {
-        while let Some(plan) = chain.get(level) {
-            if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-                let Some(column) = expr.downcast_ref::<Column>() else {
-                    break;
-                };
-                let projected = projection.expr().get(column.index())?;
-                if projected.alias != column.name() {
-                    return None;
-                }
-                expr = &projected.expr;
-            }
-            level += 1;
-        }
-        Some((expr, level))
-    }
-
-    /// Replaces the region scan at the bottom of a single-child chain.
-    fn replace_scan(
-        plan: &Arc<dyn ExecutionPlan>,
-        residual: Arc<dyn ExecutionPlan>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if plan.is::<RegionScanExec>() {
-            return Ok(residual);
-        }
-        let [child] = plan.children()[..] else {
-            return Err(DataFusionError::Internal(
-                "statistics split expects a single-child chain".to_string(),
-            ));
-        };
-        let child = Self::replace_scan(child, residual)?;
-        plan.clone().replace_children(
-            vec![child],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )
     }
 
     fn resolve_arg(
@@ -584,11 +401,7 @@ impl PartialStatAggrRule {
         }
 
         let input = aggregate.input();
-        let (scan, projection) = if let Some(scan) = Self::term_filtered_scan(aggregate) {
-            (scan, None)
-        } else if let Some(pair) = Self::region_scan(input) {
-            pair
-        } else {
+        let Some((scan, projection)) = Self::region_scan(input) else {
             return Ok(Transformed::no(plan));
         };
 
@@ -615,7 +428,15 @@ impl PartialStatAggrRule {
                 return Ok(Transformed::no(plan));
             };
             debug_assert_eq!(taken_stats, split_stats);
-            let residual_input = Self::replace_scan(input, Arc::new(residual))?;
+            let residual: Arc<dyn ExecutionPlan> = Arc::new(residual);
+            let residual_input = if input.is::<RegionScanExec>() {
+                residual
+            } else {
+                input.clone().replace_children(
+                    vec![residual],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )?
+            };
             let wrapped: Arc<dyn ExecutionPlan> = Arc::new(PartialStatAggrExec::try_new(
                 Self::partial(aggregate, residual_input)?,
                 state_batch,

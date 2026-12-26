@@ -7,7 +7,6 @@
   "json_path_index_skips": [
     {"column_id": 7, "path": ["x.y"], "index_type": "InvertedIndex"},
     {"column_id": 7, "path": ["x", "y"], "index_type": "BloomFilterIndex"},
-    {"column_id": 7, "path": ["a", "b"], "index_type": "FulltextIndex"},
-    {"column_id": 8, "path": [], "index_type": "FulltextIndex"}
+    {"column_id": 7, "path": ["a", "b"], "index_type": "FulltextIndex"}
   ]
 }

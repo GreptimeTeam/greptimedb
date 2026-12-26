@@ -44,6 +44,7 @@ pub type SstPuffinManager =
 pub type SstPuffinReader = <SstPuffinManager as PuffinManager>::Reader;
 pub type SstPuffinWriter = <SstPuffinManager as PuffinManager>::Writer;
 pub type SstPuffinBlob = <SstPuffinReader as PuffinReader>::Blob;
+pub type SstPuffinDir = <SstPuffinReader as PuffinReader>::Dir;
 pub type BlobReader = <SstPuffinBlob as BlobGuard>::Reader;
 
 const STAGING_DIR: &str = "staging";

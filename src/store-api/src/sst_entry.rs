@@ -67,8 +67,6 @@ pub const PUFFIN_INDEX_TYPE_BLOOM_FILTER: &str = "bloom_filter";
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM: &str = "fulltext_bloom";
 /// Puffin index type for Tantivy-backed full-text indexes.
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY: &str = "fulltext_tantivy";
-/// Puffin index type for full-text indexes stored as native postings.
-pub const PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED: &str = "fulltext_inverted";
 /// Puffin index type for inverted indexes.
 pub const PUFFIN_INDEX_TYPE_INVERTED: &str = "inverted";
 
@@ -408,7 +406,7 @@ pub struct PuffinIndexMetaEntry {
     pub file_id: String,
     /// Size of the index file in object store (if available).
     pub index_file_size: Option<u64>,
-    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_inverted`, `fulltext_tantivy`, `inverted`).
+    /// Logical index type (`bloom_filter`, `fulltext_bloom`, `fulltext_tantivy`, `inverted`).
     pub index_type: String,
     /// Target type (`column`, ...).
     pub target_type: String,

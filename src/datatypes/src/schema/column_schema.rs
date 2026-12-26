@@ -1004,9 +1004,6 @@ impl fmt::Display for FulltextOptions {
 pub enum FulltextBackend {
     #[default]
     Bloom,
-    /// The native inverted index. Tantivy is no longer used.
-    // TODO: rename to `Native` with `#[serde(rename = "tantivy")]`, so stored
-    // schemas keep the same name.
     Tantivy,
 }
 
@@ -1070,12 +1067,10 @@ impl TryFrom<HashMap<String, String>> for FulltextOptions {
         if let Some(backend) = options.get(COLUMN_FULLTEXT_OPT_KEY_BACKEND) {
             match backend.to_ascii_lowercase().as_str() {
                 "bloom" => fulltext_options.backend = FulltextBackend::Bloom,
-                // Both names select the native index. The variant keeps its
-                // `tantivy` name so that older versions can read the schema.
-                "inverted" | "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
+                "tantivy" => fulltext_options.backend = FulltextBackend::Tantivy,
                 _ => {
                     return InvalidFulltextOptionSnafu {
-                        msg: format!("{backend}, expected: 'bloom' | 'inverted' | 'tantivy'"),
+                        msg: format!("{backend}, expected: 'bloom' | 'tantivy'"),
                     }
                     .fail();
                 }
