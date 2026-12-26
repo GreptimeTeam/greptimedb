@@ -418,7 +418,9 @@ impl FlowMetadataManager {
                     ),
                 })?;
             let op_name = "updating flow";
-            let expected = with_timestamps_of(new_flow_info.clone(), &remote_flow);
+            // `CREATE OR REPLACE FLOW` keeps the previous `created_time`.
+            let mut expected = new_flow_info.clone();
+            expected.updated_time = remote_flow.updated_time;
             ensure_values!(*remote_flow, expected, op_name);
         }
 
@@ -966,6 +968,11 @@ mod tests {
             value.updated_time += chrono::Duration::seconds(1);
             value
         };
+        let replayed_update = |value: &FlowInfoValue| {
+            let mut value = value.clone();
+            value.updated_time += chrono::Duration::seconds(1);
+            value
+        };
 
         flow_metadata_manager
             .create_flow_metadata(flow_id, flow_value.clone(), flow_routes.clone())
@@ -987,20 +994,23 @@ mod tests {
             .update_flow_metadata(
                 flow_id,
                 &current,
-                &replayed(&new_flow_value),
+                &replayed_update(&new_flow_value),
                 flow_routes.clone(),
             )
             .await
             .unwrap();
 
         // A replay must not accept a value that differs in anything else.
-        let mut other = replayed(&new_flow_value);
-        other.raw_sql = "other".to_string();
-        let err = flow_metadata_manager
-            .update_flow_metadata(flow_id, &current, &other, flow_routes)
-            .await
-            .unwrap_err();
-        assert_matches!(err, error::Error::Unexpected { .. });
+        let mut other_sql = replayed_update(&new_flow_value);
+        other_sql.raw_sql = "other".to_string();
+        let other_created_time = replayed(&new_flow_value);
+        for other in [other_sql, other_created_time] {
+            let err = flow_metadata_manager
+                .update_flow_metadata(flow_id, &current, &other, flow_routes.clone())
+                .await
+                .unwrap_err();
+            assert_matches!(err, error::Error::Unexpected { .. });
+        }
 
         let got = flow_metadata_manager
             .flow_info_manager()
