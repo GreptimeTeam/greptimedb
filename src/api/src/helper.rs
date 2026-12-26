@@ -1092,7 +1092,12 @@ pub fn vectors_to_rows<'a>(
     columns: impl Iterator<Item = &'a VectorRef>,
     row_count: usize,
 ) -> Vec<Row> {
-    let mut rows = vec![Row { values: vec![] }; row_count];
+    let column_count = columns.size_hint().0;
+    let mut rows = (0..row_count)
+        .map(|_| Row {
+            values: Vec::with_capacity(column_count),
+        })
+        .collect::<Vec<_>>();
     for column in columns {
         for (row_index, row) in rows.iter_mut().enumerate() {
             row.values.push(to_grpc_value(column.get(row_index)))
@@ -1252,10 +1257,11 @@ mod tests {
     use common_time::interval::IntervalUnit;
     use datatypes::scalars::ScalarVector;
     use datatypes::types::json_type::JsonObjectType;
-    use datatypes::types::{Int8Type, Int32Type, UInt8Type, UInt32Type};
+    use datatypes::types::{Int8Type, Int32Type, Int64Type, UInt8Type, UInt32Type};
     use datatypes::value::{ListValue, StructValue};
     use datatypes::vectors::{
-        BooleanVector, DateVector, Float32Vector, PrimitiveVector, StringVector,
+        BinaryVector, BooleanVector, DateVector, Float32Vector, PrimitiveVector, StringVector,
+        TimestampMillisecondVector,
     };
 
     use super::*;
@@ -1985,6 +1991,28 @@ mod tests {
         assert_eq!(values[5], ValueData::F32Value(3.3));
         assert_eq!(values[6], ValueData::DateValue(30));
         assert_eq!(values[7], ValueData::StringValue("c".to_string()));
+    }
+
+    #[test]
+    fn test_vectors_to_rows_with_nulls_and_lazy_iterator() {
+        let int64_vec = PrimitiveVector::<Int64Type>::from(vec![Some(1), None]);
+        let timestamp_vec = TimestampMillisecondVector::from(vec![Some(1_700_000_000_000), None]);
+        let string_vec = StringVector::from(vec![Some("a".to_string()), None]);
+        let binary_vec = BinaryVector::from(vec![Some(vec![1u8, 2]), None]);
+
+        let vector_refs: Vec<VectorRef> = vec![
+            Arc::new(int64_vec),
+            Arc::new(timestamp_vec),
+            Arc::new(string_vec),
+            Arc::new(binary_vec),
+        ];
+
+        let exact = vectors_to_rows(vector_refs.iter(), 2);
+        let lazy = vectors_to_rows(vector_refs.iter().filter(|_| true), 2);
+        assert_eq!(exact, lazy);
+        assert_eq!(exact.len(), 2);
+        assert!(exact.iter().all(|row| row.values.len() == 4));
+        assert!(exact[1].values.iter().all(|v| v.value_data.is_none()));
     }
 
     #[test]
