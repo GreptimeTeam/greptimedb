@@ -365,6 +365,9 @@ impl FulltextIndexKey {
                                                 + match leaf {
                                                     OrBranchLeaf::Term(term) => term.term.len(),
                                                     OrBranchLeaf::Like(like) => like.pattern.len(),
+                                                    OrBranchLeaf::Regex(regex) => {
+                                                        regex.pattern.len()
+                                                    }
                                                 }
                                         })
                                         .sum::<usize>()

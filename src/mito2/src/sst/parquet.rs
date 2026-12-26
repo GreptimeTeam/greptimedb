@@ -4382,6 +4382,19 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }
 
+    fn text_bloom_matches_term(name: &str) -> Expr {
+        Expr::ScalarFunction(ScalarFunction {
+            args: vec![col("text_bloom"), name.lit()],
+            func:
+                Arc::new(
+                    ScalarFunctionFactory::from(
+                        Arc::new(MatchesTermFunction::default()) as FunctionRef
+                    )
+                    .provide(Default::default()),
+                ),
+        })
+    }
+
     /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader
     /// keeps, or `None` if every row group is pruned.
     #[allow(clippy::too_many_arguments)]
@@ -4470,20 +4483,7 @@ mod tests {
         let handle = create_file_handle_from_sst_info(&info, &metadata);
         let cache = create_test_cache();
 
-        let matches_term_func = || {
-            Arc::new(
-                ScalarFunctionFactory::from(
-                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
-                )
-                .provide(Default::default()),
-            )
-        };
-        let term = |name: &str| {
-            Expr::ScalarFunction(ScalarFunction {
-                args: vec![col("text_bloom"), name.lit()],
-                func: matches_term_func(),
-            })
-        };
+        let term = text_bloom_matches_term;
         // `matches_term(text_bloom, 'alpha') OR matches_term(text_bloom, 'beta')` keeps
         // the row groups of both branches.
         let mut metrics = ReaderMetrics::default();
@@ -4587,20 +4587,7 @@ mod tests {
         let handle = create_file_handle_from_sst_info(&info, &metadata);
         let cache = create_test_cache();
 
-        let matches_term_func = || {
-            Arc::new(
-                ScalarFunctionFactory::from(
-                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
-                )
-                .provide(Default::default()),
-            )
-        };
-        let term = |name: &str| {
-            Expr::ScalarFunction(ScalarFunction {
-                args: vec![col("text_bloom"), name.lit()],
-                func: matches_term_func(),
-            })
-        };
+        let term = text_bloom_matches_term;
 
         // `matches_term(text_bloom, 'alpha') OR (matches_term(text_bloom, 'beta') AND
         // matches_term(text_bloom, 'gamma'))` needs both probes of its conjunction, so
@@ -4677,6 +4664,7 @@ mod tests {
                 right: Box::new(pattern.lit()),
             })
         };
+        let term = text_bloom_matches_term("beta");
 
         // The pattern's own `=` and ` ` bracket `alpha`, so it is the only probe:
         // rg1 and rg2 hold neither it nor a match. The class repetition keeps the
@@ -4699,6 +4687,29 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_total, 3);
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+
+        // `text_bloom ~ 'code=alpha st.tus' OR matches_term(text_bloom, 'beta')`
+        // keeps rg0 for `alpha` and rg2 for `beta`, and prunes rg1. The `.` keeps
+        // the pattern a regex.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![regex("code=alpha st.tus").or(term)],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 3);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 1);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 50);
 
         // `~ 'alpha'` can match with `alpha` inside a longer token, so it yields no
         // probe and no request, and every row group is read.

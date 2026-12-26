@@ -587,6 +587,7 @@ impl FulltextIndexApplier {
                 .all(|leaf| match leaf {
                     OrBranchLeaf::Term(t) => usable(t.col_lowered),
                     OrBranchLeaf::Like(t) => usable(t.col_lowered),
+                    OrBranchLeaf::Regex(t) => usable(t.col_lowered),
                 })
         });
         let config = Config {
@@ -720,6 +721,9 @@ impl FulltextIndexApplier {
                         }
                         OrBranchLeaf::Like(like) => {
                             probes(like.col_lowered, extract_like_probes(&like.pattern))
+                        }
+                        OrBranchLeaf::Regex(regex) => {
+                            probes(regex.col_lowered, extract_regex_probes(&regex.pattern))
                         }
                     })
                     .collect::<Vec<_>>();
@@ -1016,7 +1020,7 @@ mod tests {
     use super::*;
     use crate::cache::index::result_cache::PredicateKey;
     use crate::sst::index::fulltext_index::applier::builder::{
-        FulltextLike, FulltextRegex, FulltextTerm, OrBranch,
+        FulltextLike, FulltextRegex, FulltextTerm, OrBranch, OrBranchLeaf,
     };
 
     #[tokio::test]
@@ -1061,6 +1065,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0]);
+
+        // A regex on `col` is unusable on the same irregularly lowercased file,
+        // so the group holding it is dropped rather than pruned on its other leaf.
+        let request = FulltextRequest {
+            or_groups: vec![vec![
+                regex_branch("^error$", false),
+                term_branch("warn", true),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            FulltextIndexApplier::native_rows(&blob, 3, &request)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A regex on `lower(col)` is usable and probes its branch.
+        let request = FulltextRequest {
+            or_groups: vec![vec![regex_branch("^warn$", true), term_branch("ok", true)]],
+            ..Default::default()
+        };
+        let rows = FulltextIndexApplier::native_rows(&blob, 3, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[tokio::test]
@@ -1773,6 +1804,15 @@ mod tests {
         }
     }
 
+    fn regex_branch(pattern: &str, col_lowered: bool) -> OrBranch {
+        OrBranch {
+            leaves: vec![OrBranchLeaf::Regex(FulltextRegex {
+                col_lowered,
+                pattern: pattern.into(),
+            })],
+        }
+    }
+
     /// Returns the probe lists of the predicates for `request`, sorted.
     fn predicate_lists(request: &FulltextRequest, config: &Config) -> Vec<BTreeSet<Vec<u8>>> {
         let mut lists = FulltextIndexApplier::request_to_predicates(request, config)
@@ -1987,6 +2027,41 @@ mod tests {
             BTreeSet::from([b"flow".to_vec(), b"disk".to_vec()])
         );
     }
+
+    #[test]
+    fn test_request_to_predicates_or_regex_group() {
+        // `text ~ 'code=alpha status' OR matches_term(text, 'beta')`: the regex leaf
+        // requires `alpha` and the term branch requires `beta`.
+        let mixed = FulltextRequest {
+            or_groups: vec![vec![
+                regex_branch("code=alpha status", false),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        assert_eq!(
+            predicate_lists(&mixed, &test_config(false)),
+            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
+        );
+
+        // `lower(text) ~ pattern` gets what `LIKE` gets: no probes on a case-sensitive
+        // index, the pattern's own case on a case-insensitive one.
+        let lowered = FulltextRequest {
+            or_groups: vec![vec![
+                regex_branch("code=alpha status", true),
+                term_branch("beta", false),
+            ]],
+            ..Default::default()
+        };
+        assert!(
+            FulltextIndexApplier::request_to_predicates(&lowered, &test_config(true)).is_empty()
+        );
+        assert_eq!(
+            predicate_lists(&lowered, &test_config(false)),
+            vec![BTreeSet::from([b"alpha".to_vec(), b"beta".to_vec()])]
+        );
+    }
+
     pub(crate) fn json_metadata(options: Option<FulltextOptions>) -> RegionMetadata {
         let mut builder = RegionMetadataBuilder::from_existing(mock_metadata_with_fulltext(
             FulltextBackend::Bloom,
