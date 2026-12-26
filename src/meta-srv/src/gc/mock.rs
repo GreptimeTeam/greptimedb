@@ -38,6 +38,7 @@ use ordered_float::OrderedFloat;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{FileRefsManifest, GcReport, RegionId};
 use table::metadata::TableId;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::Sender;
 
 use crate::error::Result;
@@ -77,6 +78,10 @@ pub struct DispatchRecord {
     pub region_ids: Vec<RegionId>,
     /// Whether the dispatch asked the datanode for a full file listing.
     pub full: bool,
+    /// The mailbox timeout for datanode RPCs issued by the call.
+    pub timeout: Duration,
+    /// Route overrides for regions without an active table route, such as dropped regions.
+    pub region_routes_override: Region2Peers,
 }
 
 #[allow(clippy::type_complexity)]
@@ -90,6 +95,7 @@ pub struct MockSchedulerCtx {
     pub candidates: Arc<Mutex<Option<HashMap<TableId, Vec<GcCandidate>>>>>,
     pub get_table_to_region_stats_calls: Arc<Mutex<usize>>,
     pub gc_regions_calls: Arc<Mutex<usize>>,
+    pub gc_regions_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
     pub gc_event_contexts: Arc<Mutex<Vec<PersistentEventContext>>>,
     /// Log of every `gc_regions` dispatch, in call order.
     pub dispatch_log: Arc<Mutex<Vec<DispatchRecord>>>,
@@ -112,11 +118,15 @@ pub struct MockSchedulerCtx {
 pub type MockRouteLeaders = HashMap<TableId, (TableId, Vec<(RegionId, Option<Peer>)>)>;
 
 impl MockSchedulerCtx {
-    pub fn with_table_routes(
-        self,
+    /// Replaces the mocked routes returned by [`SchedulerCtx::get_table_route`] and
+    /// [`SchedulerCtx::batch_get_table_route`].
+    ///
+    /// Each entry maps a table ID to its physical table ID and its region-to-leader-peer pairs.
+    pub fn set_table_routes(
+        &self,
         table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
-    ) -> Self {
-        self.with_region_leaders(
+    ) {
+        self.set_region_leaders(
             table_routes
                 .into_iter()
                 .map(|(table_id, (physical_table_id, region_peers))| {
@@ -132,7 +142,7 @@ impl MockSchedulerCtx {
                     )
                 })
                 .collect(),
-        )
+        );
     }
 
     /// Same as [`Self::with_table_routes`], but names every region's leader
@@ -142,6 +152,11 @@ impl MockSchedulerCtx {
     /// the datanodes as a leader (its [`RegionStat`] says so) while its route entry
     /// carries no leader peer, so the region cannot be dispatched to at all.
     pub fn with_region_leaders(self, table_routes: MockRouteLeaders) -> Self {
+        self.set_region_leaders(table_routes);
+        self
+    }
+
+    fn set_region_leaders(&self, table_routes: MockRouteLeaders) {
         *self.table_routes.lock().unwrap() = table_routes
             .into_iter()
             .map(|(table_id, (physical_table_id, region_leaders))| {
@@ -159,6 +174,14 @@ impl MockSchedulerCtx {
                 (table_id, (physical_table_id, route))
             })
             .collect();
+    }
+
+    /// Sets the mocked routes via [`Self::set_table_routes`] and returns `self`.
+    pub fn with_table_routes(
+        self,
+        table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
+    ) -> Self {
+        self.set_table_routes(table_routes);
         self
     }
 
@@ -288,8 +311,8 @@ impl SchedulerCtx for MockSchedulerCtx {
         &self,
         region_ids: &[RegionId],
         full_file_listing: bool,
-        _timeout: Duration,
-        _region_routes_override: Region2Peers,
+        timeout: Duration,
+        region_routes_override: Region2Peers,
         procedure_context: ProcedureContext,
     ) -> Result<GcReport> {
         *self.gc_regions_calls.lock().unwrap() += 1;
@@ -308,7 +331,17 @@ impl SchedulerCtx for MockSchedulerCtx {
                 round,
                 region_ids: dispatched,
                 full: full_file_listing,
+                timeout,
+                region_routes_override,
             });
+        }
+
+        let gate = self.gc_regions_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire()
+                .await
+                .expect("gc_regions gate closed")
+                .forget();
         }
 
         // Check per-region error injection first (for any region)
@@ -478,6 +511,15 @@ impl TestEnv {
         self
     }
 
+    /// Sets the mocked table routes via [`MockSchedulerCtx::set_table_routes`] and returns `self`.
+    pub fn with_table_routes(
+        self,
+        table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
+    ) -> Self {
+        self.ctx.set_table_routes(table_routes);
+        self
+    }
+
     #[allow(dead_code)]
     pub async fn run_scheduler(mut self) {
         self.scheduler.run().await;
@@ -512,7 +554,7 @@ fn mock_candidate(region_id: RegionId) -> GcCandidate {
 }
 
 /// Helper function to create a mock RegionStat
-fn mock_region_stat(
+pub fn mock_region_stat(
     id: RegionId,
     role: RegionRole,
     approximate_bytes: u64,

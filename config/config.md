@@ -576,6 +576,8 @@
 | `stats_persistence.interval` | String | `10m` | The interval to persist the stats. Default is `10m`.<br/>The minimum value is `10m`, if the value is less than `10m`, it will be overridden to `10m`. |
 | `gc` | -- | -- | -- |
 | `gc.enable` | Bool | `false` | Whether GC is enabled. Default to false. Need to be the same with datanode's `mito.gc.enable`<br/>If set to false, no GC will be performed |
+| `gc.max_concurrent_tables` | Integer | `10` | Maximum number of physical tables per automatic GC procedure, per datanode and per mode<br/>(fast or full file listing). It also caps concurrent soft-drop table purges.<br/>Default is 10; not a global limit across datanodes or procedures. |
+| `gc.max_concurrent_datanodes` | Integer | Same as max_concurrent_tables | Maximum number of datanode groups the scheduler processes concurrently per automatic GC run.<br/>This does not limit datanodes contacted by a single procedure; related peers can be contacted independently.<br/>Unset by default; when omitted, falls back to `max_concurrent_tables`.<br/>This example sets it to 4 as an explicit override. |
 | `gc.gc_cooldown_period` | String | `5m` | Cooldown period between GC operations on the same region. |
 | `logging` | -- | -- | The logging options. |
 | `logging.dir` | String | `./greptimedb_data/logs` | The directory to store the log files. If set to empty, logs will not be written to files. |

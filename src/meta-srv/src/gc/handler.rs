@@ -311,7 +311,7 @@ impl GcScheduler {
                 )
             }
         })
-        .buffer_unordered(self.config.max_concurrent_tables) // Reuse table concurrency limit for datanodes
+        .buffer_unordered(self.config.effective_max_concurrent_datanodes())
         .collect()
         .await;
 
@@ -343,7 +343,7 @@ impl GcScheduler {
         peer: Peer,
         candidates: Vec<(TableId, GcCandidate)>,
         force_full_listing: HashSet<RegionId>,
-        region_routes_override: Region2Peers,
+        mut region_routes_override: Region2Peers,
         procedure_context: ProcedureContext,
     ) -> Result<GcReport> {
         info!(
@@ -357,50 +357,41 @@ impl GcScheduler {
         }
 
         let all_region_ids: Vec<RegionId> = candidates.iter().map(|(_, c)| c.region_id).collect();
+        let batch_full_listing_decisions = self
+            .batch_should_use_full_listing(&all_region_ids, &force_full_listing)
+            .await;
 
-        // Step 2: Run GC for all regions on this datanode in a single batch
-        let (gc_report, fully_listed_regions) = {
-            // Partition regions into full listing and fast listing in a single pass
+        let mut combined_report = GcReport::default();
 
-            let batch_full_listing_decisions = self
-                .batch_should_use_full_listing(&all_region_ids, &force_full_listing)
-                .await;
+        for full_file_listing in [false, true] {
+            let chunks = split_regions_by_table_chunk(
+                &batch_full_listing_decisions,
+                full_file_listing,
+                self.config.max_concurrent_tables,
+            );
+            for chunk_regions in chunks {
+                let mut chunk_overrides = Region2Peers::new();
+                for region_id in &chunk_regions {
+                    if let Some(route) = region_routes_override.remove(region_id) {
+                        chunk_overrides.insert(*region_id, route);
+                    }
+                }
 
-            let need_full_list_regions = batch_full_listing_decisions
-                .iter()
-                .filter_map(
-                    |(&region_id, &need_full)| {
-                        if need_full { Some(region_id) } else { None }
-                    },
-                )
-                .collect_vec();
-            let fast_list_regions = batch_full_listing_decisions
-                .iter()
-                .filter_map(
-                    |(&region_id, &need_full)| {
-                        if !need_full { Some(region_id) } else { None }
-                    },
-                )
-                .collect_vec();
-
-            let mut combined_report = GcReport::default();
-
-            // First process regions that can fast list
-            if !fast_list_regions.is_empty() {
+                let mode = if full_file_listing { "full" } else { "fast" };
                 match self
                     .ctx
                     .gc_regions(
-                        &fast_list_regions,
-                        false,
+                        &chunk_regions,
+                        full_file_listing,
                         self.config.mailbox_timeout,
-                        region_routes_override.clone(),
+                        chunk_overrides,
                         procedure_context.clone(),
                     )
                     .instrument(common_telemetry::tracing::info_span!(
                         "meta_gc_call_datanode",
                         peer = %peer,
-                        mode = "fast",
-                        region_count = fast_list_regions.len()
+                        mode = mode,
+                        region_count = chunk_regions.len()
                     ))
                     .await
                 {
@@ -408,64 +399,20 @@ impl GcScheduler {
                     Err(e) => {
                         error!(
                             e; "Failed to GC regions {:?} on datanode {}",
-                            fast_list_regions, peer,
+                            chunk_regions, peer,
                         );
 
-                        // Add to need_retry_regions since it failed
-                        combined_report
-                            .need_retry_regions
-                            .extend(fast_list_regions.clone());
+                        combined_report.need_retry_regions.extend(chunk_regions);
                     }
                 }
             }
+        }
 
-            if !need_full_list_regions.is_empty() {
-                match self
-                    .ctx
-                    .gc_regions(
-                        &need_full_list_regions,
-                        true,
-                        self.config.mailbox_timeout,
-                        region_routes_override,
-                        procedure_context,
-                    )
-                    .instrument(common_telemetry::tracing::info_span!(
-                        "meta_gc_call_datanode",
-                        peer = %peer,
-                        mode = "full",
-                        region_count = need_full_list_regions.len()
-                    ))
-                    .await
-                {
-                    Ok(report) => combined_report.merge(report),
-                    Err(e) => {
-                        error!(
-                            e; "Failed to GC regions {:?} on datanode {}",
-                            need_full_list_regions, peer,
-                        );
-
-                        // Add to need_retry_regions since it failed
-                        combined_report
-                            .need_retry_regions
-                            .extend(need_full_list_regions.clone());
-                    }
-                }
-            }
-            let fully_listed_regions = need_full_list_regions
-                .into_iter()
-                .filter(|r| {
-                    combined_report.processed_regions.contains(r)
-                        && !combined_report.need_retry_regions.contains(r)
-                })
-                .collect::<HashSet<_>>();
-
-            (combined_report, fully_listed_regions)
-        };
-
-        // Step 3: Process the combined GC report and update table reports
-        for region_id in &all_region_ids {
-            self.update_full_listing_time(*region_id, fully_listed_regions.contains(region_id))
-                .await;
+        for (region_id, need_full) in batch_full_listing_decisions {
+            let did_full = need_full
+                && combined_report.processed_regions.contains(&region_id)
+                && !combined_report.need_retry_regions.contains(&region_id);
+            self.update_full_listing_time(region_id, did_full).await;
         }
 
         info!(
@@ -474,7 +421,7 @@ impl GcScheduler {
             all_region_ids.len()
         );
 
-        Ok(gc_report)
+        Ok(combined_report)
     }
 
     async fn batch_should_use_full_listing(
@@ -528,6 +475,27 @@ impl GcScheduler {
     }
 }
 
+fn split_regions_by_table_chunk(
+    full_listing_decisions: &HashMap<RegionId, bool>,
+    full_file_listing: bool,
+    max_tables: usize,
+) -> Vec<Vec<RegionId>> {
+    let max_tables = max_tables.max(1);
+    let mut table_groups: Vec<Vec<RegionId>> = full_listing_decisions
+        .iter()
+        .filter_map(|(&region_id, &use_full_listing)| {
+            (use_full_listing == full_file_listing).then_some(region_id)
+        })
+        .into_group_map_by(|region_id| region_id.table_id())
+        .into_values()
+        .collect();
+    table_groups.sort_by_key(|regions| regions[0].table_id());
+    table_groups
+        .chunks(max_tables)
+        .map(|chunk| chunk.iter().flatten().copied().collect())
+        .collect()
+}
+
 fn dropped_candidate(region_id: RegionId) -> GcCandidate {
     GcCandidate {
         region_id,
@@ -570,10 +538,18 @@ fn dropped_region_stat(region_id: RegionId) -> RegionStat {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use common_meta::key::table_repart::TableRepartValue;
+    use tokio::sync::Semaphore;
+
     use super::*;
-    use crate::gc::mock::{TestEnv, new_empty_report_with};
+    use crate::gc::GcSchedulerOptions;
+    use crate::gc::mock::{
+        TEST_REGION_SIZE_200MB, TestEnv, mock_region_stat, new_empty_report_with,
+    };
 
     async fn process_regions(env: &TestEnv, regions: &[RegionId]) -> GcReport {
         env.scheduler
@@ -589,6 +565,12 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    fn repart(src: RegionId, dst: RegionId) -> TableRepartValue {
+        let mut value = TableRepartValue::new();
+        value.src_to_dst.insert(src, BTreeSet::from([dst]));
+        value
     }
 
     #[tokio::test]
@@ -692,5 +674,317 @@ mod tests {
         assert!(!next_full_listing[&full]);
         assert!(next_full_listing[&retry]);
         assert!(!next_full_listing[&fast]);
+    }
+
+    #[tokio::test]
+    async fn test_trigger_gc_batches_datanode_regions_by_table_chunks() {
+        let peer = Peer::new(1, "");
+        let table_regions: HashMap<TableId, Vec<RegionId>> = HashMap::from([
+            (1, vec![RegionId::new(1, 1), RegionId::new(1, 2)]),
+            (2, vec![RegionId::new(2, 1)]),
+            (3, vec![RegionId::new(3, 1)]),
+            (4, vec![RegionId::new(4, 1)]),
+        ]);
+        let dropped_regions = [
+            RegionId::new(1, 99),
+            RegionId::new(3, 99),
+            RegionId::new(4, 99),
+        ];
+
+        let table_to_region_stats: HashMap<TableId, Vec<RegionStat>> = table_regions
+            .iter()
+            .map(|(table_id, regions)| {
+                (
+                    *table_id,
+                    regions
+                        .iter()
+                        .map(|&region_id| {
+                            mock_region_stat(
+                                region_id,
+                                RegionRole::Leader,
+                                TEST_REGION_SIZE_200MB,
+                                10,
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)> = table_regions
+            .iter()
+            .map(|(table_id, regions)| {
+                (
+                    *table_id,
+                    (
+                        *table_id,
+                        regions.iter().map(|&r| (r, peer.clone())).collect(),
+                    ),
+                )
+            })
+            .collect();
+        let table_reparts: HashMap<TableId, TableRepartValue> = HashMap::from([
+            (1, repart(dropped_regions[0], RegionId::new(1, 1))),
+            (3, repart(dropped_regions[1], RegionId::new(3, 1))),
+            (4, repart(dropped_regions[2], RegionId::new(4, 1))),
+        ]);
+        let gc_reports: HashMap<RegionId, GcReport> = table_regions
+            .values()
+            .flatten()
+            .copied()
+            .chain(dropped_regions.iter().copied())
+            .map(|region_id| (region_id, new_empty_report_with([region_id])))
+            .collect();
+
+        let mut env = TestEnv::new().with_table_routes(table_routes);
+        *env.ctx.table_to_region_stats.lock().unwrap() = Some(table_to_region_stats);
+        *env.ctx.table_reparts.lock().unwrap() = table_reparts;
+        *env.ctx.gc_reports.lock().unwrap() = gc_reports;
+        env.scheduler.config = GcSchedulerOptions {
+            max_concurrent_tables: 2,
+            mailbox_timeout: Duration::from_secs(9),
+            ..Default::default()
+        };
+        let report = env
+            .scheduler
+            .trigger_gc(ProcedureContext::default())
+            .await
+            .unwrap();
+
+        let GcJobReport::PerDatanode {
+            per_datanode_reports,
+            failed_datanodes,
+        } = report
+        else {
+            panic!("expected per-datanode report");
+        };
+        assert!(failed_datanodes.is_empty());
+        let dn_report = per_datanode_reports.get(&peer.id).unwrap();
+        let expected_all: HashSet<RegionId> = table_regions
+            .values()
+            .flatten()
+            .copied()
+            .chain(dropped_regions.iter().copied())
+            .collect();
+        assert_eq!(dn_report.processed_regions, expected_all);
+        assert!(dn_report.need_retry_regions.is_empty());
+
+        let calls = env.ctx.dispatch_log.lock().unwrap().clone();
+        let sorted_calls: Vec<(bool, Vec<RegionId>, Vec<RegionId>)> = calls
+            .iter()
+            .map(|call| {
+                let mut overrides: Vec<RegionId> =
+                    call.region_routes_override.keys().copied().collect();
+                overrides.sort_unstable();
+                (call.full, call.region_ids.clone(), overrides)
+            })
+            .collect();
+        let expected_calls: Vec<(bool, Vec<RegionId>, Vec<RegionId>)> = vec![
+            (
+                false,
+                vec![
+                    RegionId::new(1, 1),
+                    RegionId::new(1, 2),
+                    RegionId::new(2, 1),
+                ],
+                vec![],
+            ),
+            (
+                false,
+                vec![RegionId::new(3, 1), RegionId::new(4, 1)],
+                vec![],
+            ),
+            (
+                true,
+                vec![RegionId::new(1, 99), RegionId::new(3, 99)],
+                vec![RegionId::new(1, 99), RegionId::new(3, 99)],
+            ),
+            (true, vec![RegionId::new(4, 99)], vec![RegionId::new(4, 99)]),
+        ];
+        assert_eq!(sorted_calls, expected_calls);
+        for call in &calls {
+            assert_eq!(call.timeout, Duration::from_secs(9));
+            assert!(
+                call.region_routes_override
+                    .values()
+                    .all(|(leader, _)| leader == &peer)
+            );
+        }
+
+        let tracker = env.scheduler.region_gc_tracker.lock().await;
+        for region_id in &expected_all {
+            assert!(tracker.contains_key(region_id));
+            assert!(tracker[region_id].last_full_listing_time.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_process_datanode_gc_chunk_failure_retries_whole_chunk_and_continues() {
+        let mut env = TestEnv::new();
+        let peer = Peer::new(1, "");
+        let fast_regions = [
+            RegionId::new(1, 1),
+            RegionId::new(1, 2),
+            RegionId::new(2, 1),
+            RegionId::new(3, 1),
+            RegionId::new(4, 1),
+        ];
+        let dropped = RegionId::new(5, 99);
+        let mut candidates: Vec<(TableId, GcCandidate)> = fast_regions
+            .iter()
+            .map(|&region_id| (region_id.table_id(), dropped_candidate(region_id)))
+            .collect();
+        candidates.push((dropped.table_id(), dropped_candidate(dropped)));
+
+        let gc_reports: HashMap<RegionId, GcReport> = fast_regions
+            .iter()
+            .copied()
+            .chain(std::iter::once(dropped))
+            .map(|region_id| (region_id, new_empty_report_with([region_id])))
+            .collect();
+        *env.ctx.gc_reports.lock().unwrap() = gc_reports;
+        env.ctx.gc_regions_per_region_errors.lock().unwrap().insert(
+            fast_regions[0],
+            crate::error::UnexpectedSnafu {
+                violated: "simulated chunk failure".to_string(),
+            }
+            .build(),
+        );
+        env.scheduler.config.max_concurrent_tables = 2;
+        env.scheduler.config.mailbox_timeout = Duration::from_secs(7);
+
+        let mut overrides = Region2Peers::new();
+        overrides.insert(dropped, (peer.clone(), Vec::new()));
+        let report = env
+            .scheduler
+            .process_datanode_gc(
+                peer,
+                candidates,
+                HashSet::from([dropped]),
+                overrides,
+                ProcedureContext::default(),
+            )
+            .await
+            .unwrap();
+
+        let failed_chunk = HashSet::from([
+            RegionId::new(1, 1),
+            RegionId::new(1, 2),
+            RegionId::new(2, 1),
+        ]);
+        let later_successes = HashSet::from([RegionId::new(3, 1), RegionId::new(4, 1), dropped]);
+        assert_eq!(report.need_retry_regions, failed_chunk);
+        assert_eq!(report.processed_regions, later_successes);
+        assert_eq!(
+            report.deleted_files.keys().copied().collect::<HashSet<_>>(),
+            later_successes
+        );
+
+        let calls = env.ctx.dispatch_log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert!(!calls[0].full);
+        assert!(!calls[1].full);
+        assert!(calls[2].full);
+        assert_eq!(
+            calls[0].region_ids.iter().copied().collect::<HashSet<_>>(),
+            failed_chunk
+        );
+        assert!(
+            calls[0].region_ids.len() > 1
+                && calls[0]
+                    .region_ids
+                    .iter()
+                    .all(|region_id| report.need_retry_regions.contains(region_id)),
+            "a failed chunk must retry every region it contains"
+        );
+        assert_eq!(
+            calls[1].region_ids.iter().copied().collect::<HashSet<_>>(),
+            HashSet::from([RegionId::new(3, 1), RegionId::new(4, 1)])
+        );
+        assert_eq!(calls[2].region_ids, vec![dropped]);
+        assert!(calls[0].region_routes_override.is_empty());
+        assert!(calls[1].region_routes_override.is_empty());
+        assert_eq!(
+            calls[2]
+                .region_routes_override
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
+            HashSet::from([dropped])
+        );
+        for call in &calls {
+            assert_eq!(call.timeout, Duration::from_secs(7));
+        }
+        let dispatched: Vec<RegionId> = calls
+            .iter()
+            .flat_map(|call| call.region_ids.iter().copied())
+            .collect();
+        assert_eq!(
+            dispatched.iter().copied().collect::<HashSet<_>>(),
+            failed_chunk
+                .union(&later_successes)
+                .copied()
+                .collect::<HashSet<_>>()
+        );
+        assert_eq!(dispatched.len(), failed_chunk.len() + later_successes.len());
+    }
+
+    #[tokio::test]
+    async fn test_parallel_process_datanodes_uses_datanode_concurrency_limit() {
+        let mut env = TestEnv::new();
+        env.scheduler.config = GcSchedulerOptions {
+            max_concurrent_tables: 10,
+            max_concurrent_datanodes: Some(4),
+            ..Default::default()
+        };
+        let peers: Vec<Peer> = (1..=6).map(|id| Peer::new(id, "")).collect();
+        let mut datanode_to_candidates = HashMap::new();
+        let mut gc_reports = HashMap::new();
+        let mut expected_regions = HashSet::new();
+        for (idx, peer) in peers.iter().enumerate() {
+            let table_id = (idx + 1) as TableId;
+            let region_id = RegionId::new(table_id, 1);
+            datanode_to_candidates
+                .insert(peer.clone(), vec![(table_id, dropped_candidate(region_id))]);
+            gc_reports.insert(region_id, new_empty_report_with([region_id]));
+            expected_regions.insert(region_id);
+        }
+        *env.ctx.gc_reports.lock().unwrap() = gc_reports;
+        let release = Arc::new(Semaphore::new(0));
+        *env.ctx.gc_regions_gate.lock().unwrap() = Some(release.clone());
+
+        let ctx = env.ctx.clone();
+        let gc = env.scheduler.parallel_process_datanodes(
+            datanode_to_candidates,
+            HashMap::new(),
+            HashMap::new(),
+            ProcedureContext::default(),
+        );
+        tokio::pin!(gc);
+        assert!(futures::poll!(gc.as_mut()).is_pending());
+        assert_eq!(ctx.dispatch_log.lock().unwrap().len(), 4);
+
+        release.add_permits(6);
+        let report = gc.await;
+        let GcJobReport::PerDatanode {
+            per_datanode_reports,
+            failed_datanodes,
+        } = report
+        else {
+            panic!("expected per-datanode report");
+        };
+        assert!(failed_datanodes.is_empty());
+        assert_eq!(per_datanode_reports.len(), peers.len());
+        let processed: HashSet<RegionId> = per_datanode_reports
+            .values()
+            .flat_map(|report| report.processed_regions.iter().copied())
+            .collect();
+        assert_eq!(processed, expected_regions);
+        let calls = ctx.dispatch_log.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        let called: HashSet<RegionId> = calls
+            .iter()
+            .flat_map(|call| call.region_ids.iter().copied())
+            .collect();
+        assert_eq!(called, expected_regions);
     }
 }

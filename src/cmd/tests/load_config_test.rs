@@ -37,6 +37,7 @@ use flow::FlownodeOptions;
 use frontend::frontend::FrontendOptions;
 use frontend::service_config::PendingRowsBatcherOptions;
 use meta_client::MetaClientOptions;
+use meta_srv::gc::GcSchedulerOptions;
 use meta_srv::metasrv::{BackendImpl, MetasrvOptions};
 use meta_srv::selector::SelectorType;
 use metric_engine::config::EngineConfig as MetricEngineConfig;
@@ -722,11 +723,34 @@ fn test_load_metasrv_example_config() {
                 watch: false,
             }),
             meta_schema_name: Some("greptime_schema".to_string()),
+            gc: GcSchedulerOptions {
+                max_concurrent_datanodes: Some(4),
+                ..Default::default()
+            },
             ..Default::default()
         },
         ..Default::default()
     };
     similar_asserts::assert_eq!(options, expected);
+}
+
+#[test]
+fn test_load_metasrv_gc_legacy_concurrency_falls_back_to_tables() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[gc]\nenable = true\nmax_concurrent_tables = 3\n",
+    )
+    .unwrap();
+
+    let options =
+        GreptimeOptions::<MetasrvOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let gc = &options.component.gc;
+    assert_eq!(gc.max_concurrent_tables, 3);
+    assert_eq!(gc.max_concurrent_datanodes, None);
+    assert_eq!(gc.effective_max_concurrent_datanodes(), 3);
+    assert!(gc.validate().is_ok());
 }
 
 #[test]
