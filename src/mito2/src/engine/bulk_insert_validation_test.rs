@@ -82,6 +82,11 @@ fn bulk_insert(region_id: RegionId, columns: Vec<(Field, ArrayRef)>) -> RegionBu
     }
 }
 
+fn last_entry_id(engine: &MitoEngine, region_id: RegionId) -> u64 {
+    let region = engine.find_region(region_id).unwrap();
+    region.version_control.current().last_entry_id
+}
+
 async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
     let stream = engine
         .scan_to_stream(region_id, ScanRequest::default())
@@ -165,13 +170,18 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
                 })
             }
         };
+        let entry_id_before_refused = last_entry_id(&engine, region_id);
         let error = engine
             .handle_request(region_id, request(&malformed))
             .await
             .unwrap_err();
         assert_eq!(StatusCode::InvalidArguments, error.status_code());
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
-        // Byte validation follows WAL append; replay must also discard the malformed batch.
+        assert_eq!(
+            entry_id_before_refused,
+            last_entry_id(&engine, region_id),
+            "bulk: {bulk}, the malformed batch reached the WAL"
+        );
         reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
         engine
@@ -184,6 +194,49 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
         assert_eq!(2, scan_num_rows(&engine, region_id).await);
         engine.stop().await.unwrap();
     }
+}
+
+/// No time partition holds the largest timestamp, so a batch with it is refused before the WAL
+/// append, and none of its rows is stored.
+#[tokio::test]
+async fn test_bulk_insert_refuses_largest_timestamp_before_wal() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let entry_id_before_refused = last_entry_id(&engine, region_id);
+    let largest_ts = column(
+        "ts",
+        Arc::new(TimestampMillisecondArray::from(vec![0, i64::MAX])),
+    );
+    let error = engine
+        .handle_request(
+            region_id,
+            bulk_request(region_id, vec![tag(), field(), largest_ts]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        error.status_code(),
+        "{error:?}"
+    );
+    assert_eq!(
+        entry_id_before_refused,
+        last_entry_id(&engine, region_id),
+        "the refused batch reached the WAL: {error:?}"
+    );
+    assert_eq!(0, scan_num_rows(&engine, region_id).await);
+
+    reopen_region(&engine, region_id, table_dir, true, options).await;
+    assert_eq!(0, scan_num_rows(&engine, region_id).await);
 }
 
 /// Batches that do not match the region schema are rejected before they are

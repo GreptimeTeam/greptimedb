@@ -598,8 +598,7 @@ async fn test_replay_keeps_acknowledged_row_after_time_window_grows() {
 }
 
 /// Rows are readable up to both ends of the time index, whose partitions are cut there. The
-/// largest timestamp is refused, but its write is in the WAL already and must not stop the region
-/// from opening.
+/// largest timestamp is refused before the WAL append, so a replay never meets it.
 #[rstest::rstest]
 #[tokio::test]
 async fn test_rows_at_time_index_limits_survive_restart(#[values(false, true)] flat_format: bool) {
@@ -632,12 +631,22 @@ async fn test_rows_at_time_index_limits_survive_restart(#[values(false, true)] f
         .await
         .unwrap();
     assert_eq!(rows.len(), written.affected_rows);
+    let last_entry_id = |engine: &MitoEngine| {
+        let region = engine.find_region(region_id).unwrap();
+        region.version_control.current().last_entry_id
+    };
+    let entry_id_before_refused = last_entry_id(&engine);
     for refused in [&[("max", i64::MAX)][..], &[("one", 1), ("max", i64::MAX)]] {
         let error = engine
             .handle_request(region_id, put(&schema, refused))
             .await
             .unwrap_err();
         assert_eq!(StatusCode::InvalidArguments, error.status_code());
+        assert_eq!(
+            entry_id_before_refused,
+            last_entry_id(&engine),
+            "a refused write reached the WAL: {error:?}"
+        );
     }
     let expected = ["max-1", "min", "min+1", "zero"];
     assert_eq!(expected, stored_tags(&engine, region_id).await[..]);
