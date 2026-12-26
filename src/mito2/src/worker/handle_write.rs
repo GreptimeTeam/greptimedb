@@ -1510,7 +1510,7 @@ pub(crate) mod tests {
         skip_wal: bool,
     ) -> (RegionWriteCtx, oneshot::Receiver<Result<AffectedRows>>) {
         let version_control = Arc::new(VersionControlBuilder::new().build());
-        ctx_with_provider(
+        new_region_ctx_with_provider(
             region_id,
             &version_control,
             Provider::raft_engine_provider(region_id.as_u64()),
@@ -1518,7 +1518,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn ctx_with_provider(
+    fn new_region_ctx_with_provider(
         region_id: RegionId,
         version_control: &crate::region::version::VersionControlRef,
         provider: Provider,
@@ -1647,7 +1647,7 @@ pub(crate) mod tests {
             let id = RegionId::new(1, region_number);
             let vc = Arc::new(VersionControlBuilder::new().build());
             let provider = Provider::object_store_provider(id, prefix.clone());
-            let (ctx, mut rx) = ctx_with_provider(id, &vc, provider, false);
+            let (ctx, mut rx) = new_region_ctx_with_provider(id, &vc, provider, false);
             let wal = &wal;
             // Unconstrained, so that only the store can suspend the submission.
             let mut owner = Box::pin(tokio::task::unconstrained(async move {
@@ -2019,7 +2019,6 @@ pub(crate) mod tests {
         assert_eq!(0, batches.get());
     }
 
-    /// Checks that the waiter gets the error of building the WAL entry of `failing_region`.
     async fn check_build_entry_error(
         rx: oneshot::Receiver<Result<AffectedRows>>,
         failing_region: RegionId,
