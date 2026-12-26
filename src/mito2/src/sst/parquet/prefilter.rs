@@ -344,7 +344,7 @@ pub(crate) fn build_bulk_filter_plan(
 /// full projection).
 ///
 /// The prefilter pass is *best-effort pruning*: a physical-filter predicate is silently
-/// dropped when [`PhysicalFilterContext::new_opt`] returns `None` (column not in the
+/// dropped when [`PhysicalFilterContext::new_opt_with_bindings`] returns `None` (column not in the
 /// projected arrow schema). This is safe because the DataFusion `FilterExec` above the
 /// reader always re-applies the original predicate, so the prefilter pass is purely a
 /// pruning hint.
@@ -458,10 +458,6 @@ pub(crate) fn build_reader_filter_plan(
                 continue;
             }
 
-            if is_bound {
-                continue;
-            }
-
             // Otherwise try to filter through encoded-PK matching.
             if need_pk_prefilter && filter_ctx.semantic_type() == SemanticType::Tag {
                 primary_key_filters.push(filter.clone());
@@ -476,20 +472,17 @@ pub(crate) fn build_reader_filter_plan(
             continue;
         }
 
-        // Best-effort physical-filter prefilter (see fn-level doc): `new_opt`
+        // Best-effort physical-filter prefilter (see fn-level doc): `new_opt_with_bindings`
         // returning `None` means the column is not in the projected arrow
         // schema, and dropping the predicate is safe because the upper
         // `FilterExec` re-applies it.
-        let physical_filter = match bindings {
-            Some(bindings) => PhysicalFilterContext::new_opt_with_bindings(
-                metadata,
-                expected_metadata,
-                read_format,
-                expr,
-                Some(bindings),
-            ),
-            None => PhysicalFilterContext::new_opt(metadata, expected_metadata, read_format, expr),
-        };
+        let physical_filter = PhysicalFilterContext::new_opt_with_bindings(
+            metadata,
+            expected_metadata,
+            read_format,
+            expr,
+            bindings,
+        );
         if let Some(filter) = physical_filter
             && can_direct_prefilter(filter.semantic_type())
         {

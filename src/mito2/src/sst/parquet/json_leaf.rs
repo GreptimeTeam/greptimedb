@@ -124,10 +124,6 @@ pub(crate) struct JsonLeafBindings {
 }
 
 impl JsonLeafBindings {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.bindings.is_empty()
-    }
-
     pub(crate) fn by_name(&self, name: &str) -> Option<&JsonLeafBinding> {
         self.by_name
             .get(name)

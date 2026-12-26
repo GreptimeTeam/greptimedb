@@ -1434,8 +1434,8 @@ impl ParquetReaderBuilder {
             skip_fields,
         );
         let stats = match bindings {
-            Some(bindings) if !bindings.is_empty() => stats.with_bindings(bindings),
-            _ => stats,
+            Some(bindings) => stats.with_bindings(bindings),
+            None => stats,
         };
         let prune_schema = self
             .expected_metadata
@@ -1443,7 +1443,7 @@ impl ParquetReaderBuilder {
             .map(|meta| meta.schema.arrow_schema())
             .unwrap_or_else(|| region_meta.schema.arrow_schema());
         let prune_schema = match bindings {
-            Some(bindings) if !bindings.is_empty() => {
+            Some(bindings) => {
                 let fields = prune_schema
                     .fields()
                     .iter()
@@ -1455,7 +1455,7 @@ impl ParquetReaderBuilder {
                     prune_schema.metadata().clone(),
                 ))
             }
-            _ => prune_schema.clone(),
+            None => prune_schema.clone(),
         };
 
         // Here we use the schema of the SST to build the physical expression. If the column
@@ -2317,6 +2317,7 @@ impl PhysicalFilterContext {
     ///
     /// Returns None if the expression doesn't reference exactly one column or the
     /// column to filter doesn't exist in the SST metadata or the expected metadata.
+    #[cfg(test)]
     pub(crate) fn new_opt(
         sst_meta: &RegionMetadataRef,
         expected_meta: Option<&RegionMetadata>,
@@ -2394,7 +2395,7 @@ impl PhysicalFilterContext {
 
     /// Creates a context for a producer-owned dynamic filter.
     ///
-    /// Unlike [`Self::new_opt`], the expression is built by the producer (for example a
+    /// Unlike [`Self::new_opt_with_bindings`], the expression is built by the producer (for example a
     /// single-key `HashJoin`) against its own input schema, so this constructor admits only
     /// filters whose declared dependencies are the filter column itself, and rebinds that
     /// column to the single-column prefilter schema. It does not restrict the shape of the
@@ -6712,6 +6713,63 @@ mod tests {
             assert_eq!(expected, groups);
             assert_eq!(cache_miss, metrics.minmax_cache_miss);
             assert_eq!(cache_hit, metrics.minmax_cache_hit);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_json_leaf_bindings_stay_out_of_remaining_filters() {
+        let sst = json_leaf_behavior_no_stats_sst().await;
+        let leaf_predicate = || json_leaf_i("i").eq(lit(ScalarValue::Int64(Some(50))));
+        let missing_leaf = || json_leaf_i("missing").eq(lit(ScalarValue::Int64(Some(1))));
+
+        for (enabled, over_budget, prefilter, remaining) in [
+            (false, false, false, 1),
+            (true, false, true, 1),
+            (true, true, false, 8),
+        ] {
+            let mut exprs = vec![
+                leaf_predicate(),
+                missing_leaf(),
+                col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(2), None))),
+            ];
+            if over_budget {
+                exprs.extend([
+                    col("ord_i").gt(lit(ScalarValue::Int64(Some(0)))),
+                    col("ord_u").gt(lit(ScalarValue::UInt64(Some(0)))),
+                    col("ord_f").gt(lit(ScalarValue::Float64(Some(-100.0)))),
+                    col("ord_s").gt_eq(lit(ScalarValue::Utf8(Some("a".to_string())))),
+                    col("ord_b").eq(lit(ScalarValue::Boolean(Some(true)))),
+                    col("ord_n").gt(lit(ScalarValue::Int64(Some(0)))),
+                    col("ord_code").gt(lit(ScalarValue::Int64(Some(0)))),
+                ]);
+            }
+            let predicate = Predicate::new(exprs);
+            let mut metrics = ReaderMetrics::default();
+            let (context, _) =
+                json_leaf_builder(&sst, predicate, json_leaf_full_read_columns(&sst))
+                    .enable_predicate_prefilter(enabled)
+                    .postpone_time_index_filter(true)
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                prefilter,
+                context.reader_builder().prefilter_builder.is_some()
+            );
+            assert_eq!(remaining, context.filters().len());
+            assert!(
+                context
+                    .filters()
+                    .iter()
+                    .all(|filter| filter.leaf_binding().is_none())
+            );
+            assert!(
+                context
+                    .filters()
+                    .iter()
+                    .any(|filter| filter.semantic_type() == SemanticType::Timestamp)
+            );
         }
     }
 
