@@ -215,7 +215,8 @@ pub enum IdentityCompletion {
 /// cannot disagree about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputRead {
-    /// The consumer reads frames: the child is executed and its frames are decoded here.
+    /// The consumer reads frames: an evaluated or raw child that can hand its chunks over is read
+    /// that way, and every other child is executed and its frames are decoded here.
     Frames,
     /// The consumer reads chunks: the child is asked for its chunks when it can hand them over, and
     /// decoded here only when it cannot.
@@ -249,14 +250,22 @@ fn routed_input(
     partition: usize,
     context: &Arc<TaskContext>,
 ) -> DataFusionResult<RoutedInput> {
-    if let Some(plan) = hand_over {
+    let chunks = match hand_over {
+        Some(plan) => Some(plan.execute_series(partition, Arc::clone(context))?),
+        None if content == FrameContent::Raw => {
+            crate::extension_plan::raw_series_source::typed_scan_chunks(
+                input.as_ref(),
+                partition,
+                context,
+            )?
+        }
+        None => None,
+    };
+    if let Some(chunks) = chunks {
         // A handed-over stream is checked against the order its own plan declares, exactly as a
         // decoded frame is: this node narrows what it publishes, but the child's promise is what its
         // chunks were produced under, and a chain that breaks it has to be refused here too.
-        let chunks = checked_series_stream(
-            plan.execute_series(partition, Arc::clone(context))?,
-            declared_ordering,
-        );
+        let chunks = checked_series_stream(chunks, declared_ordering);
         return Ok(match content {
             FrameContent::Evaluated => {
                 RoutedInput::Evaluated(Box::pin(HeldSeriesCharges::evaluated(chunks)))
@@ -1245,9 +1254,13 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // Raw frames can be packed from the merged chunks. Aggregate-state frame
-        // output forwards the child's state batches directly.
-        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+        // Evaluated and raw publications are both values this node routes and re-declares as
+        // frames, so a child that can hand its chunks over is read that way even when this output
+        // publishes frames. Aggregate-state frame output forwards the child's state batches
+        // directly.
+        let hand_over = if read == InputRead::Chunks
+            || matches!(content, FrameContent::Raw | FrameContent::Evaluated)
+        {
             series_execution_plan(input.as_ref())
         } else {
             None

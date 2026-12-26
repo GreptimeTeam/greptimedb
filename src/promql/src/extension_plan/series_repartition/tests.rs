@@ -7164,6 +7164,41 @@ async fn the_child_is_read_the_way_the_consumer_reads_this_node() {
     );
 }
 
+/// A nested router's evaluated frame output reads a child that hands chunks over as chunks, not by
+/// packing the child's publication into frames and decoding it again.
+///
+/// The inner router records the way its read was opened: `Chunks` is the direct handover, while
+/// the frame path opened it as `Frames`. The output is the series the inner publication carries.
+#[tokio::test]
+async fn evaluated_frame_output_reads_a_chunk_child_without_packing_frames() {
+    let first = labels("evaluated-child-first");
+    let second = labels("evaluated-child-second");
+    let inner = node(
+        scripted(vec![vec![
+            Step::chunk(chunk(first.clone(), 0, 2, false)),
+            Step::chunk(chunk(first.clone(), 2, 1, true)),
+            Step::chunk(chunk(second.clone(), 0, 1, true)),
+        ]]),
+        1,
+    );
+    let outer: Arc<dyn ExecutionPlan> = Arc::new(
+        SeriesRepartitionExec::try_new(inner.clone(), 1).expect("the evaluated frame routes"),
+    );
+    let context = SessionContext::default().task_ctx();
+    let output = drain(&outer, &context).await;
+    let chunks = output
+        .into_iter()
+        .next()
+        .expect("one output")
+        .expect("the output decodes");
+    assert_output_contract(&chunks, &[(first, vec![0, 1, 2]), (second, vec![0])]);
+    assert_eq!(
+        InputRead::Chunks,
+        execution(&inner).read,
+        "the frame output read the child's chunks instead of packing and decoding its frames"
+    );
+}
+
 /// A merged field is charged for every segment it is made of. An inner router folds two pieces of one
 /// identity into a field of two dense segments, which has no single dense view. The charge is read
 /// after the inner publication is dropped and before the outer queue is consumed, so the pool counts
