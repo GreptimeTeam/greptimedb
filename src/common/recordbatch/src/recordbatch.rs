@@ -381,7 +381,7 @@ pub fn raw_series_chunk_memory_size(chunk: &RawSeriesChunk) -> usize {
 /// This is `array.to_data().get_slice_memory_size()`, with the full buffer size as a conservative
 /// fallback when Arrow cannot calculate the slice size. Flat columns are measured from their typed
 /// array (see [`flat_slice_memory_size`]) so that no `ArrayData` is materialized for them.
-fn logical_column_memory_size(array: &dyn Array) -> usize {
+pub(crate) fn logical_column_memory_size(array: &dyn Array) -> usize {
     flat_slice_memory_size(array).unwrap_or_else(|| {
         array
             .to_data()

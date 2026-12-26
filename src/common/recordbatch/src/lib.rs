@@ -19,6 +19,7 @@ pub mod ext;
 pub mod filter;
 mod memory;
 pub mod recordbatch;
+mod shared_dictionary;
 pub mod util;
 
 use std::fmt::{self, Write};
@@ -55,6 +56,7 @@ use snafu::{ResultExt, ensure};
 
 use crate::error::{ArrowComputeSnafu, NewDfRecordBatchSnafu};
 pub use crate::memory::QueryMemoryReservation;
+use crate::shared_dictionary::SharedDictionaries;
 
 pub trait RecordBatchStream: Stream<Item = Result<RecordBatch>> {
     fn name(&self) -> &str {
@@ -906,6 +908,7 @@ impl MemoryMetrics for CallbackMemoryMetrics {
 pub struct MemoryTrackedStream {
     inner: SendableRecordBatchStream,
     tracker: StreamMemoryTracker,
+    dictionaries: SharedDictionaries,
 }
 
 impl MemoryTrackedStream {
@@ -913,11 +916,12 @@ impl MemoryTrackedStream {
         Self {
             inner,
             tracker: tracker.new_stream_tracker(),
+            dictionaries: SharedDictionaries::default(),
         }
     }
 
     fn track_batch(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
-        let additional = batch.logical_slice_memory_size();
+        let additional = self.dictionaries.logical_slice_memory_size(&batch);
         if let Err(error) = self.tracker.try_track(additional) {
             self.tracker.inc_rejected();
             return Err(error);
