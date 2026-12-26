@@ -12,11 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use arrow_array::ArrayRef;
+use arrow::array::NullBufferBuilder;
+use arrow::buffer::Buffer;
+use arrow_array::builder::{BinaryBuilder, BinaryViewBuilder, UInt32Builder};
+use arrow_array::types::UInt32Type;
+use arrow_array::{ArrayRef, BinaryViewArray, DictionaryArray, StructArray};
 use arrow_schema::{ArrowError, DataType, Field};
-use parquet_variant::{ObjectFieldBuilder, Variant, VariantBuilderExt, VariantDecimal16};
+use parquet_variant::{
+    BuilderSpecificState, ListBuilder, MetadataBuilder, ObjectBuilder, ObjectFieldBuilder,
+    ParentState, ValueBuilder, Variant, VariantBuilderExt, VariantDecimal16,
+    WritableMetadataBuilder,
+};
 #[cfg(test)]
 use parquet_variant_compute::VariantArrayBuilder;
 use parquet_variant_compute::{VariantArray, VariantType};
@@ -25,6 +37,394 @@ use snafu::ResultExt;
 
 use crate::error::{ArrowComputeSnafu, Result};
 use crate::json::value::{JsonNumber, JsonVariant, JsonVariantRef, decode_json_variant};
+
+/// Encodes JSON2 remainders and their in-memory path shapes together.
+pub(crate) struct ShapedVariantBuilder {
+    metadata: WritableMetadataBuilder,
+    metadata_ranges: Vec<(usize, usize)>,
+    values: ValueBuilder,
+    value_offsets: Vec<usize>,
+    nulls: NullBufferBuilder,
+    shape_keys: UInt32Builder,
+    shape_values: BinaryBuilder,
+    shape_index: HashMap<u64, Vec<u32>>,
+    shape_hasher: RandomState,
+}
+
+impl ShapedVariantBuilder {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            metadata: WritableMetadataBuilder::default(),
+            metadata_ranges: Vec::with_capacity(capacity),
+            values: ValueBuilder::new(),
+            value_offsets: Vec::with_capacity(capacity),
+            nulls: NullBufferBuilder::new(capacity),
+            shape_keys: UInt32Builder::with_capacity(capacity),
+            shape_values: BinaryBuilder::new(),
+            shape_index: HashMap::new(),
+            shape_hasher: RandomState::new(),
+        }
+    }
+
+    pub(crate) fn append_null(&mut self) {
+        let offset = self.metadata.offset();
+        self.metadata_ranges.push((offset, offset));
+        self.value_offsets.push(self.values.offset());
+        self.nulls.append_null();
+        self.shape_keys.append_null();
+    }
+
+    pub(crate) fn append_ref(
+        &mut self,
+        value: &JsonVariantRef<'_>,
+    ) -> std::result::Result<(), ArrowError> {
+        self.append_inner(|builder, shape| append_shaped_ref(builder, value, shape))
+    }
+
+    pub(crate) fn append(&mut self, value: &JsonVariant) -> std::result::Result<(), ArrowError> {
+        self.append_inner(|builder, shape| append_shaped_owned(builder, value, shape))
+    }
+
+    fn append_inner(
+        &mut self,
+        append: impl FnOnce(
+            &mut ShapedRowBuilder<'_>,
+            &RefCell<Option<Vec<u8>>>,
+        ) -> std::result::Result<(), ArrowError>,
+    ) -> std::result::Result<(), ArrowError> {
+        let shape = RefCell::new(Some(Vec::new()));
+        let metadata_start = self.metadata.offset();
+        let result = {
+            let mut metadata = ShapedMetadataBuilder {
+                inner: &mut self.metadata,
+                shape: &shape,
+            };
+            let mut row = ShapedRowBuilder {
+                values: &mut self.values,
+                metadata: &mut metadata,
+                value_offsets: &mut self.value_offsets,
+                nulls: &mut self.nulls,
+            };
+            append(&mut row, &shape)
+        };
+        if let Err(error) = result {
+            // Rollback truncates field names but does not reset the metadata sort flag.
+            self.metadata.finish();
+            return Err(error);
+        }
+        self.metadata_ranges
+            .push((metadata_start, self.metadata.finish()));
+        self.append_shape(shape.into_inner());
+        Ok(())
+    }
+
+    fn append_shape(&mut self, shape: Option<Vec<u8>>) {
+        let Some(shape) = shape else {
+            self.shape_keys.append_null();
+            return;
+        };
+        let hash = self.shape_hasher.hash_one(&shape);
+        if let Some(ids) = self.shape_index.get(&hash) {
+            let offsets = self.shape_values.offsets_slice();
+            let bytes = self.shape_values.values_slice();
+            for &id in ids {
+                let index = id as usize;
+                let start = offsets[index] as usize;
+                let end = offsets[index + 1] as usize;
+                if bytes.get(start..end) == Some(shape.as_slice()) {
+                    self.shape_keys.append_value(id);
+                    return;
+                }
+            }
+        }
+        let Some(id) = shape_dictionary_id(
+            self.shape_values.offsets_slice().len() - 1,
+            self.shape_values.values_slice().len(),
+            shape.len(),
+        ) else {
+            self.shape_keys.append_null();
+            return;
+        };
+        self.shape_values.append_value(&shape);
+        self.shape_index.entry(hash).or_default().push(id);
+        self.shape_keys.append_value(id);
+    }
+
+    pub(crate) fn build(mut self) -> (ArrayRef, ArrayRef) {
+        let metadata = binary_views_from_ranges(self.metadata.into_inner(), self.metadata_ranges);
+        let mut start = 0;
+        let value_ranges = self.value_offsets.into_iter().map(|end| {
+            let range = (start, end);
+            start = end;
+            range
+        });
+        let values = binary_views_from_ranges(self.values.into_inner(), value_ranges);
+        let fields = vec![
+            Field::new("metadata", DataType::BinaryView, false),
+            Field::new("value", DataType::BinaryView, false),
+        ];
+        let variant = StructArray::new(
+            fields.into(),
+            vec![Arc::new(metadata), Arc::new(values)],
+            self.nulls.finish(),
+        );
+        let shape = DictionaryArray::<UInt32Type>::new(
+            self.shape_keys.finish(),
+            Arc::new(self.shape_values.finish()),
+        );
+        (Arc::new(variant), Arc::new(shape))
+    }
+}
+
+fn binary_views_from_ranges(
+    bytes: Vec<u8>,
+    ranges: impl IntoIterator<Item = (usize, usize)>,
+) -> BinaryViewArray {
+    let ranges = ranges.into_iter();
+    let mut builder = BinaryViewBuilder::with_capacity(ranges.size_hint().0);
+    if bytes.len() >= u32::MAX as usize {
+        for (start, end) in ranges {
+            builder.append_value(&bytes[start..end]);
+        }
+    } else {
+        let bytes = Buffer::from_vec(bytes);
+        let block = builder.append_block(bytes.clone());
+        for (start, end) in ranges {
+            if builder
+                .try_append_view(block, start as u32, (end - start) as u32)
+                .is_err()
+            {
+                builder.append_value(&bytes.as_slice()[start..end]);
+            }
+        }
+    }
+    builder.finish()
+}
+
+fn shape_dictionary_id(count: usize, bytes: usize, added: usize) -> Option<u32> {
+    if bytes.checked_add(added)? > i32::MAX as usize {
+        return None;
+    }
+    u32::try_from(count).ok()
+}
+
+#[derive(Debug)]
+struct ShapedMetadataBuilder<'a> {
+    inner: &'a mut WritableMetadataBuilder,
+    shape: &'a RefCell<Option<Vec<u8>>>,
+}
+
+impl MetadataBuilder for ShapedMetadataBuilder<'_> {
+    fn try_upsert_field_name(&mut self, name: &str) -> std::result::Result<u32, ArrowError> {
+        let id = self.inner.try_upsert_field_name(name)?;
+        push_shape_uint(self.shape, id as usize);
+        Ok(id)
+    }
+
+    fn field_name(&self, id: usize) -> &str {
+        self.inner.field_name(id)
+    }
+
+    fn num_field_names(&self) -> usize {
+        self.inner.num_field_names()
+    }
+
+    fn truncate_field_names(&mut self, size: usize) {
+        self.inner.truncate_field_names(size);
+    }
+
+    fn finish(&mut self) -> usize {
+        self.inner.finish()
+    }
+}
+
+#[derive(Debug)]
+struct ShapedRowState<'a> {
+    value_offsets: &'a mut Vec<usize>,
+    nulls: &'a mut NullBufferBuilder,
+}
+
+impl BuilderSpecificState for ShapedRowState<'_> {
+    fn finish(&mut self, _metadata: &mut dyn MetadataBuilder, values: &mut ValueBuilder) {
+        self.value_offsets.push(values.offset());
+        self.nulls.append_non_null();
+    }
+}
+
+struct ShapedRowBuilder<'a> {
+    values: &'a mut ValueBuilder,
+    metadata: &'a mut dyn MetadataBuilder,
+    value_offsets: &'a mut Vec<usize>,
+    nulls: &'a mut NullBufferBuilder,
+}
+
+impl ShapedRowBuilder<'_> {
+    fn parent_state(&mut self) -> ParentState<'_, ShapedRowState<'_>> {
+        ParentState::new(
+            self.values,
+            self.metadata,
+            ShapedRowState {
+                value_offsets: self.value_offsets,
+                nulls: self.nulls,
+            },
+        )
+    }
+}
+
+impl VariantBuilderExt for ShapedRowBuilder<'_> {
+    type State<'a>
+        = ShapedRowState<'a>
+    where
+        Self: 'a;
+
+    fn append_null(&mut self) {
+        self.append_value(Variant::Null);
+    }
+
+    fn append_value<'m, 'v>(&mut self, value: impl Into<Variant<'m, 'v>>) {
+        ValueBuilder::append_variant(self.parent_state(), value.into());
+    }
+
+    fn try_new_list(
+        &mut self,
+    ) -> std::result::Result<ListBuilder<'_, Self::State<'_>>, ArrowError> {
+        Ok(ListBuilder::new(self.parent_state(), false))
+    }
+
+    fn try_new_object(
+        &mut self,
+    ) -> std::result::Result<ObjectBuilder<'_, Self::State<'_>>, ArrowError> {
+        Ok(ObjectBuilder::new(self.parent_state(), false))
+    }
+}
+
+// Shape nodes: 0 = leaf, 2 = object (count, ID/node pairs), 3 = array (count, nodes).
+// Counts and metadata IDs are unsigned LEB128; shape keys are meaningful with their row's metadata.
+fn push_shape_bytes(shape: &RefCell<Option<Vec<u8>>>, bytes: &[u8]) {
+    let mut shape = shape.borrow_mut();
+    if let Some(buffer) = shape.as_mut() {
+        if buffer.try_reserve(bytes.len()).is_ok() {
+            buffer.extend_from_slice(bytes);
+        } else {
+            *shape = None;
+        }
+    }
+}
+
+fn push_shape_uint(shape: &RefCell<Option<Vec<u8>>>, mut value: usize) {
+    let mut bytes = [0; (usize::BITS as usize).div_ceil(7)];
+    let mut len = 0;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        bytes[len] = byte;
+        len += 1;
+        if value == 0 {
+            break;
+        }
+    }
+    push_shape_bytes(shape, &bytes[..len]);
+}
+
+fn push_shape_container(shape: &RefCell<Option<Vec<u8>>>, tag: u8, count: usize) {
+    if count == 0 {
+        push_shape_bytes(shape, &[0]);
+    } else {
+        push_shape_bytes(shape, &[tag]);
+        push_shape_uint(shape, count);
+    }
+}
+
+macro_rules! shaped_array {
+    ($builder:expr, $values:expr, $shape:expr, $append:ident) => {{
+        let mut list = $builder.try_new_list()?;
+        push_shape_container($shape, 3, $values.len());
+        for value in $values {
+            $append(&mut list, value, $shape)?;
+        }
+        list.finish();
+    }};
+}
+
+macro_rules! shaped_object {
+    ($builder:expr, $values:expr, $shape:expr, $append:ident) => {{
+        let mut object = $builder.try_new_object()?;
+        push_shape_container($shape, 2, $values.len());
+        for (name, value) in $values {
+            $append(
+                &mut ObjectFieldBuilder::new(name, &mut object),
+                value,
+                $shape,
+            )?;
+        }
+        object.finish();
+    }};
+}
+
+fn append_shaped_ref(
+    builder: &mut impl VariantBuilderExt,
+    value: &JsonVariantRef<'_>,
+    shape: &RefCell<Option<Vec<u8>>>,
+) -> std::result::Result<(), ArrowError> {
+    match value {
+        JsonVariantRef::Array(values) => shaped_array!(builder, values, shape, append_shaped_ref),
+        JsonVariantRef::Object(values) => shaped_object!(builder, values, shape, append_shaped_ref),
+        JsonVariantRef::Variant(bytes) => {
+            let value = decode_json_variant(bytes)
+                .map_err(|e| ArrowError::JsonError(format!("Failed to decode JSONB: {e}")))?;
+            append_shaped_value(builder, &value, shape)?;
+        }
+        _ => {
+            append_json_variant_ref(builder, value)?;
+            push_shape_bytes(shape, &[0]);
+        }
+    }
+    Ok(())
+}
+
+fn append_shaped_owned(
+    builder: &mut impl VariantBuilderExt,
+    value: &JsonVariant,
+    shape: &RefCell<Option<Vec<u8>>>,
+) -> std::result::Result<(), ArrowError> {
+    match value {
+        JsonVariant::Array(values) => shaped_array!(builder, values, shape, append_shaped_owned),
+        JsonVariant::Object(values) => shaped_object!(builder, values, shape, append_shaped_owned),
+        JsonVariant::Variant(bytes) => {
+            let value = decode_json_variant(bytes)
+                .map_err(|e| ArrowError::JsonError(format!("Failed to decode JSONB: {e}")))?;
+            append_shaped_value(builder, &value, shape)?;
+        }
+        _ => {
+            append_json_variant(builder, value)?;
+            push_shape_bytes(shape, &[0]);
+        }
+    }
+    Ok(())
+}
+
+fn append_shaped_value(
+    builder: &mut impl VariantBuilderExt,
+    value: &serde_json::Value,
+    shape: &RefCell<Option<Vec<u8>>>,
+) -> std::result::Result<(), ArrowError> {
+    match value {
+        serde_json::Value::Array(values) => {
+            shaped_array!(builder, values, shape, append_shaped_value)
+        }
+        serde_json::Value::Object(values) => {
+            shaped_object!(builder, values, shape, append_shaped_value)
+        }
+        _ => {
+            append_json_value(builder, value)?;
+            push_shape_bytes(shape, &[0]);
+        }
+    }
+    Ok(())
+}
 
 /// Returns the canonical Arrow field for an unshredded Parquet Variant array.
 pub fn variant_field(name: impl Into<String>, nullable: bool) -> Field {
@@ -240,7 +640,7 @@ mod tests {
 
     use arrow::buffer::NullBuffer;
     use arrow_array::builder::BinaryViewBuilder;
-    use arrow_array::{Array, BinaryViewArray, StructArray};
+    use arrow_array::{Array, BinaryArray, StructArray};
     use parquet_variant::{
         BuilderSpecificState, ListBuilder, MetadataBuilder, ObjectBuilder, ParentState,
         ValueBuilder, VariantMetadata, WritableMetadataBuilder,
@@ -249,6 +649,332 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::json::value::JsonValue;
+
+    fn shape_row(array: &DictionaryArray<UInt32Type>, index: usize) -> Option<&[u8]> {
+        if array.is_null(index) {
+            return None;
+        }
+        let values = array
+            .values()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        Some(values.value(array.keys().value(index) as usize))
+    }
+
+    #[test]
+    fn test_shaped_variant_matches_baseline_and_shares_shapes() {
+        let nested = json!({"a": [{"b": 1}, {"b": true}], "b": 2});
+        let nested_again = json!({"a": [{"b": 4}, {"b": false}], "b": 5});
+        let jsonb = jsonb::parse_value(nested.to_string().as_bytes())
+            .unwrap()
+            .to_vec();
+        let values = vec![
+            Some(JsonVariant::from(json!({"a": 1, "b": 2}))),
+            Some(JsonVariant::from(json!({"b": 3}))),
+            Some(JsonVariant::from(nested)),
+            Some(JsonVariant::from(json!({"a": {"b": [1, true]}, "b": 3}))),
+            Some(JsonVariant::from(nested_again)),
+            Some(JsonVariant::from(
+                json!([{"a": {"b": 1}}, {"a": {"b": 2}}, [{"a": false}], null]),
+            )),
+            Some(JsonVariant::from(json!({"a": 4}))),
+            None,
+            Some(JsonVariant::Null),
+            Some(JsonVariant::from(json!(42))),
+            Some(JsonVariant::from(json!("\u{503c}"))),
+            Some(JsonVariant::from(json!(u64::MAX))),
+            Some(JsonVariant::from(json!(1.5))),
+            Some(JsonVariant::from(
+                json!({"empty_array": [], "empty_object": {}}),
+            )),
+            Some(JsonVariant::Variant(jsonb)),
+            Some(JsonVariant::from(
+                json!({"a": null, "arr": [[], {}, null, 1]}),
+            )),
+        ];
+        let baseline = json_variants_to_variant(&values).unwrap();
+        let mut refs = ShapedVariantBuilder::new(values.len());
+        let mut owned = ShapedVariantBuilder::new(values.len());
+        for value in &values {
+            match value {
+                None => {
+                    refs.append_null();
+                    owned.append_null();
+                }
+                Some(value) => {
+                    let json_value = JsonValue::from(value.clone());
+                    let reference = json_value.as_ref();
+                    refs.append_ref(reference.variant()).unwrap();
+                    owned.append(value).unwrap();
+                }
+            }
+        }
+        let (ref_variant, ref_shape) = refs.build();
+        let (owned_variant, owned_shape) = owned.build();
+        assert_eq!(ref_variant.as_ref(), baseline.as_ref());
+        assert_eq!(owned_variant.as_ref(), baseline.as_ref());
+        assert_eq!(ref_shape.as_ref(), owned_shape.as_ref());
+        assert_eq!(
+            ref_shape.data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Binary))
+        );
+
+        let variants = VariantArray::try_new(ref_variant.as_ref()).unwrap();
+        let metadata = variants
+            .metadata_column()
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .unwrap();
+        let shapes = ref_shape
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(shape_row(shapes, 0), Some(&[2, 2, 0, 0, 1, 0][..]));
+        assert_eq!(
+            shape_row(shapes, 2),
+            Some(&[2, 2, 0, 3, 2, 2, 1, 1, 0, 2, 1, 1, 0, 1, 0][..])
+        );
+        assert_eq!(shape_row(shapes, 7), None);
+        assert_eq!(shape_row(shapes, 8), Some(&[0][..]));
+        assert_eq!(shape_row(shapes, 13), Some(&[2, 2, 0, 0, 1, 0][..]));
+        assert_eq!(
+            shape_row(shapes, 15),
+            Some(&[2, 2, 0, 0, 1, 3, 4, 0, 0, 0, 0][..])
+        );
+        assert_eq!(shapes.keys().value(2), shapes.keys().value(4));
+        assert_eq!(shapes.keys().value(2), shapes.keys().value(14));
+        assert_eq!(shapes.keys().value(1), shapes.keys().value(6));
+        assert_ne!(metadata.value(1), metadata.value(6));
+        assert_eq!(
+            VariantMetadata::try_new(metadata.value(1))
+                .unwrap()
+                .get(0)
+                .unwrap(),
+            "b"
+        );
+        assert_eq!(
+            VariantMetadata::try_new(metadata.value(6))
+                .unwrap()
+                .get(0)
+                .unwrap(),
+            "a"
+        );
+        assert_eq!(metadata.value(2), metadata.value(4));
+        assert_eq!(
+            variant_to_json_values(&ref_variant).unwrap(),
+            variant_to_json_values(&baseline).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_shaped_variant_reuses_long_buffers_after_error() {
+        let first = JsonVariant::from(json!({
+            "long_metadata_field_name_alpha": "a".repeat(128),
+            "second_long_metadata_field_alpha": {"nested": true},
+        }));
+        let last = JsonVariant::from(json!({
+            "long_metadata_field_name_omega": "z".repeat(160),
+            "second_long_metadata_field_omega": [1, {"nested": null}],
+        }));
+        let invalid = JsonVariant::Object(std::collections::BTreeMap::from([
+            (
+                "alpha_nested".to_string(),
+                JsonVariant::from(json!({"zulu_nested_field": 1})),
+            ),
+            (
+                "field_written_before_error".to_string(),
+                JsonVariant::from(1i64),
+            ),
+            (
+                "invalid".to_string(),
+                JsonVariant::Variant(b"not-json".to_vec()),
+            ),
+        ]));
+        let baseline =
+            json_variants_to_variant(&[Some(first.clone()), None, Some(last.clone())]).unwrap();
+        let baseline = VariantArray::try_new(baseline.as_ref()).unwrap();
+
+        let mut contiguous = ShapedVariantBuilder::new(3);
+        contiguous.append(&first).unwrap();
+        contiguous.append_null();
+        contiguous.append(&last).unwrap();
+        let (variants, _) = contiguous.build();
+        assert_eq!(variants.as_ref(), baseline.inner() as &dyn Array);
+        let variants = VariantArray::try_new(variants.as_ref()).unwrap();
+        for (actual, expected) in [
+            (variants.metadata_column(), baseline.metadata_column()),
+            (variants.value_column(), baseline.value_column()),
+        ] {
+            let actual = actual.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let expected = expected.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            assert!(actual.value(0).len() > 12);
+            assert!(actual.value(2).len() > 12);
+            for row in 0..3 {
+                assert_eq!(actual.value(row), expected.value(row));
+            }
+            assert_eq!(actual.data_buffers().len(), 1);
+            let buffer = actual.data_buffers()[0].as_slice();
+            let first_len = actual.value(0).len();
+            assert_eq!(&buffer[..first_len], expected.value(0));
+            assert_eq!(&buffer[first_len..], expected.value(2));
+        }
+
+        let empty = JsonVariant::from(json!({}));
+        let baseline = json_variants_to_variant(&[
+            Some(first.clone()),
+            None,
+            Some(empty.clone()),
+            Some(last.clone()),
+        ])
+        .unwrap();
+        let baseline = VariantArray::try_new(baseline.as_ref()).unwrap();
+        let ordered_invalid = JsonVariant::Object(std::collections::BTreeMap::from([
+            ("a".to_string(), JsonVariant::from(1i64)),
+            ("b".to_string(), JsonVariant::Variant(b"not-json".to_vec())),
+        ]));
+        let mut builder = ShapedVariantBuilder::new(4);
+        builder.append(&first).unwrap();
+        assert!(builder.append(&ordered_invalid).is_err());
+        builder.append_null();
+        builder.append(&empty).unwrap();
+        assert!(builder.append(&invalid).is_err());
+        builder.append(&last).unwrap();
+        let (variants, shapes) = builder.build();
+        assert_eq!(variants.as_ref(), baseline.inner() as &dyn Array);
+        assert!(shapes.is_null(1));
+        let variants = VariantArray::try_new(variants.as_ref()).unwrap();
+        for (actual, expected) in [
+            (variants.metadata_column(), baseline.metadata_column()),
+            (variants.value_column(), baseline.value_column()),
+        ] {
+            let actual = actual.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let expected = expected.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            assert_eq!(actual.data_buffers().len(), 1);
+            for row in 0..4 {
+                assert_eq!(actual.value(row), expected.value(row));
+            }
+        }
+    }
+
+    #[test]
+    fn test_shaped_variant_uleb_and_special_keys() {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("".to_string(), JsonVariant::Null);
+        fields.insert("[*]".to_string(), JsonVariant::from(json!({"0": []})));
+        for id in 0..130 {
+            fields.insert(format!("key_{id:03}"), JsonVariant::from(id as i64));
+        }
+        let value = JsonVariant::Object(fields);
+        let baseline = json_variants_to_variant(&[Some(value.clone())]).unwrap();
+        let baseline = VariantArray::try_new(baseline.as_ref()).unwrap();
+        let baseline_metadata = baseline
+            .metadata_column()
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .unwrap();
+        let mut builder = ShapedVariantBuilder::new(1);
+        builder.append(&value).unwrap();
+        let (variants, shapes) = builder.build();
+        let variants = VariantArray::try_new(variants.as_ref()).unwrap();
+        let metadata = variants
+            .metadata_column()
+            .as_any()
+            .downcast_ref::<BinaryViewArray>()
+            .unwrap();
+        assert_eq!(metadata.value(0), baseline_metadata.value(0));
+        assert_eq!(
+            VariantMetadata::try_new(metadata.value(0)).is_ok(),
+            VariantMetadata::try_new(baseline_metadata.value(0)).is_ok()
+        );
+        let metadata = VariantMetadata::new(metadata.value(0));
+        let shapes = shapes
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        let bytes = shape_row(shapes, 0).unwrap();
+        let mut expected = vec![2, 0x84, 0x01, 0, 0, 1, 2, 1, 2, 0];
+        for id in 3..133usize {
+            if id < 128 {
+                expected.push(id as u8);
+            } else {
+                expected.push((id as u8 & 0x7f) | 0x80);
+                expected.push((id >> 7) as u8);
+            }
+            expected.push(0);
+        }
+        assert_eq!(bytes, expected);
+        assert_eq!(metadata.get(0).unwrap(), "");
+        assert_eq!(metadata.get(1).unwrap(), "[*]");
+        assert_eq!(metadata.get(2).unwrap(), "0");
+        assert_eq!(metadata.get(132).unwrap(), "key_129");
+    }
+
+    #[test]
+    fn test_shaped_variant_error_rollback_and_unknown_fallback() {
+        let invalid = JsonVariant::Object(std::collections::BTreeMap::from([
+            ("first".to_string(), JsonVariant::from(1i64)),
+            (
+                "invalid".to_string(),
+                JsonVariant::Variant(b"not-json".to_vec()),
+            ),
+        ]));
+        assert!(json_variants_to_variant(&[Some(invalid.clone())]).is_err());
+        let mut builder = ShapedVariantBuilder::new(4);
+        builder
+            .append(&JsonVariant::from(json!({"before": 1})))
+            .unwrap();
+        assert!(builder.append(&invalid).is_err());
+        let json_value = JsonValue::from(invalid);
+        let reference = json_value.as_ref();
+        assert!(builder.append_ref(reference.variant()).is_err());
+        builder
+            .append_inner(|row, shape| {
+                append_shaped_owned(
+                    row,
+                    &JsonVariant::from(json!({"unknown": {"child": 1}})),
+                    shape,
+                )?;
+                *shape.borrow_mut() = None;
+                Ok(())
+            })
+            .unwrap();
+        builder
+            .append(&JsonVariant::from(json!({"after": 2})))
+            .unwrap();
+        let (variant, shape) = builder.build();
+        assert_eq!(
+            variant_to_json_values(&variant).unwrap(),
+            vec![
+                Some(json!({"before": 1})),
+                Some(json!({"unknown": {"child": 1}})),
+                Some(json!({"after": 2})),
+            ]
+        );
+        let shape = shape
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert!(shape_row(shape, 0).is_some());
+        assert_eq!(shape_row(shape, 1), None);
+        assert!(shape_row(shape, 2).is_some());
+    }
+
+    #[test]
+    fn test_shaped_variant_dictionary_capacity_and_thread_safety() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ShapedVariantBuilder>();
+        assert_eq!(shape_dictionary_id(0, i32::MAX as usize - 1, 1), Some(0));
+        assert_eq!(shape_dictionary_id(0, i32::MAX as usize, 1), None);
+        assert_eq!(shape_dictionary_id(0, usize::MAX, 1), None);
+        if let Some(over) = (u32::MAX as usize).checked_add(1) {
+            assert_eq!(shape_dictionary_id(over, 0, 1), None);
+        }
+        let (variant, shape) = ShapedVariantBuilder::new(0).build();
+        assert_eq!(variant.len(), 0);
+        assert_eq!(shape.len(), 0);
+    }
 
     #[derive(Debug)]
     struct ProbeMetadataBuilder {

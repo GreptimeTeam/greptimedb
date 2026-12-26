@@ -595,9 +595,17 @@ impl Memtable for BulkMemtable {
         projection: Option<&[ColumnId]>,
         options: RangesOptions,
     ) -> Result<MemtableRanges> {
+        let for_flush = options.for_flush;
         let predicate = options.predicate;
         let sequence = options.sequence;
         let keys_only = options.keys_only;
+        let preserve_remainder_shapes = for_flush
+            && self.append_mode
+            && sequence.is_none()
+            && projection.is_none()
+            && predicate.predicate().is_none()
+            && !options.pre_filter_mode.skip_fields()
+            && !keys_only;
         let mut ranges = BTreeMap::new();
         let mut range_id = 0;
 
@@ -606,7 +614,7 @@ impl Memtable for BulkMemtable {
             self.metadata.clone(),
             projection,
             predicate.predicate().cloned(),
-            options.for_flush,
+            for_flush,
             options.pre_filter_mode,
             options.batch_size,
         )?);
@@ -614,6 +622,13 @@ impl Memtable for BulkMemtable {
         // Adds ranges for regular parts and encoded parts
         {
             let bulk_parts = self.parts.read().unwrap();
+            let preserve_remainder_shapes = preserve_remainder_shapes
+                && bulk_parts.num_parts() == 1
+                && match bulk_parts.parts.as_slice() {
+                    [] => bulk_parts.unordered_part.num_parts() == 1,
+                    [part] => matches!(&part.part, PartToMerge::Bulk { .. }),
+                    _ => false,
+                };
             let has_fixed_rows = self.append_mode && sequence.is_none();
             let pk_codec: Option<Arc<dyn PrimaryKeyCodec>> = (has_fixed_rows
                 && self.metadata.primary_key_encoding == PrimaryKeyEncoding::Dense)
@@ -658,7 +673,7 @@ impl Memtable for BulkMemtable {
                         Arc::new(MemtableRangeContext::new(
                             self.id,
                             Box::new(BulkRangeIterBuilder {
-                                part: part.clone(),
+                                part: part.clone().without_remainder_shapes()?,
                                 context: context.clone(),
                                 sequence,
                                 charges: vec![charge.clone()],
@@ -698,7 +713,11 @@ impl Memtable for BulkMemtable {
                     Arc::new(MemtableRangeContext::new(
                         self.id,
                         Box::new(BulkRangeIterBuilder {
-                            part: unordered_bulk_part,
+                            part: if preserve_remainder_shapes {
+                                unordered_bulk_part
+                            } else {
+                                unordered_bulk_part.without_remainder_shapes()?
+                            },
                             context: context.clone(),
                             sequence,
                             // The sorted part may share buffers with the buffered writes.
@@ -745,7 +764,11 @@ impl Memtable for BulkMemtable {
                     });
                 let iter_builder: Box<dyn IterBuilder> = match &part_wrapper.part {
                     PartToMerge::Bulk { part, .. } => Box::new(BulkRangeIterBuilder {
-                        part: part.clone(),
+                        part: if preserve_remainder_shapes {
+                            part.clone()
+                        } else {
+                            part.clone().without_remainder_shapes()?
+                        },
                         context: context.clone(),
                         sequence,
                         charges,
@@ -1652,6 +1675,17 @@ impl MemtableCompactor {
             batch_size,
         )?);
 
+        let parts_to_merge = parts_to_merge
+            .into_iter()
+            .map(|part| match part {
+                PartToMerge::Bulk { part, file_id } => Ok(PartToMerge::Bulk {
+                    part: part.without_remainder_shapes()?,
+                    file_id,
+                }),
+                other => Ok(other),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let schemas = parts_to_merge
             .iter()
             .map(|part| (part.arrow_schema(), part.num_rows() as u64))
@@ -1973,6 +2007,7 @@ mod tests {
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType, JsonStringEncoding};
     use datatypes::vectors::json::variant::variant_to_json_values;
+    use datatypes::vectors::json::{remainder_shape, strip_remainder_shape_schema};
     use mito_codec::row_converter::build_primary_key_codec;
     use parquet::arrow::parquet_to_arrow_schema;
     use parquet::basic::{Compression, Encoding, Type as PhysicalType};
@@ -2254,12 +2289,17 @@ mod tests {
             vec![json!({"a": 1}), json!({"a": 2})],
             100,
         )?;
-        let second = mock_bulk_part_with_json2_values(
+        let second = mock_bulk_part_with_json2_values_and_shapes(
             &metadata,
             vec![3000, 4000],
             vec![json!({"a": 3, "b": 3}), json!({"a": 4, "b": 4})],
             200,
+            true,
         )?;
+        assert_ne!(
+            second.schema().as_ref(),
+            strip_remainder_shape_schema(&second.schema()).as_ref()
+        );
         let parts = vec![
             PartToMerge::Bulk {
                 part: first,
@@ -3075,6 +3115,16 @@ mod tests {
         values: Vec<serde_json::Value>,
         sequence: u64,
     ) -> Result<BulkPart> {
+        mock_bulk_part_with_json2_values_and_shapes(metadata, timestamps, values, sequence, false)
+    }
+
+    fn mock_bulk_part_with_json2_values_and_shapes(
+        metadata: &RegionMetadataRef,
+        timestamps: Vec<i64>,
+        values: Vec<serde_json::Value>,
+        sequence: u64,
+        capture_shapes: bool,
+    ) -> Result<BulkPart> {
         let capacity = timestamps.len();
         debug_assert_eq!(capacity, values.len());
         let primary_key_codec = build_primary_key_codec(metadata);
@@ -3096,6 +3146,9 @@ mod tests {
 
         let mut converter =
             BulkPartConverter::new(metadata, schema, capacity, primary_key_codec, true);
+        if capture_shapes {
+            converter.enable_json2_remainder_shape_capture();
+        }
 
         let rows = timestamps
             .into_iter()
@@ -3127,6 +3180,150 @@ mod tests {
 
         converter.append_key_values(&key_values)?;
         converter.convert()
+    }
+
+    #[rstest::rstest]
+    fn test_remainder_shape_ranges_and_query_isolation(
+        #[values(false, true)] unordered: bool,
+    ) -> WhateverResult<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(0))?);
+        let expected = vec![
+            json!({"alpha": {"x": 1}, "arr": [{"z": null}]}),
+            json!({"beta": 2}),
+        ];
+        let part = mock_bulk_part_with_json2_values_and_shapes(
+            &metadata,
+            vec![1000, 2000],
+            expected.clone(),
+            100,
+            true,
+        )?;
+        let shaped_schema = part.schema();
+        assert_ne!(
+            shaped_schema.as_ref(),
+            strip_remainder_shape_schema(&shaped_schema).as_ref()
+        );
+        let build_memtable = |append_mode| {
+            let memtable = BulkMemtable::new(
+                111,
+                BulkMemtableConfig::default(),
+                metadata.clone(),
+                None,
+                None,
+                append_mode,
+                MergeMode::LastRow,
+            );
+            if !unordered {
+                memtable.set_unordered_part_threshold(0);
+            }
+            memtable.write_bulk(part.clone()).unwrap();
+            memtable
+        };
+        let memtable = build_memtable(true);
+        let query = memtable.ranges(None, RangesOptions::default())?;
+        let range = query.ranges.values().next().unwrap();
+        let hint = range.record_batch_schema_hint().unwrap();
+        assert_eq!(hint, strip_remainder_shape_schema(&shaped_schema));
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        assert_eq!(batch.schema(), hint);
+        let root = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(root).is_none());
+        let array = datatypes::vectors::json::array::JsonArray::from(batch.column(0));
+        let restored = array.project_to_v2(batch.schema().field(0), &ArrowDataType::Binary)?;
+        let restored = datatypes::vectors::json::array::JsonArray::from(&restored);
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(value, &restored.try_get_value(i)?);
+        }
+
+        let flush = memtable.ranges(None, RangesOptions::for_flush())?;
+        let range = flush.ranges.values().next().unwrap();
+        assert_eq!(range.record_batch_schema_hint().unwrap(), shaped_schema);
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        assert_eq!(batch.schema(), shaped_schema);
+        let root = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(root).is_some());
+
+        let filtered = memtable.ranges(
+            None,
+            RangesOptions::for_flush().with_sequence(Some(SequenceRange::LtEq { max: 101 })),
+        )?;
+        let range = filtered.ranges.values().next().unwrap();
+        assert_eq!(
+            range.record_batch_schema_hint().unwrap(),
+            strip_remainder_shape_schema(&shaped_schema)
+        );
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.schema(), strip_remainder_shape_schema(&shaped_schema));
+
+        let projected = memtable.ranges(Some(&[0, 1]), RangesOptions::for_flush())?;
+        let range = projected.ranges.values().next().unwrap();
+        let hint = range.record_batch_schema_hint().unwrap();
+        assert_eq!(hint, strip_remainder_shape_schema(&shaped_schema));
+        assert_eq!(
+            range
+                .build_record_batch_iter(None, None)?
+                .next()
+                .unwrap()?
+                .schema(),
+            hint
+        );
+
+        let predicate = PredicateGroup::new(
+            &metadata,
+            &[datafusion_expr::col("ts").gt(datafusion_expr::lit(
+                datafusion_common::ScalarValue::TimestampMillisecond(Some(1500), None),
+            ))],
+        )?;
+        let ranges = memtable.ranges(None, RangesOptions::for_flush().with_predicate(predicate))?;
+        let range = ranges.ranges.values().next().unwrap();
+        let hint = range.record_batch_schema_hint().unwrap();
+        assert_eq!(hint, strip_remainder_shape_schema(&shaped_schema));
+        let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+        assert_eq!(batch.schema(), hint);
+        assert_eq!(batch.num_rows(), 1);
+
+        if unordered {
+            let multiple = build_memtable(true);
+            multiple.write_bulk(mock_bulk_part_with_json2_values_and_shapes(
+                &metadata,
+                vec![3000],
+                vec![json!({"gamma": 3})],
+                200,
+                true,
+            )?)?;
+            let ranges = multiple.ranges(None, RangesOptions::for_flush())?;
+            assert_eq!(ranges.ranges.len(), 1);
+            let range = ranges.ranges.values().next().unwrap();
+            let hint = range.record_batch_schema_hint().unwrap();
+            assert_eq!(hint, strip_remainder_shape_schema(&hint));
+            let batch = range.build_record_batch_iter(None, None)?.next().unwrap()?;
+            assert_eq!(batch.schema(), hint);
+            assert_eq!(batch.num_rows(), 3);
+        }
+
+        let non_append = build_memtable(false);
+        let ranges = non_append.ranges(None, RangesOptions::for_flush())?;
+        let range = ranges.ranges.values().next().unwrap();
+        let hint = range.record_batch_schema_hint().unwrap();
+        assert_eq!(hint, strip_remainder_shape_schema(&shaped_schema));
+        assert_eq!(
+            range
+                .build_record_batch_iter(None, None)?
+                .next()
+                .unwrap()?
+                .schema(),
+            hint
+        );
+        Ok(())
     }
 
     #[test]

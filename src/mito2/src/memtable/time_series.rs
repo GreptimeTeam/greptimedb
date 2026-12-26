@@ -21,6 +21,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use api::v1::OpType;
+use arrow_schema::extension::ExtensionType;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_telemetry::{debug, error};
 use common_time::Timestamp;
@@ -28,6 +29,7 @@ use datatypes::arrow;
 use datatypes::arrow::array::ArrayRef;
 use datatypes::arrow_array::StringArray;
 use datatypes::data_type::{ConcreteDataType, DataType};
+use datatypes::extension::json::Json2ExtensionType;
 use datatypes::prelude::{ScalarVector, Vector, VectorRef};
 use datatypes::schema::ColumnSchema;
 use datatypes::types::TimestampType;
@@ -975,6 +977,7 @@ pub(crate) struct ValueBuilder {
     op_type: Vec<u8>,
     fields: Vec<Option<FieldBuilder>>,
     field_schemas: Vec<ColumnSchema>,
+    capture_json2_remainder_shapes: bool,
 }
 
 impl ValueBuilder {
@@ -999,7 +1002,91 @@ impl ValueBuilder {
             op_type,
             fields,
             field_schemas,
+            capture_json2_remainder_shapes: false,
         }
+    }
+
+    pub(crate) fn enable_json2_remainder_shape_capture(&mut self) {
+        debug_assert_eq!(self.len(), 0);
+        self.capture_json2_remainder_shapes = true;
+    }
+
+    pub(crate) fn into_bulk_values(self) -> Result<Values> {
+        self.finish_values()
+    }
+
+    fn finish_values(mut self) -> Result<Values> {
+        let num_rows = self.len();
+        let mut failed_field = None;
+        let fields = self
+            .fields
+            .iter_mut()
+            .enumerate()
+            .map(|(i, v)| {
+                if let Some(v) = v {
+                    MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT.dec();
+                    let field = v.finish();
+                    if self.capture_json2_remainder_shapes
+                        && field.data_type().is_null()
+                        && self.field_schemas[i].data_type.is_json2()
+                        && self.field_schemas[i]
+                            .extension_type::<Json2ExtensionType>()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|extension| extension.metadata().is_version_2())
+                    {
+                        failed_field.get_or_insert(i);
+                    }
+                    field
+                } else {
+                    let mut builder = FieldBuilder::create(&self.field_schemas[i], num_rows);
+                    builder.push_nulls(num_rows);
+                    builder.finish()
+                }
+            })
+            .collect::<Vec<_>>();
+        if let Some(i) = failed_field {
+            return error::InvalidRecordBatchSnafu {
+                reason: format!(
+                    "failed to build JSON2 vector for field {}",
+                    self.field_schemas[i].name
+                ),
+            }
+            .fail();
+        }
+
+        let sequence = Arc::new(UInt64Vector::from_vec(self.sequence));
+        let op_type = Arc::new(UInt8Vector::from_vec(self.op_type));
+        let timestamp: VectorRef = match self.timestamp_type {
+            ConcreteDataType::Timestamp(TimestampType::Second(_)) => {
+                Arc::new(TimestampSecondVector::from_vec(self.timestamp))
+            }
+            ConcreteDataType::Timestamp(TimestampType::Millisecond(_)) => {
+                Arc::new(TimestampMillisecondVector::from_vec(self.timestamp))
+            }
+            ConcreteDataType::Timestamp(TimestampType::Microsecond(_)) => {
+                Arc::new(TimestampMicrosecondVector::from_vec(self.timestamp))
+            }
+            ConcreteDataType::Timestamp(TimestampType::Nanosecond(_)) => {
+                Arc::new(TimestampNanosecondVector::from_vec(self.timestamp))
+            }
+            _ => unreachable!(),
+        };
+
+        if cfg!(debug_assertions) {
+            debug_assert_eq!(timestamp.len(), sequence.len());
+            debug_assert_eq!(timestamp.len(), op_type.len());
+            for field in &fields {
+                debug_assert_eq!(timestamp.len(), field.len());
+            }
+        }
+
+        Ok(Values {
+            timestamp,
+            sequence,
+            op_type,
+            fields,
+        })
     }
 
     /// Returns number of field builders.
@@ -1040,10 +1127,18 @@ impl ValueBuilder {
                         .push(field_value)
                         .unwrap_or_else(|e| panic!("Failed to push field value: {e:?}"));
                 } else {
-                    let mut mutable_vector = FieldBuilder::create(
-                        &self.field_schemas[idx],
-                        num_rows.max(INITIAL_BUILDER_CAPACITY),
-                    );
+                    let capacity = num_rows.max(INITIAL_BUILDER_CAPACITY);
+                    let mut mutable_vector =
+                        FieldBuilder::create(&self.field_schemas[idx], capacity);
+                    if self.capture_json2_remainder_shapes
+                        && self.field_schemas[idx].data_type.is_json2()
+                        && let FieldBuilder::Other(builder) = &mut mutable_vector
+                    {
+                        datatypes::vectors::json::enable_json2_remainder_shape_capture(
+                            builder.as_mut(),
+                            capacity,
+                        );
+                    }
                     mutable_vector.push_nulls(num_rows - 1);
                     mutable_vector
                         .push(field_value)
@@ -1327,56 +1422,8 @@ impl Values {
 }
 
 impl From<ValueBuilder> for Values {
-    fn from(mut value: ValueBuilder) -> Self {
-        let num_rows = value.len();
-        let fields = value
-            .fields
-            .iter_mut()
-            .enumerate()
-            .map(|(i, v)| {
-                if let Some(v) = v {
-                    MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT.dec();
-                    v.finish()
-                } else {
-                    let mut builder = FieldBuilder::create(&value.field_schemas[i], num_rows);
-                    builder.push_nulls(num_rows);
-                    builder.finish()
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let sequence = Arc::new(UInt64Vector::from_vec(value.sequence));
-        let op_type = Arc::new(UInt8Vector::from_vec(value.op_type));
-        let timestamp: VectorRef = match value.timestamp_type {
-            ConcreteDataType::Timestamp(TimestampType::Second(_)) => {
-                Arc::new(TimestampSecondVector::from_vec(value.timestamp))
-            }
-            ConcreteDataType::Timestamp(TimestampType::Millisecond(_)) => {
-                Arc::new(TimestampMillisecondVector::from_vec(value.timestamp))
-            }
-            ConcreteDataType::Timestamp(TimestampType::Microsecond(_)) => {
-                Arc::new(TimestampMicrosecondVector::from_vec(value.timestamp))
-            }
-            ConcreteDataType::Timestamp(TimestampType::Nanosecond(_)) => {
-                Arc::new(TimestampNanosecondVector::from_vec(value.timestamp))
-            }
-            _ => unreachable!(),
-        };
-
-        if cfg!(debug_assertions) {
-            debug_assert_eq!(timestamp.len(), sequence.len());
-            debug_assert_eq!(timestamp.len(), op_type.len());
-            for field in &fields {
-                debug_assert_eq!(timestamp.len(), field.len());
-            }
-        }
-
-        Self {
-            timestamp,
-            sequence,
-            op_type,
-            fields,
-        }
+    fn from(value: ValueBuilder) -> Self {
+        value.finish_values().expect("capture is disabled")
     }
 }
 
@@ -1484,6 +1531,63 @@ mod tests {
             .primary_key(vec![0, 1]);
         let region_metadata = builder.build().unwrap();
         Arc::new(region_metadata)
+    }
+
+    #[test]
+    fn test_bulk_values_reject_failed_json2_before_length_assertion() {
+        use datatypes::extension::json::JsonMetadata;
+        use datatypes::json::JsonSettings;
+        use datatypes::types::json_type::JsonNativeType;
+        use datatypes::vectors::NullVectorBuilder;
+
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(123, 457));
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                "ts",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            ),
+            semantic_type: SemanticType::Timestamp,
+            column_id: 0,
+        });
+        let mut json = ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        json.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::default(),
+        ))));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: json,
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("value", ConcreteDataType::int64_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 2,
+            })
+            .primary_key(vec![]);
+        let metadata = Arc::new(builder.build().unwrap());
+        let mut values = ValueBuilder::new(&metadata, 1);
+        values.enable_json2_remainder_shape_capture();
+        values.timestamp.push(1);
+        values.sequence.push(1);
+        values.op_type.push(OpType::Put as u8);
+        values.fields[0] = Some(FieldBuilder::Other(Box::new(NullVectorBuilder::default())));
+        values.fields[1] = Some(FieldBuilder::create(&values.field_schemas[1], 1));
+        MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT.add(2);
+        let error = match values.into_bulk_values() {
+            Err(error) => error,
+            Ok(_) => panic!("expected failed JSON2 vector"),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("failed to build JSON2 vector for field data")
+        );
     }
 
     fn ts_value_ref(val: i64) -> ValueRef<'static> {

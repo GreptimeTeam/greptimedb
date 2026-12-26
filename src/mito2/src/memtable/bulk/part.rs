@@ -44,6 +44,9 @@ use datatypes::extension::json::align_schema_with_json_array;
 use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
+use datatypes::vectors::json::{
+    strip_remainder_shape_schema, strip_remainder_shapes, stripped_remainder_shapes,
+};
 use mito_codec::key_values::{KeyValue, KeyValues};
 use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields};
@@ -67,7 +70,7 @@ use crate::error::{
 };
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter, ParquetBulkPartIter};
-use crate::memtable::time_series::{ValueBuilder, Values};
+use crate::memtable::time_series::ValueBuilder;
 use crate::memtable::{BoxedRecordBatchIterator, EncodedData, MemScanMetrics, MemtableStats};
 use crate::region::options::MergeMode;
 use crate::sst::SeriesEstimator;
@@ -172,6 +175,14 @@ impl TryFrom<&BulkPart> for BulkWalEntry {
 }
 
 impl BulkPart {
+    pub(crate) fn without_remainder_shapes(mut self) -> Result<Self> {
+        if let Some(batch) = stripped_remainder_shapes(&self.batch).context(ComputeArrowSnafu)? {
+            self.batch = batch;
+            self.raw_data = None;
+        }
+        Ok(self)
+    }
+
     pub(crate) fn schema(&self) -> SchemaRef {
         self.batch.schema()
     }
@@ -602,23 +613,31 @@ fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Re
         return Ok(parts[0].batch.clone());
     }
 
-    let schemas = parts
+    let batches = parts
         .iter()
-        .map(|x| (x.batch.schema(), x.num_rows() as u64))
+        .map(|part| {
+            stripped_remainder_shapes(&part.batch)
+                .map(|batch| batch.unwrap_or_else(|| part.batch.clone()))
+                .context(ComputeArrowSnafu)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let schemas = batches
+        .iter()
+        .map(|batch| (batch.schema(), batch.num_rows() as u64))
         .collect::<Vec<_>>();
     let plans = collect_json2_rewrite_plans(metadata, &schemas)?;
 
     debug_assert!(
-        parts
+        batches
             .windows(2)
-            .all(|w| rewrite_json2_schema(&w[0].batch.schema(), &plans)
-                == rewrite_json2_schema(&w[1].batch.schema(), &plans))
+            .all(|w| rewrite_json2_schema(&w[0].schema(), &plans)
+                == rewrite_json2_schema(&w[1].schema(), &plans))
     );
-    let schema = rewrite_json2_schema(&parts[0].batch.schema(), &plans);
+    let schema = rewrite_json2_schema(&batches[0].schema(), &plans);
 
-    let batches = parts
-        .iter()
-        .map(|x| rewrite_json2_batch(x.batch.clone(), &plans))
+    let batches = batches
+        .into_iter()
+        .map(|batch| rewrite_json2_batch(batch, &plans))
         .collect::<Result<Vec<_>>>()?;
     let concatenated = concat_batches(&schema, &batches).context(ComputeArrowSnafu)?;
 
@@ -740,6 +759,10 @@ impl BulkPartConverter {
         }
     }
 
+    pub(crate) fn enable_json2_remainder_shape_capture(&mut self) {
+        self.value_builder.enable_json2_remainder_shape_capture();
+    }
+
     /// Appends a [KeyValues] into the converter.
     pub fn append_key_values(&mut self, key_values: &KeyValues) -> Result<()> {
         for kv in key_values.iter() {
@@ -832,7 +855,7 @@ impl BulkPartConverter {
     ///
     /// It sorts the record batch by (primary key, timestamp, sequence desc).
     pub fn convert(mut self) -> Result<BulkPart> {
-        let values = Values::from(self.value_builder);
+        let values = self.value_builder.into_bulk_values()?;
         let mut columns =
             Vec::with_capacity(4 + values.fields.len() + self.primary_key_column_builders.len());
 
@@ -1678,6 +1701,7 @@ impl BulkPartEncoder {
         sequence_bounds: RangeInclusive<SequenceNumber>,
         metrics: &mut BulkPartEncodeMetrics,
     ) -> Result<Option<EncodedBulkPart>> {
+        let arrow_schema = strip_remainder_shape_schema(&arrow_schema);
         if self.narthex_format {
             let mut part = crate::series_index::samples::writer::SamplesWriter::memory(
                 self.metadata.clone(),
@@ -1686,7 +1710,7 @@ impl BulkPartEncoder {
             let mut total_rows = 0;
             let mut var_len_bytes = 0;
             for batch in iter {
-                let batch = batch?;
+                let batch = strip_remainder_shapes(batch?).context(ComputeArrowSnafu)?;
                 if batch.num_rows() == 0 {
                     continue;
                 }
@@ -1727,7 +1751,7 @@ impl BulkPartEncoder {
             match iter.next() {
                 None => return Ok(None),
                 Some(batch) => {
-                    let batch = batch?;
+                    let batch = strip_remainder_shapes(batch?).context(ComputeArrowSnafu)?;
                     if batch.num_rows() > 0 {
                         break batch;
                     }
@@ -1747,7 +1771,7 @@ impl BulkPartEncoder {
 
         for batch_result in std::iter::once(Ok(first)).chain(iter) {
             metrics.iter_cost += iter_start.elapsed();
-            let mut batch = batch_result?;
+            let mut batch = strip_remainder_shapes(batch_result?).context(ComputeArrowSnafu)?;
             if batch.num_rows() == 0 {
                 continue;
             }
@@ -1824,19 +1848,21 @@ impl BulkPartEncoder {
                 &mut BulkPartEncodeMetrics::default(),
             );
         }
+        let stripped_batch = stripped_remainder_shapes(&part.batch).context(ComputeArrowSnafu)?;
+        let batch = stripped_batch.as_ref().unwrap_or(&part.batch);
         let mut buf = Vec::with_capacity(4096);
-        let arrow_schema = strip_json2_remainder_paths_schema(part.batch.schema_ref());
+        let arrow_schema = strip_json2_remainder_paths_schema(batch.schema_ref());
 
         let file_metadata = {
-            let props = self.writer_props_for(&part.batch);
+            let props = self.writer_props_for(batch);
             let row_group_rows = Self::row_group_rows(&props);
             let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
             let mut json_path_stats = PathStatsBuilder::new(row_group_rows);
             let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
                 .context(EncodeMemtableSnafu)?;
-            writer.write(&part.batch).context(EncodeMemtableSnafu)?;
-            row_group_value_bytes.update(&part.batch);
-            json_path_stats.update(&part.batch);
+            writer.write(batch).context(EncodeMemtableSnafu)?;
+            row_group_value_bytes.update(batch);
+            json_path_stats.update(batch);
             for kv in row_group_value_bytes.into_key_values() {
                 writer.append_key_value_metadata(kv);
             }
@@ -1862,7 +1888,7 @@ impl BulkPartEncoder {
                 num_series: part.estimated_series_count() as u64,
                 max_sequence: part.sequence,
                 min_sequence: part.min_sequence,
-                var_len_bytes: var_len_value_bytes(&part.batch),
+                var_len_bytes: var_len_value_bytes(batch),
             },
             schema: arrow_schema,
         }))
@@ -2389,17 +2415,27 @@ pub(crate) fn bulk_primary_keys(
 
 #[cfg(test)]
 mod tests {
+    use api::helper::encode_json_value;
+    use api::v1::value::ValueData;
     use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
-        BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
+        BinaryArray, DictionaryArray, Float64Array, StructArray, TimestampMillisecondArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::json::value::JsonValue;
     use datatypes::prelude::{ConcreteDataType, Value};
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::JsonNativeType;
+    use datatypes::vectors::json::remainder_shape;
     use mito_codec::row_converter::build_primary_key_codec;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
-    use store_api::metadata::RegionMetadataBuilder;
+    use serde_json::json;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::storage::RegionId;
     use store_api::storage::consts::ReservedColumnId;
     use table::predicate::Predicate;
 
@@ -2411,7 +2447,9 @@ mod tests {
         embedded_arrow_schema, json2_batch_with_key, stale_json2_batches, with_stale_path_stats,
     };
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
-    use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
+    use crate::test_util::memtable_util::{
+        build_key_values_with_ts_seq_values, metadata_for_test, region_metadata_to_row_schema,
+    };
 
     struct MutationInput<'a> {
         k0: &'a str,
@@ -2423,10 +2461,6 @@ mod tests {
 
     #[test]
     fn test_to_mutation_keeps_list_type_extension() {
-        use datatypes::schema::ColumnSchema;
-        use store_api::metadata::ColumnMetadata;
-        use store_api::storage::RegionId;
-
         let list_type =
             ConcreteDataType::list_datatype(Arc::new(ConcreteDataType::int32_datatype()));
         let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
@@ -2850,6 +2884,229 @@ mod tests {
             ])),
             1,
         );
+    }
+
+    fn json2_shape_test_metadata(legacy: bool) -> RegionMetadataRef {
+        let settings = JsonSettings::try_new(vec![], Some(0)).unwrap();
+        let json_metadata = if legacy {
+            JsonMetadata::new_v1(settings)
+        } else {
+            JsonMetadata::new(settings)
+        };
+        let mut column = ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(json_metadata)));
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 0,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: column,
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            })
+            .primary_key(vec![]);
+        Arc::new(builder.build().unwrap())
+    }
+
+    fn json2_shape_test_part(
+        metadata: &RegionMetadataRef,
+        rows: &[(i64, Option<serde_json::Value>)],
+        capture: bool,
+    ) -> BulkPart {
+        let schema = to_flat_sst_arrow_schema(
+            metadata,
+            &FlatSchemaOptions::from_encoding(metadata.primary_key_encoding),
+        );
+        let mut converter = BulkPartConverter::new(
+            metadata,
+            schema,
+            rows.len(),
+            build_primary_key_codec(metadata),
+            true,
+        );
+        if capture {
+            converter.enable_json2_remainder_shape_capture();
+        }
+        let rows = rows
+            .iter()
+            .map(|(ts, value)| Row {
+                values: vec![
+                    api::v1::Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(*ts)),
+                    },
+                    api::v1::Value {
+                        value_data: value.as_ref().map(|value| {
+                            ValueData::JsonValue(encode_json_value(JsonValue::from(value.clone())))
+                        }),
+                    },
+                ],
+            })
+            .collect();
+        let mutation = Mutation {
+            op_type: OpType::Put as i32,
+            sequence: 1,
+            rows: Some(api::v1::Rows {
+                schema: region_metadata_to_row_schema(metadata),
+                rows,
+            }),
+            write_hint: None,
+        };
+        let values = KeyValues::new(metadata, mutation).unwrap();
+        converter.append_key_values(&values).unwrap();
+        converter.convert().unwrap()
+    }
+
+    fn json2_shape_values(part: &BulkPart) -> Vec<Option<Vec<u8>>> {
+        let root = part
+            .batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let shape = remainder_shape(root).unwrap();
+        let values = shape
+            .values()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        shape
+            .keys()
+            .iter()
+            .map(|key| key.map(|key| values.value(key as usize).to_vec()))
+            .collect()
+    }
+
+    #[test]
+    fn test_bulk_part_json2_capture_and_sort() {
+        let metadata = json2_shape_test_metadata(false);
+        let rows = vec![
+            (40, Some(json!({"a": 1}))),
+            (10, Some(json!({"a": {"b": 2}}))),
+            (30, None),
+            (20, Some(json!({"a": 3}))),
+        ];
+        let without_capture = json2_shape_test_part(&metadata, &rows, false);
+        let root = without_capture
+            .batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(root).is_none());
+        let mut unchanged = without_capture;
+        unchanged.raw_data = Some(ArrowIpc::default());
+        let columns_ptr = unchanged.batch.columns().as_ptr();
+        let unchanged = unchanged.without_remainder_shapes().unwrap();
+        assert_eq!(columns_ptr, unchanged.batch.columns().as_ptr());
+        assert!(unchanged.raw_data.is_some());
+
+        let part = json2_shape_test_part(&metadata, &rows, true);
+        let expected = [1, 3, 2, 0].map(|index| {
+            rows[index].1.as_ref().map(|_| {
+                json2_shape_values(&json2_shape_test_part(
+                    &metadata,
+                    &rows[index..=index],
+                    true,
+                ))[0]
+                    .clone()
+                    .unwrap()
+            })
+        });
+        let shapes = json2_shape_values(&part);
+        assert_eq!(expected.as_slice(), shapes);
+        let timestamps = part
+            .timestamps()
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
+        assert_eq!(vec![10, 20, 30, 40], timestamps.values().to_vec());
+        let root = part
+            .batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let remainder = root
+            .column_by_name(datatypes::extension::json::JSON2_REMAINDER_FIELD_NAME)
+            .unwrap();
+        assert_eq!(
+            vec![
+                Some(json!({"a": {"b": 2}})),
+                Some(json!({"a": 3})),
+                None,
+                Some(json!({"a": 1})),
+            ],
+            datatypes::vectors::json::variant::variant_to_json_values(remainder).unwrap()
+        );
+        assert_eq!(shapes[1], shapes[3]);
+        assert_ne!(shapes[0], shapes[1]);
+        assert_eq!(shapes[2], None);
+
+        let filtered = crate::memtable::time_partition::filter_record_batch(&part, 15, 35)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vec![shapes[1].clone(), shapes[2].clone()],
+            json2_shape_values(&filtered)
+        );
+        assert_eq!(
+            part.estimated_size(),
+            record_batch_estimated_size(&part.batch)
+        );
+        let mut stripped = part.clone();
+        stripped.raw_data = Some(ArrowIpc::default());
+        let stripped = stripped.without_remainder_shapes().unwrap();
+        assert!(part.estimated_size() > stripped.estimated_size());
+        assert!(stripped.raw_data.is_none());
+
+        let mut unordered = UnorderedPart::new();
+        unordered.push(part.clone());
+        let single = unordered.to_bulk_part(&metadata).unwrap().unwrap();
+        assert_eq!(shapes, json2_shape_values(&single));
+        unordered.push(part);
+        let merged = unordered.to_bulk_part(&metadata).unwrap().unwrap();
+        let root = merged
+            .batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(root).is_none());
+    }
+
+    #[test]
+    fn test_bulk_part_json2_capture_all_null_and_legacy() {
+        let metadata = json2_shape_test_metadata(false);
+        let all_null = json2_shape_test_part(&metadata, &[(1, None), (2, None)], true);
+        assert_eq!(2, all_null.num_rows());
+        let legacy = json2_shape_test_part(
+            &json2_shape_test_metadata(true),
+            &[(1, Some(json!({"a": 1})))],
+            true,
+        );
+        let root = legacy
+            .batch
+            .column_by_name("data")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert!(remainder_shape(root).is_none());
     }
 
     #[test]

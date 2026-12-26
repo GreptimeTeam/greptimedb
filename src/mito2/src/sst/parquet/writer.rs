@@ -34,6 +34,7 @@ use datatypes::arrow::compute::{max, min};
 use datatypes::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::is_json2_extension_type;
+use datatypes::vectors::json::{strip_remainder_shape_schema, stripped_remainder_shapes};
 use futures::future::BoxFuture;
 use object_store::{ObjectStore, Writer};
 use parquet::arrow::AsyncArrowWriter;
@@ -55,8 +56,8 @@ use crate::cache::remote_cache::RemoteWriteContext;
 use crate::cache::remote_write::RemoteSstBypass;
 use crate::config::{IndexBuildMode, IndexConfig};
 use crate::error::{
-    Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result, UnexpectedSnafu,
-    WriteParquetSnafu,
+    ComputeArrowSnafu, Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result,
+    UnexpectedSnafu, WriteParquetSnafu,
 };
 use crate::read::FlatSource;
 use crate::region::options::MergeMode;
@@ -700,10 +701,10 @@ where
         opts: &WriteOptions,
     ) -> Result<SstInfoArray> {
         let mut options = FlatSchemaOptions::from_encoding(self.metadata.primary_key_encoding);
+        let source_schema = strip_remainder_shape_schema(source.schema());
 
-        if source.schema().fields().iter().any(is_json2_extension_type) {
-            options.concretized_json_types = source
-                .schema()
+        if source_schema.fields().iter().any(is_json2_extension_type) {
+            options.concretized_json_types = source_schema
                 .fields()
                 .iter()
                 .filter(|&field| is_json2_extension_type(field))
@@ -839,7 +840,10 @@ where
     ) -> Result<()> {
         let result = async {
             self.check_cancelled()?;
-            let mut arrow_batch = converter.convert_batch(batch)?;
+            let stripped_batch = stripped_remainder_shapes(batch).context(ComputeArrowSnafu)?;
+            let has_shapes = stripped_batch.is_some();
+            let clean_batch = stripped_batch.as_ref().unwrap_or(batch);
+            let mut arrow_batch = converter.convert_batch(clean_batch)?;
             strip_json2_remainder_paths_metadata(&mut arrow_batch);
             self.check_cancelled()?;
             let start = Instant::now();
@@ -859,19 +863,30 @@ where
                 value_bytes.update(&arrow_batch);
             }
             if let Some(path_stats) = &mut self.json_path_stats {
-                path_stats.update(&arrow_batch);
+                if has_shapes
+                    && batch
+                        .schema_ref()
+                        .metadata()
+                        .contains_key(crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY)
+                {
+                    let mut stats_batch = batch.clone();
+                    strip_json2_remainder_paths_metadata(&mut stats_batch);
+                    path_stats.update(&stats_batch);
+                } else {
+                    path_stats.update(if has_shapes { batch } else { &arrow_batch });
+                }
             }
             self.metrics.write_batch += start.elapsed();
 
             self.check_cancelled()?;
-            stats.update_flat(batch)?;
+            stats.update_flat(clean_batch)?;
             let start = Instant::now();
             // The indexer exists once the first batch has been written. Outputs
             // with extensions build all indexes together, including in async mode.
             self.current_indexer
                 .as_mut()
                 .unwrap()
-                .update_flat(batch)
+                .update_flat(clean_batch)
                 .await;
             self.metrics.update_index += start.elapsed();
             Ok(())
@@ -2307,6 +2322,108 @@ mod tests {
         assert_two_group_path_stats(&parquet_metadata);
         let embedded = embedded_arrow_schema(&parquet_metadata);
         assert_clean_schema(&embedded, &expected_fields);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_writes_json2_shape_batches_without_persisting_shapes(
+        #[values(1, 2)] encode_parallelism: usize,
+    ) {
+        use datatypes::arrow::array::{Array, DictionaryArray, StructArray};
+        use datatypes::arrow::compute::concat_batches;
+        use datatypes::arrow::datatypes::{Schema, UInt32Type};
+        use datatypes::vectors::json::with_remainder_shape;
+
+        use crate::sst::parquet::json_path_stats::test_util::{
+            assert_clean_schema, embedded_arrow_schema, path_stats_json, with_stale_path_stats,
+        };
+
+        let (metadata, a) = json2_batch_with_key("a");
+        let (_, b) = json2_batch_with_key("b");
+        let (_, c) = json2_batch_with_key("c");
+        let batch = concat_batches(
+            &a.schema(),
+            &[c.slice(0, 1), a.clone(), a, b.clone(), b, c.slice(0, 1)],
+        )
+        .unwrap();
+        let batch = with_stale_path_stats(batch, "stale");
+        let expected_fields = batch.schema().fields().clone();
+        let shape = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![0; batch.num_rows()]),
+            Arc::new(BinaryArray::from(vec![&[2, 1, 0, 0][..]])),
+        )
+        .unwrap();
+        let root = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let root = with_remainder_shape(root, Arc::new(shape));
+        let mut fields = batch.schema().fields().to_vec();
+        fields[0] = Arc::new(
+            fields[0]
+                .as_ref()
+                .clone()
+                .with_data_type(root.data_type().clone()),
+        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            batch.schema_ref().metadata().clone(),
+        ));
+        let mut columns = batch.columns().to_vec();
+        columns[0] = Arc::new(root);
+        let shaped = RecordBatch::try_new(schema, columns).unwrap();
+        let batches = vec![shaped.slice(1, 5), batch.slice(6, 2), shaped.slice(8, 2)];
+        let options = WriteOptions {
+            row_group_size: 4,
+            encode_parallelism,
+            ..Default::default()
+        };
+        let files = write_json2_ssts(metadata, batches, &options, None).await;
+        assert_eq!(1, files.len());
+        let (footer, bytes) = &files[0];
+        assert_eq!(
+            vec![4, 4, 1],
+            footer
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows())
+                .collect::<Vec<_>>()
+        );
+        path_stats_json(footer);
+        let probes = [json_path(&["a"]), json_path(&["b"]), json_path(&["c"])];
+        let probes = probes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let answers = stats_answers(&footer_stats(footer), &probes);
+        assert_eq!(
+            vec![
+                vec![vec![true, false, false]],
+                vec![vec![false, true, false]],
+                vec![vec![false, false, true]],
+            ],
+            answers
+        );
+        assert_eq!(
+            answers,
+            stats_answers(
+                &replayed_stats(bytes.clone(), options.row_group_size),
+                &probes
+            )
+        );
+        assert!(
+            footer
+                .file_metadata()
+                .schema_descr()
+                .columns()
+                .iter()
+                .all(|column| {
+                    !column
+                        .path()
+                        .parts()
+                        .iter()
+                        .any(|part| part == "__remainder_shape")
+                })
+        );
+        assert_clean_schema(&embedded_arrow_schema(footer), &expected_fields);
     }
 
     fn json_path(segments: &[&str]) -> Vec<JsonPathSegment> {

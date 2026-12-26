@@ -25,6 +25,7 @@ use common_meta::key::SchemaMetadataManagerRef;
 use common_telemetry::{debug, error, info, warn};
 use common_time::TimeToLive;
 use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::vectors::json::{strip_remainder_shape_schema, strip_remainder_shapes};
 use partition::expr::PartitionExpr;
 use prometheus::{Histogram, IntCounter};
 use smallvec::{SmallVec, smallvec};
@@ -44,8 +45,8 @@ use crate::compaction::{collect_json2_rewrite_plans, rewrite_json2_batch, rewrit
 use crate::config::{IndexBuildMode, MitoConfig};
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
 use crate::error::{
-    Error, FlushCancelledSnafu, FlushRegionSnafu, JoinSnafu, RegionBusySnafu, RegionClosedSnafu,
-    RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu,
+    ComputeArrowSnafu, Error, FlushCancelledSnafu, FlushRegionSnafu, JoinSnafu, RegionBusySnafu,
+    RegionClosedSnafu, RegionDroppedSnafu, RegionTruncatedSnafu, Result, UnexpectedSnafu,
 };
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
@@ -1082,12 +1083,18 @@ impl MemtableSstWriter {
         );
         let field_column_start =
             flat_format::field_column_start(&version.metadata, batch_schema.fields().len());
+        let flat_format = version
+            .options
+            .sst_format
+            .map(|format| format == FormatType::Flat)
+            .unwrap_or(self.engine_config.default_flat_format);
         let flat_sources = memtable_flat_sources(
             batch_schema,
             mem_ranges,
             &version.metadata,
             &version.options,
             field_column_start,
+            matches!(self.kind, MemtableWriteKind::Flush(_)) && flat_format,
         )?;
         let file_total = self.file_total();
         let mut tasks = Vec::with_capacity(flat_sources.encoded.len() + flat_sources.sources.len());
@@ -1569,7 +1576,20 @@ fn memtable_flat_sources(
     metadata: &RegionMetadataRef,
     options: &RegionOptions,
     field_column_start: usize,
+    allow_remainder_shapes: bool,
 ) -> Result<FlatSources> {
+    let preserve_remainder_shapes = allow_remainder_shapes
+        && !matches!(
+            options.sst_format,
+            Some(FormatType::Narthex | FormatType::PrimaryKey)
+        )
+        && options.append_mode
+        && mem_ranges.ranges.len() == 1
+        && mem_ranges
+            .ranges
+            .values()
+            .next()
+            .is_some_and(|range| range.encoded().is_none());
     let components = group_by_sequence(
         mem_ranges.ranges.into_values().collect(),
         |range: &MemtableRange| {
@@ -1613,6 +1633,7 @@ fn memtable_flat_sources(
                     metadata,
                     options,
                     field_column_start,
+                    preserve_remainder_shapes,
                 )?);
                 pending_rows = 0;
             }
@@ -1636,6 +1657,7 @@ fn memtable_flat_sources(
                 metadata,
                 options,
                 field_column_start,
+                preserve_remainder_shapes,
             )?);
             pending_rows = 0;
         }
@@ -1647,6 +1669,7 @@ fn memtable_flat_sources(
             metadata,
             options,
             field_column_start,
+            preserve_remainder_shapes,
         )?);
     }
     Ok(flat_sources)
@@ -1660,6 +1683,7 @@ fn build_flush_source(
     metadata: &RegionMetadataRef,
     options: &RegionOptions,
     field_column_start: usize,
+    preserve_remainder_shapes: bool,
 ) -> Result<(FlatSource, SequenceNumber)> {
     let max_sequence = ranges
         .iter()
@@ -1671,11 +1695,22 @@ fn build_flush_source(
         let schema = range
             .record_batch_schema_hint()
             .unwrap_or_else(|| schema.clone());
+        let iter = range.build_record_batch_iter(None, None)?;
+        let (schema, iter): (_, BoxedRecordBatchIterator) = if preserve_remainder_shapes {
+            (schema, iter)
+        } else {
+            (
+                strip_remainder_shape_schema(&schema),
+                Box::new(
+                    iter.map(|batch| strip_remainder_shapes(batch?).context(ComputeArrowSnafu)),
+                ),
+            )
+        };
         let iter = maybe_dedup_one(
             options.append_mode,
             options.merge_mode(),
             field_column_start,
-            range.build_record_batch_iter(None, None)?,
+            iter,
         );
         return Ok((FlatSource::new_iter(schema, iter), max_sequence));
     }
@@ -1688,9 +1723,11 @@ fn build_flush_source(
         .iter()
         .map(|range| {
             (
-                range
-                    .record_batch_schema_hint()
-                    .unwrap_or_else(|| schema.clone()),
+                strip_remainder_shape_schema(
+                    &range
+                        .record_batch_schema_hint()
+                        .unwrap_or_else(|| schema.clone()),
+                ),
                 range.num_rows() as u64,
             )
         })
@@ -1703,7 +1740,7 @@ fn build_flush_source(
     let mut iters = Vec::with_capacity(ranges.len());
     for range in ranges {
         if let Some(actual) = range.record_batch_schema_hint() {
-            let actual = rewrite_json2_schema(&actual, &plans);
+            let actual = rewrite_json2_schema(&strip_remainder_shape_schema(&actual), &plans);
             ensure!(
                 actual == schema,
                 UnexpectedSnafu {
@@ -1715,6 +1752,8 @@ fn build_flush_source(
             );
         }
         let iter = range.build_record_batch_iter(None, None)?;
+        let iter: BoxedRecordBatchIterator =
+            Box::new(iter.map(|batch| strip_remainder_shapes(batch?).context(ComputeArrowSnafu)));
         let iter: BoxedRecordBatchIterator = if plans.is_empty() {
             iter
         } else {
@@ -3420,6 +3459,7 @@ mod tests {
                 &metadata,
                 &options,
                 metadata.primary_key.len(),
+                true,
             )
             .unwrap();
             assert!(flat_sources.encoded.is_empty());
@@ -3452,6 +3492,7 @@ mod tests {
                 &metadata,
                 &options,
                 metadata.primary_key.len(),
+                true,
             )
             .unwrap();
             assert!(flat_sources.encoded.is_empty());
@@ -3466,6 +3507,132 @@ mod tests {
             }
             assert_eq!(2, total_rows, "append_mode should preserve duplicates");
         }
+    }
+
+    #[test]
+    fn test_remainder_shapes_only_reach_single_flat_append_flush()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datatypes::arrow::array::{
+            Array, ArrayRef, BinaryArray, DictionaryArray, StructArray, UInt32Array,
+        };
+        use datatypes::arrow::datatypes::UInt32Type;
+        use datatypes::vectors::json::with_remainder_shape;
+
+        use crate::test_util::sst_util::new_json2_record_batch;
+
+        struct BatchIterBuilder(RecordBatch);
+
+        impl IterBuilder for BatchIterBuilder {
+            fn build(
+                &self,
+                _metrics: Option<crate::memtable::MemScanMetrics>,
+            ) -> Result<crate::memtable::BoxedBatchIterator> {
+                unimplemented!()
+            }
+
+            fn is_record_batch(&self) -> bool {
+                true
+            }
+
+            fn build_record_batch(
+                &self,
+                _time_range: Option<(common_time::Timestamp, common_time::Timestamp)>,
+                _metrics: Option<crate::memtable::MemScanMetrics>,
+            ) -> Result<BoxedRecordBatchIterator> {
+                Ok(Box::new(std::iter::once(Ok(self.0.clone()))))
+            }
+
+            fn record_batch_schema_hint(&self) -> Option<SchemaRef> {
+                Some(self.0.schema())
+            }
+        }
+
+        let (metadata, batch) = new_json2_record_batch()?;
+        let batch = batch.slice(0, 1);
+        let root = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let shapes = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(vec![Some(0)]),
+            Arc::new(BinaryArray::from(vec![Some(b"shape".as_slice())])),
+        )?;
+        let root: ArrayRef = Arc::new(with_remainder_shape(root, Arc::new(shapes)));
+        let mut fields = batch.schema().fields().to_vec();
+        fields[0] = Arc::new(
+            fields[0]
+                .as_ref()
+                .clone()
+                .with_data_type(root.data_type().clone()),
+        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            batch.schema().metadata().clone(),
+        ));
+        let mut columns = batch.columns().to_vec();
+        columns[0] = root;
+        let batch = RecordBatch::try_new(schema.clone(), columns)?;
+        let clean_schema = strip_remainder_shape_schema(&schema);
+        assert_ne!(schema, clean_schema);
+
+        let ranges = |count: u32| {
+            let ranges = (0..count)
+                .map(|id| {
+                    let context = MemtableRangeContext::new(
+                        id,
+                        Box::new(BatchIterBuilder(batch.clone())),
+                        Default::default(),
+                    );
+                    let stats = MemtableStats {
+                        num_rows: 1,
+                        min_sequence: 1,
+                        max_sequence: 1,
+                        ..Default::default()
+                    };
+                    (id as usize, MemtableRange::new(Arc::new(context), stats))
+                })
+                .collect();
+            MemtableRanges { ranges }
+        };
+        for (allow_shapes, append, format, count, expect_shapes) in [
+            (true, true, Some(FormatType::Flat), 1, true),
+            (false, true, Some(FormatType::Flat), 1, false),
+            (true, false, Some(FormatType::Flat), 1, false),
+            (true, true, Some(FormatType::Narthex), 1, false),
+            (true, true, Some(FormatType::PrimaryKey), 1, false),
+            (true, true, Some(FormatType::Flat), 2, false),
+        ] {
+            let options = RegionOptions {
+                append_mode: append,
+                sst_format: format,
+                ..Default::default()
+            };
+            let sources = memtable_flat_sources(
+                clean_schema.clone(),
+                ranges(count),
+                &metadata,
+                &options,
+                metadata.primary_key.len(),
+                allow_shapes,
+            )?;
+            assert_eq!(sources.sources.len(), 1);
+            let (source, _) = sources.sources.into_iter().next().unwrap();
+            let expected_schema = if expect_shapes {
+                &schema
+            } else {
+                &clean_schema
+            };
+            assert_eq!(source.schema(), expected_schema);
+            let mut rows = 0;
+            for output in source.take_iter() {
+                let output = output?;
+                assert_eq!(output.schema(), *expected_schema);
+                rows += output.num_rows();
+            }
+            assert_eq!(rows, count as usize);
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3654,6 +3821,7 @@ mod tests {
                 ..Default::default()
             },
             metadata.primary_key.len(),
+            true,
         )?;
         assert_eq!(1, sources.encoded.len());
         assert_eq!(1, sources.sources.len());
@@ -3738,6 +3906,7 @@ mod tests {
                 ..Default::default()
             },
             metadata.primary_key.len(),
+            true,
         )?;
         assert_eq!(1, sources.sources.len());
         let (source, _) = sources.sources.pop().unwrap();

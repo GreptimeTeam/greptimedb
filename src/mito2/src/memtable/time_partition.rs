@@ -45,6 +45,10 @@ use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 /// Initial time window if not specified.
 const INITIAL_TIME_WINDOW: Duration = Duration::from_secs(86400);
 
+fn json2_remainder_shape_capture_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 /// A partition holds rows with timestamps between `[min, max)`.
 #[derive(Debug, Clone)]
 pub struct TimePartition {
@@ -296,6 +300,11 @@ impl TimePartitions {
             // Always store primary keys for bulk mode.
             true,
         );
+        if json2_remainder_shape_capture_enabled(
+            std::env::var_os("GREPTIME_EXPERIMENT_JSON2_SHAPE").as_deref(),
+        ) {
+            converter.enable_json2_remainder_shape_capture();
+        }
         for kvs in mutations {
             converter.append_key_values(kvs)?;
         }
@@ -904,6 +913,19 @@ mod tests {
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::memtable::{IterBuilder, RangesOptions};
     use crate::test_util::memtable_util::{self, collect_iter_timestamps};
+
+    #[test]
+    fn test_json2_remainder_shape_capture_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(!json2_remainder_shape_capture_enabled(None));
+        for value in ["", "0", "true", " 1", "1 "] {
+            assert!(!json2_remainder_shape_capture_enabled(Some(OsStr::new(
+                value
+            ))));
+        }
+        assert!(json2_remainder_shape_capture_enabled(Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn test_no_duration() {

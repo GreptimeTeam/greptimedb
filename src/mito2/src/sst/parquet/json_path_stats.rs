@@ -24,7 +24,8 @@
 //! Object segments are exact keys, so the key `"a.b"` is the one-segment path `["a.b"]` and stays
 //! distinct from the two-segment path `["a", "b"]`. Explicit (promoted) children of the root struct
 //! are not described: a caller must only ask about paths its source cannot resolve from an explicit
-//! column. Nesting is read through the native Variant accessors, so no JSON value is rebuilt.
+//! column. Nesting is read from internal shapes when available, or through the native Variant
+//! accessors otherwise, so no JSON value is rebuilt.
 //!
 //! A recorded path means some row of the row group holds a value or a JSON null there, so the
 //! statistics prove the absence of a path. They cannot decide a predicate that is satisfied by a
@@ -40,7 +41,7 @@
 //! row groups of the file is ignored. A missing or rejected payload only costs pruning, never
 //! correctness.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 
 #[cfg(test)]
@@ -49,15 +50,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common_query::json_get::JsonPathSegment;
-use datatypes::arrow::array::{Array, StructArray};
-use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray, StructArray};
+use datatypes::arrow::datatypes::{SchemaRef, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::arrow_array::binary_array_value;
 use datatypes::extension::json::{
     JSON2_REMAINDER_FIELD_NAME, is_json2_extension_type, json2_remainder_field,
 };
+use datatypes::vectors::json::{remainder_shape, strip_remainder_shape_schema};
 use parquet::file::metadata::{KeyValue, ParquetMetaData};
-use parquet::variant::{Variant, VariantArray};
+use parquet::variant::{Variant, VariantArray, VariantMetadata};
 use serde::{Deserialize, Serialize};
 
 use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
@@ -85,7 +87,7 @@ const VARIANT_VALUE_FIELD: &str = "value";
 /// The builder must be created per file and receive every batch of that file, in file order, with
 /// the `row_group_rows` the writer cuts row groups at. Row groups are cut every `row_group_rows`
 /// rows from the start of the file like the Parquet writers do, so the last one may be shorter.
-/// A batch whose schema differs from the first one drops the statistics of the file.
+/// A batch whose physical schema differs from the first one drops the statistics of the file.
 pub(crate) struct PathStatsBuilder {
     row_group_rows: usize,
     /// Trie shared by every JSON2 column of the file.
@@ -105,6 +107,10 @@ pub(crate) struct PathStatsBuilder {
     /// Set when the statistics must be dropped: the schema changed, or a root column could not be
     /// registered.
     dropped: bool,
+    #[cfg(test)]
+    shape_visits: usize,
+    #[cfg(test)]
+    variant_visits: usize,
 }
 
 impl PathStatsBuilder {
@@ -120,6 +126,10 @@ impl PathStatsBuilder {
             groups: Vec::new(),
             disabled: false,
             dropped: false,
+            #[cfg(test)]
+            shape_visits: 0,
+            #[cfg(test)]
+            variant_visits: 0,
         }
     }
 
@@ -181,7 +191,10 @@ impl PathStatsBuilder {
     fn detect(&mut self, batch: &RecordBatch) -> bool {
         let schema = batch.schema();
         if let Some(detected) = &self.schema {
-            if detected.as_ref() != schema.as_ref() {
+            if detected.as_ref() != schema.as_ref()
+                && strip_remainder_shape_schema(detected).as_ref()
+                    != strip_remainder_shape_schema(&schema).as_ref()
+            {
                 self.dropped = true;
                 return false;
             }
@@ -221,34 +234,39 @@ impl PathStatsBuilder {
     }
 
     /// Locates the remainder parts of the described root columns of `batch`.
-    fn remainders(&self, batch: &RecordBatch) -> Vec<RootColumn> {
+    fn remainders<'a>(&self, batch: &'a RecordBatch) -> Vec<RootColumn<'a>> {
         let mut columns = Vec::with_capacity(self.columns.len());
         for (index, root) in &self.columns {
-            let variants = batch
-                .column(*index)
-                .as_any()
-                .downcast_ref::<StructArray>()
+            let column = batch.column(*index).as_any().downcast_ref::<StructArray>();
+            let variants = column
                 .and_then(|column| column.column_by_name(JSON2_REMAINDER_FIELD_NAME))
                 .and_then(|remainder| remainder.as_any().downcast_ref::<StructArray>())
                 .and_then(unshredded_variant);
             columns.push(RootColumn {
                 root: *root,
                 variants,
+                shape: column.and_then(remainder_shape),
             });
         }
         columns
     }
 
     /// Records rows `offset..offset + len` of `batch` into the row group being built.
-    fn record_slice(&mut self, columns: &[RootColumn], offset: usize, len: usize) {
+    fn record_slice(&mut self, columns: &[RootColumn<'_>], offset: usize, len: usize) {
         {
             let mut recorder = Recorder {
                 trie: &mut self.trie,
                 group: &mut self.current,
+                #[cfg(test)]
+                shape_visits: &mut self.shape_visits,
+                #[cfg(test)]
+                variant_visits: &mut self.variant_visits,
             };
             for column in columns {
                 match &column.variants {
-                    Some(variants) => recorder.record_column(column.root, variants, offset, len),
+                    Some(variants) => {
+                        recorder.record_column(column.root, variants, column.shape, offset, len)
+                    }
                     None => recorder.group.mark_opaque(column.root),
                 }
             }
@@ -311,11 +329,12 @@ fn encode_payload(trie: PathTrie, roots: Vec<u32>, groups: Vec<GroupPaths>) -> O
 }
 
 /// One JSON2 root column of a batch and the location of its remainders.
-struct RootColumn {
+struct RootColumn<'a> {
     /// Trie node of the column name.
     root: u32,
     /// Unshredded Variant parts, or `None` when the column does not use that layout.
     variants: Option<VariantArray>,
+    shape: Option<&'a DictionaryArray<UInt32Type>>,
 }
 
 /// Returns the parts of an unshredded Variant struct.
@@ -343,11 +362,22 @@ fn unshredded_variant(structs: &StructArray) -> Option<VariantArray> {
 struct Recorder<'a> {
     trie: &'a mut PathTrie,
     group: &'a mut GroupPaths,
+    #[cfg(test)]
+    shape_visits: &'a mut usize,
+    #[cfg(test)]
+    variant_visits: &'a mut usize,
 }
 
 impl Recorder<'_> {
     /// Records rows `offset..offset + len` of one root column.
-    fn record_column(&mut self, root: u32, variants: &VariantArray, offset: usize, len: usize) {
+    fn record_column(
+        &mut self,
+        root: u32,
+        variants: &VariantArray,
+        shapes: Option<&DictionaryArray<UInt32Type>>,
+        offset: usize,
+        len: usize,
+    ) {
         self.group.add(root);
         // Nothing below a column that is already unknown can be decided by later rows.
         if self.group.is_opaque(root) {
@@ -356,6 +386,14 @@ impl Recorder<'_> {
 
         let metadata = variants.metadata_column();
         let value = variants.value_column();
+        let shape_values = shapes.and_then(|shapes| {
+            shapes
+                .values()
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .map(|values| (shapes, values))
+        });
+        let mut seen = HashSet::new();
         for index in offset..offset + len {
             // A null Variant cell, or a null part, describes no path.
             if variants.is_null(index) || value.is_null(index) || metadata.is_null(index) {
@@ -363,10 +401,44 @@ impl Recorder<'_> {
             }
             // `binary_array_value` documents that it does not check for nulls.
             let metadata_bytes = binary_array_value(metadata, index);
-            let value_bytes = binary_array_value(value, index);
-            if metadata_bytes.is_empty() || value_bytes.is_empty() {
+            if metadata_bytes.is_empty() {
                 self.group.mark_opaque(root);
                 return;
+            }
+            let shape = shape_values.and_then(|(shapes, values)| {
+                let key = shapes.key(index)?;
+                values.is_valid(key).then(|| values.value(key))
+            });
+            if let Some(shape) = shape {
+                if binary_array_value(value, index).is_empty() {
+                    self.group.mark_opaque(root);
+                    return;
+                }
+                let pair = (metadata_bytes, shape);
+                if seen.contains(&pair) {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    *self.shape_visits += 1;
+                }
+                let dictionary = VariantMetadata::new(metadata_bytes);
+                if let Some(paths) = shape_paths(&dictionary, shape) {
+                    seen.insert(pair);
+                    if !self.record_shape(root, paths) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let value_bytes = binary_array_value(value, index);
+            if value_bytes.is_empty() {
+                self.group.mark_opaque(root);
+                return;
+            }
+            #[cfg(test)]
+            {
+                *self.variant_visits += 1;
             }
             let variant = Variant::new(metadata_bytes, value_bytes);
             // Nothing below the column can be decided once a row made it unknown.
@@ -374,6 +446,30 @@ impl Recorder<'_> {
                 return;
             }
         }
+    }
+
+    fn record_shape(&mut self, root: u32, paths: Vec<(usize, Option<&str>)>) -> bool {
+        let mut nodes = vec![Some(root)];
+        for (parent, segment) in paths {
+            let Some(parent) = nodes[parent] else {
+                nodes.push(None);
+                continue;
+            };
+            let node = match segment {
+                Some(segment) => self.trie.intern(parent, segment),
+                None => self.trie.intern_array(parent),
+            };
+            if let Some(node) = node {
+                self.group.add(node);
+            } else {
+                self.group.mark_opaque(parent);
+                if parent == root {
+                    return false;
+                }
+            }
+            nodes.push(node);
+        }
+        true
     }
 
     /// Records the paths of one remainder value of the root column `root`.
@@ -429,6 +525,77 @@ impl Recorder<'_> {
             }
             _ => true,
         }
+    }
+}
+
+fn shape_paths<'a>(
+    metadata: &VariantMetadata<'a>,
+    shape: &[u8],
+) -> Option<Vec<(usize, Option<&'a str>)>> {
+    fn read_node<'a>(
+        parent: usize,
+        input: &mut &[u8],
+        metadata: &VariantMetadata<'a>,
+        paths: &mut Vec<(usize, Option<&'a str>)>,
+    ) -> Option<()> {
+        let (&tag, rest) = input.split_first()?;
+        *input = rest;
+        match tag {
+            0 => Some(()),
+            2 => {
+                let count = read_uleb128(input)?;
+                if count == 0 {
+                    return None;
+                }
+                for _ in 0..count {
+                    let id = read_uleb128(input)?;
+                    if id >= metadata.len() {
+                        return None;
+                    }
+                    let name = metadata.get(id).ok()?;
+                    let node = paths.len() + 1;
+                    paths.push((parent, Some(name)));
+                    read_node(node, input, metadata, paths)?;
+                }
+                Some(())
+            }
+            3 => {
+                let count = read_uleb128(input)?;
+                if count == 0 {
+                    return None;
+                }
+                let elements = paths.len() + 1;
+                paths.push((parent, None));
+                for _ in 0..count {
+                    read_node(elements, input, metadata, paths)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    let mut remaining = shape;
+    let mut paths = Vec::new();
+    read_node(0, &mut remaining, metadata, &mut paths)?;
+    remaining.is_empty().then_some(paths)
+}
+
+fn read_uleb128(input: &mut &[u8]) -> Option<usize> {
+    let mut value = 0;
+    let mut shift = 0;
+    loop {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        let part = usize::from(byte & 0x7f);
+        if shift >= usize::BITS || part > (usize::MAX >> shift) {
+            return None;
+        }
+        value |= part << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
     }
 }
 
@@ -1000,10 +1167,13 @@ struct EncodedGroup {
 mod tests {
     use std::sync::Arc;
 
-    use datatypes::arrow::array::{ArrayRef, BinaryViewArray, Int64Array, StringArray};
+    use datatypes::arrow::array::{
+        ArrayRef, BinaryViewArray, Int64Array, StringArray, UInt32Array,
+    };
     use datatypes::arrow::datatypes::{DataType, Field, Fields, Schema};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::JsonSettings;
+    use datatypes::vectors::json::with_remainder_shape;
     use parquet::arrow::ArrowWriter;
     use parquet::file::metadata::ParquetMetaData;
     use parquet::file::properties::WriterProperties;
@@ -1250,6 +1420,436 @@ mod tests {
         let metadata = footer(batches, row_group_rows);
         let (_, stats) = path_stats_json(&metadata);
         assert_eq!(stats, expected);
+    }
+
+    fn with_shapes(
+        batch: &RecordBatch,
+        keys: Vec<Option<u32>>,
+        values: Vec<Option<&[u8]>>,
+    ) -> RecordBatch {
+        let shape = DictionaryArray::<UInt32Type>::try_new(
+            UInt32Array::from(keys),
+            Arc::new(BinaryArray::from(values)),
+        )
+        .unwrap();
+        let root = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        let root = with_remainder_shape(root, Arc::new(shape));
+        let field = batch
+            .schema_ref()
+            .field(0)
+            .clone()
+            .with_data_type(root.data_type().clone());
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![field],
+            batch.schema_ref().metadata().clone(),
+        ));
+        RecordBatch::try_new(schema, vec![Arc::new(root)]).unwrap()
+    }
+
+    fn recorded_stats(builder: PathStatsBuilder) -> PathStats {
+        let entry = builder.finish().expect("statistics");
+        PathStats::decode(entry.value.as_deref().unwrap()).unwrap()
+    }
+
+    fn assert_equivalent_stats(actual: &PathStats, expected: &PathStats) {
+        fn paths(stats: &PathStats) -> Vec<Vec<JsonPathSegment>> {
+            fn visit(
+                stats: &PathStats,
+                node: u32,
+                current: &mut Vec<JsonPathSegment>,
+                result: &mut Vec<Vec<JsonPathSegment>>,
+            ) {
+                result.push(current.clone());
+                if let Some(children) = stats.children.get(&node) {
+                    for (name, child) in children {
+                        current.push(JsonPathSegment::Key(name.clone()));
+                        visit(stats, *child, current, result);
+                        current.pop();
+                    }
+                }
+                if let Some(child) = stats.array_children.get(&node) {
+                    current.push(JsonPathSegment::Array);
+                    visit(stats, *child, current, result);
+                    current.pop();
+                }
+            }
+
+            let mut result = Vec::new();
+            visit(stats, stats.roots["data"], &mut Vec::new(), &mut result);
+            result
+        }
+
+        assert_eq!(actual.groups.len(), expected.groups.len());
+        assert_eq!(actual.is_exact(), expected.is_exact());
+        let all_paths = paths(actual)
+            .into_iter()
+            .chain(paths(expected))
+            .collect::<Vec<_>>();
+        for group in 0..actual.groups.len() {
+            assert_eq!(actual.groups[group].rows, expected.groups[group].rows);
+            assert_eq!(
+                actual.groups[group].opaque.is_empty(),
+                expected.groups[group].opaque.is_empty()
+            );
+            for path in &all_paths {
+                assert_eq!(
+                    actual.may_contain("data", group, path),
+                    expected.may_contain("data", group, path),
+                    "group {group}, path {path:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_shape_deduplicates_referenced_pairs_per_row_group_slice() {
+        let rows = [
+            Some(r#"{"a":1}"#),
+            Some(r#"{"a":2}"#),
+            Some(r#"{"b":1}"#),
+            Some(r#"{"b":2}"#),
+            Some(r#"{"a":3}"#),
+            None,
+            Some(r#"{"b":3}"#),
+            Some(r#"{"a":4}"#),
+            Some(r#"{"b":4}"#),
+        ];
+        let batch = one_column(&rows);
+        let marked = with_shapes(
+            &batch,
+            vec![
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+            ],
+            vec![Some(&[2, 1, 0, 0]), Some(&[2, 1, 0, 0]), Some(&[255])],
+        );
+        let mut actual = PathStatsBuilder::new(4);
+        actual.update(&marked.slice(0, 2));
+        actual.update(&marked.slice(2, 7));
+        assert_eq!(actual.shape_visits, 5);
+        assert_eq!(actual.variant_visits, 0);
+
+        let mut expected = PathStatsBuilder::new(4);
+        expected.update(&batch.slice(0, 2));
+        expected.update(&batch.slice(2, 7));
+        assert_eq!(expected.variant_visits, 8);
+        let (actual, expected) = (recorded_stats(actual), recorded_stats(expected));
+        assert_equivalent_stats(&actual, &expected);
+        assert!(actual.may_contain("data", 0, &path(&["a"])));
+        assert!(actual.may_contain("data", 0, &path(&["b"])));
+        assert!(!actual.may_contain("data", 2, &path(&["a"])));
+        assert!(actual.may_contain("data", 2, &path(&["b"])));
+    }
+
+    #[test]
+    fn test_shape_different_structure_same_metadata_and_array_paths() {
+        let rows = [
+            Some(r#"{"a":1,"b":2}"#),
+            Some(r#"{"a":{"b":2},"b":3}"#),
+            Some(r#"{"a":4,"b":5}"#),
+            Some(r#"{"events":[{"n":1},{"n":2}]}"#),
+            Some(r#"{"events":[]}"#),
+            Some(r#"{"a.b":null}"#),
+            Some(r#"{"a":{"b":1}}"#),
+            Some(r#"{"":{}}"#),
+            Some("null"),
+            Some(r#"{"events":[[{"n":1}],{"n":2}]}"#),
+        ];
+        let batch = one_column(&rows);
+        let meta = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap()
+            .column_by_name(VARIANT_METADATA_FIELD)
+            .unwrap();
+        assert_eq!(binary_array_value(meta, 0), binary_array_value(meta, 1));
+        assert_eq!(binary_array_value(meta, 0), binary_array_value(meta, 2));
+        let marked = with_shapes(
+            &batch,
+            vec![
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+            ],
+            vec![
+                Some(&[2, 2, 0, 0, 1, 0]),
+                Some(&[2, 2, 0, 2, 1, 1, 0, 1, 0]),
+                Some(&[2, 1, 0, 3, 2, 2, 1, 1, 0, 2, 1, 1, 0]),
+                Some(&[2, 1, 0, 0]),
+                Some(&[2, 1, 0, 0]),
+                Some(&[2, 1, 0, 2, 1, 1, 0]),
+                Some(&[2, 1, 0, 0]),
+                Some(&[0]),
+                Some(&[2, 1, 0, 3, 2, 3, 1, 2, 1, 1, 0, 2, 1, 1, 0]),
+                Some(&[3, 0]),
+            ],
+        );
+        let mut actual = PathStatsBuilder::new(3);
+        actual.update(&marked);
+        assert_eq!(actual.shape_visits, 9);
+        assert_eq!(actual.variant_visits, 0);
+        let mut expected = PathStatsBuilder::new(3);
+        expected.update(&batch);
+        let (actual, expected) = (recorded_stats(actual), recorded_stats(expected));
+        assert_equivalent_stats(&actual, &expected);
+        assert!(actual.may_contain("data", 0, &path(&["a", "b"])));
+        assert!(!actual.may_contain("data", 0, &path(&["a.b"])));
+        assert!(actual.may_contain(
+            "data",
+            1,
+            &[
+                JsonPathSegment::Key("events".into()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("n".into())
+            ]
+        ));
+        assert!(actual.may_contain("data", 1, &path(&["a.b"])));
+        assert!(!actual.may_contain("data", 1, &path(&["a", "b"])));
+        assert!(actual.may_contain(
+            "data",
+            3,
+            &[
+                JsonPathSegment::Key("events".into()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("n".into()),
+            ]
+        ));
+        assert!(actual.may_contain(
+            "data",
+            3,
+            &[
+                JsonPathSegment::Key("events".into()),
+                JsonPathSegment::Array,
+                JsonPathSegment::Key("n".into()),
+            ]
+        ));
+    }
+
+    #[test]
+    fn test_shape_uleb128_large_counts_and_field_ids() {
+        let fields = (0..130)
+            .map(|index| format!(r#""k{index:03}":{index}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let object = format!("{{{fields}}}");
+        let array = format!("[{}]", vec!["0"; 130].join(","));
+        let batch = one_column(&[Some(&object), Some(&object), Some(&array)]);
+        let mut object_shape = vec![2, 0x82, 1];
+        for id in 0..130_u16 {
+            if id < 128 {
+                object_shape.push(id as u8);
+            } else {
+                object_shape.extend_from_slice(&[(id as u8 & 0x7f) | 0x80, 1]);
+            }
+            object_shape.push(0);
+        }
+        let mut array_shape = vec![3, 0x82, 1];
+        array_shape.extend(std::iter::repeat_n(0, 130));
+        let marked = with_shapes(
+            &batch,
+            vec![Some(0), Some(0), Some(1)],
+            vec![Some(&object_shape), Some(&array_shape)],
+        );
+        let mut actual = PathStatsBuilder::new(2);
+        actual.update(&marked);
+        assert_eq!(actual.shape_visits, 2);
+        assert_eq!(actual.variant_visits, 0);
+        let mut expected = PathStatsBuilder::new(2);
+        expected.update(&batch);
+        let (actual, expected) = (recorded_stats(actual), recorded_stats(expected));
+        assert_equivalent_stats(&actual, &expected);
+        assert!(actual.may_contain("data", 0, &path(&["k129"])));
+        assert!(actual.may_contain("data", 1, &[JsonPathSegment::Array]));
+    }
+
+    #[test]
+    fn test_missing_or_invalid_shape_falls_back_and_schema_is_normalized() {
+        let batch = one_column(&[
+            Some(r#"{"x":1}"#),
+            Some(r#"{"a":{"b":2}}"#),
+            Some(r#"{"c":3}"#),
+            Some(r#"{"d":4}"#),
+            Some(r#"{"e":5}"#),
+            None,
+        ]);
+        let marked = with_shapes(
+            &batch,
+            vec![Some(0), Some(1), None, Some(2), Some(3), Some(4)],
+            vec![
+                Some(&[2, 1, 0, 0]),
+                Some(&[2, 1, 0, 2]),
+                None,
+                Some(&[2, 1, 9, 0]),
+                Some(&[255]),
+            ],
+        );
+        let mut actual = PathStatsBuilder::new(4);
+        actual.update(&batch.slice(0, 1));
+        actual.update(&marked.slice(1, 4));
+        actual.update(&batch.slice(5, 1));
+        assert_eq!(actual.shape_visits, 2);
+        assert_eq!(actual.variant_visits, 5);
+        let mut expected = PathStatsBuilder::new(4);
+        expected.update(&batch);
+        assert_equivalent_stats(&recorded_stats(actual), &recorded_stats(expected));
+
+        let mut actual = PathStatsBuilder::new(4);
+        actual.update(&marked.slice(0, 1));
+        actual.update(&batch.slice(1, 5));
+        let mut expected = PathStatsBuilder::new(4);
+        expected.update(&batch);
+        assert_equivalent_stats(&recorded_stats(actual), &recorded_stats(expected));
+
+        let invalid_shape = [2, 1, 0, 2];
+        let long = [0x80; 16];
+        let (metadata, _) = variant_parts(r#"{"k":1}"#);
+        let dict = VariantMetadata::new(&metadata);
+        let mut max_id = vec![2, 1];
+        let mut id = usize::MAX;
+        while id >= 0x80 {
+            max_id.push((id as u8 & 0x7f) | 0x80);
+            id >>= 7;
+        }
+        max_id.extend_from_slice(&[id as u8, 0]);
+        assert!(shape_paths(&dict, &max_id).is_none());
+        for shape in [
+            &invalid_shape[..],
+            &[0, 0],
+            &[2, 0],
+            &[3, 0],
+            &[2, 1, 1, 0],
+            &[3, 0x80],
+            &long,
+            &[],
+        ] {
+            assert!(shape_paths(&dict, shape).is_none(), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn test_shape_normalization_does_not_mask_physical_schema_changes() {
+        let batch = one_column(&[Some(r#"{"a":1}"#)]);
+        let marked = with_shapes(&batch, vec![Some(0)], vec![Some(&[2, 1, 0, 0])]);
+        let changed = json2_batch(&[("other", &[Some(r#"{"b":1}"#)])]);
+        let mut builder = PathStatsBuilder::new(2);
+        builder.update(&marked);
+        builder.update(&changed);
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_shape_deduplication_is_per_column() {
+        let batch = json2_batch(&[
+            ("one", &[Some(r#"{"a":1}"#), Some(r#"{"a":2}"#)]),
+            ("two", &[Some(r#"{"a":3}"#), Some(r#"{"a":4}"#)]),
+        ]);
+        let mut arrays = Vec::new();
+        let mut fields = Vec::new();
+        for index in 0..2 {
+            let shape = DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from(vec![Some(0), Some(0)]),
+                Arc::new(BinaryArray::from(vec![Some(&[2, 1, 0, 0][..])])),
+            )
+            .unwrap();
+            let root = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let root = with_remainder_shape(root, Arc::new(shape));
+            fields.push(
+                batch
+                    .schema_ref()
+                    .field(index)
+                    .clone()
+                    .with_data_type(root.data_type().clone()),
+            );
+            arrays.push(Arc::new(root) as ArrayRef);
+        }
+        let marked = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+        let mut actual = PathStatsBuilder::new(2);
+        actual.update(&marked);
+        assert_eq!(actual.shape_visits, 2);
+        assert_eq!(actual.variant_visits, 0);
+        let mut expected = PathStatsBuilder::new(2);
+        expected.update(&batch);
+        let (actual, expected) = (recorded_stats(actual), recorded_stats(expected));
+        for column in ["one", "two"] {
+            for segments in [&["a"][..], &["missing"][..]] {
+                assert_eq!(
+                    actual.may_contain(column, 0, &path(segments)),
+                    expected.may_contain(column, 0, &path(segments))
+                );
+            }
+            assert!(actual.may_contain(column, 0, &path(&["a"])));
+            assert!(!actual.may_contain(column, 0, &path(&["missing"])));
+        }
+    }
+
+    #[test]
+    fn test_shape_preserves_null_and_opaque_variant_parts() {
+        let (metadata, value) = variant_parts(r#"{"a":1}"#);
+        let parts: &[VariantParts<'_>] = &[
+            (Some(&metadata), Some(&value)),
+            (None, Some(&value)),
+            (Some(&metadata), None),
+            (None, None),
+            (Some(&metadata), Some(&[])),
+            (Some(&[]), Some(&value)),
+            (Some(&metadata), Some(&value)),
+        ];
+        let (field, data) = raw_variant_column("data", parts);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![data]).unwrap();
+        let marked = with_shapes(
+            &batch,
+            vec![
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(0),
+            ],
+            vec![Some(&[2, 1, 0, 0]), Some(&[255])],
+        );
+        let mut actual = PathStatsBuilder::new(2);
+        actual.update(&marked);
+        assert_eq!(actual.shape_visits, 2);
+        assert_eq!(actual.variant_visits, 0);
+        let mut expected = PathStatsBuilder::new(2);
+        expected.update(&batch);
+        let (actual, expected) = (recorded_stats(actual), recorded_stats(expected));
+        assert_equivalent_stats(&actual, &expected);
+        assert!(!actual.groups[0].is_opaque(actual.roots["data"]));
+        assert!(!actual.groups[1].is_opaque(actual.roots["data"]));
+        assert!(actual.groups[2].is_opaque(actual.roots["data"]));
+        assert!(!actual.groups[3].is_opaque(actual.roots["data"]));
     }
 
     #[test]
