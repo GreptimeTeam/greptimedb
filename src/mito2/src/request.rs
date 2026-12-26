@@ -214,19 +214,28 @@ impl WriteRequest {
         Ok(())
     }
 
-    /// Rejects a null time index value in a sparse write, whose rows carry the time index in
-    /// the second column. `check_schema` rejects it for dense writes; sparse writes skip
-    /// that check.
+    /// Rejects a sparse write whose rows do not carry a non-null time index in the second
+    /// column, where the sparse row codec reads it. `check_schema` validates dense writes;
+    /// sparse writes skip that check.
     pub(crate) fn check_sparse_time_index(&self, metadata: &RegionMetadata) -> Result<()> {
+        if self.primary_key_encoding() != PrimaryKeyEncoding::Sparse || self.rows.rows.is_empty() {
+            return Ok(());
+        }
+        let name = &metadata.time_index_column().column_schema.name;
         ensure!(
-            self.primary_key_encoding() != PrimaryKeyEncoding::Sparse
-                || self.has_null.get(1) != Some(&true),
+            self.column_index_by_name(name) == Some(1),
             InvalidRequestSnafu {
                 region_id: self.region_id,
                 reason: format!(
-                    "column {} is not null but input has null",
-                    metadata.time_index_column().column_schema.name
+                    "sparse rows require time index column {name} in the second column"
                 ),
+            }
+        );
+        ensure!(
+            !self.has_null[1],
+            InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: format!("column {name} is not null but input has null"),
             }
         );
         Ok(())

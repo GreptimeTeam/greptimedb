@@ -813,20 +813,43 @@ async fn test_sparse_put_rejects_null_time_index() {
         .clone();
     let key = new_sparse_primary_key(&["a"], &metadata, 10, 3);
 
-    let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+    // A put with a null time index, in the second column or swapped with the field.
+    let null_ts_put = |swap: bool| {
+        let RegionRequest::Put(mut put) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
+            unreachable!()
+        };
+        put.rows.rows[0].values[1].value_data = None;
+        if swap {
+            put.rows.schema.swap(1, 2);
+            put.rows.rows[0].values.swap(1, 2);
+        }
+        put
+    };
+    for (swap, reason) in [
+        (false, "column ts is not null but input has null"),
+        (true, "time index column ts in the second column"),
+    ] {
+        let err = engine
+            .handle_request(region_id, RegionRequest::Put(null_ts_put(swap)))
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, err.status_code());
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
+    // A rejected put does not fail a valid one in the same worker batch.
+    let RegionRequest::Put(valid) = sparse_metric_put(key.clone(), 0, Some(1.0)) else {
         unreachable!()
     };
-    put.rows.rows[0].values[1].value_data = None;
-    let err = engine
-        .handle_request(region_id, RegionRequest::Put(put))
-        .await
-        .unwrap_err();
-    assert_eq!(StatusCode::InvalidArguments, err.status_code());
-    assert!(
-        err.to_string()
-            .contains("column ts is not null but input has null"),
-        "{err}"
+    let mut responses = Arc::new(engine.clone())
+        .handle_batch_put_requests(vec![(region_id, null_ts_put(false)), (region_id, valid)]);
+    let (_, valid) = responses.pop().unwrap();
+    let (_, rejected) = responses.pop().unwrap();
+    assert_eq!(
+        StatusCode::InvalidArguments,
+        rejected.await.unwrap_err().status_code()
     );
+    assert_eq!(1, valid.await.unwrap().affected_rows);
 
     // A null field is still accepted.
     engine
