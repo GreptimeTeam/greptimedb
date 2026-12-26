@@ -17,7 +17,9 @@
 //! Narthex index artifacts are owned and published by the region manifest.
 
 pub(crate) mod artifact_writer;
+pub mod cache;
 pub(crate) mod columnar;
+pub mod coverage;
 pub(crate) mod format;
 pub(crate) mod identity;
 mod remote;
@@ -47,7 +49,11 @@ pub(crate) use crate::series_index::remote::{
 };
 pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
 
-pub(crate) const MERGE_FAN_IN: usize = 4;
+const DEFAULT_MERGE_FAN_IN: usize = 4;
+// A merge must reduce the file count, and the size balance of the smallest useful group
+// needs a third peer. The upper bound caps the readers one job opens concurrently,
+// including jobs received from a datanode with a different setting.
+const MERGE_FAN_IN_RANGE: std::ops::RangeInclusive<usize> = 3..=64;
 
 pub(crate) const MIN_TS_COLUMN: &str = "__series_min_ts";
 pub(crate) const MAX_TS_COLUMN: &str = "__series_max_ts";

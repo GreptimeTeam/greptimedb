@@ -36,6 +36,7 @@ use datafusion_execution::memory_pool::MemoryPool;
 use derive_builder::Builder;
 use sql::dialect::{Dialect, GenericDialect, GreptimeDbDialect, MySqlDialect, PostgreSqlDialect};
 
+use crate::hints::PROMQL_SERIES_FRAME;
 pub use crate::hints::{
     LIVE_ANALYZE_METRICS_EXTENSION_KEY, READ_PREFERENCE_EXTENSION_KEY,
     REMOTE_QUERY_ID_EXTENSION_KEY, SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -159,6 +160,9 @@ pub struct QueryContext {
     /// The configuration parameter are used to store the parameters that are set by the user
     #[builder(default)]
     configuration_parameter: Arc<ConfigurationVariables>,
+    /// Local to a PromQL request. Never forwarded to region reads.
+    #[builder(default)]
+    promql_series_frame: bool,
     /// Local-only write batching selection; never transported in protobuf extensions.
     #[builder(default)]
     batching_enabled: bool,
@@ -803,6 +807,18 @@ impl QueryContext {
         &self.configuration_parameter
     }
 
+    /// Requests evaluated series instead of tabular rows from the native PromQL planner.
+    pub fn request_promql_series_frame(&mut self) {
+        // Consume the transport hint locally so region requests cannot inherit it.
+        self.extensions.remove(PROMQL_SERIES_FRAME);
+        self.promql_series_frame = true;
+    }
+
+    /// Whether this request asks for evaluated PromQL frames.
+    pub fn promql_series_frame(&self) -> bool {
+        self.promql_series_frame
+    }
+
     /// Whether the local HTTP entry point selected logical-table batching.
     pub fn logical_batching_enabled(&self) -> bool {
         self.logical_batching_enabled
@@ -1013,6 +1029,7 @@ impl QueryContextBuilder {
                 .configuration_parameter
                 .unwrap_or_else(|| Arc::new(ConfigurationVariables::default())),
             channel,
+            promql_series_frame: self.promql_series_frame.unwrap_or_default(),
             batching_enabled: self.batching_enabled.unwrap_or_default(),
             admitted_write: None,
             metric_discovery_scope: MetricDiscoveryScope::default(),
@@ -1473,6 +1490,17 @@ mod test {
                 .extensions
                 .contains_key(READ_PREFERENCE_EXTENSION_KEY)
         );
+    }
+
+    #[test]
+    fn promql_frame_selection_stays_local() {
+        let mut context = QueryContext::with("greptime", "public");
+        context.set_extension(PROMQL_SERIES_FRAME, "v1");
+        assert!(!context.promql_series_frame());
+        context.request_promql_series_frame();
+        assert!(context.promql_series_frame());
+        let wire: api::v1::QueryContext = context.into();
+        assert!(!wire.extensions.contains_key(PROMQL_SERIES_FRAME));
     }
 
     #[test]

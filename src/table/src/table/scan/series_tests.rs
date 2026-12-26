@@ -35,7 +35,7 @@ use datatypes::data_type::ConcreteDataType;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec};
+use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, Samples, SeriesFields, SeriesSchema};
 use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
@@ -68,6 +68,7 @@ struct State {
     resets: usize,
     planned_ordering: Option<SeriesOrdering>,
     stream_ordering: Option<SeriesOrdering>,
+    identity_encoding: SeriesIdentityEncoding,
 }
 
 fn raw_error(reason: &str) -> BoxedError {
@@ -204,6 +205,9 @@ impl RegionScanner for TestScanner {
     }
     fn raw_series_has_explicit_labels(&self, _source: &RawLabelSource) -> Result<bool, BoxedError> {
         Ok(self.state.lock().unwrap().explicit_labels)
+    }
+    fn raw_series_identity_encoding(&self) -> SeriesIdentityEncoding {
+        self.state.lock().unwrap().identity_encoding
     }
     fn scan_series_partition(
         &self,
@@ -461,6 +465,22 @@ fn chunk(schema: &SeriesSchema) -> RawSeriesChunk {
 }
 fn context() -> Arc<TaskContext> {
     datafusion::prelude::SessionContext::new().task_ctx()
+}
+
+#[test]
+fn partial_label_projection_support_requires_logical_metric_scan() {
+    let (mut scan, state, _) = named_fixture();
+    assert!(!scan.supports_partial_label_projection());
+
+    scan.scanner.write().unwrap().set_logical_region(true);
+    assert!(!scan.supports_partial_label_projection());
+
+    state.lock().unwrap().identity_encoding = SeriesIdentityEncoding::MetricId;
+    assert!(scan.supports_partial_label_projection());
+
+    Arc::get_mut(&mut scan).unwrap().query_memory_tracker =
+        Some(QueryMemoryTracker::builder(1024 * 1024).build());
+    assert!(scan.supports_partial_label_projection());
 }
 
 #[test]

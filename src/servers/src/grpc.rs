@@ -28,16 +28,15 @@ use api::v1::health_check_server::{HealthCheck, HealthCheckServer};
 use api::v1::{HealthCheckRequest, HealthCheckResponse};
 use async_trait::async_trait;
 use common_telemetry::{error, info, warn};
-use futures::FutureExt;
+use futures::StreamExt;
 use http::{HeaderName, Method};
 use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_server::ArrowMetricsServiceServer;
-use servers_api::error::{
-    AlreadyStartedSnafu, InternalSnafu, Result, StartGrpcSnafu, TcpBindSnafu,
-};
-use snafu::{OptionExt, ResultExt};
+use servers_api::error::{AlreadyStartedSnafu, Result, StartGrpcSnafu, TcpBindSnafu};
+use snafu::ResultExt;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tokio::sync::oneshot::{self, Receiver, Sender};
+use tokio::sync::oneshot::{self, Sender};
+use tokio::task::JoinHandle;
 use tonic::service::Routes;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::ServerTlsConfig;
@@ -52,7 +51,7 @@ use crate::install_default_crypto_provider;
 use crate::metrics::MetricsMiddlewareLayer;
 use crate::otel_arrow::{HeaderInterceptor, OtelArrowServiceHandler};
 use crate::query_handler::OpenTelemetryProtocolHandlerRef;
-use crate::server::Server;
+use crate::server::{Server, drain_serve_task};
 
 /// The wrapped OTLP Arrow service type used by [`GrpcServer`].
 type OtelArrowService = MemoryLimiterExtensionService<
@@ -65,9 +64,8 @@ type OtelArrowService = MemoryLimiterExtensionService<
 pub struct GrpcServer {
     // states
     shutdown_tx: Mutex<Option<Sender<()>>>,
-    /// gRPC serving state receiver. Only present if the gRPC server is started.
-    /// Used to wait for the server to stop, performing the old blocking fashion.
-    serve_state: Mutex<Option<Receiver<Result<()>>>>,
+    /// The task serving connections; [Server::shutdown] waits for it to drain.
+    serve_task: Mutex<Option<JoinHandle<()>>>,
     // handlers
     routes: Mutex<Option<Routes>>,
     // tls config
@@ -116,22 +114,6 @@ impl GrpcServer {
             })
             .unwrap()
     }
-
-    pub async fn wait_for_serve(&self) -> Result<()> {
-        let mut serve_state = self.serve_state.lock().await;
-        let rx = serve_state.take().context(InternalSnafu {
-            err_msg: "gRPC serving state is unknown, maybe the server is not started, \
-                      or we have already waited for the serve result before.",
-        })?;
-        let Ok(result) = rx.await else {
-            warn!("Background gRPC serving task is quited before we can receive the serve result.");
-            return Ok(());
-        };
-        if let Err(e) = result {
-            error!(e; "GRPC serve error");
-        }
-        Ok(())
-    }
 }
 
 pub struct HealthCheckHandler;
@@ -151,11 +133,14 @@ pub const GRPC_SERVER: &str = "GRPC_SERVER";
 #[async_trait]
 impl Server for GrpcServer {
     async fn shutdown(&self) -> Result<()> {
-        let mut shutdown_tx = self.shutdown_tx.lock().await;
-        if let Some(tx) = shutdown_tx.take()
+        if let Some(tx) = self.shutdown_tx.lock().await.take()
             && tx.send(()).is_err()
         {
             info!("Receiver dropped, the grpc server has already exited");
+        }
+        let serve_task = self.serve_task.lock().await.take();
+        if let Some(serve_task) = serve_task {
+            drain_serve_task(self.name(), serve_task).await;
         }
         info!("Shutdown grpc server");
 
@@ -225,17 +210,29 @@ impl Server for GrpcServer {
             builder = builder.add_service(otel_arrow_service);
         }
 
-        let (serve_state_tx, serve_state_rx) = oneshot::channel();
-        let mut serve_state = self.serve_state.lock().await;
-        *serve_state = Some(serve_state_rx);
-
-        let _handle = common_runtime::spawn_global(async move {
-            let result = builder
-                .serve_with_incoming_shutdown(incoming, rx.map(drop))
+        // tonic keeps `incoming` until every connection has closed, so a shutdown signal
+        // alone leaves the listener open: new connections queue in the kernel unserved
+        // and are reset when it finally drops. Ending the stream drops the listener at
+        // once, so new connections are refused while in-flight requests drain.
+        let incoming = futures::stream::unfold(
+            (Box::pin(incoming), rx),
+            |(mut incoming, mut rx)| async move {
+                tokio::select! {
+                    _ = &mut rx => None,
+                    conn = incoming.next() => conn.map(|conn| (conn, (incoming, rx))),
+                }
+            },
+        );
+        let serve_task = common_runtime::spawn_global(async move {
+            if let Err(e) = builder
+                .serve_with_incoming_shutdown(incoming, std::future::pending::<()>())
                 .await
-                .context(StartGrpcSnafu);
-            serve_state_tx.send(result)
+                .context(StartGrpcSnafu)
+            {
+                error!(e; "GRPC serve error");
+            }
         });
+        *self.serve_task.lock().await = Some(serve_task);
 
         self.bind_addr = Some(addr);
         Ok(())
@@ -415,6 +412,8 @@ mod flight_tests {
     use session::context::QueryContextRef;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
     struct MismatchedBatchQueryHandler;
 
     #[async_trait]
@@ -486,13 +485,89 @@ mod flight_tests {
         server.shutdown().await.unwrap();
     }
 
+    struct HoldingQueryHandler {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl GrpcQueryHandler for HoldingQueryHandler {
+        async fn do_query(&self, _: QueryRequest, _: QueryContextRef) -> Result<Output> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(Output::new_with_affected_rows(1))
+        }
+
+        fn handle_put_record_batch_stream(
+            &self,
+            _: PutRecordBatchRequestStream,
+            _: QueryContextRef,
+        ) -> BoxStream<'static, Result<DoPutResponse>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_shutdown_waits_for_in_flight_requests() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler = GreptimeRequestHandler::new(
+            Arc::new(HoldingQueryHandler {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            None,
+            None,
+            FlightCompression::default(),
+        );
+        let mut server =
+            GrpcServerBuilder::new(GrpcServerConfig::default(), common_runtime::query_runtime())
+                .flight_handler(Arc::new(handler))
+                .build();
+        server
+            .start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = server.bind_addr().unwrap();
+        let client = Client::with_query_and_control_managers(
+            Default::default(),
+            Default::default(),
+            vec![addr.to_string()],
+        );
+        let server = Arc::new(server);
+
+        let request = tokio::spawn(async move {
+            let database = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+            database.sql("INSERT INTO t VALUES (1)").await
+        });
+        entered.notified().await;
+
+        let shutdown = tokio::spawn({
+            let server = server.clone();
+            async move { server.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !shutdown.is_finished(),
+            "shutdown returned while a request was in flight"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "the listener accepts connections during the drain"
+        );
+
+        release.notify_one();
+        shutdown.await.unwrap().unwrap();
+        let output = request.await.unwrap().unwrap();
+        assert!(matches!(output.data, OutputData::AffectedRows(1)));
+    }
+
     #[tokio::test]
     async fn test_flight_explain_analyze_limit_stops_after_first_batch_preserves_stage1_estimates()
     {
         use std::fmt;
         use std::pin::Pin;
         use std::task::{Context, Poll};
-        use std::time::Duration;
 
         use arrow_flight::{FlightData, Ticket};
         use client::region::RegionRequester;

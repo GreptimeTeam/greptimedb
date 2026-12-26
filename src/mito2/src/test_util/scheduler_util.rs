@@ -34,7 +34,7 @@ use crate::config::MitoConfig;
 use crate::error::Result;
 use crate::flush::FlushScheduler;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
-use crate::region::{ManifestContext, ManifestContextRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, ManifestContext, ManifestContextRef, RegionState};
 use crate::request::WorkerRequestWithTime;
 use crate::schedule::scheduler::{Job, LocalScheduler, Scheduler, SchedulerRef};
 use crate::sst::FormatType;
@@ -164,7 +164,7 @@ impl SchedulerEnv {
             )
             .await
             .unwrap(),
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             None,
             Default::default(),
         ))

@@ -46,7 +46,9 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
+use crate::read::scan_region::{
+    ScanInput, StatisticsSplitPlan, StreamContext, residual_properties,
+};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
@@ -56,6 +58,17 @@ use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
 use crate::region::options::MergeMode;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
+
+/// Selects how flat merged sources are deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlatDedupMode {
+    /// Deduplicate non-append scans by the configured merge mode.
+    Default,
+    /// Skip deduplication because every source is already resolved.
+    Skip,
+    /// Deduplicate append raw series rows by highest sequence, dropping deletes.
+    AppendLastRow,
+}
 
 /// Describes where flat source batches will be merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,39 +148,8 @@ impl SeqScan {
 
     /// Keeps the original deduplication groups when removing exact files.
     fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let input = &self.stream_ctx.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
-            .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
-            .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
-        let ranges = self
-            .stream_ctx
-            .ranges
-            .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
-            .collect();
-        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
-            residual,
-            ranges,
-            self.stream_ctx.query_start,
-        ));
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(self.properties.is_logical_region());
-        if let Some(region_id) = self.properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
+        let mut part = Self::with_stream_ctx(self.stream_ctx.residual(remaining_file_indices)?);
+        part.properties = residual_properties(part.properties, &self.properties);
         Some(Box::new(part))
     }
 
@@ -311,11 +293,16 @@ impl SeqScan {
             }
         }
 
+        let dedup = if skip_dedup {
+            FlatDedupMode::Skip
+        } else {
+            FlatDedupMode::Default
+        };
         Self::merge_flat_sources(
             stream_ctx,
             sources,
             part_metrics,
-            skip_dedup,
+            dedup,
             stream_ctx
                 .input
                 .mapper
@@ -330,7 +317,7 @@ impl SeqScan {
         stream_ctx: &StreamContext,
         mut sources: Vec<BoxedRecordBatchStream>,
         part_metrics: Option<&PartitionMetrics>,
-        skip_dedup: bool,
+        dedup: FlatDedupMode,
         schema: datatypes::arrow::datatypes::SchemaRef,
         field_column_start: usize,
     ) -> Result<BoxedRecordBatchStream> {
@@ -350,10 +337,15 @@ impl SeqScan {
             Box::pin(reader.into_stream())
         };
 
-        let dedup = !skip_dedup && !stream_ctx.input.append_mode;
+        let merge_mode = match dedup {
+            FlatDedupMode::Skip => None,
+            FlatDedupMode::Default if stream_ctx.input.append_mode => None,
+            FlatDedupMode::Default => Some(stream_ctx.input.merge_mode),
+            FlatDedupMode::AppendLastRow => Some(MergeMode::LastRow),
+        };
         let dedup_metrics_reporter = part_metrics.map(|m| m.dedup_metrics_reporter());
-        let reader = if dedup {
-            match stream_ctx.input.merge_mode {
+        let reader = if let Some(merge_mode) = merge_mode {
+            match merge_mode {
                 MergeMode::LastRow => Box::pin(
                     FlatDedupReader::new(
                         reader,
