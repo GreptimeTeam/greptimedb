@@ -205,3 +205,21 @@ async fn test_comment_on_replay_after_commit_keeps_metadata() {
         assert_eq!(flow_info().await, flow);
     }
 }
+
+/// gRPC decodes an empty column name of a column comment to `None`.
+#[tokio::test]
+async fn test_comment_on_column_without_name_is_rejected() {
+    let node_manager = Arc::new(MockFlownodeManager::new(NaiveFlownodeHandler));
+    let ddl_context = new_ddl_context(node_manager);
+    create_table(&ddl_context, "foo", 1024).await;
+
+    let mut procedure = CommentOnProcedure::new(
+        comment_task(CommentObjectType::Column, "foo", None),
+        ddl_context.clone(),
+    );
+    let err = procedure
+        .execute(&new_test_procedure_context())
+        .await
+        .unwrap_err();
+    assert!(!err.is_retry_later(), "{err:?}");
+}

@@ -32,7 +32,9 @@ use table::table_name::TableName;
 use crate::cache_invalidator::Context;
 use crate::ddl::DdlContext;
 use crate::ddl::utils::map_to_procedure_error;
-use crate::error::{ColumnNotFoundSnafu, FlowNotFoundSnafu, Result, TableNotFoundSnafu};
+use crate::error::{
+    ColumnNotFoundSnafu, FlowNotFoundSnafu, InvalidProtoMsgSnafu, Result, TableNotFoundSnafu,
+};
 use crate::instruction::CacheIdent;
 use crate::key::flow::flow_info::{FlowInfoKey, FlowInfoValue};
 use crate::key::table_info::{TableInfoKey, TableInfoValue};
@@ -134,7 +136,13 @@ impl CommentOnProcedure {
 
         // For column comments, validate the column exists
         if self.data.object_type == CommentObjectType::Column {
-            let column_name = self.data.column_name.as_ref().unwrap();
+            let column_name = self
+                .data
+                .column_name
+                .as_ref()
+                .context(InvalidProtoMsgSnafu {
+                    err_msg: "missing column name for column comment",
+                })?;
             let column_exists = table_info
                 .table_info
                 .meta
