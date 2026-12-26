@@ -214,6 +214,34 @@ warmup = 0
 iterations = 1
 
 [[scenario.queries]]
+name = "pre_project_expanded_leaf"
+kind = "sql"
+query = """SELECT seq, payload FROM json2_lifecycle_target WHERE payload.kind = 'rare' ORDER BY seq"""
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "pre_project_remainder_key"
+kind = "sql"
+query = """SELECT seq, payload FROM json2_lifecycle_target WHERE payload.detail.zone = 'edge' ORDER BY seq"""
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "pre_project_remainder_array"
+kind = "sql"
+query = '''SELECT seq, payload FROM json2_lifecycle_target WHERE payload.matrix[1][1]::BIGINT = 4 ORDER BY seq'''
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "pre_project_plain_column"
+kind = "sql"
+query = '''SELECT seq, payload FROM json2_lifecycle_target WHERE seq % 1000 = 0 ORDER BY seq'''
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
 name = "pre_sst_manifest"
 kind = "sql"
 query = '''SELECT count(*) AS files, coalesce(sum(file_size), 0) AS sst_bytes,
@@ -312,6 +340,34 @@ WHERE seq IN (0, 1, 15000, 15001, 30000, 30001, 45000, 45001)
 ORDER BY seq"""
 warmup = 0
 iterations = 1
+
+[[scenario.queries]]
+name = "post_project_expanded_leaf"
+kind = "sql"
+query = """SELECT seq, payload FROM json2_lifecycle_target WHERE payload.kind = 'rare' ORDER BY seq"""
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "post_project_remainder_key"
+kind = "sql"
+query = """SELECT seq, payload FROM json2_lifecycle_target WHERE payload.detail.zone = 'edge' ORDER BY seq"""
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "post_project_remainder_array"
+kind = "sql"
+query = '''SELECT seq, payload FROM json2_lifecycle_target WHERE payload.matrix[1][1]::BIGINT = 4 ORDER BY seq'''
+warmup = 2
+iterations = 5
+
+[[scenario.queries]]
+name = "post_project_plain_column"
+kind = "sql"
+query = '''SELECT seq, payload FROM json2_lifecycle_target WHERE seq % 1000 = 0 ORDER BY seq'''
+warmup = 2
+iterations = 5
 
 [[scenario.queries]]
 name = "post_sst_manifest"

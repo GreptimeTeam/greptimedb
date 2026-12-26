@@ -115,6 +115,16 @@ measurements:
 | `expanded_leaf`, `remainder_key`, `remainder_array`, `plain_column` matches, each | 4 | 60 (0.1%) |
 | `full_object` counts, ordered by count | 1, 1, 2, 4 | 15, 15, 30, 59,940 |
 
+The four `project_expanded_leaf`, `project_remainder_key`,
+`project_remainder_array`, and `project_plain_column` queries select `seq` and
+the complete `payload`, ordered by `seq`. Every sample, before and after
+compaction on either target, should return identical ordered rows and objects:
+ordinals 0, 15000, 30000, and 45000 in the compact case, or the 60 ordinals
+satisfying `seq % 1000 = 0` in the generated case. The ordinary-column predicate
+is an equal-result control, not an equivalent predicate or access path. Compare
+these projection timings separately from the original `COUNT(*)` queries and
+from `full_object`'s `GROUP BY` measurement.
+
 `ordered_objects` returns the eight template ordinals in ascending order and
 must match before and after compaction. `full_object` projects complete objects
 **and groups and counts them**; its latency is not a pure projection timing.
