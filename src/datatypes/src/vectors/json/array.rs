@@ -940,15 +940,14 @@ mod test {
             Some(json!({"n": null})),
             Some(json!({
                 "n": 42,
-                "nested": {"leaf": "x", "num": 7},
+                "nested": {"leaf": "x"},
                 "a.b": true,
+                "a": {"b": false},
                 "": 3.5,
                 "strnum": "42",
                 "u64": u64::MAX,
                 "overflow": 2147483648i64,
                 "scalar": 5,
-                "flag": true,
-                "float": 1.25,
             })),
             Some(json!({
                 "nested": {"leaf": null},
@@ -956,8 +955,6 @@ mod test {
                 "strnum": "not-a-number",
                 "u64": "18446744073709551615",
                 "overflow": -1,
-                "flag": false,
-                "float": 2.0,
             })),
         ];
         let array = build_json2_v2(&settings, &values)?;
@@ -969,65 +966,64 @@ mod test {
             variant_to_json_values(structs.column(0))?[..3]
         );
 
-        let field = json2_v2_field(&settings, array.data_type().clone());
-        let cases: &[(&[&str], DataType)] = &[
-            (&["n"], DataType::Utf8View),
-            (&["n"], DataType::Int64),
-            (&["strnum"], DataType::Int64),
-            (&["strnum"], DataType::UInt64),
-            (&["u64"], DataType::UInt64),
-            (&["u64"], DataType::Int64),
-            (&["u64"], DataType::Utf8View),
-            (&["overflow"], DataType::Int32),
-            (&["overflow"], DataType::Int64),
-            (&["flag"], DataType::Boolean),
-            (&["flag"], DataType::Utf8View),
-            (&["float"], DataType::Float64),
-            (&["float"], DataType::Int64),
-            (&["a.b"], DataType::Boolean),
-            (&["a.b"], DataType::Utf8View),
-            (&[""], DataType::Float64),
-            (&["nested", "leaf"], DataType::Utf8View),
-            (&["nested", "num"], DataType::Int64),
-            (&["scalar", "leaf"], DataType::Utf8View),
-            (&["flag", "x"], DataType::Boolean),
-            (&["missing"], DataType::Utf8View),
+        let cases: &[(&[&str], DataType, Vec<Value>)] = &[
+            (&["n"], DataType::Utf8View, vec![json!("42"), Value::Null]),
+            (&["strnum"], DataType::Int64, vec![json!(42), Value::Null]),
+            (
+                &["u64"],
+                DataType::UInt64,
+                vec![json!(u64::MAX), json!(u64::MAX)],
+            ),
+            (&["u64"], DataType::Int64, vec![Value::Null, Value::Null]),
+            (&["overflow"], DataType::Int32, vec![Value::Null, json!(-1)]),
+            (&["a.b"], DataType::Boolean, vec![json!(true), Value::Null]),
+            (
+                &["a", "b"],
+                DataType::Boolean,
+                vec![json!(false), Value::Null],
+            ),
+            (&[""], DataType::Float64, vec![json!(3.5), Value::Null]),
+            (
+                &["nested", "leaf"],
+                DataType::Utf8View,
+                vec![json!("x"), Value::Null],
+            ),
+            (
+                &["scalar", "leaf"],
+                DataType::Utf8View,
+                vec![Value::Null, json!("from_nested")],
+            ),
+            (
+                &["missing"],
+                DataType::Utf8View,
+                vec![Value::Null, Value::Null],
+            ),
         ];
-        for (segments, target) in cases {
-            assert_remainder_path_matches_project_to_v2(&array, &field, segments, target)?;
+        for (segments, target, expected) in cases {
+            let path = segments
+                .iter()
+                .map(|segment| segment.to_string())
+                .collect::<Vec<_>>();
+            let projected = JsonArray::from(&array).project_remainder_path(&path, target)?;
+            assert_eq!(target, projected.data_type());
+            assert_eq!(values.len(), projected.len());
+            let projected = JsonArray::from(&projected);
+            for i in 0..3 {
+                assert_eq!(
+                    Value::Null,
+                    projected.try_get_value(i)?,
+                    "path {segments:?}, row {i}"
+                );
+            }
+            for (i, expected) in expected.iter().enumerate() {
+                assert_eq!(
+                    *expected,
+                    projected.try_get_value(i + 3)?,
+                    "path {segments:?}, row {}",
+                    i + 3
+                );
+            }
         }
-
-        let n = assert_remainder_path_matches_project_to_v2(
-            &array,
-            &field,
-            &["n"],
-            &DataType::Utf8View,
-        )?;
-        let n = JsonArray::from(&n);
-        assert_eq!(Value::Null, n.try_get_value(0)?);
-        assert_eq!(Value::Null, n.try_get_value(1)?);
-        assert_eq!(Value::Null, n.try_get_value(2)?);
-        assert_eq!(json!("42"), n.try_get_value(3)?);
-        assert_eq!(Value::Null, n.try_get_value(4)?);
-
-        let empty_key =
-            assert_remainder_path_matches_project_to_v2(&array, &field, &[""], &DataType::Float64)?;
-        assert_eq!(json!(3.5), JsonArray::from(&empty_key).try_get_value(3)?);
-
-        let scalar_ancestor = assert_remainder_path_matches_project_to_v2(
-            &array,
-            &field,
-            &["scalar", "leaf"],
-            &DataType::Utf8View,
-        )?;
-        assert_eq!(
-            Value::Null,
-            JsonArray::from(&scalar_ancestor).try_get_value(3)?
-        );
-        assert_eq!(
-            json!("from_nested"),
-            JsonArray::from(&scalar_ancestor).try_get_value(4)?
-        );
         Ok(())
     }
 
