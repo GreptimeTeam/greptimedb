@@ -27,6 +27,7 @@ ORDER BY VARIABLE_NAME;
 | query.experimental_enable_factorized_join_agg | false          |
 | query.experimental_native_promql              | false          |
 | query.experimental_slice_agg_cache            | false          |
+| query.experimental_time_range_join_chunk      | false          |
 | query.parallelism                             | 4              |
 | read_preference                               | LEADER         |
 | skip_wal                                      | false          |

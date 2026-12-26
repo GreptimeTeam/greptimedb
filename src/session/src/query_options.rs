@@ -36,6 +36,7 @@ const QUERY_OPTIONS: &[(&str, &[&str])] = &[
     // TODO(narthex-merge): drop the public alias once the native route is GA.
     ("query.experimental_native_promql", &[]),
     ("query.experimental_slice_agg_cache", &[]),
+    ("query.experimental_time_range_join_chunk", &[]),
 ];
 
 /// DataFusion optimizer options accepted as query options. Each one is part of the public
@@ -154,6 +155,20 @@ pub fn parse_query_option(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_range_join_chunk_option_is_reported_and_parses_booleans() {
+        const OPTION: &str = "query.experimental_time_range_join_chunk";
+        assert!(reported_query_options().any(|reported| reported == OPTION));
+        assert_eq!(
+            Some((OPTION.to_string(), "true".to_string())),
+            parse_query_option(OPTION, "TRUE", MAX_PUBLIC_PARALLELISM).unwrap()
+        );
+        assert_eq!(
+            Some((OPTION.to_string(), "false".to_string())),
+            parse_query_option(OPTION, "false", MAX_PUBLIC_PARALLELISM).unwrap()
+        );
+    }
 
     #[test]
     fn only_listed_datafusion_optimizer_options_are_accepted() {
