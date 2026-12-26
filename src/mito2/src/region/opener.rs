@@ -1451,6 +1451,7 @@ async fn preload_narthex_descriptor(
 /// - If the region storage backend is local filesystem (`Scheme::Fs`), it may also load metadata
 ///   directly from the local store.
 /// - It will not fetch metadata from remote object stores (S3/GCS/OSS/...).
+/// - Parquet metadata is loaded from the newest file on, until the next one does not fit.
 #[allow(clippy::too_many_arguments)]
 async fn preload_sst_meta_cache_for_files(
     region_id: RegionId,
@@ -1472,6 +1473,7 @@ async fn preload_sst_meta_cache_for_files(
     files.sort_by_key(|b| std::cmp::Reverse(b.meta_ref().time_range.1));
 
     let mut loaded = 0usize;
+    let mut parquet_cache_full = false;
     for file_handle in files {
         let file_id = file_handle.file_id();
         if !matches!(
@@ -1492,7 +1494,8 @@ async fn preload_sst_meta_cache_for_files(
             }
             continue;
         }
-        if cache_manager.sst_meta_cache_is_full() {
+        // Older files must not evict the newer ones that are already loaded.
+        if parquet_cache_full {
             continue;
         }
         let mut cache_metrics = MetadataCacheMetrics::default();
@@ -1534,8 +1537,11 @@ async fn preload_sst_meta_cache_for_files(
                 }
                 match metadata {
                     SstMetaPreparation::Prepared(metadata) => {
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     SstMetaPreparation::DecodedOnly { encoding_error, .. } => warn!(
                         encoding_error;
@@ -1577,8 +1583,11 @@ async fn preload_sst_meta_cache_for_files(
                     Ok(SstMetaPreparation::Prepared(metadata)) => {
                         // Preload the compact canonical entry only. Query traffic promotes decoded
                         // entries into the separate acceleration tier according to actual demand.
-                        cache_manager.put_compact_sst_meta(file_id, metadata.compact);
-                        loaded += 1;
+                        if cache_manager.put_compact_sst_meta_if_fits(file_id, metadata.compact) {
+                            loaded += 1;
+                        } else {
+                            parquet_cache_full = true;
+                        }
                     }
                     Ok(SstMetaPreparation::DecodedOnly { encoding_error, .. }) => warn!(
                         encoding_error;
@@ -2289,5 +2298,64 @@ mod tests {
                 .await
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn test_preload_sst_meta_cache_keeps_newest_files() {
+        const NUM_FILES: usize = 64;
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(32 * 1024)
+                .build(),
+        );
+        let region_id = RegionId::new(1, 1);
+        let col = Arc::new(Int64Array::from_iter_values([1, 2, 3])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("col", col)]).unwrap();
+        let parquet_bytes = sst_parquet_bytes(&batch);
+        let root = create_temp_dir("parquet-meta-preload-newest");
+        let object_store =
+            ObjectStore::new(Fs::default().root(root.path().to_str().unwrap())).unwrap();
+
+        let mut files = Vec::with_capacity(NUM_FILES);
+        for i in 0..NUM_FILES as i64 {
+            let file_meta = FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (Timestamp::new_millisecond(i), Timestamp::new_millisecond(i)),
+                num_rows: 3,
+                num_row_groups: 1,
+                ..Default::default()
+            };
+            let file = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+            object_store
+                .write(
+                    &file.file_path("test_table", PathType::Bare),
+                    parquet_bytes.clone(),
+                )
+                .await
+                .unwrap();
+            files.push(file);
+        }
+
+        let loaded = preload_sst_meta_cache_for_files(
+            region_id,
+            cache_manager.clone(),
+            32 * 1024,
+            "test_table".to_string(),
+            PathType::Bare,
+            object_store,
+            Arc::new(sst_region_metadata()),
+            files.clone(),
+        )
+        .await;
+
+        assert!(loaded > 0 && loaded < NUM_FILES, "loaded {loaded}");
+        for (i, file) in files.iter().rev().enumerate() {
+            let cached = cache_manager
+                .get_compact_sst_meta_data(file.file_id(), PageIndexPolicy::Optional)
+                .await
+                .is_some();
+            assert_eq!(i < loaded, cached, "file {i} from the newest");
+        }
     }
 }

@@ -218,6 +218,11 @@ impl MemoryBudget {
         })
     }
 
+    /// Returns whether `guard` charges this budget.
+    pub(crate) fn owns(&self, guard: &ChargeGuard) -> bool {
+        Arc::ptr_eq(&self.state, &guard.budget)
+    }
+
     /// Returns the currently retained byte charge. Tests use this to assert
     /// that every release path returns its charge.
     #[cfg(test)]

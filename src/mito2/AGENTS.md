@@ -66,8 +66,13 @@ and TSID first, then non-null labels in label-name order.
 
 ## Read path
 
-`MitoEngine::handle_query` (`engine.rs`) → `read/scan_region.rs` takes an
-immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
+`MitoEngine::handle_query` → `MitoEngine::read_snapshot` (`engine.rs`) pins
+the region version and samples its role under the version read lock.
+`RegionReadSnapshot::scan_region` checks the request's replica requirement
+against that role. Callers that check the role before collecting statistics
+or scanning must use the same snapshot for that operation.
+
+`read/scan_region.rs` scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
@@ -116,6 +121,11 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   remains as inert plan metadata.
   `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
   Without an installed plugin nothing changes.
+- **Local file cache** (`cache/local.rs`, `cache/file_cache.rs`): the directory lock must
+  cover every live reader and the initialization cleanup. A `Lease` must cover the open
+  descriptor and each blocking read that still uses it. An invalidation holds the name
+  reservation until its file and index entry are gone, so no replacement is published in
+  between.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.

@@ -256,6 +256,7 @@ pub(crate) fn merge_raw_float(
     inputs: Vec<RawInputStream>,
     batch_size: usize,
     partition_metrics: Option<PartitionMetrics>,
+    last_row_only: bool,
 ) -> futures::stream::BoxStream<'static, Result<datatypes::series::raw::RawSeriesChunk>> {
     Box::pin(try_stream! {
         let mut metrics = RawMergeMetrics::new(partition_metrics);
@@ -298,6 +299,14 @@ pub(crate) fn merge_raw_float(
                         .all(|&op| op == api::v1::OpType::Put as u8))
                     && (operations.is_none() || time.strictly_increasing(row..end))
                 {
+                    if last_row_only {
+                        let last = end - 1;
+                        let timestamp = time.timestamp(last);
+                        output.last_row = Some((timestamp, Some(values[last])));
+                        output.last_timestamp = Some(timestamp);
+                        row = end;
+                        continue;
+                    }
                     // The winner tree already proved that this run precedes
                     // the next source. Its rows need no scalar dedup or filtering.
                     let mut next = row;
@@ -329,15 +338,20 @@ pub(crate) fn merge_raw_float(
                         metrics.dedup.num_deleted_rows += 1;
                         continue;
                     }
+                    let value = nullable_values
+                        .is_none_or(|array| array.is_valid(current))
+                        .then(|| values[current]);
+                    if last_row_only {
+                        output.last_row = Some((timestamp, value));
+                        continue;
+                    }
                     if let Some(chunk) = output.emit_if_full(batch_size)? {
                         metrics.pause();
                         yield chunk;
                         metrics.resume();
                     }
                     output.timestamps.push(timestamp);
-                    output.values.append_option(nullable_values
-                        .is_none_or(|array| array.is_valid(current))
-                        .then(|| values[current]));
+                    output.values.append_option(value);
                 }
                 row = end;
             }
@@ -408,6 +422,7 @@ struct RawFloatOutput {
     last_timestamp: Option<i64>,
     timestamps: Vec<i64>,
     values: Float64Builder,
+    last_row: Option<(i64, Option<f64>)>,
 }
 
 impl RawFloatOutput {
@@ -417,6 +432,7 @@ impl RawFloatOutput {
             last_timestamp: None,
             timestamps: Vec::new(),
             values: Float64Builder::with_capacity(batch_rows),
+            last_row: None,
         }
     }
 
@@ -430,6 +446,10 @@ impl RawFloatOutput {
 
     /// Emits buffered rows. `is_last` marks the final chunk for the current series.
     fn emit(&mut self, is_last: bool) -> Result<Option<RawSeriesChunk>> {
+        if is_last && let Some((timestamp, value)) = self.last_row.take() {
+            self.timestamps.push(timestamp);
+            self.values.append_option(value);
+        }
         if self.timestamps.is_empty() {
             return Ok(None);
         }
@@ -459,7 +479,7 @@ mod tests {
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::arrow::record_batch::RecordBatch;
 
-    use datatypes::series::samples::DenseSamplesRef;
+    use datatypes::series::samples::{DenseSamplesRef, SampleRef};
     use futures::stream;
 
     use super::*;
@@ -499,7 +519,7 @@ mod tests {
         .into_iter()
         .map(|page| Box::pin(stream::iter([Ok(page)])) as RawInputStream)
         .collect();
-        let output = merge_raw_float(inputs, 1024, None)
+        let output = merge_raw_float(inputs, 1024, None, false)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -556,7 +576,7 @@ mod tests {
             }
         };
         let input: RawInputStream = Box::pin(stream::iter([Ok(block)]));
-        let chunks: Vec<_> = merge_raw_float(vec![input], 8, None)
+        let chunks: Vec<_> = merge_raw_float(vec![input], 8, None, false)
             .try_collect()
             .await
             .unwrap();
@@ -574,21 +594,26 @@ mod tests {
         }
     }
 
+    fn batch(
+        timestamps: Vec<i64>,
+        sequence: Vec<u64>,
+        ops: Vec<u8>,
+        values: Vec<Option<f64>>,
+    ) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            ("value", Arc::new(Float64Array::from(values)) as ArrayRef),
+            (
+                "time",
+                Arc::new(TimestampMillisecondArray::from(timestamps)),
+            ),
+            ("sequence", Arc::new(UInt64Array::from(sequence))),
+            ("operation", Arc::new(UInt8Array::from(ops))),
+        ])
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn merge_dense_and_dictionary_keys_with_deletes() {
-        let batch =
-            |timestamps: Vec<i64>, sequence: Vec<u64>, ops: Vec<u8>, values: Vec<Option<f64>>| {
-                RecordBatch::try_from_iter([
-                    ("value", Arc::new(Float64Array::from(values)) as ArrayRef),
-                    (
-                        "time",
-                        Arc::new(TimestampMillisecondArray::from(timestamps)),
-                    ),
-                    ("sequence", Arc::new(UInt64Array::from(sequence))),
-                    ("operation", Arc::new(UInt8Array::from(ops))),
-                ])
-                .unwrap()
-            };
         let put = api::v1::OpType::Put as u8;
         let delete = api::v1::OpType::Delete as u8;
         let dense = RawInput::Dense {
@@ -627,7 +652,7 @@ mod tests {
             Box::pin(futures::stream::iter([Ok(dense)])),
             Box::pin(futures::stream::iter([Ok(flat)])),
         ];
-        let chunks: Vec<_> = merge_raw_float(inputs, 2, None)
+        let chunks: Vec<_> = merge_raw_float(inputs, 2, None, false)
             .try_collect()
             .await
             .unwrap();
@@ -641,5 +666,128 @@ mod tests {
         assert_eq!(chunks[2].identity, SeriesIdentity::Metric(B));
         assert_eq!(chunks[2].time.as_buffer().as_ref(), &[1]);
         assert!(chunks[2].is_last);
+    }
+
+    fn dense(key: MetricSeriesId, rows: &[(i64, u64, u8, Option<f64>)]) -> RawInput {
+        let batch = batch(
+            rows.iter().map(|row| row.0).collect(),
+            rows.iter().map(|row| row.1).collect(),
+            rows.iter().map(|row| row.2).collect(),
+            rows.iter().map(|row| row.3).collect(),
+        );
+        RawInput::Dense {
+            batch,
+            key,
+            columns: [0, 1, 2, 3],
+        }
+    }
+
+    fn closed_rows(chunks: &[RawSeriesChunk]) -> Vec<(MetricSeriesId, i64, Option<u64>)> {
+        chunks
+            .iter()
+            .flat_map(|chunk| {
+                let SeriesIdentity::Metric(key) = chunk.identity else {
+                    panic!("expected metric identity");
+                };
+                (0..chunk.time.len()).map(move |i| {
+                    let value = match chunk.fields.get(0).unwrap().sample(i) {
+                        SampleRef::Float(value) => Some(value.to_bits()),
+                        SampleRef::Missing => None,
+                        _ => panic!("expected float sample"),
+                    };
+                    (key, chunk.time.timestamp(i).unwrap(), value)
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn last_row_only_tombstone_leaves_previous_candidate() {
+        let put = api::v1::OpType::Put as u8;
+        let delete = api::v1::OpType::Delete as u8;
+        let inputs: Vec<RawInputStream> = vec![
+            Box::pin(stream::iter([Ok(dense(
+                A,
+                &[
+                    (10, 1, put, Some(1.0)),
+                    (20, 3, delete, None),
+                    (20, 1, put, Some(9.0)),
+                    (30, 2, delete, None),
+                ],
+            ))])),
+            Box::pin(stream::iter([Ok(dense(
+                B,
+                &[(5, 2, delete, None), (5, 1, put, Some(5.0))],
+            ))])),
+        ];
+        let chunks: Vec<_> = merge_raw_float(inputs, 1, None, true)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].is_last);
+        assert_eq!(closed_rows(&chunks), vec![(A, 10, Some(1.0_f64.to_bits()))]);
+    }
+
+    #[tokio::test]
+    async fn last_row_only_keeps_null_and_stale_bits_across_boundaries() {
+        let put = api::v1::OpType::Put as u8;
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let nan_payload = f64::from_bits(0x7ff8_0000_0000_0042);
+        let input1: RawInputStream = Box::pin(stream::iter([
+            Ok(dense(A, &[(10, 1, put, Some(1.0))])),
+            Ok(dense(A, &[(20, 1, put, None)])),
+            Ok(dense(B, &[(30, 1, put, Some(nan_payload))])),
+        ]));
+        let input2: RawInputStream = Box::pin(stream::iter([
+            Ok(dense(A, &[(15, 1, put, Some(2.0))])),
+            Ok(dense(B, &[(25, 1, put, None), (30, 2, put, Some(stale))])),
+        ]));
+        let chunks: Vec<_> = merge_raw_float(vec![input1, input2], 1, None, true)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|chunk| chunk.is_last));
+        assert_eq!(
+            closed_rows(&chunks),
+            vec![(A, 20, None), (B, 30, Some(stale.to_bits()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn last_row_only_bulk_run_uses_last_element_across_keys() {
+        let put = api::v1::OpType::Put as u8;
+        let delete = api::v1::OpType::Delete as u8;
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        let mut values: Vec<f64> = (0..11).map(|i| i as f64).collect();
+        values.push(stale);
+        let input_a: RawInputStream = Box::pin(stream::iter([Ok(RawInput::FloatPut {
+            key: A,
+            block: FloatPutBlock {
+                time: SampleTimestamps::Regular(
+                    RegularTimestamps::new(0, 1, values.len()).unwrap(),
+                ),
+                values: values.into(),
+                sequence: PutSequence::Constant(1),
+            },
+        })]));
+        let input_b: RawInputStream = Box::pin(stream::iter([
+            Ok(dense(B, &[(5, 1, put, Some(5.0))])),
+            Ok(dense(B, &[(8, 1, delete, None)])),
+        ]));
+        let chunks: Vec<_> = merge_raw_float(vec![input_a, input_b], 4, None, true)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|chunk| chunk.is_last));
+        assert_eq!(
+            closed_rows(&chunks),
+            vec![
+                (A, 11, Some(stale.to_bits())),
+                (B, 5, Some(5.0_f64.to_bits()))
+            ]
+        );
     }
 }

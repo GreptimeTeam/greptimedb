@@ -16,7 +16,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::BuildHasher;
+use std::sync::Arc;
 
+use datatypes::arrow::array::{Array, StringArray, StringBuilder, UInt32Array};
+use datatypes::arrow::buffer::{NullBuffer, ScalarBuffer};
 use hashbrown::{DefaultHashBuilder, HashTable};
 
 use crate::error::Result;
@@ -30,10 +33,6 @@ pub(crate) const DICTIONARY: u16 = 2;
 #[derive(Debug, Clone, Copy)]
 #[repr(u16)]
 pub(crate) enum Compression {
-    #[allow(
-        dead_code,
-        reason = "Uncompressed encoding is supported for format tests."
-    )]
     None = 0,
     Zstd = 1,
 }
@@ -287,7 +286,18 @@ impl<'a> Cursor<'a> {
         let len = self.length()?;
         std::str::from_utf8(self.take(len)?).map_err(|_| invalid("invalid series UTF-8"))
     }
+    #[inline(always)]
     pub(crate) fn varint(&mut self) -> Result<u64> {
+        match self.bytes.get(self.offset) {
+            Some(&byte) if byte < 128 => {
+                self.offset += 1;
+                Ok(u64::from(byte))
+            }
+            _ => self.long_varint(),
+        }
+    }
+    #[inline(never)]
+    fn long_varint(&mut self) -> Result<u64> {
         let mut value = 0;
         for shift in (0..70).step_by(7) {
             let byte = self.u8()?;
@@ -298,6 +308,29 @@ impl<'a> Cursor<'a> {
             }
         }
         Err(invalid("series varint overflow"))
+    }
+    /// Visits the next `count` varints in order. Runs of single-byte values, the common case for
+    /// deltas and small dictionaries, are checked eight at a time.
+    #[inline(always)]
+    pub(crate) fn varints(&mut self, count: usize, mut visit: impl FnMut(u64)) -> Result<()> {
+        let mut left = count;
+        while left > 0 {
+            if left >= 8
+                && let Some(run) = self.bytes[self.offset..].first_chunk::<8>()
+                && u64::from_ne_bytes(*run) & 0x8080_8080_8080_8080 == 0
+            {
+                run.iter().for_each(|&byte| visit(u64::from(byte)));
+                self.offset += 8;
+                left -= 8;
+                continue;
+            }
+            let step = left.min(8);
+            for _ in 0..step {
+                visit(self.varint()?);
+            }
+            left -= step;
+        }
+        Ok(())
     }
     pub(crate) fn end(self) -> Result<()> {
         require(self.remaining() == 0, "trailing series payload bytes")
@@ -320,12 +353,11 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
     let mut cursor = Cursor::new(bytes);
     let mut out = Vec::with_capacity(count);
     let mut previous = 0u64;
-    for _ in 0..count {
-        let value = cursor.varint()?;
+    cursor.varints(count, |value| {
         let delta = (value >> 1) ^ (0u64.wrapping_sub(value & 1));
         previous = previous.wrapping_add(delta);
         out.push(previous);
-    }
+    })?;
     cursor.end()?;
     Ok(out)
 }
@@ -334,26 +366,24 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
 /// buffer instead of one `String` each.
 #[derive(Debug)]
 pub(crate) struct Dictionary {
-    data: String,
-    /// End offset in `data` of each non-null slot, in code order.
-    ends: Vec<u32>,
+    pub(crate) values: Arc<StringArray>,
+    pub(crate) codes: ScalarBuffer<u32>,
+    validity: Option<NullBuffer>,
     max_value_bytes: usize,
-    pub(crate) codes: Vec<u32>,
 }
 
 impl Dictionary {
     /// Slot count, including the null slot.
     pub(crate) fn len(&self) -> usize {
-        self.ends.len() + 1
+        self.values.len()
     }
 
     pub(crate) fn value(&self, code: u32) -> Option<&str> {
-        self.range(code).map(|range| &self.data[range])
+        (code != 0).then(|| self.values.value(code as usize))
     }
 
-    /// Unlike `value`, does not read the label bytes in `data`.
     pub(crate) fn value_len(&self, code: u32) -> Option<usize> {
-        self.range(code).map(|range| range.len())
+        (code != 0).then(|| self.values.value_length(code as usize) as usize)
     }
 
     /// UTF-8 byte length of the longest value; zero if every slot is null or empty.
@@ -361,24 +391,33 @@ impl Dictionary {
         self.max_value_bytes
     }
 
-    fn range(&self, code: u32) -> Option<std::ops::Range<usize>> {
-        let slot = (code as usize).checked_sub(1)?;
-        let start = slot
-            .checked_sub(1)
-            .map_or(0, |prev| self.ends[prev] as usize);
-        Some(start..self.ends[slot] as usize)
+    /// Selection preserves block order. A contiguous run can borrow both key buffers.
+    pub(crate) fn keys(&self, selected: &[usize]) -> UInt32Array {
+        if let Some(&start) = selected.first()
+            && selected.last() == Some(&(start + selected.len() - 1))
+        {
+            return UInt32Array::new(
+                self.codes.slice(start, selected.len()),
+                self.validity
+                    .as_ref()
+                    .map(|v| v.slice(start, selected.len())),
+            );
+        }
+        UInt32Array::from_iter(selected.iter().map(|&row| {
+            let code = self.codes[row];
+            (code != 0).then_some(code)
+        }))
     }
 
     pub(crate) fn label(&self, row: usize) -> Option<&str> {
         self.value(self.codes[row])
     }
 
-    pub(crate) fn values(&self) -> impl Iterator<Item = Option<&str>> {
-        (0..self.len() as u32).map(|code| self.value(code))
-    }
-
     pub(crate) fn retained_size(&self) -> usize {
-        self.data.capacity() + (self.ends.capacity() + self.codes.capacity()) * size_of::<u32>()
+        self.values.get_array_memory_size()
+            + 2 * size_of::<usize>()
+            + self.codes.inner().capacity()
+            + self.validity.as_ref().map_or(0, |v| v.buffer().capacity())
     }
 }
 
@@ -525,27 +564,31 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let (data, ends, max_value_bytes) = decode_dictionary_values(dictionary, count)?;
-    let slots = ends.len() as u64 + 1;
+    let (values, max_value_bytes) = decode_dictionary_values(dictionary, count)?;
+    let slots = values.len() as u64;
+    let mut max_code = 0;
+    let mut nulls = 0;
     let mut codes = Vec::with_capacity(count);
-    for _ in 0..count {
-        let code = cursor.varint()?;
-        require(
-            code < slots && code <= u32::MAX as u64,
-            "invalid dictionary code",
-        )?;
+    cursor.varints(count, |code| {
+        max_code = max_code.max(code);
+        nulls += usize::from(code == 0);
         codes.push(code as u32);
-    }
+    })?;
+    require(
+        count == 0 || (max_code < slots && max_code <= u32::MAX as u64),
+        "invalid dictionary code",
+    )?;
     cursor.end()?;
+    let validity = (nulls > 0).then(|| NullBuffer::from_iter(codes.iter().map(|&code| code != 0)));
     Ok(Dictionary {
-        data,
-        ends,
+        values: Arc::new(values),
+        codes: codes.into(),
+        validity,
         max_value_bytes,
-        codes,
     })
 }
 
-fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u32>, usize)> {
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(StringArray, usize)> {
     let mut dictionary = Cursor::new(bytes);
     let entries = dictionary.length()?;
     require(entries > 0, "invalid dictionary count")?;
@@ -557,8 +600,14 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
         string_count <= rows && string_count <= dictionary.remaining() / ENTRY_OVERHEAD,
         "invalid dictionary count",
     )?;
-    let mut data = String::with_capacity(dictionary.remaining() - string_count * ENTRY_OVERHEAD);
-    let mut ends = Vec::with_capacity(string_count);
+    let payload_bytes = dictionary.remaining() - string_count * ENTRY_OVERHEAD;
+    require(
+        payload_bytes <= i32::MAX as usize,
+        "dictionary data overflow",
+    )?;
+    let mut values = StringBuilder::with_capacity(entries, payload_bytes);
+    // Keep slot zero so on-disk codes index the Arrow values without remapping.
+    values.append_null();
     let mut unique = hashbrown::HashSet::with_capacity(string_count);
     let mut max_value_bytes = 0;
     for _ in 0..string_count {
@@ -568,17 +617,56 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
         )?;
         let value = dictionary.string()?;
         require(unique.insert(value), "duplicate dictionary value")?;
+        // A malformed length can consume later entry headers as string data.
+        require(
+            values.values_slice().len() + value.len() <= i32::MAX as usize,
+            "dictionary data overflow",
+        )?;
         max_value_bytes = max_value_bytes.max(value.len());
-        data.push_str(value);
-        ends.push(u32::try_from(data.len()).map_err(|_| invalid("dictionary data overflow"))?);
+        values.append_value(value);
     }
     dictionary.end()?;
-    Ok((data, ends, max_value_bytes))
+    Ok((values.finish(), max_value_bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn varint_runs_match_single_reads() {
+        // Every position of a long value within and across the eight-byte runs.
+        for long in [128, 1 << 14, u64::MAX] {
+            for at in 0..20 {
+                let mut values: Vec<u64> = (0..20).map(|i| i * 6).collect();
+                values[at] = long;
+                let mut bytes = Vec::new();
+                values
+                    .iter()
+                    .for_each(|&value| put_varint(&mut bytes, value));
+
+                let mut actual = Vec::new();
+                let mut cursor = Cursor::new(&bytes);
+                cursor.varints(20, |value| actual.push(value)).unwrap();
+                cursor.end().unwrap();
+                assert_eq!(values, actual);
+
+                let truncated = &bytes[..bytes.len() - 1];
+                assert!(Cursor::new(truncated).varints(20, |_| {}).is_err());
+            }
+        }
+        // The tenth byte may only carry the top bit.
+        let overflow = [[255; 9].as_slice(), &[2]].concat();
+        assert!(Cursor::new(&overflow).varints(1, |_| {}).is_err());
+        // Codes beyond the dictionary are refused inside a run as well.
+        let mut dictionary = encode_dictionary(&[Some("a"); 16]).unwrap();
+        *dictionary.last_mut().unwrap() = 2;
+        assert!(decode_dictionary(&dictionary, 16).is_err());
+        // So is a code that only becomes valid once truncated to 32 bits.
+        dictionary.pop();
+        put_varint(&mut dictionary, (1 << 32) + 1);
+        assert!(decode_dictionary(&dictionary, 16).is_err());
+    }
 
     #[test]
     fn repeated_value_does_not_grow_full_dictionary() {

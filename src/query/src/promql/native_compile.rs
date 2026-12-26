@@ -191,8 +191,8 @@ fn data_free_value_field(stmt: &EvalStmt) -> Arc<str> {
                         }
                     }
                 }
-                // `topk` and friends take an expression parameter, whose groupings count too: an
-                // aggregate refuses to group by the field it folds.
+                // `topk` and friends take an expression parameter, whose groupings count too:
+                // a grouping label name must not collide with the synthetic value field.
                 if let Some(param) = &aggregate.param {
                     visit(param, targets);
                 }
@@ -1037,8 +1037,9 @@ pub(crate) struct InfoInput {
 /// Splits the arguments of `info` into the selector of its info series and the kernel's selector.
 ///
 /// Shared by the compiler and the planner, which bind the info scan at the same position. The
-/// metric must be `target_info` or one `__name__="..."` matcher, since one info metric is one
-/// table. `__field__`, `__schema__` and `__database__` matchers are refused.
+/// metric must be [`sql::util::DEFAULT_INFO_METRIC`] or one `__name__="..."` matcher, since
+/// one info metric is one table. `__field__`, `__schema__` and `__database__` matchers are
+/// refused.
 pub(crate) fn info_input(stmt: &EvalStmt, args: &[Box<PromExpr>]) -> Result<InfoInput> {
     let (base, labels) = match args {
         [base] => (base, None),
@@ -1069,7 +1070,7 @@ pub(crate) fn info_input(stmt: &EvalStmt, args: &[Box<PromExpr>]) -> Result<Info
         .iter()
         .partition(|matcher| matcher.name == "__name__");
     let metric = match names.as_slice() {
-        [] => "target_info".to_string(),
+        [] => sql::util::DEFAULT_INFO_METRIC.to_string(),
         [name] if name.op == ParserMatchOp::Equal => name.value.clone(),
         _ => {
             return Err(not_implemented(

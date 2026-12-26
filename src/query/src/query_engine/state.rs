@@ -31,6 +31,7 @@ use common_function::state::FunctionState;
 use common_stat::get_total_memory_bytes;
 use common_telemetry::warn;
 use datafusion::catalog::{Session, TableFunction};
+use datafusion::config::ConfigOptions;
 use datafusion::dataframe::DataFrame;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::SessionStateBuilder;
@@ -54,6 +55,7 @@ use promql::extension_plan::PromExtensionPlanner;
 use session::context::QueryContextRef;
 use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
+use table::table::scan::{AdaptiveScanParallelism, DEFAULT_MIN_ROWS_PER_SCAN_PARTITION};
 
 use crate::QueryEngineContext;
 use crate::dist_plan::{
@@ -77,7 +79,10 @@ use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRul
 use crate::optimizer::json_schema_concretize::JsonSchemaConcretizeRule;
 use crate::optimizer::json_type_concretize::JsonTypeConcretizeRule;
 use crate::optimizer::merge_scan_projection::MergeScanProjection;
-use crate::optimizer::parallelize_scan::ParallelizeScan;
+use crate::optimizer::parallelize_scan::{
+    ParallelizeScan, ParallelizeScanOptions, adaptive_scan_row_budget_target,
+    single_input_region_scan,
+};
 use crate::optimizer::promql_tsid_narrow_join::PromqlTsidNarrowJoin;
 use crate::optimizer::remove_duplicate::RemoveDuplicate;
 use crate::optimizer::scan_hint::ScanHintRule;
@@ -184,6 +189,11 @@ impl QueryEngineState {
         let mut session_config = SessionConfig::new().with_create_default_catalog_and_schema(false);
         if options.parallelism > 0 {
             session_config = session_config.with_target_partitions(options.parallelism);
+        } else {
+            // Only the default parallelism lets EnsureRequirements follow the scan's own budget.
+            let mut adaptive = AdaptiveScanParallelism::default();
+            adaptive.enabled = true;
+            session_config.options_mut().extensions.insert(adaptive);
         }
         if options.experimental_enable_factorized_join_agg {
             session_config
@@ -343,6 +353,21 @@ impl QueryEngineState {
         );
         physical_optimizer.rules.push(Arc::new(SeriesFrameOutput));
         physical_optimizer.rules.push(Arc::new(SanityCheckPlan {}));
+        // Wrap the default rule in place so every other rule keeps its position.
+        let ensure_requirements_index = physical_optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("Missing EnsureRequirements rule")
+            })?;
+        let ensure_requirements = physical_optimizer.rules.remove(ensure_requirements_index);
+        physical_optimizer.rules.insert(
+            ensure_requirements_index,
+            Arc::new(AdaptiveEnsureRequirements {
+                inner: ensure_requirements,
+            }),
+        );
 
         let session_state = SessionStateBuilder::new()
             .with_config(session_config)
@@ -435,6 +460,11 @@ impl QueryEngineState {
                 .build()
             })?;
             *state.config_mut() = state.config().clone().with_target_partitions(partitions);
+            state
+                .config_mut()
+                .options_mut()
+                .extensions
+                .insert(AdaptiveScanParallelism::default());
         }
         let slice_agg_cache = options
             .get("query.experimental_slice_agg_cache")
@@ -716,6 +746,76 @@ impl QueryEngineState {
         self.df_context
             .read_table(Arc::new(DfTableProviderAdapter::new(table)))
     }
+}
+
+#[derive(Debug)]
+struct AdaptiveEnsureRequirements {
+    inner: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
+}
+
+impl PhysicalOptimizerRule for AdaptiveEnsureRequirements {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let Some(target_partitions) = adaptive_target_partitions(&plan, config) else {
+            return self.inner.optimize(plan, config);
+        };
+        let mut config = config.clone();
+        config.execution.target_partitions = target_partitions;
+        self.inner.optimize(plan, &config)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.inner.schema_check()
+    }
+}
+
+// DataFusion re-expands a shrunk scan up to `target_partitions`. Give this rule
+// the scan's own target when the plan is a single-input chain to one assigned scan.
+fn adaptive_target_partitions(
+    plan: &Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Option<usize> {
+    if !config
+        .extensions
+        .get::<AdaptiveScanParallelism>()
+        .is_some_and(|adaptive| adaptive.enabled)
+    {
+        return None;
+    }
+    let scan = single_input_region_scan(plan)?;
+    if !scan.is_partition_set() {
+        return None;
+    }
+    let leaf_partitions = scan
+        .properties()
+        .output_partitioning()
+        .partition_count()
+        .max(1);
+    let original = config.execution.target_partitions;
+    let scanner_type = scan.scanner_type();
+    let row_budget_target = if scanner_type == "SeriesScan"
+        && scan.distribution() == Some(store_api::storage::TimeSeriesDistribution::PerSeries)
+    {
+        scan.scanner_target_partitions().min(original)
+    } else {
+        let ranges = scan.get_partition_ranges();
+        let min_rows_per_partition = config
+            .extensions
+            .get::<ParallelizeScanOptions>()
+            .map_or(DEFAULT_MIN_ROWS_PER_SCAN_PARTITION, |options| {
+                options.min_rows_per_scan_partition
+            });
+        adaptive_scan_row_budget_target(&ranges, min_rows_per_partition, original, leaf_partitions)
+    };
+    let target = row_budget_target.max(leaf_partitions).min(original);
+    (target < original).then_some(target)
 }
 
 struct DfQueryPlanner {
@@ -1092,31 +1192,55 @@ mod tests {
     use common_base::Plugins;
     use common_base::memory_limit::MemoryLimit;
     use common_base::readable_size::ReadableSize;
+    use common_error::ext::BoxedError;
     use common_function::aggrs::aggr_wrapper::StateWrapper;
+    use common_recordbatch::{RecordBatch, RecordBatches, SendableRecordBatchStream};
+    use common_time::Timestamp;
+    use common_time::timestamp::TimeUnit;
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryLimit as DfMemoryLimit};
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::functions_aggregate::count::{Count, count_udaf};
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::display::{DisplayAs, DisplayFormatType};
     use datafusion::physical_plan::expressions::lit;
-    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::partial_sort::PartialSortExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use datafusion::physical_plan::{PhysicalExpr, collect, displayable};
     use datafusion_common::ScalarValue;
     use datafusion_common::config::SpillCompression;
-    use datafusion_expr::{Accumulator, Volatility, create_udaf};
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_expr::{Accumulator, Operator, Volatility, create_udaf};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn};
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
     use datatypes::arrow::array::{ArrayRef, AsArray};
-    use datatypes::arrow::datatypes::{DataType, Int64Type};
+    use datatypes::arrow::compute::SortOptions;
+    use datatypes::arrow::datatypes::{DataType, Int64Type, TimestampMillisecondType};
+    use datatypes::schema::SchemaRef;
+    use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector, VectorRef};
     use promql::extension_plan::{FusedSeries, RawSeriesSource};
     use session::context::QueryContext;
-    use store_api::region_engine::PrepareRequest;
-    use store_api::storage::ScanRequest;
+    use store_api::metadata::RegionMetadataRef;
+    use store_api::region_engine::{
+        PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    };
+    use store_api::storage::{RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution};
     use table::table::scan::{PartialStatAggrExec, PartialStatAggrRule, RegionScanExec};
 
     use super::*;
     use crate::dist_plan::{MergeScanExec, MergeScanLogicalPlan};
-    use crate::optimizer::test_util::metadata_aggr_scanner;
+    use crate::optimizer::test_util::{
+        body_is_not_null, log_region_metadata, metadata_aggr_scanner, mock_table_provider,
+        unassigned_log_region_scan,
+    };
     use crate::options::{QueryOptions, QuerySpillCompression, QuerySpillMode};
     use crate::query_engine::runtime::{
         DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider,
@@ -2619,5 +2743,399 @@ mod tests {
             &mut spilled_bytes,
         );
         (spill_count, spilled_rows, spilled_bytes)
+    }
+
+    fn time_ranges(rows: &[usize]) -> Vec<PartitionRange> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &num_rows)| PartitionRange {
+                start: Timestamp::new(i as i64 * 10, TimeUnit::Millisecond),
+                end: Timestamp::new(i as i64 * 10 + 10, TimeUnit::Millisecond),
+                num_rows,
+                identifier: i,
+                num_rows_unknown: false,
+            })
+            .collect()
+    }
+
+    #[derive(Debug)]
+    struct AdaptiveTestScanner {
+        name: &'static str,
+        metadata: RegionMetadataRef,
+        properties: ScannerProperties,
+        partitions: Vec<Vec<RecordBatch>>,
+    }
+
+    impl DisplayAs for AdaptiveTestScanner {
+        fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    impl RegionScanner for AdaptiveTestScanner {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn properties(&self) -> &ScannerProperties {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.metadata.schema.clone()
+        }
+
+        fn metadata(&self) -> RegionMetadataRef {
+            self.metadata.clone()
+        }
+
+        fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
+            self.properties.prepare(request);
+            Ok(())
+        }
+
+        fn scan_partition(
+            &self,
+            _ctx: &QueryScanContext,
+            _metrics: &ExecutionPlanMetricsSet,
+            partition: usize,
+        ) -> Result<SendableRecordBatchStream, BoxedError> {
+            assert!(partition < self.properties.num_partitions());
+            let batches = self.partitions.get(partition).cloned().unwrap_or_default();
+            Ok(RecordBatches::try_new(self.schema(), batches)
+                .unwrap()
+                .as_stream())
+        }
+
+        fn has_predicate_without_region(&self) -> bool {
+            false
+        }
+
+        fn add_dyn_filter_to_predicate(
+            &mut self,
+            filters: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Vec<bool> {
+            vec![false; filters.len()]
+        }
+
+        fn set_logical_region(&mut self, logical_region: bool) {
+            self.properties.set_logical_region(logical_region);
+        }
+
+        fn set_query_load_region_id(&mut self, region_id: RegionId) {
+            self.properties.set_query_load_region_id(region_id);
+        }
+    }
+
+    fn optimize_physical_pipeline(
+        session: &SessionState,
+        mut plan: Arc<dyn ExecutionPlan>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let config = session.config().options().clone();
+        for rule in session.physical_optimizers() {
+            plan = rule.optimize(plan, &config).unwrap();
+        }
+        plan
+    }
+
+    fn filtered_scan_pipeline(
+        session: &SessionState,
+        ranges: Vec<PartitionRange>,
+    ) -> (Vec<usize>, Vec<Partitioning>) {
+        let plan = optimize_physical_pipeline(
+            session,
+            body_is_not_null(unassigned_log_region_scan(ranges, ScanReadPolicy::Default)),
+        );
+        let mut leaf_partitions = Vec::new();
+        let mut repartitions = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_partitions.push(scan.properties().output_partitioning().partition_count());
+            }
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                repartitions.push(repartition.partitioning().clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        (leaf_partitions, repartitions)
+    }
+
+    fn adaptive_enabled(session: &SessionState) -> bool {
+        session
+            .config()
+            .options()
+            .extensions
+            .get::<AdaptiveScanParallelism>()
+            .is_some_and(|adaptive| adaptive.enabled)
+    }
+
+    #[test]
+    fn adaptive_parallelism_keeps_known_big_and_unknown_scans_expanded() {
+        let engine_state = new_query_engine_state();
+        let mut session = engine_state.session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let unknown = vec![PartitionRange {
+            start: Timestamp::new_millisecond(0),
+            end: Timestamp::new_millisecond(10),
+            num_rows: 0,
+            identifier: 0,
+            num_rows_unknown: true,
+        }];
+        let (leaf_partitions, repartitions) =
+            filtered_scan_pipeline(&session, time_ranges(&[1_000_000]));
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(123))),
+            "{repartitions:?}"
+        );
+
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, unknown);
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(184))),
+            "{repartitions:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_parallelism_collapses_many_small_disjoint_ranges() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let ranges = time_ranges(&[100; 64]);
+        assert_eq!(ranges.len(), 64);
+        assert!(ranges.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, ranges);
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(repartitions.is_empty(), "{repartitions:?}");
+    }
+
+    #[test]
+    fn adaptive_parallelism_keeps_overlapping_sst_scanner_budget_without_round_robin() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let ranges = time_ranges(&[200]);
+        let scanner = Box::new(AdaptiveTestScanner {
+            name: "SeqScan",
+            metadata: log_region_metadata(),
+            properties: ScannerProperties::new(vec![ranges.clone()], false, 200)
+                .with_num_sst_files(64),
+            partitions: vec![],
+        });
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(RegionScanExec::new(scanner, ScanRequest::default(), None).unwrap());
+        let plan = optimize_physical_pipeline(&session, body_is_not_null(scan));
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let mut leaf_count = 0;
+        let mut round_robin = false;
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_count += 1;
+                assert!(scan.is_partition_set(), "{text}");
+                assert_eq!(scan.num_sst_files(), 64, "{text}");
+                assert_eq!(scan.get_partition_ranges(), ranges, "{text}");
+                assert_eq!(scan.scanner_target_partitions(), 64, "{text}");
+                assert_eq!(
+                    scan.properties().output_partitioning().partition_count(),
+                    1,
+                    "{text}"
+                );
+            }
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                round_robin |=
+                    matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(leaf_count, 1, "{text}");
+        assert!(!round_robin, "{text}");
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filtered_series_scan_preserves_merge() {
+        let mut session = new_query_engine_state().session_state();
+        assert!(adaptive_enabled(&session));
+        *session.config_mut() = session.config().clone().with_target_partitions(184);
+
+        let metadata = mock_table_provider(RegionId::new(1, 1)).region_metadata();
+        let make_batch = |keys: Vec<Option<&str>>, times: Vec<i64>, values: Vec<f64>| {
+            let columns: Vec<VectorRef> = vec![
+                Arc::new(StringVector::from(keys)),
+                Arc::new(TimestampMillisecondVector::from_vec(times)),
+                Arc::new(Float64Vector::from_vec(values)),
+            ];
+            RecordBatch::new(metadata.schema.clone(), columns).unwrap()
+        };
+        let partitions = vec![
+            vec![make_batch(
+                vec![Some("a"), Some("a"), Some("c"), Some("c"), Some("e")],
+                vec![1, 4, 1, 3, 2],
+                vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            )],
+            vec![make_batch(
+                vec![Some("b"), Some("b"), Some("d"), Some("d")],
+                vec![2, 3, 1, 4],
+                vec![6.0, 0.0, 8.0, 9.0],
+            )],
+        ];
+        let ranges = time_ranges(&[9]);
+        let scanner = Box::new(AdaptiveTestScanner {
+            name: "SeriesScan",
+            metadata,
+            properties: ScannerProperties::new(vec![ranges.clone()], false, 9)
+                .with_num_sst_files(1),
+            partitions,
+        });
+        let request = ScanRequest {
+            distribution: Some(TimeSeriesDistribution::PerSeries),
+            ..Default::default()
+        };
+        let scan: Arc<dyn ExecutionPlan> =
+            Arc::new(RegionScanExec::new(scanner, request, None).unwrap());
+        let options = SortOptions {
+            descending: false,
+            nulls_first: true,
+        };
+        let ordering = LexOrdering::new(vec![
+            PhysicalSortExpr::new(Arc::new(PhysicalColumn::new("k0", 0)), options),
+            PhysicalSortExpr::new(Arc::new(PhysicalColumn::new("ts", 1)), options),
+        ])
+        .unwrap();
+        assert!(
+            scan.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering.clone())
+                .unwrap()
+        );
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(PhysicalColumn::new("v0", 2)),
+            Operator::Gt,
+            lit(2.0_f64),
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, scan).unwrap());
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), filter));
+        let plan = optimize_physical_pipeline(&session, plan);
+        let text = displayable(plan.as_ref()).indent(true).to_string();
+        let mut leaf_count = 0;
+        let mut merge_count = 0;
+        let mut filter_count = 0;
+        let mut sort_count = 0;
+        let mut round_robin = false;
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<RegionScanExec>() {
+                leaf_count += 1;
+                assert!(scan.is_partition_set(), "{text}");
+                assert_eq!(scan.scanner_type(), "SeriesScan", "{text}");
+                assert_eq!(
+                    scan.distribution(),
+                    Some(TimeSeriesDistribution::PerSeries),
+                    "{text}"
+                );
+                assert_eq!(scan.num_sst_files(), 1, "{text}");
+                assert_eq!(scan.get_partition_ranges(), ranges, "{text}");
+                assert_eq!(scan.scanner_target_partitions(), 2, "{text}");
+                assert_eq!(
+                    scan.properties().output_partitioning().partition_count(),
+                    2,
+                    "{text}"
+                );
+            }
+            if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+                merge_count += 1;
+                assert_eq!(merge.expr(), &ordering, "{text}");
+            }
+            filter_count += usize::from(node.is::<FilterExec>());
+            sort_count += usize::from(
+                node.is::<SortExec>()
+                    || node.is::<PartialSortExec>()
+                    || node.is::<crate::part_sort::PartSortExec>()
+                    || node.is::<crate::window_sort::WindowedSortExec>(),
+            );
+            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+                round_robin |=
+                    matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(leaf_count, 1, "{text}");
+        assert_eq!(merge_count, 1, "{text}");
+        assert_eq!(filter_count, 1, "{text}");
+        assert_eq!(sort_count, 0, "{text}");
+        assert!(!round_robin, "{text}");
+        assert_eq!(
+            plan.properties().output_partitioning().partition_count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            plan.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering)
+                .unwrap(),
+            "{text}"
+        );
+
+        let batches = collect(plan, session.task_ctx()).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let keys = batch.column(0).as_string::<i32>();
+            let times = batch.column(1).as_primitive::<TimestampMillisecondType>();
+            let values = batch
+                .column(2)
+                .as_primitive::<datatypes::arrow::datatypes::Float64Type>();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    keys.value(row).to_string(),
+                    times.value(row),
+                    values.value(row),
+                ));
+            }
+        }
+        assert_eq!(
+            rows,
+            vec![
+                ("b".to_string(), 2, 6.0),
+                ("c".to_string(), 1, 3.0),
+                ("c".to_string(), 3, 4.0),
+                ("d".to_string(), 1, 8.0),
+                ("d".to_string(), 4, 9.0),
+                ("e".to_string(), 2, 5.0),
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn explicit_parallelism_hint_disables_adaptive_scan_parallelism() {
+        let engine_state = new_query_engine_state();
+        let mut session = engine_state.session_state();
+        let mut query_ctx = (*QueryContext::arc()).clone();
+        query_ctx.set_extension("query.parallelism", "8");
+        engine_state
+            .apply_query_options(&mut session, Arc::new(query_ctx))
+            .unwrap();
+        assert_eq!(session.config().target_partitions(), 8);
+        assert!(!adaptive_enabled(&session));
+        let (leaf_partitions, repartitions) = filtered_scan_pipeline(&session, time_ranges(&[100]));
+        assert_eq!(leaf_partitions, vec![1]);
+        assert!(
+            repartitions
+                .iter()
+                .any(|partitioning| matches!(partitioning, Partitioning::RoundRobinBatch(8))),
+            "{repartitions:?}"
+        );
     }
 }

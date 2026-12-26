@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE t1 (ts timestamp time index, val double, host string primary key) engine = metric with ("on_physical_table" = "phy");
 
@@ -24,7 +24,7 @@ SELECT ts, val, __tsid, host, job FROM phy;
 
 DROP TABLE phy;
 
-CREATE TABLE phy_default (ts timestamp time index, val double default 42) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy_default (ts timestamp time index, val double default 42) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE t_default (ts timestamp time index, val double default 42, host string primary key) engine = metric with ("on_physical_table" = "phy_default");
 
@@ -43,7 +43,7 @@ CREATE TABLE phy (
     ts timestamp time index,
     val double
 ) engine = metric with (
-    "physical_metric_table" = "",
+    "physical_metric_table" = "", "metric_table_partitions" = "1",
     "memtable.type" = "bulk",
     "primary_key_encoding" = "sparse"
 );

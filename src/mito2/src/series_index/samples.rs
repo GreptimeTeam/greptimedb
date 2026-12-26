@@ -15,14 +15,17 @@
 //! Narthex samples files. Wire contract: `docs/formats/mito-samples.md`.
 
 pub(crate) mod bulk;
+mod cached_page;
+pub(crate) use cached_page::CachedPage;
 mod codec;
 mod histogram;
 mod ipc_pages;
+pub(crate) use ipc_pages::PAGE_ROWS;
 mod key_pages;
 mod metadata;
 #[cfg(test)]
 pub(crate) use histogram::tests::{TestHistogram, histogram_array};
-pub(crate) use metadata::{Group, Page, PageReference};
+pub(crate) use metadata::{Group, PageReference};
 pub(crate) mod reader;
 #[cfg(test)]
 mod tests;
@@ -121,7 +124,11 @@ pub(crate) fn check_histogram_batch(
 }
 
 const MANIFEST_LIMIT: usize = 64 * 1024 * 1024;
+/// Maximum rows of a sample block that readers accept.
 const MAX_ROWS: usize = 8192;
+/// Maximum rows of a sample block that writers produce. Readers fetch and decompress whole
+/// blocks, so this bounds what a short query pays per series in a file covering a long range.
+const WRITE_BLOCK_ROWS: usize = 2048;
 const MAX_FIELDS: usize = 1024;
 const BLOCK_BYTES: usize = 256 * 1024;
 const SEQUENCE: &str = "__sequence";
@@ -146,7 +153,7 @@ impl Default for ColumnarSamplesFormat {
         Self {
             ipc_pages: false,
             use_file_sequence: false,
-            block_rows: MAX_ROWS,
+            block_rows: WRITE_BLOCK_ROWS,
             part_bytes: 512 * 1024 * 1024,
             metadata_bytes: 4 * 1024 * 1024,
             page_bytes: metadata::PAGE_LIMIT,

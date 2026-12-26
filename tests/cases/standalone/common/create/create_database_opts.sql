@@ -19,12 +19,12 @@ DROP DATABASE mydb;
 ---test more options----
 CREATE DATABASE mydb WITH (
        ttl = '1h',
-       'memtable.type'='bulk',
-       'append_mode'='false',
-       'merge_mode'='last_non_null',
-       'compaction.type' = 'twcs',
+       'memtable.type'='Bulk',
+       'append_mode'='FALSE',
+       'merge_mode'='Last_Non_Null',
+       'compaction.type' = 'TWCS',
        'compaction.twcs.time_window' = '1h',
-       'skip_wal'='true');
+       'skip_wal'='True');
 
 use mydb;
 
@@ -35,7 +35,7 @@ CREATE TABLE test1(host STRING, cpu DOUBLE, ts TIMESTAMP TIME INDEX);
 SHOW CREATE TABLE test1;
 
 CREATE TABLE test2(host STRING, cpu DOUBLE, ts TIMESTAMP TIME INDEX) WITH (
-       'append_mode'='true',
+       'append_mode'='TRUE',
        'merge_mode'='',
        'skip_wal'='false');
 
@@ -61,7 +61,7 @@ CREATE TABLE test_table(ts TIMESTAMP TIME INDEX, val INT);
 
 SHOW CREATE TABLE test_table;
 
-ALTER DATABASE test_compaction_opt SET 'compaction.type' = 'twcs';
+ALTER DATABASE test_compaction_opt SET 'compaction.type' = 'Twcs';
 
 ALTER DATABASE test_compaction_opt SET 'compaction.twcs.time_window' = '2h';
 

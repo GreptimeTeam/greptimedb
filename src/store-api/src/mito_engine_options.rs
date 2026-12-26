@@ -199,6 +199,26 @@ pub enum FloatFieldEncoding {
 }
 // Note: Adding new options here should also check if this option should be removed in [metric_engine::engine::create::region_options_for_metadata_region].
 
+/// Canonicalizes enum and boolean values in new DDL requests. Units, names and paths
+/// can be case-sensitive.
+pub fn normalize_option_value(key: &str, value: &mut str) {
+    if matches!(
+        key,
+        SST_FORMAT_KEY
+            | MERGE_MODE_KEY
+            | MEMTABLE_TYPE
+            | COMPACTION_TYPE
+            | EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING
+            | APPEND_MODE_KEY
+            | SKIP_WAL_KEY
+            | PRESERVE_ROW_SEQUENCE
+            | TWCS_REMOTE_COMPACTION
+            | TWCS_FALLBACK_TO_LOCAL
+    ) {
+        value.make_ascii_lowercase();
+    }
+}
+
 /// Conflicting values supplied through the legacy and canonical TWCS trigger options.
 #[derive(Debug, PartialEq, Eq)]
 pub struct TwcsTriggerOptionConflict {

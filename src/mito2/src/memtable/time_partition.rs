@@ -15,13 +15,13 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
-use common_time::timestamp_millis::BucketAligned;
 use datatypes::arrow;
 use datatypes::arrow::array::{
     ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray,
@@ -32,12 +32,13 @@ use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
-use snafu::{OptionExt, ResultExt};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
+use crate::memtable::bulk::tracked::{Derivation, MemoryUsage};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
@@ -70,7 +71,11 @@ impl TimePartition {
     }
 
     /// Write a partial [BulkPart] according to [TimePartition::time_range].
-    fn write_record_batch_partial(&self, part: &BulkPart) -> Result<()> {
+    fn write_record_batch_partial<'a>(
+        &self,
+        part: &'a BulkPart,
+        source: &mut Option<Derivation<'a>>,
+    ) -> Result<()> {
         let Some(filtered) = filter_record_batch(
             part,
             self.time_range.min_timestamp.value(),
@@ -79,6 +84,12 @@ impl TimePartition {
         else {
             return Ok(());
         };
+        if filtered.num_rows() < part.num_rows() {
+            return self.memtable.write_bulk_partition(
+                filtered,
+                source.get_or_insert_with(|| Derivation::partition(&part.batch)),
+            );
+        }
         self.write_record_batch(filtered)
     }
 }
@@ -250,17 +261,7 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            let mut converter = BulkPartConverter::new(
-                &self.metadata,
-                bulk_schema.clone(),
-                kvs.num_rows(),
-                self.primary_key_codec.clone(),
-                // Always store primary keys for bulk mode.
-                true,
-            );
-            converter.append_key_values(kvs)?;
-            let part = converter.convert()?;
-
+            let part = self.convert_mutations(slice::from_ref(kvs), bulk_schema)?;
             return self.write_bulk_inner(part);
         }
 
@@ -289,6 +290,63 @@ impl TimePartitions {
 
         // Slow path: We have to split kvs by partitions.
         self.write_multi_parts(kvs, &parts)
+    }
+
+    /// Converts mutations into one bulk part.
+    fn convert_mutations(
+        &self,
+        mutations: &[KeyValues],
+        bulk_schema: &SchemaRef,
+    ) -> Result<BulkPart> {
+        let mut converter = BulkPartConverter::new(
+            &self.metadata,
+            bulk_schema.clone(),
+            mutations.iter().map(|kvs| kvs.num_rows()).sum(),
+            self.primary_key_codec.clone(),
+            // Always store primary keys for bulk mode.
+            true,
+        );
+        for kvs in mutations {
+            converter.append_key_values(kvs)?;
+        }
+        converter.convert()
+    }
+
+    /// Returns whether several mutations can share a bulk part.
+    pub(crate) fn can_share_parts(&self) -> bool {
+        // JSON2 columns take their type from the rows, so each mutation needs its own part.
+        let mut columns = self.metadata.column_metadatas.iter();
+        self.bulk_schema.is_some()
+            && !columns.any(|column| column.column_schema.data_type.is_json2())
+    }
+
+    /// Returns the start of the time partition that all rows of the mutation belong to, or `None`
+    /// if there is no such partition.
+    pub(crate) fn partition_of(&self, kvs: &KeyValues) -> Option<Timestamp> {
+        let mut starts = kvs.iter().map(|kv| {
+            let ts = kv.timestamp().try_into_timestamp().ok()??;
+            partition_start_timestamp(ts, self.part_duration)
+        });
+        let start = starts.next()??;
+        starts.all(|other| other == Some(start)).then_some(start)
+    }
+
+    /// Writes several mutations as one bulk part, see [Self::can_share_parts]. Returns `None` if
+    /// they can't be converted together, and writes nothing then.
+    pub(crate) fn write_shared(&self, mutations: &[KeyValues]) -> Option<Result<()>> {
+        // Safety: Mutations can only share a part if there is a bulk schema.
+        let bulk_schema = self.bulk_schema.as_ref().unwrap();
+        match self.convert_mutations(mutations, bulk_schema) {
+            Ok(part) => Some(self.write_bulk_inner(part)),
+            Err(err) => {
+                debug!(
+                    "Failed to convert {} mutations of region {} together: {err:?}",
+                    mutations.len(),
+                    self.metadata.region_id
+                );
+                None
+            }
+        }
     }
 
     /// Writes a bulk part.
@@ -338,8 +396,9 @@ impl TimePartitions {
             return matching_parts[0].write_record_batch(part);
         }
 
+        let mut source = None;
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part)?
+            matching.write_record_batch_partial(&part, &mut source)?
         }
 
         for missing in missing_parts {
@@ -347,7 +406,7 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            new_part.write_record_batch_partial(&part)?;
+            new_part.write_record_batch_partial(&part, &mut source)?;
         }
         Ok(())
     }
@@ -366,12 +425,10 @@ impl TimePartitions {
         {
             Some(pos) => pos,
             None => {
-                let range = PartTimeRange::from_start_duration(part_start, self.part_duration)
+                let range = PartTimeRange::containing(part_start, self.part_duration)
                     .with_context(|| InvalidRequestSnafu {
                         region_id: self.metadata.region_id,
-                        reason: format!(
-                            "Partition time range for {part_start:?} is out of bound, bucket size: {:?}", self.part_duration
-                        ),
+                        reason: format!("Timestamp out of range: {part_start:?}"),
                     })?;
                 let memtable = self
                     .builder
@@ -464,8 +521,7 @@ impl TimePartitions {
         let partitions_inner = old_stats
             .time_range()
             .and_then(|(_, old_stats_end_timestamp)| {
-                partition_start_timestamp(old_stats_end_timestamp, part_duration)
-                    .and_then(|start| PartTimeRange::from_start_duration(start, part_duration))
+                PartTimeRange::containing(old_stats_end_timestamp, part_duration)
             })
             .map(|part_time_range| {
                 // Forks the latest partition, but compute the time range based on the new duration.
@@ -501,11 +557,11 @@ impl TimePartitions {
     /// Returns memory usage.
     pub(crate) fn memory_usage(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner
-            .parts
-            .iter()
-            .map(|part| part.memtable.stats().estimated_bytes)
-            .sum()
+        let mut usage = MemoryUsage::default();
+        for part in &inner.parts {
+            part.memtable.accumulate_memory(&mut usage);
+        }
+        usage.bytes
     }
 
     /// Returns the estimated bytes of the rows once decoded.
@@ -514,7 +570,7 @@ impl TimePartitions {
         inner
             .parts
             .iter()
-            .map(|part| part.memtable.stats().decoded_bytes())
+            .map(|part| part.memtable.decoded_bytes())
             .sum()
     }
 
@@ -566,6 +622,14 @@ impl TimePartitions {
         min: Timestamp,
         max: Timestamp,
     ) -> Result<(Vec<&'a TimePartition>, Vec<Timestamp>)> {
+        // No partition holds the largest timestamp, so its row would be filtered out.
+        ensure!(
+            max.value() < i64::MAX,
+            InvalidRequestSnafu {
+                region_id: self.metadata.region_id,
+                reason: format!("Timestamp out of range: {max:?}"),
+            }
+        );
         let mut matching = Vec::new();
 
         let mut present = HashSet::new();
@@ -599,25 +663,15 @@ impl TimePartitions {
         let num_timestamps = ts_array.len();
         let missing = if bucket_num <= num_timestamps {
             (start_bucket..=end_bucket)
-                .filter_map(|start_sec| {
-                    let Some(timestamp) = Timestamp::new_second(start_sec * part_duration_sec)
-                        .convert_to(timestamp_unit)
-                    else {
-                        return Some(
-                            InvalidRequestSnafu {
-                                region_id: self.metadata.region_id,
-                                reason: format!("Timestamp out of range: {}", start_sec),
-                            }
-                            .fail(),
-                        );
-                    };
-                    if present.insert(timestamp.value()) {
-                        Some(Ok(timestamp))
-                    } else {
-                        None
-                    }
+                .map(|bucket| {
+                    bucket
+                        .checked_mul(part_duration_sec)
+                        .and_then(|start| Timestamp::new_second(start).convert_to(timestamp_unit))
+                        // Only the first partition can start before the time index does.
+                        .unwrap_or(Timestamp::new(i64::MIN, timestamp_unit))
                 })
-                .collect::<Result<Vec<_>>>()?
+                .filter(|start| present.insert(start.value()))
+                .collect()
         } else {
             let ts_primitive = match ts_array.data_type() {
                 DataType::Timestamp(unit, _) => match unit {
@@ -650,11 +704,7 @@ impl TimePartitions {
                 .iter()
                 .filter_map(|ts| {
                     let ts = self.metadata.time_index_type().create_timestamp(*ts);
-                    let Some(bucket_start) = ts
-                        .convert_to(TimeUnit::Second)
-                        .and_then(|ts| ts.align_by_bucket(part_duration_sec))
-                        .and_then(|ts| ts.convert_to(timestamp_unit))
-                    else {
+                    let Some(bucket_start) = partition_start_timestamp(ts, part_duration) else {
                         return Some(
                             InvalidRequestSnafu {
                                 region_id: self.metadata.region_id,
@@ -710,9 +760,7 @@ impl TimePartitions {
                     partition_start_timestamp(ts, part_duration).with_context(|| {
                         InvalidRequestSnafu {
                             region_id: self.metadata.region_id,
-                            reason: format!(
-                                "timestamp {ts:?} and bucket {part_duration:?} are out of range"
-                            ),
+                            reason: format!("Timestamp out of range: {ts:?}"),
                         }
                     })?;
                 missing_parts
@@ -749,14 +797,8 @@ impl TimePartitions {
 }
 
 /// Computes the start timestamp of the partition for `ts`.
-///
-/// It always use bucket size in seconds which should fit all timestamp resolution.
 fn partition_start_timestamp(ts: Timestamp, bucket: Duration) -> Option<Timestamp> {
-    // Safety: We convert it to seconds so it never returns `None`.
-    let ts_sec = ts.convert_to(TimeUnit::Second).unwrap();
-    let bucket_sec: i64 = bucket.as_secs().try_into().ok()?;
-    let start_sec = ts_sec.align_by_bucket(bucket_sec)?;
-    start_sec.convert_to(ts.unit())
+    PartTimeRange::containing(ts, bucket).map(|range| range.min_timestamp)
 }
 
 #[derive(Debug)]
@@ -808,16 +850,24 @@ pub(crate) struct PartTimeRange {
 }
 
 impl PartTimeRange {
-    fn from_start_duration(start: Timestamp, duration: Duration) -> Option<Self> {
-        let start_sec = start.convert_to(TimeUnit::Second)?;
-        let end_sec = start_sec.add_duration(duration).ok()?;
-        let min_timestamp = start_sec.convert_to(start.unit())?;
-        let max_timestamp = end_sec.convert_to(start.unit())?;
-
-        Some(Self {
-            min_timestamp,
-            max_timestamp,
-        })
+    /// Returns the range of the partition for `ts`, which spans `duration` in whole seconds.
+    ///
+    /// The first and the last partition are cut where the time index ends. Whether a row has a
+    /// partition must not depend on `duration`: it can change between the write of a row and its
+    /// replay. Only the largest timestamp has none, as the end of a range is exclusive.
+    fn containing(ts: Timestamp, duration: Duration) -> Option<Self> {
+        let unit = ts.unit();
+        let units_per_sec = TimeUnit::Second.factor() / unit.factor();
+        let size = duration.as_secs() as i128 * units_per_sec as i128;
+        let start = (ts.value() as i128).div_euclid(size) * size;
+        let bound = |value: i128| {
+            Timestamp::new(value.clamp(i64::MIN.into(), i64::MAX.into()) as i64, unit)
+        };
+        let range = Self {
+            min_timestamp: bound(start),
+            max_timestamp: bound(start + size),
+        };
+        range.contains_timestamp(ts).then_some(range)
     }
 
     /// Returns whether the `ts` belongs to the partition.
@@ -971,6 +1021,37 @@ mod tests {
         assert_eq!(2, partitions.num_partitions());
 
         partitions
+    }
+
+    #[test]
+    fn test_partitions_cover_the_time_index() {
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            for duration in [1, 3600, 86400, 7 * 86400].map(Duration::from_secs) {
+                let range = |ts| PartTimeRange::containing(Timestamp::new(ts, unit), duration);
+                for ts in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1] {
+                    let holds = range(ts)
+                        .unwrap()
+                        .contains_timestamp(Timestamp::new(ts, unit));
+                    assert!(holds, "{ts} {unit:?} {duration:?}");
+                }
+                assert_eq!(None, range(i64::MAX));
+
+                // The first and the last partition meet their neighbours without an overlap.
+                let first = range(i64::MIN).unwrap();
+                assert_eq!(i64::MIN, first.min_timestamp.value());
+                let next = range(first.max_timestamp.value()).unwrap();
+                assert_eq!(first.max_timestamp, next.min_timestamp);
+                let last = range(i64::MAX - 1).unwrap();
+                assert_eq!(i64::MAX, last.max_timestamp.value());
+                let previous = range(last.min_timestamp.value() - 1).unwrap();
+                assert_eq!(last.min_timestamp, previous.max_timestamp);
+            }
+        }
     }
 
     #[test]

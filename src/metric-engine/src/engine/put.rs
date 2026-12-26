@@ -20,6 +20,7 @@ use api::v1::{
     WriteHint,
 };
 use common_telemetry::{error, info};
+use datatypes::prelude::ConcreteDataType;
 use fxhash::FxHashMap;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
@@ -27,6 +28,7 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_request::{
     AffectedRows, RegionDeleteRequest, RegionPutRequest, RegionRequest,
 };
+use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{RegionId, TableId};
 
 use crate::engine::{MetricEngineInner, PutGroupResult};
@@ -38,6 +40,12 @@ use crate::error::{
 use crate::metrics::{FORBIDDEN_OPERATION_COUNT, MITO_OPERATION_ELAPSED};
 use crate::row_modifier::{RowsIter, TableIdInput};
 use crate::utils::to_data_region_id;
+
+fn has_encoded_key(rows: &Rows) -> bool {
+    rows.schema
+        .first()
+        .is_some_and(|col| col.column_name == PRIMARY_KEY_COLUMN_NAME)
+}
 
 #[derive(Default)]
 struct PutGroup {
@@ -564,6 +572,7 @@ impl MetricEngineInner {
     ) -> Result<()> {
         // Check if the region exists
         let data_region_id = to_data_region_id(physical_region_id);
+        let encoded = has_encoded_key(rows);
         let (physical_columns, ts_name) = {
             let state = self.state.read().unwrap();
             if !state.is_logical_region_exist(logical_region_id) {
@@ -580,14 +589,39 @@ impl MetricEngineInner {
                 .context(PhysicalRegionNotFoundSnafu {
                     region_id: data_region_id,
                 })?;
+            if encoded {
+                let key = &rows.schema[0];
+                ensure!(
+                    state.get_primary_key_encoding(data_region_id)
+                        == Some(PrimaryKeyEncoding::Sparse)
+                        && api::helper::is_column_type_value_eq(
+                            key.datatype,
+                            key.datatype_extension.clone(),
+                            &ConcreteDataType::binary_datatype(),
+                        )
+                        && key.semantic_type == SemanticType::Tag as i32,
+                    InvalidRequestSnafu {
+                        region_id: logical_region_id,
+                        reason: "expected a binary __primary_key tag for a sparse region",
+                    }
+                );
+            }
             (
                 physical_state.physical_columns_snapshot(),
                 physical_state.time_index_column_name().to_string(),
             )
         };
 
-        // Type + semantic check on every column in the request schema.
-        for col in &rows.schema {
+        // The encoded key replaces all tag columns, but not the timestamp or fields.
+        let columns = &rows.schema[usize::from(encoded)..];
+        for col in columns {
+            ensure!(
+                !encoded || col.semantic_type != SemanticType::Tag as i32,
+                InvalidRequestSnafu {
+                    region_id: logical_region_id,
+                    reason: "encoded sparse rows cannot contain additional tags",
+                }
+            );
             let info = physical_columns
                 .get(&col.column_name)
                 .context(ColumnNotFoundSnafu {
@@ -663,7 +697,7 @@ impl MetricEngineInner {
             .map(|col| (col.column_schema.name.as_str(), col))
             .collect::<HashMap<_, _>>();
 
-        for col in &rows.schema {
+        for col in columns {
             let (kind, belongs) =
                 if api::helper::is_semantic_type_eq(col.semantic_type, SemanticType::Field) {
                     (
@@ -794,6 +828,10 @@ impl MetricEngineInner {
         rows: &mut Rows,
         encoding: PrimaryKeyEncoding,
     ) -> Result<()> {
+        // Already checked against the logical schema by verify_rows.
+        if has_encoded_key(rows) {
+            return Ok(());
+        }
         let input = std::mem::take(rows);
         let tsid_hash = self.data_region_tsid_hash(physical_region_id)?;
         let iter = {
@@ -850,7 +888,6 @@ mod tests {
         RegionRequest, StagingPartitionDirective,
     };
     use store_api::storage::ScanRequest;
-    use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
     use super::*;
     use crate::engine::MetricEngine;
@@ -1992,6 +2029,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_preencoded_sparse_batch_and_delete() {
+        let env = TestEnv::new().await;
+        let engine = env.metric();
+        let physical = env.default_physical_region_id();
+        let logical = env.default_logical_region_id();
+        // Tombstones carry no value, so use a nullable physical field.
+        env.create_narthex_physical_region(physical, &TestEnv::default_table_dir(), vec![])
+            .await;
+        create_logical_region_with_tags(&env, physical, logical, &["job"]).await;
+        let other = RegionId::new(1024, 2);
+        create_logical_region_with_tags(&env, physical, other, &["job"]).await;
+
+        let request = || RegionPutRequest {
+            skip_wal: false,
+            rows: Rows {
+                schema: test_util::row_schema_with_tags(&["job"]),
+                rows: test_util::build_rows(1, 2),
+            },
+            hint: None,
+            partition_expr_version: None,
+        };
+        let raw = request();
+        let mut encoded = request();
+        engine
+            .inner
+            .modify_rows(
+                physical,
+                logical.table_id(),
+                &mut encoded.rows,
+                PrimaryKeyEncoding::Sparse,
+            )
+            .unwrap();
+        // An empty extension still describes a binary key.
+        encoded.rows.schema[0].datatype_extension = Some(Default::default());
+        let mut delete = encoded.rows.clone();
+        let mut groups = engine
+            .put_regions_batch([(other, raw), (logical, encoded)].into_iter())
+            .await;
+        assert_eq!(groups.len(), 1);
+        let group = groups.pop().unwrap();
+        assert_eq!(group.request_indices, vec![0, 1]);
+        assert_eq!(group.result.unwrap(), 4);
+        assert_eq!(
+            scan_timestamp_values(&engine, logical).await,
+            vec![(0, 0.0), (1, 1.0)]
+        );
+
+        delete.rows.truncate(1);
+        let field = column_index(&delete, greptime_value());
+        delete.schema.remove(field);
+        delete.rows[0].values.remove(field);
+        engine
+            .handle_request(
+                logical,
+                RegionRequest::Delete(RegionDeleteRequest {
+                    rows: delete,
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scan_timestamp_values(&engine, logical).await,
+            vec![(1, 1.0)]
+        );
+        assert_eq!(
+            scan_timestamp_values(&engine, other).await,
+            vec![(0, 0.0), (1, 1.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_preencoded_sparse_rows_reject_invalid_keys() {
+        let env = TestEnv::new().await;
+        env.init_metric_region().await;
+        let engine = env.metric();
+        let physical = env.default_physical_region_id();
+        let logical = env.default_logical_region_id();
+        for key in [None, Some(ValueData::StringValue("not binary".into()))] {
+            let mut rows = Rows {
+                schema: test_util::row_schema_with_tags(&["job"]),
+                rows: test_util::build_rows(1, 1),
+            };
+            engine
+                .inner
+                .modify_rows(
+                    physical,
+                    logical.table_id(),
+                    &mut rows,
+                    PrimaryKeyEncoding::Sparse,
+                )
+                .unwrap();
+            rows.rows[0].values[0].value_data = key;
+            let err = engine
+                .handle_request(
+                    logical,
+                    RegionRequest::Put(RegionPutRequest {
+                        skip_wal: false,
+                        rows,
+                        hint: None,
+                        partition_expr_version: None,
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::InvalidArguments, "{err:?}");
+        }
+        assert!(scan_timestamp_values(&engine, logical).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_batch_write_sparse_encoding() {
         let env = TestEnv::new().await;
         let physical_region_id = env.default_physical_region_id();
@@ -2044,7 +2193,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]
@@ -2087,7 +2236,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.status_code(), StatusCode::RequestOutdated);
 
         let response = env
             .metric()
