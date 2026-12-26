@@ -413,12 +413,6 @@ impl ObjectCatalog {
             .map(|entry| entry.region_id)
     }
 
-    /// Returns the regions with a live segment in any indexed object, see
-    /// [`is_live`](Self::is_live).
-    pub(crate) fn live_regions(&self) -> Vec<RegionId> {
-        oldest_pinned_first(self.flush_candidates(0, 0))
-    }
-
     /// Iterates over the indexed objects ordered by object sequence.
     pub(crate) fn objects_in_order(&self) -> impl Iterator<Item = (u64, &[FooterEntry])> + '_ {
         self.objects

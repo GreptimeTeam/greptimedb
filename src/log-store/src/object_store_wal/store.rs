@@ -609,10 +609,15 @@ impl ObjectStoreLogStore {
     /// obsolete only in memory, see [`obsolete`](LogStore::obsolete), is listed
     /// again by a store opened later.
     pub fn unreleased_regions(&self) -> UnreleasedRegions {
-        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        // Limits of zero select every region with a live segment. The sort
+        // runs without the guard, as in `flush_candidates`.
+        let (candidates, entry_id_bound) = {
+            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+            (catalog.flush_candidates(0, 0), catalog.max_entry_id())
+        };
         UnreleasedRegions {
-            region_ids: catalog.live_regions(),
-            entry_id_bound: catalog.max_entry_id(),
+            region_ids: oldest_pinned_first(candidates),
+            entry_id_bound,
         }
     }
 
@@ -10757,7 +10762,7 @@ mod tests {
         let due = inspect_actor(&store, move |actor| {
             let due = actor.reclaim_boundary_moved_at + LONG_HISTORY_STALL;
             assert_eq!(None, actor.long_history(due - nanosecond, 12));
-            // Thirteen descriptors do not exceed thirteen.
+            // A look at the threshold must leave the next warning available.
             assert_eq!(None, actor.long_history(due, 13));
             due
         })
@@ -10766,7 +10771,6 @@ mod tests {
         // The next object exceeds the threshold within the same minute.
         append(&store, region(1), "b").await.unwrap();
         inspect_actor(&store, move |actor| {
-            // Ten of the twelve regions are listed.
             let expected = Some((15, (1..=10).map(region).collect::<Vec<_>>()));
             let crossed = due + Duration::from_secs(1);
             assert_eq!(expected, actor.long_history(crossed, 13));
@@ -10775,7 +10779,57 @@ mod tests {
             assert_eq!(expected, actor.long_history(next, 13));
         })
         .await;
+
+        // Regions 11 and 12 still pin object 1, behind ten obsolete segments.
+        for number in 1..=10 {
+            let region_id = region(number);
+            store
+                .obsolete(&provider(region_id), region_id, id(1, 1))
+                .await
+                .unwrap();
+        }
+        let pinning = vec![region(11), region(12)];
+        let expected = Some((15, pinning.clone()));
+        let logs = inspect_actor(&store, move |actor| {
+            let next = due + Duration::from_secs(1) + 2 * FAILING_LOG_INTERVAL;
+            assert_eq!(expected, actor.long_history(next, 13));
+            // The actor's own check is due again and logs the warning.
+            actor.long_history_clock_offset = LONG_HISTORY_STALL + 4 * FAILING_LOG_INTERVAL;
+            capture_logs(|| actor.warn_long_history())
+        })
+        .await;
+        assert!(
+            logs.contains("WARN") && logs.contains(&format!("{pinning:?}")),
+            "{logs}"
+        );
         store.stop().await.unwrap();
+    }
+
+    /// Returns what `f` logs on this thread.
+    fn capture_logs(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        common_telemetry::tracing::subscriber::with_default(subscriber, f);
+        let logs = buffer.0.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
     }
 
     /// Appends one entry to each of the regions 1 to `regions` as one object
