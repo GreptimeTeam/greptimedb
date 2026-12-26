@@ -221,9 +221,12 @@ object_store_wal_metrics! {
     /// the caller polls its ticket. The store skips the sample if it finds the
     /// ticket dropped just before it answers.
     ///
-    /// The wait is one seal plus every earlier object plus one create, so with
-    /// the default 100ms flush interval it sits in the tens of milliseconds;
-    /// the buckets straddle that and leave room for a stalled uploader.
+    /// Without admission pressure the wait is one seal plus every earlier
+    /// object plus one create, so with the default 100ms flush interval it sits
+    /// in the tens of milliseconds; the buckets straddle that and leave room
+    /// for a stalled uploader. An append that waits for the budget adds that
+    /// wait, which can take the seal and the create of the batches that hold
+    /// the bytes, before the wait for its own seal starts.
     pub static ref METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS: Histogram = register_histogram!(
         "greptime_logstore_object_store_wal_append_ack_seconds",
         "object store logstore seconds an append waits for its acknowledgement in the durable mode",
