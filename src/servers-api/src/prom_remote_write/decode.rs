@@ -21,11 +21,13 @@ use std::sync::Arc;
 use api::prom_store::remote::{Exemplar, Sample};
 use bytes::Buf;
 use common_query::prelude::{greptime_timestamp, greptime_value};
-use pipeline::{ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefinition};
+use pipeline::{
+    ContextReq, GreptimePipelineParams, PipelineContext, PipelineDefinition, encode_f64_bits,
+};
 use prost::DecodeError;
 use prost::encoding::message::merge;
 use prost::encoding::{WireType, check_wire_type, decode_key, decode_varint};
-use session::context::QueryContextRef;
+use session::context::{Channel, QueryContextRef};
 use snafu::OptionExt;
 use vrl::prelude::NotNan;
 use vrl::value::{KeyString, Value as VrlValue};
@@ -437,9 +439,9 @@ impl PromSeriesProcessor {
         let one_sample = series.samples.len() == 1;
 
         for s in series.samples.iter() {
-            let Ok(value) = NotNan::new(s.value) else {
-                common_telemetry::warn!("Invalid float value: {}", s.value);
-                continue;
+            let value = match NotNan::new(s.value) {
+                Ok(value) => VrlValue::Float(value),
+                Err(_) => encode_f64_bits(s.value),
             };
 
             let timestamp = s.timestamp;
@@ -447,7 +449,7 @@ impl PromSeriesProcessor {
                 KeyString::from(greptime_timestamp()),
                 VrlValue::Integer(timestamp),
             );
-            pipeline_map.insert(KeyString::from(greptime_value()), VrlValue::Float(value));
+            pipeline_map.insert(KeyString::from(greptime_value()), value);
             if one_sample {
                 vec_pipeline_map.push(VrlValue::Object(pipeline_map));
                 break;
@@ -481,7 +483,8 @@ impl PromSeriesProcessor {
             err_msg: "query context is not set",
         })?;
 
-        let pipeline_ctx = PipelineContext::new(pipeline_def, &pipeline_param, query_ctx.channel());
+        // COPY FROM STDIN uses a Postgres session but carries the same remote-write values.
+        let pipeline_ctx = PipelineContext::new(pipeline_def, &pipeline_param, Channel::Prometheus);
 
         let mut req = ContextReq::default();
         let table_values = std::mem::take(&mut self.table_values);
@@ -503,6 +506,7 @@ impl PromSeriesProcessor {
 mod tests {
 
     use api::prom_store::remote::{Histogram, Label, Sample, TimeSeries, WriteRequest};
+    use api::v1::value::ValueData;
     use bytes::Bytes;
     use prost::Message;
 
@@ -713,6 +717,81 @@ mod tests {
                 .to_string()
                 .contains("pipelines with exemplars")
         );
+    }
+
+    #[test]
+    fn test_pipeline_decode_keeps_nan_samples() {
+        let request = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label {
+                        name: "__name__".to_string(),
+                        value: "nan_metric".to_string(),
+                    },
+                    Label {
+                        name: "host".to_string(),
+                        value: "host1".to_string(),
+                    },
+                ],
+                samples: vec![
+                    Sample {
+                        value: 1.0,
+                        timestamp: 1000,
+                    },
+                    Sample {
+                        value: f64::NAN,
+                        timestamp: 2000,
+                    },
+                    Sample {
+                        value: f64::from_bits(0x7ff0_0000_0000_0002),
+                        timestamp: 3000,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut processor = PromSeriesProcessor::default_processor();
+        processor.use_pipeline = true;
+
+        PromWriteRequest::default()
+            .decode(
+                request.encode_to_vec(),
+                PromValidationMode::Strict,
+                false,
+                &mut processor,
+            )
+            .unwrap();
+
+        let pipeline_maps = processor.table_values.remove("nan_metric").unwrap();
+        assert_eq!(pipeline_maps.len(), 3);
+
+        let pipeline_def = PipelineDefinition::GreptimeIdentityPipeline(None);
+        let pipeline_params = GreptimePipelineParams::default();
+        let pipeline_ctx = PipelineContext::new(
+            &pipeline_def,
+            &pipeline_params,
+            session::context::Channel::Prometheus,
+        );
+        let rows = pipeline::identity_pipeline(pipeline_maps, None, &pipeline_ctx).unwrap();
+        let rows = rows.into_values().next().unwrap();
+        let value_index = rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == greptime_value())
+            .unwrap();
+        let values = rows
+            .rows
+            .iter()
+            .map(|row| match &row.values[value_index].value_data {
+                Some(ValueData::F64Value(value)) => *value,
+                value => panic!("unexpected greptime_value: {value:?}"),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(values[0].to_bits(), 1.0f64.to_bits());
+        assert_eq!(values[1].to_bits(), f64::NAN.to_bits());
+        assert_eq!(values[2].to_bits(), 0x7ff0_0000_0000_0002);
     }
 
     #[test]

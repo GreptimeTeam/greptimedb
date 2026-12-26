@@ -433,6 +433,7 @@ fn transform_array_elements_by_ctx(
                 is_v1,
                 schema_info,
                 table_suffix.as_deref(),
+                pipeline_ctx.channel,
             ),
             skip_error
         );
