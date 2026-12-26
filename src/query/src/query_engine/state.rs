@@ -2213,7 +2213,7 @@ mod tests {
 
     #[test]
     fn nested_memory_pool_with_unbounded_node_pool_enforces_only_the_flow_budget() {
-        // `query.memory_pool_size = 0` leaves the engine on DataFusion's
+        // `query.memory_pool_size = 0` leaves the engine on an
         // unbounded pool; the wrapper must then enforce nothing at node level
         // while still accounting every byte there.
         let node: Arc<dyn MemoryPool> =
