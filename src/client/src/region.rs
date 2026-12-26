@@ -785,7 +785,7 @@ mod tests {
         .expect("request must fail promptly")
         .unwrap_err();
 
-        let meta_error::Error::External { source, .. } = &error else {
+        let meta_error::Error::External { .. } = &error else {
             panic!("expected an external error: {error:?}");
         };
         assert_eq!(
@@ -795,7 +795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_tcp_close_after_accept_is_potentially_submitted() {
+    async fn test_tcp_disconnect_after_accept_is_potentially_submitted() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         // Accepting then closing a TCP connection does not show whether the
@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    fn test_region_error_preserves_transport_semantics_and_propagates_disposition() {
+    fn test_submission_disposition_propagates_through_error_wrappers() {
         let connect_io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
         let cases = [
             (
@@ -924,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tonic_status_preserves_typed_connect_error() {
+    fn test_submission_disposition_requires_typed_connect_error() {
         let io = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
         let status = Status::from_error(Box::new(tonic::ConnectError(Box::new(io))));
         assert_eq!(status.code(), tonic::Code::Unavailable);

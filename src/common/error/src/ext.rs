@@ -109,11 +109,7 @@ impl FromStr for RetryHint {
     }
 }
 
-/// Submission evidence for the single unary RPC attempt that produced this error.
-///
-/// This says nothing about earlier attempts or the logical write as a whole.
-/// Callers that need certainty about the whole operation must account for
-/// each attempt independently. The disposition is independent of [`RetryHint`].
+/// Whether the client can rule out request submission, independently of [`RetryHint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionDisposition {
     /// A typed transport error proves the request was not submitted, matching
@@ -170,7 +166,11 @@ pub trait ErrorExt: StackError {
         RetryHint::NonRetryable
     }
 
-    /// Returns the submission disposition of the unary RPC attempt that produced this error.
+    /// Returns the submission disposition only for the unary RPC attempt that produced this error.
+    ///
+    /// This says nothing about earlier attempts or the logical write as a whole.
+    /// Callers that need certainty about the whole operation must account for
+    /// each attempt independently.
     ///
     /// Only typed transport evidence can establish [`SubmissionDisposition::NotSubmitted`].
     /// Status codes, messages, timeouts and retry hints alone are insufficient.
