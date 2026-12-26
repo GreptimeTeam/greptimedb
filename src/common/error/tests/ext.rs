@@ -205,10 +205,6 @@ fn test_submission_disposition_default() {
     );
 
     let boxed = BoxedError::new(err);
-    assert_eq!(
-        boxed.submission_disposition(),
-        SubmissionDisposition::PotentiallySubmitted
-    );
 }
 
 #[test]

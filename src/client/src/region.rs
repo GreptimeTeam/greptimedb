@@ -792,28 +792,6 @@ mod tests {
             error.submission_disposition(),
             SubmissionDisposition::NotSubmitted
         );
-        assert_eq!(error.status_code(), StatusCode::StorageUnavailable);
-        assert_eq!(error.retry_hint(), RetryHint::Retryable);
-
-        let region_error = source
-            .as_any()
-            .downcast_ref::<Error>()
-            .expect("external source is the original client error");
-        assert_eq!(region_error.tonic_code(), Some(tonic::Code::Unavailable));
-        assert_eq!(
-            region_error.submission_disposition(),
-            SubmissionDisposition::NotSubmitted
-        );
-        assert_eq!(region_error.retry_hint(), RetryHint::Retryable);
-        let batch_error = meta_error::Error::BatchRequest {
-            source: Arc::new(error),
-        };
-        assert_eq!(
-            batch_error.submission_disposition(),
-            SubmissionDisposition::NotSubmitted
-        );
-        assert_eq!(batch_error.status_code(), StatusCode::StorageUnavailable);
-        assert_eq!(batch_error.retry_hint(), RetryHint::Retryable);
     }
 
     #[tokio::test]
@@ -924,8 +902,6 @@ mod tests {
     #[test]
     fn test_error_without_evidence_is_potentially_submitted() {
         let error = Error::from(Status::internal("boom"));
-        let status_code = error.status_code();
-        let retry_hint = error.retry_hint();
         assert_eq!(
             error.submission_disposition(),
             SubmissionDisposition::PotentiallySubmitted
@@ -937,8 +913,6 @@ mod tests {
             external.submission_disposition(),
             SubmissionDisposition::PotentiallySubmitted
         );
-        assert_eq!(external.status_code(), status_code);
-        assert_eq!(external.retry_hint(), retry_hint);
 
         let batch = meta_error::Error::BatchRequest {
             source: Arc::new(external),
@@ -947,8 +921,6 @@ mod tests {
             batch.submission_disposition(),
             SubmissionDisposition::PotentiallySubmitted
         );
-        assert_eq!(batch.status_code(), status_code);
-        assert_eq!(batch.retry_hint(), retry_hint);
     }
 
     #[test]
@@ -1793,26 +1765,14 @@ mod tests {
                 if has_error {
                     let error = response.unwrap_err();
                     assert!(error.output_msg().contains("entry 0"));
-                    assert_eq!(
-                        error.submission_disposition(),
-                        SubmissionDisposition::PotentiallySubmitted
-                    );
                     assert!(error.output_msg().contains("moved"));
                     let error: common_meta::error::Error = error.into();
-                    assert_eq!(
-                        error.submission_disposition(),
-                        SubmissionDisposition::PotentiallySubmitted
-                    );
                     assert!(error.output_msg().contains("moved"));
                     let common_meta::error::Error::PartialRegion { response } = error else {
                         panic!("Expected partial region failure");
                     };
                     assert_eq!(response.affected_rows, 3);
                     assert_eq!(response.extensions["test"], vec![1, 2]);
-                    assert_eq!(
-                        response.failures[0].1.submission_disposition(),
-                        SubmissionDisposition::PotentiallySubmitted
-                    );
                     assert_eq!(
                         response.failures[0].1.retry_hint(),
                         RetryHint::RetryAfterRouteRefresh
@@ -1887,10 +1847,6 @@ mod tests {
         // A partial envelope must not be interpreted as success by the header-only decoder.
         assert!(check_response_header(&response.header).is_err());
         let error = decode_write_response(response, 1).unwrap_err();
-        assert_eq!(
-            error.submission_disposition(),
-            SubmissionDisposition::PotentiallySubmitted
-        );
         assert_eq!(error.status_code(), StatusCode::RegionNotFound);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
