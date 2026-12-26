@@ -209,6 +209,8 @@ const FLOAT64_ENCODING: u16 = 5;
 const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
 /// Sample column encoding ID for Float64 values stored as bit-packed decimal deltas.
 const DECIMAL_FLOAT64_ENCODING: u16 = 10;
+/// Sample column encoding ID for timestamps stored as a grid and the rows that miss it.
+const GRID_TIME_ENCODING: u16 = 11;
 
 /// Whether a payload of `encoding` holds a null-free Float64 block that decodes from any row.
 fn is_seekable_float(encoding: u16) -> bool {

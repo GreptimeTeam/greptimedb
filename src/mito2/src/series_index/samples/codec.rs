@@ -24,7 +24,7 @@ pub(super) use crate::series_index::columnar::codec::{
     Cursor, PayloadDecoder, decompress, put_u32, put_u64, put_varint,
 };
 use crate::series_index::format::RegularTimestamps;
-use crate::series_index::samples::{MAX_ROWS, invalid, require, unsupported};
+use crate::series_index::samples::{GRID_TIME_ENCODING, MAX_ROWS, invalid, require, unsupported};
 
 pub(super) fn zig(x: i64) -> u64 {
     ((x as u64) << 1) ^ ((x >> 63) as u64)
@@ -40,8 +40,149 @@ pub(super) fn encode_time(values: &[i64]) -> (u16, Vec<u8>) {
     (encoding, out)
 }
 
+/// Rows of a grid timestamp block that share a base.
+const TIME_RUN: usize = 256;
+/// Marks a run whose rows are all on the grid, in place of a bit width.
+const ON_GRID: u8 = 0xff;
+
+/// Appends increasing timestamps as a step and runs of [`TIME_RUN`] rows. A run stores its base,
+/// a bitmap of the rows off `base + row * step`, and their bit-packed distances. Appends nothing
+/// and returns `false` when this takes more than a byte per row.
+fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
+    let distance = |to: i64, from: i64| to.wrapping_sub(from);
+    let mut scratch: Vec<_> = values.windows(2).map(|v| distance(v[1], v[0])).collect();
+    let middle = scratch.len() / 2;
+    let step = *scratch.select_nth_unstable(middle).1;
+    if step <= 0 {
+        return false;
+    }
+    let start = out.len();
+    out.extend(step.to_le_bytes());
+    for run in values.chunks(TIME_RUN) {
+        let mut offsets = [0i64; TIME_RUN];
+        for (row, (offset, &value)) in offsets.iter_mut().zip(run).enumerate() {
+            *offset = distance(value, run[0]).wrapping_sub(step.wrapping_mul(row as i64));
+        }
+        let offsets = &mut offsets[..run.len()];
+        scratch.clear();
+        scratch.extend_from_slice(offsets);
+        scratch.sort_unstable();
+        let common = scratch
+            .chunk_by(|a, b| a == b)
+            .max_by_key(|equal| equal.len())
+            .map_or(0, |equal| equal[0]);
+        out.extend(run[0].wrapping_add(common).to_le_bytes());
+        let mut bitmap = [0u8; TIME_RUN / 8];
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        for (row, offset) in offsets.iter_mut().enumerate() {
+            *offset = distance(*offset, common);
+            if *offset != 0 {
+                bitmap[row / 8] |= 1 << (row % 8);
+                min = min.min(*offset);
+                max = max.max(*offset);
+            }
+        }
+        if min > max {
+            out.push(ON_GRID);
+            continue;
+        }
+        let bits = (64 - (distance(max, min) as u64).leading_zeros()) as usize;
+        if bits > MAX_DELTA_BITS {
+            out.truncate(start);
+            return false;
+        }
+        out.push(bits as u8);
+        out.extend(min.to_le_bytes());
+        out.extend_from_slice(&bitmap[..run.len().div_ceil(8)]);
+        pack_bits(
+            offsets
+                .iter()
+                .filter(|&&offset| offset != 0)
+                .map(|&offset| distance(offset, min) as u64),
+            bits,
+            out,
+        );
+    }
+    if out.len() - start > values.len() {
+        out.truncate(start);
+        return false;
+    }
+    true
+}
+
+fn decode_grid_time(bytes: &[u8], rows: usize) -> Result<Vec<u64>> {
+    let mut cursor = Cursor::new(bytes);
+    let step = cursor.u64()?;
+    let mut values = Vec::with_capacity(rows);
+    // Zero bytes behind the longest run keep the eight-byte reads of its last rows in bounds.
+    let mut packed = [0u8; TIME_RUN * MAX_DELTA_BITS / 8 + 8];
+    for start in (0..rows).step_by(TIME_RUN) {
+        let len = TIME_RUN.min(rows - start);
+        let base = cursor.u64()?;
+        let bits = cursor.u8()?;
+        values.extend((0..len as u64).map(|row| base.wrapping_add(step.wrapping_mul(row))));
+        if bits == ON_GRID {
+            continue;
+        }
+        let bits = usize::from(bits);
+        require(bits <= MAX_DELTA_BITS, "invalid sample timestamp width")?;
+        let min = cursor.u64()?;
+        let bitmap = cursor.take(len.div_ceil(8))?;
+        let off = bitmap
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum::<usize>();
+        require(
+            len % 8 == 0 || bitmap[len / 8] >> (len % 8) == 0,
+            "invalid sample timestamp bitmap",
+        )?;
+        let offsets = cursor.take((off * bits).div_ceil(8))?;
+        packed[..offsets.len()].copy_from_slice(offsets);
+        let run = &mut values[start..];
+        let mut at = 0;
+        for (index, &byte) in bitmap.iter().enumerate() {
+            let mut byte = byte;
+            while byte != 0 {
+                let row = index * 8 + byte.trailing_zeros() as usize;
+                byte &= byte - 1;
+                run[row] = run[row]
+                    .wrapping_add(min)
+                    .wrapping_add(unpack_bits(&packed, at, bits));
+                at += 1;
+            }
+        }
+    }
+    cursor.end()?;
+    Ok(values)
+}
+
+/// Appends the low `bits` of each value, lowest bit first, padded to a byte.
+fn pack_bits(values: impl Iterator<Item = u64>, bits: usize, out: &mut Vec<u8>) {
+    let mut pending = 0u128;
+    let mut filled = 0;
+    for value in values {
+        pending |= u128::from(value) << filled;
+        filled += bits;
+        while filled >= 8 {
+            out.push(pending as u8);
+            pending >>= 8;
+            filled -= 8;
+        }
+    }
+    if filled > 0 {
+        out.push(pending as u8);
+    }
+}
+
+/// Reads value `index` of up to [`MAX_DELTA_BITS`] bits. `packed` must extend eight bytes past it.
+#[inline(always)]
+fn unpack_bits(packed: &[u8], index: usize, bits: usize) -> u64 {
+    let bit = index * bits;
+    let word = packed[bit / 8..].first_chunk().copied().unwrap_or_default();
+    (u64::from_le_bytes(word) >> (bit % 8)) & ((1 << bits) - 1)
+}
+
 pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
-    out.extend_from_slice(&values[0].to_le_bytes());
     let step = if values.len() == 1 {
         Some(0)
     } else {
@@ -53,9 +194,13 @@ pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
                 .windows(2)
                 .all(|v| v[1].checked_sub(v[0]) == Some(step))
     }) {
+        out.extend_from_slice(&values[0].to_le_bytes());
         put_u64(out, step as u64);
         1
+    } else if append_grid_time(values, out) {
+        GRID_TIME_ENCODING
     } else {
+        out.extend_from_slice(&values[0].to_le_bytes());
         let mut prior = 0u64;
         for (i, pair) in values.windows(2).enumerate() {
             let delta = (pair[1] as u64).wrapping_sub(pair[0] as u64);
@@ -118,6 +263,14 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
         (1..=MAX_ROWS).contains(&rows),
         "invalid samples number count",
     )?;
+    if encoding == GRID_TIME_ENCODING {
+        let values = decode_grid_time(bytes, rows)?;
+        require(
+            values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
+            "unordered sample timestamps",
+        )?;
+        return Ok(values);
+    }
     if !(1..=4).contains(&encoding) {
         return Err(unsupported("samples number encoding"));
     }
@@ -356,20 +509,11 @@ pub(crate) fn pack_decimal_float(
     }
     out.reserve(packed);
     for (run, (min, bits)) in decimals.chunks(DECIMAL_RUN).zip(widths) {
-        let mut pending = 0u128;
-        let mut filled = 0;
-        for pair in run.windows(2) {
-            pending |= u128::from((pair[1] - pair[0] - min) as u64) << filled;
-            filled += bits;
-            while filled >= 8 {
-                out.push(pending as u8);
-                pending >>= 8;
-                filled -= 8;
-            }
-        }
-        if filled > 0 {
-            out.push(pending as u8);
-        }
+        pack_bits(
+            run.windows(2).map(|pair| (pair[1] - pair[0] - min) as u64),
+            bits,
+            out,
+        );
     }
     if size > changes + changes / 2 + 32 {
         DecimalFit::Unsure
@@ -435,12 +579,9 @@ pub(crate) fn decode_decimal_float(
             continue;
         }
         packed[..deltas.len()].copy_from_slice(deltas);
-        let mask = (1u64 << bits) - 1;
         run[0] = value;
         for (index, slot) in run[1..end - start].iter_mut().enumerate() {
-            let bit = index * bits;
-            let word = packed[bit / 8..].first_chunk().copied().unwrap_or_default();
-            let delta = (u64::from_le_bytes(word) >> (bit % 8)) & mask;
+            let delta = unpack_bits(&packed, index, bits);
             value = value.wrapping_add(min).wrapping_add(delta as i64);
             *slot = value;
         }

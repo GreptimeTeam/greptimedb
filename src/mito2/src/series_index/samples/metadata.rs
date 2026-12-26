@@ -17,7 +17,7 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, Manifest, MetricSeriesId,
+    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest, MetricSeriesId,
     SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_seekable_float, require,
     unsupported, valid_rows,
 };
@@ -135,7 +135,9 @@ pub(super) fn pack_chunk_tail(
     )?;
     let mut compression = 0;
     // One Zstd frame would make a reader decompress every run to decode one.
-    if decoded > SMALL_CHUNK_BYTES && encoding != DECIMAL_FLOAT64_ENCODING {
+    if decoded > SMALL_CHUNK_BYTES
+        && !matches!(encoding, DECIMAL_FLOAT64_ENCODING | GRID_TIME_ENCODING)
+    {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
         compressor
@@ -565,8 +567,9 @@ impl Block {
             let column_id = c.u32()?;
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
-            let known_encoding =
-                payload.encoding <= histogram::ENCODING || is_seekable_float(payload.encoding);
+            let known_encoding = payload.encoding <= histogram::ENCODING
+                || is_seekable_float(payload.encoding)
+                || payload.encoding == GRID_TIME_ENCODING;
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -607,7 +610,7 @@ impl Block {
             }
             if known_encoding {
                 let valid = match role {
-                    1 => matches!(payload.encoding, 1 | 2),
+                    1 => matches!(payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
                     4 => {

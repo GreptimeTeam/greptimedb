@@ -1008,6 +1008,74 @@ fn frozen_shuffled_float_byte_planes() {
 }
 
 #[test]
+fn frozen_grid_time_bytes() {
+    // One row in 34 is 3 ms late and the last one 5 ms, so the distances take two bits.
+    let mut times: Vec<_> = (0..34).map(|row| 1_000 + row * 15_000).collect();
+    times[9] += 3;
+    times[33] += 5;
+    let (encoding, bytes) = codec::encode_time(&times);
+    let expected = [
+        &15_000i64.to_le_bytes()[..],
+        &1_000i64.to_le_bytes(),
+        &[2],
+        &3i64.to_le_bytes(),
+        &[0, 2, 0, 0, 2],
+        &[0b1000],
+    ]
+    .concat();
+    assert_eq!((GRID_TIME_ENCODING, expected), (encoding, bytes));
+}
+
+#[test]
+fn grid_times_round_trip_and_refuse_damage() {
+    let grid = |rows: i64| (0..rows).map(|row| row * 15_000).collect::<Vec<_>>();
+    let jitter = |row: usize| {
+        let mixed = (row * row + row) as i64;
+        mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15u64 as i64) >> 60
+    };
+    let mut late = grid(700);
+    late.iter_mut().step_by(7).for_each(|time| *time += 12);
+    let mut shaken = grid(700);
+    for (row, time) in shaken.iter_mut().enumerate() {
+        *time += jitter(row);
+    }
+    let mut first_off = grid(513);
+    first_off[0] -= 40;
+    first_off[512] += 9;
+    // The gap moves later rows of its run off the grid and leaves the next run on it.
+    let mut gap = grid(700);
+    gap.drain(250..253);
+    for times in [late, shaken, first_off, gap] {
+        let (encoding, bytes) = codec::encode_time(&times);
+        assert_eq!(GRID_TIME_ENCODING, encoding);
+        let decode = |bytes: &[u8]| codec::decode_numbers(bytes, encoding, times.len());
+        assert_eq!(
+            times,
+            decode(&bytes)
+                .unwrap()
+                .into_iter()
+                .map(|time| time as i64)
+                .collect::<Vec<_>>()
+        );
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode(&[&bytes[..], &[0]].concat()).is_err());
+        let run = bytes[16] as usize;
+        for (at, value) in [
+            // A step of about -2^62 breaks the order, 57 bits exceed the widest distance.
+            (7, 0xc0),
+            (16, if run == 0xff { 0xfe } else { 57 }),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[at] = value;
+            assert!(decode(&damaged).is_err());
+        }
+    }
+    // Times without a grid keep the older encoding.
+    let bursts: Vec<_> = (0..700i64).map(|row| row * row * 977).collect();
+    assert_eq!(2, codec::encode_time(&bursts).0);
+}
+
+#[test]
 fn frozen_decimal_float_bytes() {
     let header = |first: i64, min: i64, bits: u8| {
         [&first.to_le_bytes()[..], &min.to_le_bytes(), &[bits]].concat()

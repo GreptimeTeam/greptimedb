@@ -54,9 +54,9 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    CachedPage, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, Manifest, MetricSeriesId,
-    PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec,
-    histogram, invalid, is_seekable_float, require, unsupported,
+    CachedPage, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest,
+    MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit,
+    ValueColumn, codec, histogram, invalid, is_seekable_float, require, unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -1273,7 +1273,7 @@ fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_
         && block
             .columns
             .first()
-            .is_some_and(|column| matches!(column.payload.encoding, 1 | 2))
+            .is_some_and(|column| matches!(column.payload.encoding, 1 | 2 | GRID_TIME_ENCODING))
         && block
             .columns
             .get(1)
@@ -1488,7 +1488,7 @@ fn load_column_chunk<'a>(
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
     let allowed = match column.role {
-        1 => matches!(column.payload.encoding, 1 | 2),
+        1 => matches!(column.payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
         2 => matches!(column.payload.encoding, 3 | 4),
         3 => matches!(column.payload.encoding, 6 | 7),
         4 => {

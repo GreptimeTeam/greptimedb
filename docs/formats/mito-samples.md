@@ -151,11 +151,22 @@ stored length equals its logical length and Zstd-compressed otherwise.
 
 | Column | Encoding ID and representation |
 | --- | --- |
-| Timestamp | 1 constant step, 2 delta of delta |
+| Timestamp | 1 constant step, 2 delta of delta, 11 grid |
 | Sequence | 3 constant, 4 delta |
 | Float64 | 5 nullable XOR, 9 byte-shuffled, 10 packed decimal deltas |
 | Operation | 6 constant, 7 raw |
 | Native histogram | 8 Arrow struct encoded by child |
+
+Encoding 11 stores increasing timestamps that mostly fall on a fixed grid, in at
+most one byte per row and without Zstd. A step (i64) is followed by runs of 256 rows:
+
+| Run part | Fields in byte order |
+| --- | --- |
+| Base | Time of the first row on the grid i64 |
+| Width | u8, up to 56, or 0xff when every row is on the grid and nothing follows |
+| Smallest distance | i64 |
+| Bitmap | One bit per row off `base + row * step`, lowest bit first |
+| Distances | One per set bit, minus the smallest, packed lowest bit first and padded to a byte |
 
 Dense null-free Float64 chunks of at least 32 rows use encoding 10 or 9.
 
