@@ -743,6 +743,15 @@ impl Instance {
 }
 
 fn map_flight_stream_error(e: tonic::Status) -> crate::error::Error {
+    // tonic reports a request message over `max_recv_message_size` as a headerless `OutOfRange`.
+    // The shared status mapping can't treat that as a client error, because clients also get
+    // `OutOfRange` when a response is too large.
+    if e.code() == tonic::Code::OutOfRange {
+        return IncompleteGrpcRequestSnafu {
+            err_msg: format!("Stream error: {:?}", e),
+        }
+        .build();
+    }
     ExternalSnafu.into_error(BoxedError::new(client::error::Error::from(e)))
 }
 
@@ -783,5 +792,12 @@ mod tests {
         let err = map_flight_stream_error(tonic::Status::from(contended_memory_err));
         assert_eq!(err.status_code(), StatusCode::RateLimited);
         assert_eq!(err.retry_hint(), RetryHint::Retryable);
+
+        let reason =
+            "Error, decoded message length too large: found 2048 bytes, the limit is: 1024 bytes";
+        let err = map_flight_stream_error(tonic::Status::out_of_range(reason));
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(err.retry_hint(), RetryHint::NonRetryable);
+        assert!(err.output_msg().contains(reason));
     }
 }
