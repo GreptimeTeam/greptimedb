@@ -133,7 +133,7 @@ fn decode_grid_time(bytes: &[u8], rows: usize) -> Result<Vec<u64>> {
             .map(|byte| byte.count_ones() as usize)
             .sum::<usize>();
         require(
-            len % 8 == 0 || bitmap[len / 8] >> (len % 8) == 0,
+            len.is_multiple_of(8) || bitmap[len / 8] >> (len % 8) == 0,
             "invalid sample timestamp bitmap",
         )?;
         let offsets = cursor.take((off * bits).div_ceil(8))?;
