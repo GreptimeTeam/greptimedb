@@ -1015,6 +1015,25 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
 
+    // The split scan has more than one partition, and an inner Top-K must
+    // stay global under an outer sort in another order. The table without an
+    // index can read several partitions too, so these check known rows.
+    for (sql, expected) in [
+        (
+            "SELECT code FROM (SELECT code FROM ft_sel WHERE matches_term(lower(msg), 'error') ORDER BY code LIMIT 2) s ORDER BY code DESC",
+            "+------+\n| code |\n+------+\n| 4    |\n| 1    |\n+------+",
+        ),
+        (
+            "SELECT code FROM (SELECT code FROM ft_sel WHERE matches_term(lower(msg), 'error') ORDER BY code DESC LIMIT 3) s ORDER BY code LIMIT 1",
+            "+------+\n| code |\n+------+\n| 7    |\n+------+",
+        ),
+    ] {
+        let output = execute_sql(frontend, sql).await.data.pretty_print().await;
+        assert_eq!(output, expected, "{sql}");
+        let plan = explain_count(frontend, sql).await;
+        assert!(plan.contains("UnionExec"), "{sql}: {plan}");
+    }
+
     // Without postings the grouped scan keeps its per-series layout.
     let plan = explain_count(
         frontend,
