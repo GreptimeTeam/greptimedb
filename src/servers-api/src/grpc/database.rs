@@ -64,7 +64,8 @@ impl GreptimeDatabase for DatabaseService {
         )
         .await?;
         // `with_cancellation_handler` drops the request after the RPC, on another
-        // task. An inline request must return its quota as soon as the RPC drops.
+        // task. Keeping the charge here returns the quota of an inline write that
+        // has started as soon as the RPC drops.
         let (task_charge, _rpc_charge) = if self.handler.spawns_requests() {
             (charge, None)
         } else {
