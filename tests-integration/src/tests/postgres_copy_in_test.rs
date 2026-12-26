@@ -2837,7 +2837,7 @@ transform:
     index: timestamp
 "#;
 
-    let build_v1_body = |metric: &str| {
+    let build_v1_body = |metric: &str, value: f64| {
         let request = remote::WriteRequest {
             timeseries: vec![remote::TimeSeries {
                 labels: vec![
@@ -2851,7 +2851,7 @@ transform:
                     },
                 ],
                 samples: vec![remote::Sample {
-                    value: 1.0,
+                    value,
                     timestamp: 1_700_000_000_000,
                 }],
                 exemplars: vec![
@@ -2878,8 +2878,11 @@ transform:
         };
         servers::prom_store::snappy_compress(&request.encode_to_vec()).unwrap()
     };
-    let copy_v1_body = build_v1_body("copy_pw_v1_pipe_metric");
-    let http_v1_body = build_v1_body("http_pw_v1_pipe_metric");
+    let copy_v1_body = build_v1_body(
+        "copy_pw_v1_pipe_metric",
+        f64::from_bits(0x7ff0_0000_0000_0002),
+    );
+    let http_v1_body = build_v1_body("http_pw_v1_pipe_metric", 1.0);
 
     let build_v2_body = |ts: i64| {
         let mut symbols = vec![String::new()];
@@ -3003,11 +3006,17 @@ transform:
             assert_eq!(dropped_v1.get() - before_v1, 2);
             for table in ["http_pw_v1_pipe_metric", "copy_pw_v1_pipe_metric"] {
                 let rows = client
-                    .query(&format!("SELECT job FROM {table}"), &[])
+                    .query(&format!("SELECT job, greptime_value FROM {table}"), &[])
                     .await
                     .unwrap();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].get::<_, String>(0), "API");
+                let value = rows[0].get::<_, f64>(1);
+                if table == "copy_pw_v1_pipe_metric" {
+                    assert!(value.is_nan());
+                } else {
+                    assert_eq!(value, 1.0);
+                }
             }
 
             // COPY v2 accepts metric rows, ignores pipeline, and returns aggregate metric count.

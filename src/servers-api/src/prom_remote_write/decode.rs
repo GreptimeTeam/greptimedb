@@ -27,7 +27,7 @@ use pipeline::{
 use prost::DecodeError;
 use prost::encoding::message::merge;
 use prost::encoding::{WireType, check_wire_type, decode_key, decode_varint};
-use session::context::QueryContextRef;
+use session::context::{Channel, QueryContextRef};
 use snafu::OptionExt;
 use vrl::prelude::NotNan;
 use vrl::value::{KeyString, Value as VrlValue};
@@ -480,7 +480,8 @@ impl PromSeriesProcessor {
             err_msg: "query context is not set",
         })?;
 
-        let pipeline_ctx = PipelineContext::new(pipeline_def, &pipeline_param, query_ctx.channel());
+        // COPY FROM STDIN uses a Postgres session but carries the same remote-write values.
+        let pipeline_ctx = PipelineContext::new(pipeline_def, &pipeline_param, Channel::Prometheus);
 
         let mut req = ContextReq::default();
         let table_values = std::mem::take(&mut self.table_values);

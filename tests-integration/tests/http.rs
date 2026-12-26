@@ -10798,6 +10798,50 @@ pub async fn test_prometheus_remote_write_with_pipeline(store_type: StorageType)
     )
     .await;
 
+    let pipeline = r#"
+version: 2
+processors:
+  - vrl:
+      source: |
+        .greptime_value = float!(.greptime_value) * 1000
+        .
+transform:
+  - field: greptime_timestamp
+    type: epoch, millisecond
+    index: timestamp
+  - field: greptime_value
+    type: float64
+"#;
+    let res = client
+        .post("/v1/pipelines/scale_samples")
+        .header("Content-Type", "application/x-yaml")
+        .body(pipeline)
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let mut mixed = write_request;
+    mixed.timeseries[0].labels[0].value = "scaled_metric".to_string();
+    mixed.timeseries[0].samples.push(Sample {
+        value: 2.0,
+        timestamp: 4000,
+    });
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(GREPTIME_PIPELINE_NAME_HEADER_NAME, "scale_samples")
+        .body(prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    validate_data(
+        "prometheus_remote_write_pipeline_skips_only_rejected_nan",
+        &client,
+        "select greptime_value from scaled_metric order by greptime_timestamp",
+        "[[1000.0],[2000.0]]",
+    )
+    .await;
+
     guard.remove_all().await;
 }
 

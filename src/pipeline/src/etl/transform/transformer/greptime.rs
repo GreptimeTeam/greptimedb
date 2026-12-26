@@ -70,7 +70,7 @@ pub fn encode_f64_bits(value: f64) -> VrlValue {
 }
 
 /// Decodes a value encoded by [`encode_f64_bits`], preserving its exact bit pattern.
-fn decode_f64_bits(value: &VrlValue) -> Option<f64> {
+pub fn decode_f64_bits(value: &VrlValue) -> Option<f64> {
     let VrlValue::Bytes(bytes) = value else {
         return None;
     };
