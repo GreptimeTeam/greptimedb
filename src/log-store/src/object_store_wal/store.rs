@@ -755,6 +755,14 @@ impl ObjectStoreLogStore {
         }
     }
 
+    /// Refuses new appends and fails those that wait for the append budget now,
+    /// not after the uploads: the step of [`stop`](LogStore::stop) before it
+    /// sends the command.
+    fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.append_budget.close();
+    }
+
     /// Checks `entries` and sends them to the actor, which admits appends in
     /// the order they are sent, and returns the receiver of the answer; a
     /// batch without entries is not sent and has none.
@@ -1121,10 +1129,10 @@ impl ObjectStoreLogStore {
         self.deleting.wait_until_empty().await;
     }
 
-    /// Sets the stopped flag without sending the stop command, which is the
+    /// Marks the store stopped without sending the stop command, which is the
     /// state a store is in between the two steps of [`stop`](LogStore::stop).
     pub fn begin_stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.mark_stopped();
     }
 
     /// Returns the key of the object `object_seq` and the byte range the
@@ -1199,9 +1207,7 @@ impl LogStore for ObjectStoreLogStore {
     /// for uploads; discarded enqueued data or release records report an error.
     /// Issued deletes are still awaited.
     async fn stop(&self) -> Result<()> {
-        self.stopped.store(true, Ordering::Release);
-        // An append that waits for the budget fails now, not after the uploads.
-        self.append_budget.close();
+        self.mark_stopped();
         let (response_tx, response_rx) = oneshot::channel();
         let sent = self
             .command_tx
@@ -8518,29 +8524,35 @@ mod tests {
     #[tokio::test]
     async fn test_store_stop_fails_an_append_that_waits_for_the_budget() {
         let _serialized = SERIALIZED.lock().await;
-        let store = open(memory_store(), &eager()).await;
-        let region_id = region(1);
-        let first = entry(&store, region_id, "a1");
-        let size = first.estimated_size();
-        leave_budget_for(&store, &first);
-        store.hold_creates();
-        let ticket = store.submit_batch(vec![first]).await.unwrap();
-        timeout(WAIT, store.wait_for_parked_creates(1))
-            .await
-            .unwrap()
-            .unwrap();
-        let mut waiting = store.submit_batch(vec![entry(&store, region_id, "a2")]);
-        assert!(futures::poll!(&mut waiting).is_pending());
+        for command_sent in [false, true] {
+            let store = open(memory_store(), &eager()).await;
+            let region_id = region(1);
+            let first = entry(&store, region_id, "a1");
+            let size = first.estimated_size();
+            leave_budget_for(&store, &first);
+            store.hold_creates();
+            let ticket = store.submit_batch(vec![first]).await.unwrap();
+            timeout(WAIT, store.wait_for_parked_creates(1))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut waiting = store.submit_batch(vec![entry(&store, region_id, "a2")]);
+            assert!(futures::poll!(&mut waiting).is_pending());
 
-        // The create is still parked, so the stop itself waits.
-        let mut stop = store.stop();
-        assert!(futures::poll!(&mut stop).is_pending());
-        let error = timeout(WAIT, waiting).await.unwrap().err().unwrap();
-        assert_stopped(&error);
-        store.release_creates();
-        timeout(WAIT, stop).await.unwrap().unwrap();
-        timeout(WAIT, ticket).await.unwrap().unwrap();
-        wait_until(|| store.append_budget.available_permits() == size).await;
+            let mut stop = store.stop();
+            if command_sent {
+                // The create is still parked, so the stop itself waits.
+                assert!(futures::poll!(&mut stop).is_pending());
+            } else {
+                store.begin_stop();
+            }
+            let error = timeout(WAIT, waiting).await.unwrap().err().unwrap();
+            assert_stopped(&error);
+            store.release_creates();
+            timeout(WAIT, stop).await.unwrap().unwrap();
+            timeout(WAIT, ticket).await.unwrap().unwrap();
+            wait_until(|| store.append_budget.available_permits() == size).await;
+        }
     }
 
     #[tokio::test]
