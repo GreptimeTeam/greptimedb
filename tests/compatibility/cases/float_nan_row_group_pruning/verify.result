@@ -1,0 +1,100 @@
+-- The SST written by the old version has no list of row groups with NaN, so it
+-- keeps pruning as before and the NaN row is missing.
+SELECT ts FROM t_float_nan_old WHERE v > 2 ORDER BY ts;
+
++----+
+| ts |
++----+
++----+
+
+SELECT ts FROM t_float_neg_nan_old WHERE v < 0 ORDER BY ts;
+
++----+
+| ts |
++----+
++----+
+
+SELECT count(*) AS total FROM t_float_nan_old;
+
++-------+
+| total |
++-------+
+| 3     |
++-------+
+
+-- Strict window compaction rewrites even a window with a single SST, using the new writer, which lists the row groups with NaN.
+ADMIN COMPACT_TABLE('t_float_nan_old', 'strict_window', 'window=3600');
+
++------------------------------------------------------------------------+
+| ADMIN COMPACT_TABLE('t_float_nan_old', 'strict_window', 'window=3600') |
++------------------------------------------------------------------------+
+| 0                                                                      |
++------------------------------------------------------------------------+
+
+ADMIN COMPACT_TABLE('t_float_neg_nan_old', 'strict_window', 'window=3600');
+
++----------------------------------------------------------------------------+
+| ADMIN COMPACT_TABLE('t_float_neg_nan_old', 'strict_window', 'window=3600') |
++----------------------------------------------------------------------------+
+| 0                                                                          |
++----------------------------------------------------------------------------+
+
+SELECT ts FROM t_float_nan_old WHERE v > 2 ORDER BY ts;
+
++---------------------+
+| ts                  |
++---------------------+
+| 1970-01-01T00:00:02 |
++---------------------+
+
+SELECT ts FROM t_float_neg_nan_old WHERE v < 0 ORDER BY ts;
+
++---------------------+
+| ts                  |
++---------------------+
+| 1970-01-01T00:00:02 |
++---------------------+
+
+-- SSTs written by the new version return the NaN rows after a flush.
+CREATE TABLE t_float_nan_new (ts TIMESTAMP TIME INDEX, k STRING PRIMARY KEY, v DOUBLE);
+
+Affected Rows: 0
+
+INSERT INTO t_float_nan_new VALUES (1000, 'a', 1.0), (2000, 'a', 'NaN'::DOUBLE), (3000, 'a', -1.0), (4000, 'a', '-NaN'::DOUBLE);
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('t_float_nan_new');
+
++--------------------------------------+
+| ADMIN FLUSH_TABLE('t_float_nan_new') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+SELECT ts FROM t_float_nan_new WHERE v > 2 ORDER BY ts;
+
++---------------------+
+| ts                  |
++---------------------+
+| 1970-01-01T00:00:02 |
++---------------------+
+
+SELECT ts FROM t_float_nan_new WHERE v < 0 ORDER BY ts;
+
++---------------------+
+| ts                  |
++---------------------+
+| 1970-01-01T00:00:03 |
+| 1970-01-01T00:00:04 |
++---------------------+
+
+SELECT ts FROM t_float_nan_new WHERE v != 1.0 ORDER BY ts;
+
++---------------------+
+| ts                  |
++---------------------+
+| 1970-01-01T00:00:02 |
+| 1970-01-01T00:00:03 |
+| 1970-01-01T00:00:04 |
++---------------------+

@@ -45,6 +45,7 @@ use crate::sst::parquet::parallel_writer::EncodeRuntime;
 
 pub mod file_range;
 pub mod flat_format;
+pub mod float_nan;
 pub mod format;
 pub(crate) mod json_align;
 pub mod metadata;
@@ -578,6 +579,9 @@ mod tests {
     use common_function::scalars::matches_term::MatchesTermFunction;
     use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
+    use datafusion::physical_plan::expressions::{
+        Column as PhysicalColumn, DynamicFilterPhysicalExpr, lit as physical_lit,
+    };
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{BinaryExpr, Expr, Literal, Operator, col, lit};
@@ -625,7 +629,9 @@ mod tests {
     use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
     use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
     use crate::sst::index::{IndexBuildType, Indexer, IndexerBuilder, IndexerBuilderImpl};
+    use crate::sst::parquet::file_range::FileRange;
     use crate::sst::parquet::flat_format::{FlatWriteFormat, time_index_column_index};
+    use crate::sst::parquet::float_nan::PARQUET_FLOAT_NAN_ROW_GROUPS_KEY;
     use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
     use crate::sst::parquet::reader::{ParquetReader, ParquetReaderBuilder, ReaderMetrics};
     use crate::sst::parquet::row_selection::RowGroupSelection;
@@ -635,11 +641,12 @@ mod tests {
     };
     use crate::test_util::TestEnv;
     use crate::test_util::sst_util::{
-        WriteChunkRecorder, build_test_binary_test_region_metadata,
-        new_flat_source_from_record_batches, new_primary_key, new_record_batch_by_range,
-        new_record_batch_with_binary_values, new_record_batch_with_custom_sequence,
-        new_sparse_primary_key, sst_file_handle, sst_file_handle_with_file_id, sst_region_metadata,
-        sst_region_metadata_with_encoding,
+        WriteChunkRecorder, build_test_binary_test_region_metadata, float_region_metadata,
+        new_flat_source_from_record_batches, new_float_record_batch, new_primary_key,
+        new_record_batch_by_range, new_record_batch_with_binary_values,
+        new_record_batch_with_custom_sequence, new_sparse_primary_key, sst_file_handle,
+        sst_file_handle_with_file_id, sst_region_metadata, sst_region_metadata_with_encoding,
+        to_f32,
     };
 
     const FILE_DIR: &str = "/";
@@ -4718,5 +4725,479 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_total, 3);
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 0);
+    }
+
+    const POS_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+    const NEG_NAN: f64 = f64::from_bits(0xfff8_0000_0000_0000);
+
+    /// Rows of an SST with row groups of 4 rows.
+    const FLOAT_NAN_VALUES: [f64; 18] = [
+        // Row group 0 has no NaN.
+        1.0, 2.0, 3.0, 4.0, //
+        // Row groups 1 and 2 have a positive and a negative NaN.
+        1.0, POS_NAN, 2.0, 3.0, //
+        1.0, NEG_NAN, 2.0, 3.0, //
+        // Row group 3 has only NaN values, so it has no min and max.
+        POS_NAN, POS_NAN, POS_NAN, POS_NAN, //
+        // Row group 4 is short and has no NaN.
+        1.0, 2.0,
+    ];
+
+    /// Footer value of an SST with [FLOAT_NAN_VALUES] in the columns 1 and 2.
+    const FLOAT_NAN_ROW_GROUPS: &str = concat!(
+        r#"{"v":1,"row_groups":5,"#,
+        r#""pos":{"1":[[1,1],[3,3]],"2":[[1,1],[3,3]]},"#,
+        r#""neg":{"1":[[2,2]],"2":[[2,2]]}}"#
+    );
+
+    /// Writes rows of [float_region_metadata] to SSTs with row groups of 4 rows.
+    async fn write_float_ssts(
+        object_store: &ObjectStore,
+        batches: Vec<RecordBatch>,
+        flat_format: bool,
+        write_opts: WriteOptions,
+    ) -> Vec<SstInfo> {
+        let write_opts = WriteOptions {
+            row_group_size: 4,
+            ..write_opts
+        };
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            Arc::new(float_region_metadata()),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare),
+            &mut metrics,
+        )
+        .await;
+        let source = new_flat_source_from_record_batches(batches);
+        let ssts = if flat_format {
+            writer.write_all_flat(source, None, &write_opts).await
+        } else {
+            writer
+                .write_all_flat_as_primary_key(source, None, &write_opts)
+                .await
+        };
+        ssts.unwrap().into_iter().collect()
+    }
+
+    /// Splits `FLOAT_NAN_VALUES` into batches that don't line up with the row groups.
+    fn float_nan_batches() -> Vec<RecordBatch> {
+        let batch = new_float_record_batch("a", 0, &FLOAT_NAN_VALUES);
+        vec![batch.slice(0, 3), batch.slice(3, 10), batch.slice(13, 5)]
+    }
+
+    /// Returns the values of the key that lists the row groups with NaN.
+    fn float_nan_footer_values(metadata: &ParquetMetaData) -> Vec<Option<String>> {
+        metadata
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .filter(|kv| kv.key == PARQUET_FLOAT_NAN_ROW_GROUPS_KEY)
+            .map(|kv| kv.value.clone())
+            .collect()
+    }
+
+    /// Row groups of an SST that a scan reads and the rows it returns.
+    #[derive(Debug, PartialEq, Eq)]
+    struct FloatScan {
+        row_groups: Vec<usize>,
+        rg_minmax_filtered: usize,
+        num_rows: usize,
+    }
+
+    impl FloatScan {
+        /// Scan of an SST with `total` row groups that must prune all except `row_groups`.
+        fn new(total: usize, row_groups: &[usize], num_rows: usize) -> Self {
+            Self {
+                row_groups: row_groups.to_vec(),
+                rg_minmax_filtered: total - row_groups.len(),
+                num_rows,
+            }
+        }
+    }
+
+    async fn scan_float_sst(
+        object_store: &ObjectStore,
+        info: &SstInfo,
+        filters: Vec<Expr>,
+    ) -> FloatScan {
+        let builder = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            create_file_handle_from_sst_info(info, &Arc::new(float_region_metadata())),
+            object_store.clone(),
+        )
+        .predicate(Some(Predicate::new(filters)));
+        let mut metrics = ReaderMetrics::default();
+        let input = builder.build_reader_input(&mut metrics).await.unwrap();
+
+        let mut row_groups = Vec::new();
+        let mut num_rows = 0;
+        if let Some((context, selection)) = input {
+            row_groups.extend(selection.iter().map(|(row_group, _)| *row_group));
+            let mut reader = ParquetReader::new(Arc::new(context), selection)
+                .await
+                .unwrap();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                num_rows += batch.num_rows();
+            }
+        }
+        FloatScan {
+            row_groups,
+            rg_minmax_filtered: metrics.filter_metrics.rg_minmax_filtered,
+            num_rows,
+        }
+    }
+
+    /// Returns a literal of the type of the float field `column`.
+    fn float_lit(column: &str, value: f64) -> Expr {
+        match column {
+            "f32" => lit(to_f32(value)),
+            _ => lit(value),
+        }
+    }
+
+    /// Only the row groups that hold a NaN lose the bound that the NaN exceeds. The others are
+    /// pruned as usual.
+    #[tokio::test]
+    async fn test_float_nan_row_group_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        for (flat_format, encode_parallelism) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+            let write_opts = WriteOptions {
+                encode_parallelism,
+                ..Default::default()
+            };
+            let ssts =
+                write_float_ssts(&object_store, float_nan_batches(), flat_format, write_opts).await;
+            assert_eq!(1, ssts.len());
+            let info = &ssts[0];
+            assert_eq!(5, info.num_row_groups);
+            assert_eq!(
+                vec![Some(FLOAT_NAN_ROW_GROUPS.to_string())],
+                float_nan_footer_values(info.file_metadata.as_ref().unwrap())
+            );
+
+            for name in ["f32", "f64"] {
+                let value = |value| float_lit(name, value);
+                for (filters, expected) in [
+                    // Positive NaN is above every other value.
+                    (
+                        vec![col(name).gt(value(10.0))],
+                        FloatScan::new(5, &[1, 3], 5),
+                    ),
+                    (
+                        vec![col(name).eq(value(POS_NAN))],
+                        FloatScan::new(5, &[1, 3], 5),
+                    ),
+                    (
+                        vec![col(name).gt_eq(value(4.0))],
+                        FloatScan::new(5, &[0, 1, 3], 6),
+                    ),
+                    // Negative NaN is below every other value.
+                    (
+                        vec![col(name).lt(value(0.0))],
+                        FloatScan::new(5, &[2, 3], 1),
+                    ),
+                    // The other bound of a row group with a NaN still prunes it.
+                    (
+                        vec![col(name).gt(value(3.5)), col(name).lt(value(3.8))],
+                        FloatScan::new(5, &[0, 1, 3], 0),
+                    ),
+                ] {
+                    let actual = scan_float_sst(&object_store, info, filters.clone()).await;
+                    assert_eq!(
+                        expected, actual,
+                        "flat: {flat_format}, parallelism: {encode_parallelism}, {filters:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A file without NaN has no footer key, and all of its row groups can be pruned.
+    #[tokio::test]
+    async fn test_float_nan_absent_row_group_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let batch = new_float_record_batch("a", 0, &[1.0, 2.0, 3.0, 4.0, -0.0, 5.0, 6.0, 7.0]);
+        for (flat_format, encode_parallelism) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+            let write_opts = WriteOptions {
+                encode_parallelism,
+                ..Default::default()
+            };
+            let ssts =
+                write_float_ssts(&object_store, vec![batch.clone()], flat_format, write_opts).await;
+            let info = &ssts[0];
+            assert!(float_nan_footer_values(info.file_metadata.as_ref().unwrap()).is_empty());
+
+            for name in ["f32", "f64"] {
+                for (filter, expected) in [
+                    (
+                        col(name).gt(float_lit(name, 10.0)),
+                        FloatScan::new(2, &[], 0),
+                    ),
+                    (
+                        col(name).lt(float_lit(name, -1.0)),
+                        FloatScan::new(2, &[], 0),
+                    ),
+                    (
+                        col(name).gt(float_lit(name, 4.0)),
+                        FloatScan::new(2, &[1], 3),
+                    ),
+                ] {
+                    let actual = scan_float_sst(&object_store, info, vec![filter]).await;
+                    assert_eq!(expected, actual, "flat: {flat_format}, column: {name}");
+                }
+            }
+        }
+    }
+
+    /// Each file lists only its own row groups, which are numbered from its start.
+    #[tokio::test]
+    async fn test_float_nan_row_groups_of_multiple_files() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        for flat_format in [false, true] {
+            let batches = vec![
+                new_float_record_batch("a", 0, &[1.0, 1.0, 1.0, 1.0, 1.0, POS_NAN, 1.0, 1.0]),
+                new_float_record_batch("b", 0, &[1.0; 8]),
+                new_float_record_batch("c", 0, &[NEG_NAN, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            ];
+            let write_opts = WriteOptions {
+                max_file_size: Some(0),
+                ..Default::default()
+            };
+            let ssts = write_float_ssts(&object_store, batches, flat_format, write_opts).await;
+            assert_eq!(3, ssts.len());
+
+            let footers: Vec<_> = ssts
+                .iter()
+                .flat_map(|info| {
+                    let values = float_nan_footer_values(info.file_metadata.as_ref().unwrap());
+                    assert!(values.len() <= 1);
+                    [values.into_iter().next().flatten()]
+                })
+                .collect();
+            assert_eq!(
+                vec![
+                    Some(
+                        r#"{"v":1,"row_groups":2,"pos":{"1":[[1,1]],"2":[[1,1]]},"neg":{}}"#
+                            .to_string()
+                    ),
+                    None,
+                    Some(
+                        r#"{"v":1,"row_groups":2,"pos":{},"neg":{"1":[[0,0]],"2":[[0,0]]}}"#
+                            .to_string()
+                    ),
+                ],
+                footers
+            );
+
+            for (info, above, below) in [
+                (
+                    &ssts[0],
+                    FloatScan::new(2, &[1], 1),
+                    FloatScan::new(2, &[], 0),
+                ),
+                (
+                    &ssts[1],
+                    FloatScan::new(2, &[], 0),
+                    FloatScan::new(2, &[], 0),
+                ),
+                (
+                    &ssts[2],
+                    FloatScan::new(2, &[], 0),
+                    FloatScan::new(2, &[0], 1),
+                ),
+            ] {
+                let filters = vec![col("f64").gt(lit(10.0))];
+                assert_eq!(above, scan_float_sst(&object_store, info, filters).await);
+                let filters = vec![col("f64").lt(lit(0.0))];
+                assert_eq!(below, scan_float_sst(&object_store, info, filters).await);
+            }
+        }
+    }
+
+    /// Replaces the footer value that lists the row groups with NaN, or removes the key.
+    async fn replace_float_nan_footer(
+        object_store: &ObjectStore,
+        info: &mut SstInfo,
+        value: Option<&str>,
+    ) {
+        let handle = create_file_handle_from_sst_info(info, &Arc::new(float_region_metadata()));
+        let path = handle.file_path(FILE_DIR, PathType::Bare);
+        let input = object_store.read(&path).await.unwrap().to_bytes();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(input).unwrap();
+        let mut key_values = reader
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap()
+            .clone();
+        key_values.retain(|kv| kv.key != PARQUET_FLOAT_NAN_ROW_GROUPS_KEY);
+        if let Some(value) = value {
+            key_values.push(KeyValue::new(
+                PARQUET_FLOAT_NAN_ROW_GROUPS_KEY.to_string(),
+                value.to_string(),
+            ));
+        }
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(key_values))
+            .set_max_row_group_row_count(Some(4))
+            .set_statistics_truncate_length(None)
+            .build();
+        let schema = reader.schema().clone();
+        let mut output = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut output, schema, Some(props)).unwrap();
+        for batch in reader.build().unwrap() {
+            writer.write(&batch.unwrap()).unwrap();
+        }
+        writer.close().unwrap();
+
+        info.file_size = output.len() as u64;
+        object_store.write(&path, output).await.unwrap();
+    }
+
+    /// Files written before the footer key was introduced are pruned as they always were, which
+    /// loses the NaN of a row group with other values.
+    #[tokio::test]
+    async fn test_float_nan_missing_key_keeps_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        for flat_format in [false, true] {
+            let mut ssts = write_float_ssts(
+                &object_store,
+                float_nan_batches(),
+                flat_format,
+                Default::default(),
+            )
+            .await;
+            replace_float_nan_footer(&object_store, &mut ssts[0], None).await;
+
+            for (filter, expected) in [
+                (col("f64").gt(lit(10.0)), FloatScan::new(5, &[3], 4)),
+                (col("f64").lt(lit(0.0)), FloatScan::new(5, &[3], 0)),
+                (col("f64").gt_eq(lit(4.0)), FloatScan::new(5, &[0, 3], 5)),
+            ] {
+                let actual = scan_float_sst(&object_store, &ssts[0], vec![filter]).await;
+                assert_eq!(expected, actual, "flat: {flat_format}");
+            }
+        }
+    }
+
+    /// If the row groups with NaN are not known, float columns prune nothing while the other
+    /// columns still do.
+    #[tokio::test]
+    async fn test_float_nan_unusable_key_stops_float_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        for flat_format in [false, true] {
+            for value in [
+                "not json",
+                r#"{"v":2,"row_groups":5,"pos":{},"neg":{}}"#,
+                r#"{"v":1,"row_groups":4,"pos":{},"neg":{}}"#,
+            ] {
+                let mut ssts = write_float_ssts(
+                    &object_store,
+                    float_nan_batches(),
+                    flat_format,
+                    Default::default(),
+                )
+                .await;
+                replace_float_nan_footer(&object_store, &mut ssts[0], Some(value)).await;
+
+                let ts = |ts| lit(ScalarValue::TimestampMillisecond(Some(ts), None));
+                for (filters, expected) in [
+                    (
+                        vec![col("f64").gt(lit(10.0))],
+                        FloatScan::new(5, &[0, 1, 2, 3, 4], 5),
+                    ),
+                    (
+                        vec![col("f32").lt(lit(0.0f32))],
+                        FloatScan::new(5, &[0, 1, 2, 3, 4], 1),
+                    ),
+                    (vec![col("ts").lt(ts(8))], FloatScan::new(5, &[0, 1], 8)),
+                    (
+                        vec![col("f64").gt(lit(10.0)), col("ts").lt(ts(8))],
+                        FloatScan::new(5, &[0, 1], 1),
+                    ),
+                ] {
+                    let actual = scan_float_sst(&object_store, &ssts[0], filters.clone()).await;
+                    assert_eq!(
+                        expected, actual,
+                        "flat: {flat_format}, footer: {value}, {filters:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A dynamic filter prunes one row group at a time, so it must look up the NaN values of the
+    /// right row group.
+    #[tokio::test]
+    async fn test_float_nan_dynamic_filter_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let metadata = Arc::new(float_region_metadata());
+        let schema = metadata.schema.arrow_schema();
+        for flat_format in [false, true] {
+            let batches = vec![new_float_record_batch(
+                "a",
+                0,
+                &[
+                    1.0, 2.0, 3.0, 4.0, 1.0, POS_NAN, 2.0, 3.0, 1.0, 2.0, 3.0, 4.0,
+                ],
+            )];
+            let ssts =
+                write_float_ssts(&object_store, batches, flat_format, Default::default()).await;
+
+            let index = schema.index_of("f64").unwrap();
+            let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::new(PhysicalColumn::new("f64", index))],
+                physical_lit(true),
+            ));
+            let builder = ParquetReaderBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                create_file_handle_from_sst_info(&ssts[0], &metadata),
+                object_store.clone(),
+            )
+            .predicate(Some(Predicate::with_dyn_filters(
+                vec![],
+                vec![dynamic_filter.clone()],
+            )));
+            let mut metrics = ReaderMetrics::default();
+            let (context, selection) = builder
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            // The filter keeps everything until it is updated.
+            assert_eq!(3, selection.row_group_count());
+
+            let context = Arc::new(context);
+            for (filter, expected) in [
+                (col("f64").gt(lit(10.0)), [false, true, false]),
+                (col("f64").lt(lit(0.0)), [false, false, false]),
+                (col("f64").gt(lit(3.0)), [true, true, true]),
+            ] {
+                let expr = Predicate::to_physical_expr(&filter, schema).unwrap();
+                dynamic_filter.update(expr).unwrap();
+                let mut kept = Vec::new();
+                for row_group in 0..3 {
+                    let range = FileRange::new(context.clone(), row_group, None);
+                    kept.push(range.flat_reader(None, None).await.unwrap().is_some());
+                }
+                assert_eq!(
+                    expected.as_slice(),
+                    kept,
+                    "flat: {flat_format}, filter: {filter}"
+                );
+            }
+        }
     }
 }

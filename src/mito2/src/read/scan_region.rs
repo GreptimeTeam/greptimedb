@@ -107,6 +107,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::float_nan::expr_cache_key;
 use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
@@ -1522,7 +1523,7 @@ impl ScanInputBuilder {
             {
                 time_only_exprs.push(expr);
             } else if eligible {
-                filters.push(expr.to_string());
+                filters.push(expr_cache_key(expr, expr.to_string()));
             }
         }
 
@@ -1531,8 +1532,10 @@ impl ScanInputBuilder {
 
         // We only cache requests that have tag filters to avoid caching all series.
         let fingerprint = if eligible && has_tag_filter {
-            let mut time_filters: Vec<String> =
-                time_only_exprs.iter().map(|e| e.to_string()).collect();
+            let mut time_filters: Vec<String> = time_only_exprs
+                .iter()
+                .map(|e| expr_cache_key(e, e.to_string()))
+                .collect();
 
             // Ensure the filters are sorted for consistent fingerprinting.
             filters.sort_unstable();
@@ -3722,6 +3725,41 @@ mod tests {
         .build();
 
         assert!(input.scan_fingerprint().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_build_scan_fingerprint_tells_nan_literal_signs_apart() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        let fingerprint = |filters: Vec<Expr>| {
+            let metadata = metadata.clone();
+            async move {
+                new_scan_input(metadata, filters)
+                    .await
+                    .build()
+                    .scan_fingerprint()
+                    .unwrap()
+                    .clone()
+            }
+        };
+
+        // A field filter with a NaN literal.
+        let pos = fingerprint(vec![col("k0").eq(lit("foo")), col("v1").eq(lit(f64::NAN))]).await;
+        let neg = fingerprint(vec![col("k0").eq(lit("foo")), col("v1").eq(lit(neg_nan))]).await;
+        assert_ne!(pos.filters(), neg.filters());
+
+        // A time-only filter with a NaN literal, which goes to `time_filters`.
+        let time_only = |nan: f64| {
+            vec![
+                col("k0").eq(lit("foo")),
+                col("ts").gt_eq(ts_lit(1000)).and(lit(nan).gt(lit(0.0))),
+            ]
+        };
+        let pos = fingerprint(time_only(f64::NAN)).await;
+        let neg = fingerprint(time_only(neg_nan)).await;
+        assert_eq!(1, pos.time_filters().len());
+        assert_eq!(1, neg.time_filters().len());
+        assert_ne!(pos.time_filters(), neg.time_filters());
     }
 
     #[tokio::test]

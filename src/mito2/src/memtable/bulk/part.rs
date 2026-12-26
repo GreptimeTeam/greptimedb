@@ -79,6 +79,7 @@ use crate::sst::SeriesEstimator;
 use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
+use crate::sst::parquet::float_nan::FloatNanTracker;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
@@ -1852,14 +1853,12 @@ impl BulkPartEncoder {
         self
     }
 
-    /// Returns a tracker cutting row groups like a writer using `props`.
-    fn row_group_value_bytes(props: &Option<WriterProperties>) -> RowGroupValueBytes {
-        RowGroupValueBytes::new(
-            props
-                .as_ref()
-                .and_then(WriterProperties::max_row_group_row_count)
-                .unwrap_or(usize::MAX),
-        )
+    /// Returns the rows at which a writer using `props` cuts row groups.
+    fn max_row_group_rows(props: &Option<WriterProperties>) -> usize {
+        props
+            .as_ref()
+            .and_then(WriterProperties::max_row_group_row_count)
+            .unwrap_or(usize::MAX)
     }
 
     /// Returns writer properties for a part whose first batch is `batch`.
@@ -1939,7 +1938,10 @@ impl BulkPartEncoder {
         };
         let mut buf = Vec::with_capacity(4096);
         let props = self.writer_props_for(&first);
-        let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+        let row_group_rows = Self::max_row_group_rows(&props);
+        let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+        let mut float_nan_tracker =
+            FloatNanTracker::new(&self.metadata, &arrow_schema, row_group_rows);
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
@@ -1957,6 +1959,7 @@ impl BulkPartEncoder {
             metrics.raw_size += batch_decoded_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
+            float_nan_tracker.update(&batch);
             metrics.write_cost += write_start.elapsed();
             total_rows += batch.num_rows();
             iter_start = Instant::now();
@@ -1967,6 +1970,10 @@ impl BulkPartEncoder {
         for kv in row_group_value_bytes.into_key_values() {
             writer.append_key_value_metadata(kv);
         }
+        let tracked_row_groups = float_nan_tracker.row_group_count();
+        if let Some(kv) = float_nan_tracker.into_key_value() {
+            writer.append_key_value_metadata(kv);
+        }
         if self.dedup_mode == Some(MergeMode::LastNonNull) {
             // The final row group must also participate in the delete check.
             writer.flush().context(EncodeMemtableSnafu)?;
@@ -1975,6 +1982,7 @@ impl BulkPartEncoder {
             writer.append_key_value_metadata(marker);
         }
         let file_metadata = writer.close().context(EncodeMemtableSnafu)?;
+        debug_assert_eq!(file_metadata.num_row_groups(), tracked_row_groups);
         metrics.write_cost += close_start.elapsed();
         metrics.encoded_size += buf.len();
         metrics.num_rows += total_rows;
@@ -2023,15 +2031,25 @@ impl BulkPartEncoder {
 
         let file_metadata = {
             let props = self.writer_props_for(&part.batch);
-            let mut row_group_value_bytes = Self::row_group_value_bytes(&props);
+            let row_group_rows = Self::max_row_group_rows(&props);
+            let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
+            let mut float_nan_tracker =
+                FloatNanTracker::new(&self.metadata, &arrow_schema, row_group_rows);
             let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
                 .context(EncodeMemtableSnafu)?;
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
             row_group_value_bytes.update(&part.batch);
+            float_nan_tracker.update(&part.batch);
             for kv in row_group_value_bytes.into_key_values() {
                 writer.append_key_value_metadata(kv);
             }
-            writer.finish().context(EncodeMemtableSnafu)?
+            let tracked_row_groups = float_nan_tracker.row_group_count();
+            if let Some(kv) = float_nan_tracker.into_key_value() {
+                writer.append_key_value_metadata(kv);
+            }
+            let file_metadata = writer.finish().context(EncodeMemtableSnafu)?;
+            debug_assert_eq!(file_metadata.num_row_groups(), tracked_row_groups);
+            file_metadata
         };
 
         let buf = Bytes::from(buf);
@@ -2619,6 +2637,7 @@ mod tests {
 
     use super::*;
     use crate::memtable::bulk::context::BulkIterContext;
+    use crate::sst::parquet::float_nan::FloatNans;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
 
@@ -3185,6 +3204,113 @@ mod tests {
             ])),
             1,
         );
+    }
+
+    /// Both encoders list the row groups with NaN, so that a part prunes only the row groups
+    /// that can't match.
+    #[test]
+    fn test_float_nan_row_groups_to_read() {
+        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0000);
+        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
+        // The row groups have 2 rows. Row group 1 has a positive and row group 2 a negative NaN.
+        let part = build_converted_bulk_part(&[MutationInput {
+            k0: "a",
+            k1: 0,
+            timestamps: &[0, 1, 2, 3, 4, 5, 6, 7],
+            v1: &[
+                Some(1.0),
+                Some(2.0),
+                Some(pos_nan),
+                Some(3.0),
+                Some(neg_nan),
+                Some(4.0),
+                Some(5.0),
+                None,
+            ],
+            sequence: 1,
+        }]);
+        let encoder = BulkPartEncoder::new(metadata_for_test(), 2).unwrap();
+        let encoded_part = encoder.encode_part(&part).unwrap().unwrap();
+        // The batches don't line up with the row groups.
+        let batches = [part.batch.slice(0, 3), part.batch.slice(3, 5)];
+        let encoded_iter = encoder
+            .encode_record_batch_iter(
+                Box::new(batches.into_iter().map(Ok)),
+                part.batch.schema(),
+                part.min_timestamp,
+                part.max_timestamp,
+                part.min_sequence..=part.sequence,
+                &mut BulkPartEncodeMetrics::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let v1 = || datafusion_expr::col("v1");
+        for (encoded, name) in [
+            (encoded_part, "encode_part"),
+            (encoded_iter, "encode_record_batch_iter"),
+        ] {
+            let parquet_meta = encoded.parquet_metadata().unwrap();
+            assert_eq!(4, parquet_meta.num_row_groups());
+            for (filter, expected, expected_rows) in [
+                (v1().gt(datafusion_expr::lit(10.0)), vec![1], 1),
+                (v1().lt(datafusion_expr::lit(0.0)), vec![2], 1),
+                (v1().gt_eq(datafusion_expr::lit(5.0)), vec![1, 3], 2),
+                (v1().lt(datafusion_expr::lit(2.0)), vec![0, 2], 2),
+            ] {
+                let predicate = Predicate::new(vec![filter.clone()]);
+                let context = Arc::new(
+                    BulkIterContext::new(
+                        encoded.metadata.region_metadata.clone(),
+                        None,
+                        Some(predicate),
+                        false,
+                        crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(
+                    context.row_groups_to_read(parquet_meta, false),
+                    expected,
+                    "{name}: {filter}"
+                );
+                assert_eq!(4, context.row_groups_to_read(parquet_meta, true).len());
+
+                let rows: usize = encoded
+                    .read(context, None, None)
+                    .unwrap()
+                    .unwrap()
+                    .map(|batch| batch.unwrap().num_rows())
+                    .sum();
+                assert_eq!(expected_rows, rows, "{name}: {filter}");
+            }
+        }
+    }
+
+    /// A part without NaN has no footer key and can be pruned as a whole.
+    #[test]
+    fn test_float_nan_absent_row_groups_to_read() {
+        let part = encode(&[MutationInput {
+            k0: "a",
+            k1: 0,
+            timestamps: &[0, 1, 2],
+            v1: &[Some(-0.0), None, Some(2.0)],
+            sequence: 1,
+        }]);
+        let parquet_meta = part.parquet_metadata().unwrap();
+        assert_eq!(None, FloatNans::from_metadata(parquet_meta));
+        for (literal, expected) in [(1.0, vec![0]), (2.0, vec![])] {
+            let filter = datafusion_expr::col("v1").gt(datafusion_expr::lit(literal));
+            let context = BulkIterContext::new(
+                part.metadata.region_metadata.clone(),
+                None,
+                Some(Predicate::new(vec![filter])),
+                false,
+                crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
+            )
+            .unwrap();
+            assert_eq!(context.row_groups_to_read(parquet_meta, false), expected);
+        }
     }
 
     #[test]

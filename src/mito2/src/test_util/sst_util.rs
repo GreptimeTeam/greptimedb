@@ -21,8 +21,8 @@ use api::v1::{OpType, SemanticType};
 use arrow_schema::Schema;
 use common_time::Timestamp;
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, BinaryDictionaryBuilder, RecordBatch, StringDictionaryBuilder,
-    TimestampMillisecondArray, UInt8Array, UInt64Array,
+    ArrayRef, BinaryArray, BinaryDictionaryBuilder, Float32Array, Float64Array, RecordBatch,
+    StringDictionaryBuilder, TimestampMillisecondArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::array::{Int64Array, StructArray};
 use datatypes::arrow::datatypes::UInt32Type;
@@ -517,6 +517,89 @@ pub fn new_record_batch_with_custom_sequence(
         num_rows,
     )));
     RecordBatch::try_new(flat_schema, columns).unwrap()
+}
+
+/// Creates metadata of a region with float fields.
+///
+/// Schema: tag_0, f32, f64, ts
+pub fn float_region_metadata() -> RegionMetadata {
+    let mut builder = RegionMetadataBuilder::new(REGION_ID);
+    for (column_id, (name, data_type, semantic_type)) in [
+        (
+            "tag_0",
+            ConcreteDataType::string_datatype(),
+            SemanticType::Tag,
+        ),
+        (
+            "f32",
+            ConcreteDataType::float32_datatype(),
+            SemanticType::Field,
+        ),
+        (
+            "f64",
+            ConcreteDataType::float64_datatype(),
+            SemanticType::Field,
+        ),
+        (
+            "ts",
+            ConcreteDataType::timestamp_millisecond_datatype(),
+            SemanticType::Timestamp,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new(
+                name,
+                data_type,
+                semantic_type != SemanticType::Timestamp,
+            ),
+            semantic_type,
+            column_id: column_id as u32,
+        });
+    }
+    builder.primary_key(vec![0]);
+    builder.build().unwrap()
+}
+
+/// Converts `value` to a [f32], keeping the sign of a NaN.
+pub fn to_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        let sign = (value.to_bits() >> 63) as u32;
+        f32::from_bits((sign << 31) | 0x7fc0_0000)
+    } else {
+        value as f32
+    }
+}
+
+/// Creates a flat format [RecordBatch] of [float_region_metadata] with one series.
+///
+/// Row `i` has the timestamp `start_ts + i` and `values[i]` in both float fields.
+pub fn new_float_record_batch(tag: &str, start_ts: i64, values: &[f64]) -> RecordBatch {
+    let num_rows = values.len();
+    let mut tags = StringDictionaryBuilder::<UInt32Type>::new();
+    let mut primary_keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+    let primary_key = new_primary_key(&[tag]);
+    for _ in 0..num_rows {
+        tags.append_value(tag);
+        primary_keys.append(&primary_key).unwrap();
+    }
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(tags.finish()),
+        Arc::new(Float32Array::from_iter_values(
+            values.iter().map(|value| to_f32(*value)),
+        )),
+        Arc::new(Float64Array::from(values.to_vec())),
+        Arc::new(TimestampMillisecondArray::from_iter_values(
+            start_ts..start_ts + num_rows as i64,
+        )),
+        Arc::new(primary_keys.finish()),
+        Arc::new(UInt64Array::from_value(1, num_rows)),
+        Arc::new(UInt8Array::from_value(OpType::Put as u8, num_rows)),
+    ];
+    let schema = to_flat_sst_arrow_schema(&float_region_metadata(), &FlatSchemaOptions::default());
+    RecordBatch::try_new(schema, columns).unwrap()
 }
 
 /// Creates a FlatSource from flat format RecordBatches.

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use datatypes::arrow::record_batch::RecordBatchReader;
+use mito2::sst::parquet::float_nan::{FloatNanTracker, PARQUET_FLOAT_NAN_ROW_GROUPS_KEY};
 use mito2::sst::parquet::metadata::DEDUPED_SST_KEY;
 use mito2::sst::parquet::{
     MAX_ROW_GROUP_VALUE_BYTES_KEY, MAX_ROW_VALUE_WIDTH_KEY, RowGroupValueBytes,
@@ -32,7 +33,7 @@ use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
-use crate::datanode::tool_util::load_local_parquet_metadata;
+use crate::datanode::tool_util::{extract_region_metadata, load_local_parquet_metadata};
 use crate::error;
 
 /// Read and rewrite a parquet file with different writer properties.
@@ -171,7 +172,14 @@ impl ParquetRewriteCommand {
             // Only the folding writers can certify uniqueness. These input
             // bytes may have been edited while retaining the original footer.
             kvs.retain(|kv| kv.key != DEDUPED_SST_KEY);
+            // The row groups with NaN values depend on the row group boundaries too.
+            kvs.retain(|kv| kv.key != PARQUET_FLOAT_NAN_ROW_GROUPS_KEY);
         }
+        // The NaN values of an SST are listed again even if the input doesn't list any: it may
+        // come from a version that didn't. Other parquet files have no use for the list.
+        let region_metadata =
+            extract_region_metadata(&self.input.display().to_string(), input_reader.metadata())
+                .ok();
 
         let mut reader_builder = ParquetRecordBatchReaderBuilder::try_new(open_file(&self.input)?)
             .map_err(|e| parquet_error("open source parquet", &self.input, e))?;
@@ -188,9 +196,11 @@ impl ParquetRewriteCommand {
 
         let writer_props = build_writer_properties(props, key_value_metadata)?;
         // The rewrite never sets `max_row_group_bytes`, so row groups are cut by row count only.
-        let mut value_bytes = had_value_bytes.then(|| {
-            RowGroupValueBytes::new(writer_props.max_row_group_row_count().unwrap_or(usize::MAX))
-        });
+        let row_group_rows = writer_props.max_row_group_row_count().unwrap_or(usize::MAX);
+        let mut value_bytes = had_value_bytes.then(|| RowGroupValueBytes::new(row_group_rows));
+        let mut float_nan_tracker = region_metadata
+            .as_ref()
+            .map(|metadata| FloatNanTracker::new(metadata, &schema, row_group_rows));
         let mut writer = ArrowWriter::try_new(create_file(output)?, schema, Some(writer_props))
             .map_err(|e| parquet_error("create parquet writer", output, e))?;
 
@@ -200,6 +210,9 @@ impl ParquetRewriteCommand {
             if let Some(value_bytes) = value_bytes.as_mut() {
                 value_bytes.update(&batch);
             }
+            if let Some(tracker) = float_nan_tracker.as_mut() {
+                tracker.update(&batch);
+            }
             writer
                 .write(&batch)
                 .map_err(|e| parquet_error("write parquet batch", output, e))?;
@@ -208,6 +221,9 @@ impl ParquetRewriteCommand {
             .map(RowGroupValueBytes::into_key_values)
             .unwrap_or_default()
         {
+            writer.append_key_value_metadata(kv);
+        }
+        if let Some(kv) = float_nan_tracker.and_then(FloatNanTracker::into_key_value) {
             writer.append_key_value_metadata(kv);
         }
         writer
@@ -536,9 +552,16 @@ fn compression_to_config(compression: Compression) -> CompressionConfig {
 mod tests {
     use std::sync::Arc;
 
-    use datatypes::arrow::array::{Int32Array, RecordBatch, StringArray};
+    use api::v1::SemanticType;
+    use datatypes::arrow::array::{
+        ArrayRef, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMillisecondArray,
+    };
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
     use parquet::file::metadata::KeyValue;
+    use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
+    use store_api::storage::RegionId;
     use tempfile::tempdir;
 
     use super::*;
@@ -644,6 +667,130 @@ mod tests {
             value_of(MAX_ROW_GROUP_VALUE_BYTES_KEY)
         );
         assert_eq!(1024.to_string(), value_of(MAX_ROW_VALUE_WIDTH_KEY));
+    }
+
+    /// Metadata of a region with the float field `v` and the time index `ts`.
+    fn float_region_metadata() -> RegionMetadata {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 1));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("v", ConcreteDataType::float64_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 3,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 4,
+            });
+        builder.build().unwrap()
+    }
+
+    /// Writes `values` with row groups of 4 rows, rewrites the file with row groups of 8 rows
+    /// and returns the footer entries of the output that list the row groups with NaN.
+    fn rewrite_floats(
+        values: Vec<f64>,
+        region_metadata: Option<&RegionMetadata>,
+        footer_value: Option<&str>,
+    ) -> Vec<Option<String>> {
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("input.parquet");
+        let output = dir.path().join("output.parquet");
+        let num_rows = values.len();
+        let batch = RecordBatch::try_from_iter([
+            ("v", Arc::new(Float64Array::from(values)) as ArrayRef),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from_iter_values(
+                    0..num_rows as i64,
+                )),
+            ),
+        ])
+        .unwrap();
+        let mut key_values = Vec::new();
+        if let Some(region_metadata) = region_metadata {
+            key_values.push(KeyValue::new(
+                mito2::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                region_metadata.to_json().unwrap(),
+            ));
+        }
+        if let Some(value) = footer_value {
+            key_values.push(KeyValue::new(
+                PARQUET_FLOAT_NAN_ROW_GROUPS_KEY.to_string(),
+                value.to_string(),
+            ));
+        }
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(4))
+            .set_key_value_metadata(Some(key_values))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&input).unwrap(), batch.schema(), Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let mut properties =
+            infer_rewrite_properties(&load_local_parquet_metadata(&input).unwrap());
+        assert_eq!(Some(4), properties.writer.max_row_group_row_count);
+        properties.writer.max_row_group_row_count = Some(8);
+        let props_path = dir.path().join("props.toml");
+        std::fs::write(&props_path, toml::to_string(&properties).unwrap()).unwrap();
+        let command = ParquetRewriteCommand {
+            input,
+            output: Some(output.clone()),
+            properties: Some(props_path.clone()),
+            dump_properties: None,
+            // The batches don't line up with the row groups.
+            batch_size: Some(3),
+            overwrite: false,
+        };
+        command.rewrite(&output, &props_path).unwrap();
+
+        let rewritten = load_local_parquet_metadata(&output).unwrap();
+        assert_eq!(num_rows.div_ceil(8), rewritten.num_row_groups());
+        rewritten
+            .file_metadata()
+            .key_value_metadata()
+            .into_iter()
+            .flatten()
+            .filter(|kv| kv.key == PARQUET_FLOAT_NAN_ROW_GROUPS_KEY)
+            .map(|kv| kv.value.clone())
+            .collect()
+    }
+
+    /// The list of row groups with NaN always describes the output, whether the input has a list
+    /// or was written by a version without it.
+    #[test]
+    fn test_rewrite_recomputes_float_nan_row_groups() {
+        let region_metadata = float_region_metadata();
+        // A positive NaN in row group 1 of the input, and a negative one in row groups 4 and 5.
+        let mut values = vec![1.0; 24];
+        values[5] = f64::from_bits(0x7ff8_0000_0000_0000);
+        values[18] = f64::from_bits(0xfff8_0000_0000_0000);
+        values[20] = f64::from_bits(0xfff8_0000_0000_0000);
+        let input_value = r#"{"v":1,"row_groups":6,"pos":{"3":[[1,1]]},"neg":{"3":[[4,5]]}}"#;
+        let expected = r#"{"v":1,"row_groups":3,"pos":{"3":[[0,0]]},"neg":{"3":[[2,2]]}}"#;
+        for footer_value in [Some(input_value), None, Some("not json")] {
+            assert_eq!(
+                vec![Some(expected.to_string())],
+                rewrite_floats(values.clone(), Some(&region_metadata), footer_value),
+                "{footer_value:?}"
+            );
+        }
+
+        // The output has no list if it has no NaN.
+        for footer_value in [Some(input_value), None] {
+            assert!(rewrite_floats(vec![1.0; 24], Some(&region_metadata), footer_value).is_empty());
+        }
+        // Without region metadata the file is not an SST, and its list can't be rebuilt.
+        for footer_value in [Some(input_value), None] {
+            assert!(rewrite_floats(values.clone(), None, footer_value).is_empty());
+        }
     }
 
     #[test]

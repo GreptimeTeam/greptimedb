@@ -1,0 +1,8 @@
+name = "float_nan_row_group_pruning"
+reason = "SSTs written by old binaries have no list of row groups with NaN and keep the old float pruning after upgrade until compaction rewrites them; SSTs written by the new binary list those row groups and return NaN rows for float filters."
+introduced_by = "fix for #10452"
+topologies = ["standalone", "distributed"]
+from_range = ["<=v1.3.3"]
+to_range = [">=v1.4.0-alpha.0"]
+features = ["sst", "float", "nan", "compaction", "read"]
+owner = "storage"
