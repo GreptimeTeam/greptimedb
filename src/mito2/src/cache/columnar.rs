@@ -165,6 +165,12 @@ pub(crate) enum SliceKind {
 pub(crate) enum SliceSpans {
     Uniform(SliceKind),
     Mixed(Arc<[(u64, SliceKind)]>),
+    /// A samples part classified from its fixed-width directory on demand.
+    ///
+    /// A single-ID read decodes only the groups it selects, so an aligned page
+    /// that reaches a neighbouring group walks the directory by byte position
+    /// instead of needing the whole part inventory.
+    Directory(samples::PartTailIndex),
 }
 
 impl SliceSpans {
@@ -180,35 +186,90 @@ impl SliceSpans {
         Self::Mixed(spans.into())
     }
 
-    /// Splits `range` at every boundary it crosses, in order.
-    fn split<'a>(
-        &'a self,
-        range: &'a Range<u64>,
-    ) -> impl Iterator<Item = (SliceKind, Range<u64>)> + 'a {
-        let spans = match self {
-            Self::Uniform(_) => &[][..],
-            Self::Mixed(spans) => spans.as_ref(),
-        };
-        // The span holding `range.start` is the last one that starts at or before it.
-        let mut index = spans.partition_point(|(start, _)| *start <= range.start);
-        let mut position = range.start;
-        std::iter::from_fn(move || {
-            if position >= range.end {
-                return None;
-            }
-            let kind = match self {
-                Self::Uniform(kind) => *kind,
-                Self::Mixed(_) => spans[index - 1].1,
-            };
-            let end = spans
-                .get(index)
-                .map_or(range.end, |(next, _)| (*next).min(range.end));
-            let piece = position..end;
-            position = end;
-            index += 1;
-            Some((kind, piece))
-        })
+    /// Appends the pieces of `range`, split at every boundary it crosses, in order.
+    fn split_into(
+        &self,
+        range: &Range<u64>,
+        pieces: &mut Vec<(SliceKind, Range<u64>)>,
+    ) -> object_store::Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Uniform(kind) => pieces.push((*kind, range.clone())),
+            Self::Mixed(spans) => split_at_boundaries(spans, range, pieces),
+            Self::Directory(directory) => split_at_directory(directory, range, pieces)?,
+        }
+        Ok(())
     }
+}
+
+/// Appends the pieces of `range` from a fixed span table.
+fn split_at_boundaries(
+    spans: &[(u64, SliceKind)],
+    range: &Range<u64>,
+    pieces: &mut Vec<(SliceKind, Range<u64>)>,
+) {
+    // The span holding `range.start` is the last one that starts at or before it.
+    let mut index = spans.partition_point(|(start, _)| *start <= range.start);
+    let mut position = range.start;
+    while position < range.end {
+        let kind = spans[index - 1].1;
+        let end = spans
+            .get(index)
+            .map_or(range.end, |(next, _)| (*next).min(range.end));
+        pieces.push((kind, position..end));
+        position = end;
+        index += 1;
+    }
+}
+
+/// Appends the pieces of `range` from the fixed-width directory of one samples part.
+fn split_at_directory(
+    directory: &samples::PartTailIndex,
+    range: &Range<u64>,
+    pieces: &mut Vec<(SliceKind, Range<u64>)>,
+) -> object_store::Result<()> {
+    let mut position = range.start;
+    // The header is metadata and needs no directory entry.
+    if position < samples::HEADER_SIZE {
+        let end = samples::HEADER_SIZE.min(range.end);
+        pieces.push((SliceKind::Metadata, position..end));
+        position = end;
+    }
+    if position >= range.end {
+        return Ok(());
+    }
+    for group in directory.groups_from(position).map_err(directory_error)? {
+        let group = group.map_err(directory_error)?;
+        let group_end = group.root.payload.end().map_err(directory_error)?;
+        // One decode yields both areas of the group.
+        for (kind, end) in [
+            (SliceKind::Data, group.payload_end),
+            (SliceKind::Index, group_end),
+        ] {
+            let end = end.min(range.end);
+            if position < end {
+                pieces.push((kind, position..end));
+                position = end;
+            }
+        }
+        if position >= range.end {
+            return Ok(());
+        }
+    }
+    // Past the last group only the metadata tail remains.
+    pieces.push((SliceKind::Metadata, position..range.end));
+    Ok(())
+}
+
+/// Presents a part-directory error as the object-store error a range read returns.
+fn directory_error(error: crate::error::Error) -> object_store::Error {
+    object_store::Error::new(
+        object_store::ErrorKind::Unexpected,
+        "invalid Narthex part directory",
+    )
+    .set_source(error)
 }
 
 /// Selects the caches a Narthex reader may access for a given operation.
@@ -387,6 +448,9 @@ impl NarthexCache {
 /// where the caller must read the object store.
 type SharedSlots = Vec<Option<bytes::Bytes>>;
 
+/// Byte chunk every reader this module opens splits its ranges into.
+const READ_CHUNK: usize = 256 * 1024;
+
 /// Reads each immutable object locally when resident. The remote reader retains
 /// its coalescing options and serves the same ranges on eviction. Ranges the
 /// file cache cannot answer are looked up in the shared cache before the object
@@ -398,9 +462,20 @@ pub(crate) struct ObjectReader {
     coalesce_local_ranges: bool,
     refill: Option<Arc<NarthexRefill>>,
     local: Option<(FileCacheRef, IndexKey)>,
+    /// Shared Series part of this reader, so disjoint misses of a genuine partial hit
+    /// can be fetched without coalescing. `None` for every other read.
+    #[cfg(feature = "enterprise")]
+    shared_series: Option<Arc<SharedSeries>>,
     /// Shared-cache route of this object. `None` reads the object store directly.
     #[cfg(feature = "enterprise")]
     shared: Option<Arc<RemoteReadTarget>>,
+}
+
+/// Store and path of a shared Series part, shared by the reader clones of one part.
+#[cfg(feature = "enterprise")]
+struct SharedSeries {
+    store: object_store::ObjectStore,
+    path: Arc<str>,
 }
 
 struct NarthexRefill {
@@ -439,7 +514,6 @@ impl ObjectReader {
                 queued: false.into(),
             })
         });
-        const READ_CHUNK: usize = 256 * 1024;
         let gap = match (kind, cache.map(|c| &c.memory)) {
             // OpenDAL splits each merged range into chunks. Skipping a cached
             // gap of at least one chunk can never add a request. Smaller gaps
@@ -448,13 +522,23 @@ impl ObjectReader {
             (FileType::Series(_), _) => byte_range::MERGE_GAP,
             _ => 0,
         };
-        let remote = store
-            .reader_with(path)
-            .concurrent(byte_range::FETCH_PARALLELISM)
-            .chunk(READ_CHUNK)
-            .gap(gap)
+        let remote = Self::reader(store, path, gap)
             .await
             .context(crate::error::OpenDalSnafu)?;
+        #[cfg(feature = "enterprise")]
+        let shared =
+            file.and_then(|file| cache.and_then(|c| c.shared_target(file, kind, path, size)));
+        // Only a shared Series part may need a second, uncoalesced reader.
+        #[cfg(feature = "enterprise")]
+        let shared_series = shared
+            .as_ref()
+            .filter(|_| matches!(kind, FileType::Series(_)))
+            .map(|shared| {
+                Arc::new(SharedSeries {
+                    store: store.clone(),
+                    path: Arc::from(shared.object.path.as_str()),
+                })
+            });
         Ok(Self {
             remote,
             refill_on_read: false,
@@ -462,9 +546,24 @@ impl ObjectReader {
             local,
             refill,
             #[cfg(feature = "enterprise")]
-            shared: file
-                .and_then(|file| cache.and_then(|c| c.shared_target(file, kind, path, size))),
+            shared_series,
+            #[cfg(feature = "enterprise")]
+            shared,
         })
+    }
+
+    /// Opens the object with this module's chunking and the given coalescing gap.
+    async fn reader(
+        store: &object_store::ObjectStore,
+        path: &str,
+        gap: usize,
+    ) -> object_store::Result<object_store::Reader> {
+        store
+            .reader_with(path)
+            .concurrent(byte_range::FETCH_PARALLELISM)
+            .chunk(READ_CHUNK)
+            .gap(gap)
+            .await
     }
 
     /// Enables refill on a miss for payload reads.
@@ -505,6 +604,29 @@ impl ObjectReader {
         }
     }
 
+    /// Reader for the misses of a genuine partial hit, or `None` for the ordinary one.
+    ///
+    /// A single miss cannot merge across cached bytes and Samples already read without
+    /// a gap, so only a shared Series part with several disjoint misses reopens it.
+    async fn miss_reader(
+        &self,
+        cached: bool,
+        missing: usize,
+    ) -> object_store::Result<Option<object_store::Reader>> {
+        #[cfg(feature = "enterprise")]
+        {
+            if cached
+                && missing > 1
+                && let Some(series) = self.shared_series.as_ref()
+            {
+                return Self::reader(&series.store, &series.path, 0).await.map(Some);
+            }
+        }
+        #[cfg(not(feature = "enterprise"))]
+        let _ = (cached, missing);
+        Ok(None)
+    }
+
     pub(crate) async fn fetch(
         &self,
         kind: SliceKind,
@@ -541,17 +663,26 @@ impl ObjectReader {
             self.queue_refill();
             return byte_range::fetch_from_reader(&self.remote, ranges).await;
         };
-        let missing = ranges
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| slots[*index].is_none())
-            .map(|(_, range)| range.clone())
-            .collect::<Vec<_>>();
+        let mut cached = false;
+        let mut missing = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            if slots[index].is_some() {
+                // An empty range only leaves a placeholder; it is not a cache hit.
+                cached |= !range.is_empty();
+            } else {
+                missing.push(range.clone());
+            }
+        }
         if !missing.is_empty() {
             // Only a read that still reaches the object store refills the file cache,
             // so a full shared-cache hit leaves no download behind.
             self.queue_refill();
-            let fetched = byte_range::fetch_from_reader(&self.remote, missing).await?;
+            // The ordinary reader would merge a gap across the bytes the cache already
+            // answered, so the disjoint misses of a genuine partial hit stay separate.
+            let fetched = match self.miss_reader(cached, missing.len()).await? {
+                Some(reader) => byte_range::fetch_from_reader(&reader, missing).await?,
+                None => byte_range::fetch_from_reader(&self.remote, missing).await?,
+            };
             let mut fetched = fetched.into_iter();
             for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
                 *slot = fetched.next();
@@ -689,7 +820,8 @@ impl PartArea {
         if let SliceSpans::Uniform(kind) = self.spans {
             return self.reader.read(kind, range).await;
         }
-        let pieces = self.spans.split(&range).collect::<Vec<_>>();
+        let mut pieces = Vec::new();
+        self.spans.split_into(&range, &mut pieces)?;
         if let [(kind, piece)] = pieces.as_slice() {
             return self.reader.read(*kind, piece.clone()).await;
         }
@@ -712,7 +844,7 @@ impl PartArea {
             let mut counts = Vec::with_capacity(ranges.len());
             for range in &ranges {
                 let before = pieces.len();
-                pieces.extend(self.spans.split(range));
+                self.spans.split_into(range, &mut pieces)?;
                 counts.push(pieces.len() - before);
             }
             let mut buffers = self.reader.fetch_pieces(&pieces).await?.into_iter();
@@ -1152,6 +1284,8 @@ mod tests {
     use crate::sst::file::{FileHandle, FileMeta};
     #[cfg(feature = "enterprise")]
     use crate::test_util::new_noop_file_purger;
+    #[cfg(feature = "enterprise")]
+    use crate::test_util::sst_util::record_reads;
     use common_cache::LoadPool;
     #[cfg(feature = "enterprise")]
     use common_time::Timestamp;
@@ -1166,8 +1300,13 @@ mod tests {
             (20, SliceKind::Index),
             (40, SliceKind::Metadata),
         ]));
+        let split = |range: Range<u64>| {
+            let mut pieces = Vec::new();
+            spans.split_into(&range, &mut pieces).unwrap();
+            pieces
+        };
         assert_eq!(
-            spans.split(&(0..50)).collect::<Vec<_>>(),
+            split(0..50),
             vec![
                 (SliceKind::Metadata, 0..8),
                 (SliceKind::Data, 8..20),
@@ -1176,13 +1315,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            spans.split(&(18..21)).collect::<Vec<_>>(),
+            split(18..21),
             vec![(SliceKind::Data, 18..20), (SliceKind::Index, 20..21)]
         );
-        assert_eq!(
-            spans.split(&(8..8)).collect::<Vec<_>>(),
-            Vec::<(SliceKind, Range<u64>)>::new()
-        );
+        assert_eq!(split(8..8), Vec::<(SliceKind, Range<u64>)>::new());
     }
 
     /// A file handle whose part reads route by its inclusive time upper bound.
@@ -1290,6 +1426,76 @@ mod tests {
         assert_eq!(
             bytes.iter().map(|b| b.as_ref()).collect::<Vec<_>>(),
             [b"XY".as_slice(), b"89", b"XY", b"", b"12"]
+        );
+    }
+
+    /// A genuine partial hit must not fetch the bytes it already holds: the remaining
+    /// disjoint Series misses stay separate, while an all-miss batch keeps coalescing.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn series_partial_hit_reads_only_the_disjoint_misses() {
+        const CHUNK: u64 = 64 * 1024;
+
+        let path = "region/part-0.series";
+        let data = (0..3 * CHUNK).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let store = memory_store();
+        store
+            .write(path, bytes::Bytes::from(data.clone()))
+            .await
+            .unwrap();
+        let (store, reads) = record_reads(store);
+        let remote = Arc::new(InMemoryRemoteCache::default());
+        let object = test_narthex_object(path, 3 * CHUNK, ObjectKind::NarthexSeriesIndex);
+        remote.insert(&object, bytes::Bytes::from(data.clone()));
+        // Only the middle chunk is cached, between two disjoint misses.
+        remote.limit_reads_to(CHUNK..2 * CHUNK);
+        let cache = NarthexCache::with_remote(None, Some(remote.clone()), Default::default());
+        let handle = part_handle(RegionId::new(1024, 1), 120);
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&handle),
+            FileType::Series(0),
+            &store,
+            path,
+            3 * CHUNK,
+        )
+        .await
+        .unwrap();
+
+        let ranges = vec![0..CHUNK, CHUNK..2 * CHUNK, 2 * CHUNK..3 * CHUNK];
+        let bytes = reader.fetch(SliceKind::Index, ranges).await.unwrap();
+        let joined = bytes
+            .iter()
+            .flat_map(|buffer| buffer.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(joined, data);
+        let mut origin = reads
+            .take()
+            .iter()
+            .map(|(_, range)| (range.offset(), range.size().unwrap()))
+            .collect::<Vec<_>>();
+        origin.sort_unstable();
+        assert_eq!(origin, vec![(0, CHUNK), (2 * CHUNK, CHUNK)]);
+
+        // The same span with an unavailable cache and an empty range: nothing is a hit,
+        // so the small gap between the misses keeps merging as before.
+        remote.stop_answering();
+        let bytes = reader
+            .fetch(
+                SliceKind::Index,
+                vec![0..CHUNK, CHUNK..CHUNK, 2 * CHUNK..3 * CHUNK],
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(&bytes[0][..], &data[..CHUNK as usize]);
+        assert!(bytes[1].is_empty());
+        assert_eq!(&bytes[2][..], &data[2 * CHUNK as usize..]);
+        let origin = reads.take();
+        assert_eq!(origin.len(), 1, "the misses must still coalesce");
+        assert_eq!(
+            (origin[0].1.offset(), origin[0].1.size().unwrap()),
+            (0, 3 * CHUNK)
         );
     }
 

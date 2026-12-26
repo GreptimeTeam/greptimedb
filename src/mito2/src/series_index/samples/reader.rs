@@ -624,11 +624,14 @@ impl SamplesFormatReader for SamplesReader {
                     let reader = reader.clone().with_refill();
                     let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
+                    let meta = &samples.parts[part.part_id as usize];
+                    let directory = &tail_groups[part.part_id as usize];
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
-                    // Aligned page reads can include the neighboring groups, so the
-                    // shared cache needs their byte boundaries even for a point lookup.
-                    let groups = if let Some(id) = point.filter(|_| !reader.has_shared_cache()) {
-                        Arc::new(tail_groups[part.part_id as usize].point(id)?)
+                    // A single-ID read keeps only the groups that hold the ID. An aligned
+                    // page can still reach a neighbouring group, so a shared route then
+                    // classifies each range it reads from the directory by byte position.
+                    let groups = if let Some(id) = point {
+                        Arc::new(directory.point(id)?)
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
@@ -637,17 +640,18 @@ impl SamplesFormatReader for SamplesReader {
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
-                    let spans = if reader.has_shared_cache() {
-                        let meta = &samples.parts[part.part_id as usize];
-                        SliceSpans::samples(&groups, meta.file_size, meta.tail_size)
-                    } else {
+                    let spans = if !reader.has_shared_cache() {
                         SliceSpans::Uniform(SliceKind::Data)
+                    } else if point.is_some() {
+                        SliceSpans::Directory(directory.clone())
+                    } else {
+                        SliceSpans::samples(&groups, meta.file_size, meta.tail_size)
                     };
                     let area = PartArea::with_spans(
                         reader.clone(),
                         cache.clone(),
                         object,
-                        0..samples.parts[part.part_id as usize].file_size,
+                        0..meta.file_size,
                         spans,
                     );
                     // A full sample scan can stream adjacent groups with one bounded read.
