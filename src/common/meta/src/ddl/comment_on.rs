@@ -325,7 +325,12 @@ impl CommentOnProcedure {
         let flow_info_value = self.load_flow_info(flow_id).await?;
 
         let mut new_flow_info = flow_info_value.get_inner_ref().clone();
-        new_flow_info.comment = self.data.comment.clone().unwrap_or_default();
+        let comment = self.data.comment.clone().unwrap_or_default();
+        // A replay after the put committed must not stamp a new `updated_time`.
+        if new_flow_info.comment == comment {
+            return Ok(());
+        }
+        new_flow_info.comment = comment;
         new_flow_info.updated_time = Utc::now();
 
         let raw_value = new_flow_info.try_as_raw_value()?;
@@ -353,6 +358,10 @@ impl CommentOnProcedure {
         current_table_info: &DeserializedValueWithBytes<TableInfoValue>,
         new_table_info: TableInfo,
     ) -> Result<()> {
+        // A replay after the put committed must not bump the version again.
+        if current_table_info.table_info == new_table_info {
+            return Ok(());
+        }
         let table_id = current_table_info.table_info.ident.table_id;
         let new_table_info_value = current_table_info.update(new_table_info);
         let raw_value = new_table_info_value.try_as_raw_value()?;

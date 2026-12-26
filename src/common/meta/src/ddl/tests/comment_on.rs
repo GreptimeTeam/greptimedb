@@ -145,3 +145,63 @@ async fn test_comment_on_flow_survives_recovery() {
         .unwrap();
     assert_eq!(flow_info.comment, "recovered");
 }
+
+/// Replays `UpdateMetadata` after its put committed, as a metasrv restart before
+/// the next state is persisted would.
+#[tokio::test]
+async fn test_comment_on_replay_after_commit_keeps_metadata() {
+    let node_manager = Arc::new(MockFlownodeManager::new(NaiveFlownodeHandler));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_id = 1024;
+    create_table(&ddl_context, "foo", table_id).await;
+    let flow_id = create_test_flow(
+        &ddl_context,
+        "my_flow",
+        vec![TableName::new(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            "foo",
+        )],
+        TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "sink"),
+    )
+    .await;
+    let table_info = || async {
+        ddl_context
+            .table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner()
+    };
+    let flow_info = || async {
+        ddl_context
+            .flow_metadata_manager
+            .flow_info_manager()
+            .get(flow_id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    for task in [
+        comment_task(CommentObjectType::Table, "foo", None),
+        comment_task(CommentObjectType::Column, "foo", Some("cpu")),
+        comment_task(CommentObjectType::Flow, "my_flow", None),
+    ] {
+        let ctx = new_test_procedure_context();
+        let mut procedure = CommentOnProcedure::new(task, ddl_context.clone());
+        procedure.execute(&ctx).await.unwrap();
+        let before_update = procedure.dump().unwrap();
+        procedure.execute(&ctx).await.unwrap();
+        let (table, flow) = (table_info().await, flow_info().await);
+
+        let mut replay =
+            CommentOnProcedure::from_json(&before_update, ddl_context.clone()).unwrap();
+        let status = replay.execute(&ctx).await.unwrap();
+        assert!(matches!(status, Status::Executing { persist: true, .. }));
+        assert_eq!(table_info().await, table);
+        assert_eq!(flow_info().await, flow);
+    }
+}
