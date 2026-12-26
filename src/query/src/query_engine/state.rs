@@ -90,13 +90,14 @@ use crate::optimizer::sst_manifest_aggregate::{
     SstManifestAggregatePlanner, SstManifestAggregateRule,
 };
 use crate::optimizer::string_normalization::StringNormalizationRule;
+use crate::optimizer::time_range_chunk;
 use crate::optimizer::topk_filter_batch::TopKFilterBatchSize;
 use crate::optimizer::transcribe_atat::TranscribeAtatRule;
 use crate::optimizer::type_conversion::TypeConversionRule;
 use crate::optimizer::windowed_sort::WindowedSortPhysicalRule;
 use crate::options::{
     FactorizedJoinAggOptions, NativePromqlExtension, QueryMemoryPoolPolicy,
-    QueryOptions as QueryOptionsNew, SliceAggCacheExtension,
+    QueryOptions as QueryOptionsNew, SliceAggCacheExtension, TimeRangeChunkOptions,
 };
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
@@ -128,6 +129,7 @@ pub struct QueryEngineState {
     plugins: Plugins,
     experimental_native_promql: bool,
     experimental_slice_agg_cache: bool,
+    experimental_time_range_aggregate_chunk: bool,
     /// Whether this engine plans distributed statements.
     with_dist_planner: bool,
     /// Allocation policy of the engine's memory pool, kept so a scoped pool can
@@ -405,6 +407,8 @@ impl QueryEngineState {
             plugins,
             experimental_native_promql: options.experimental_native_promql,
             experimental_slice_agg_cache: options.experimental_slice_agg_cache,
+            experimental_time_range_aggregate_chunk: options
+                .experimental_time_range_aggregate_chunk,
             with_dist_planner,
             memory_pool_policy: options.experimental_memory_pool_policy,
             scalar_functions: Arc::new(RwLock::new(HashMap::new())),
@@ -476,6 +480,18 @@ impl QueryEngineState {
             .extensions
             .insert(SliceAggCacheExtension {
                 enabled: slice_agg_cache,
+            });
+        let time_range_aggregate_chunk = options
+            .get("query.experimental_time_range_aggregate_chunk")
+            .map_or(self.experimental_time_range_aggregate_chunk, |enabled| {
+                enabled == "true"
+            });
+        state
+            .config_mut()
+            .options_mut()
+            .extensions
+            .insert(TimeRangeChunkOptions {
+                aggregate: time_range_aggregate_chunk,
             });
         if let Some(fallback) = options.get("query.allow_query_fallback") {
             state
@@ -834,19 +850,32 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
-            && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
-        {
-            let mut scoped_state = session_state.clone();
-            scoped_state.config_mut().set_extension(scope);
-            return self
-                .physical_planner
-                .create_physical_plan(logical_plan, &scoped_state)
-                .await;
-        }
-        self.physical_planner
-            .create_physical_plan(logical_plan, session)
-            .await
+        let scoped_state =
+            session
+                .as_any()
+                .downcast_ref::<SessionState>()
+                .and_then(|session_state| {
+                    build_join_scan_bounds_query_scope(logical_plan, session_state).map(|scope| {
+                        let mut scoped_state = session_state.clone();
+                        scoped_state.config_mut().set_extension(scope);
+                        scoped_state
+                    })
+                });
+        let effective_session: &dyn Session = match &scoped_state {
+            Some(scoped_state) => scoped_state,
+            None => session,
+        };
+        let physical_plan = self
+            .physical_planner
+            .create_physical_plan(logical_plan, effective_session)
+            .await?;
+        time_range_chunk::maybe_wrap_physical_plan(
+            logical_plan,
+            physical_plan,
+            effective_session,
+            &self.physical_planner,
+        )
+        .await
     }
 }
 

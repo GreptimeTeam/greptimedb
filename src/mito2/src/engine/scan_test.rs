@@ -7746,3 +7746,189 @@ async fn test_time_windowed_seq_scan_keeps_files_with_disjoint_keys_together() {
     // Rows come out in `(ts, primary key)` order without sorting them.
     assert_eq!(vec!["a", "b", "c"], keys);
 }
+
+async fn create_seq_scan_row_group_region(
+    prefix: &str,
+) -> (TestEnv, crate::engine::MitoEngine, RegionId) {
+    let mut env = TestEnv::with_prefix(prefix).await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("max_row_group_row_count", "2")
+        .build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: test_util::build_rows(0, 8),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+    (env, engine, region_id)
+}
+
+async fn split_row_group_seq_scan(
+    engine: &crate::engine::MitoEngine,
+    region_id: RegionId,
+) -> crate::read::seq_scan::SeqScan {
+    let Scanner::Seq(mut scanner) = engine
+        .scanner(region_id, ScanRequest::default())
+        .await
+        .unwrap()
+    else {
+        panic!("Scanner should be seq scan");
+    };
+    let ranges = scanner.properties().partitions[0].clone();
+    assert_eq!(4, ranges.len(), "expected four row-group ranges");
+    scanner
+        .prepare(
+            PrepareRequest::default()
+                .with_ranges(vec![vec![ranges[0], ranges[1]], vec![ranges[2], ranges[3]]])
+                .with_target_partitions(2),
+        )
+        .unwrap();
+    scanner
+}
+
+fn scan_partition(
+    scanner: &crate::read::seq_scan::SeqScan,
+    partition: usize,
+) -> common_recordbatch::SendableRecordBatchStream {
+    scanner
+        .scan_partition(
+            &Default::default(),
+            &ExecutionPlanMetricsSet::default(),
+            partition,
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_seq_scan_unpolled_retained_scanners_do_not_start_workers() {
+    let (_env, engine, region_id) =
+        create_seq_scan_row_group_region("test_seq_scan_unpolled_pruner").await;
+    let mut scanners = Vec::with_capacity(256);
+    for _ in 0..256 {
+        scanners.push(
+            engine
+                .scanner(region_id, ScanRequest::default())
+                .await
+                .unwrap(),
+        );
+    }
+    for scanner in &scanners {
+        let Scanner::Seq(scanner) = scanner else {
+            panic!("Scanner should be seq scan");
+        };
+        assert!(scanner.active_pruner().is_none());
+    }
+
+    let Scanner::Seq(scanner) = &scanners[0] else {
+        panic!("Scanner should be seq scan");
+    };
+    let stream = scan_partition(scanner, 0);
+    let pruner = scanner.active_pruner().unwrap();
+    assert!(!pruner.test_workers_initialized());
+    drop(stream);
+    drop(pruner);
+    assert!(scanner.active_pruner().is_none());
+}
+
+#[tokio::test]
+async fn test_seq_scan_active_reuse_and_drop_before_eof_releases() {
+    let (_env, engine, region_id) =
+        create_seq_scan_row_group_region("test_seq_scan_active_reuse").await;
+    let scanner = split_row_group_seq_scan(&engine, region_id).await;
+    let mut first = scan_partition(&scanner, 0);
+    let mut second = scan_partition(&scanner, 1);
+    let shared = scanner.active_pruner().unwrap();
+    assert!(!shared.test_workers_initialized());
+    assert!(Arc::ptr_eq(&shared, &scanner.active_pruner().unwrap()));
+
+    assert!(first.try_next().await.unwrap().is_some());
+    assert!(shared.test_workers_initialized());
+    assert!(second.try_next().await.unwrap().is_some());
+    assert!(Arc::ptr_eq(&shared, &scanner.active_pruner().unwrap()));
+    drop(shared);
+
+    drop(first);
+    assert!(scanner.active_pruner().is_some());
+    drop(second);
+    assert!(scanner.active_pruner().is_none());
+}
+
+#[tokio::test]
+async fn test_seq_scan_sequential_split_sst_reuses_cached_builder() {
+    let (_env, engine, region_id) =
+        create_seq_scan_row_group_region("test_seq_scan_sequential_reuse").await;
+    let scanner = split_row_group_seq_scan(&engine, region_id).await;
+    assert_eq!(1, scanner.input().num_files());
+    let file_index = 0;
+    let first = scan_partition(&scanner, 0);
+    let second = scan_partition(&scanner, 1);
+    let shared = scanner.active_pruner().unwrap();
+    assert!(!shared.test_workers_initialized());
+    assert_eq!(shared.test_remaining_ranges(file_index), 4);
+
+    let first_batches = first.try_collect::<Vec<_>>().await.unwrap();
+    assert!(shared.test_workers_initialized());
+    assert_eq!(shared.test_remaining_ranges(file_index), 2);
+    assert!(shared.test_has_builder(file_index));
+
+    let second_batches = second.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(shared.test_remaining_ranges(file_index), 0);
+    assert!(!shared.test_has_builder(file_index));
+    let old_weak = Arc::downgrade(&shared);
+    drop(shared);
+    assert!(scanner.active_pruner().is_none());
+    assert!(old_weak.upgrade().is_none());
+
+    let mut values = scan_field_values(&first_batches);
+    values.extend(scan_field_values(&second_batches));
+    values.sort_by(f64::total_cmp);
+    assert_eq!((0..8).map(|i| i as f64).collect::<Vec<_>>(), values);
+
+    let mut reused = scan_partition(&scanner, 0);
+    let reused_pruner = scanner.active_pruner().unwrap();
+    assert!(old_weak.upgrade().is_none());
+    assert!(!reused_pruner.test_workers_initialized());
+    drop(reused_pruner);
+    let reused_first = reused.try_next().await.unwrap().unwrap();
+    let mut reuse_batches = vec![reused_first];
+    reuse_batches.extend(reused.try_collect::<Vec<_>>().await.unwrap());
+    assert!(scanner.active_pruner().is_none());
+    let mut reuse_values = scan_field_values(&reuse_batches);
+    reuse_values.sort_by(f64::total_cmp);
+    assert_eq!(vec![0.0, 1.0, 2.0, 3.0], reuse_values);
+}
+
+#[tokio::test]
+async fn test_seq_scan_reset_breaks_pruner_sharing() {
+    let (_env, engine, region_id) =
+        create_seq_scan_row_group_region("test_seq_scan_reset_pruner").await;
+    let mut scanner = split_row_group_seq_scan(&engine, region_id).await;
+    let old_stream = scan_partition(&scanner, 0);
+    let old = scanner.active_pruner().unwrap();
+    let old_weak = Arc::downgrade(&old);
+    scanner.reset_state();
+
+    let new_stream = scan_partition(&scanner, 1);
+    let new = scanner.active_pruner().unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(!new.test_workers_initialized());
+    assert!(old_weak.upgrade().is_some());
+    drop(old);
+    drop(old_stream);
+    assert!(old_weak.upgrade().is_none());
+    assert!(scanner.active_pruner().is_some());
+    drop(new);
+    drop(new_stream);
+    assert!(scanner.active_pruner().is_none());
+}

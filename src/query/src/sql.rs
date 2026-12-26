@@ -936,6 +936,13 @@ fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> R
             .get::<crate::options::SliceAggCacheExtension>()
             .is_some_and(|options| options.enabled)
             .to_string(),
+        "query.experimental_time_range_aggregate_chunk" => context
+            .state()
+            .config_options()
+            .extensions
+            .get::<crate::options::TimeRangeChunkOptions>()
+            .is_some_and(|options| options.aggregate)
+            .to_string(),
         "datafusion.optimizer.filter_null_join_keys"
             if context
                 .state()
@@ -2082,6 +2089,52 @@ mod test {
             assert_eq!(
                 (!default).to_string(),
                 exec_show_option(engine.as_ref(), query_ctx, SLICE_AGG_CACHE)
+            );
+        }
+    }
+
+    /// `SHOW query.experimental_time_range_aggregate_chunk` reports the option's session
+    /// value over the engine default, and a request value over the session value.
+    #[test]
+    fn test_show_experimental_time_range_chunk() {
+        const AGGREGATE: &str = "query.experimental_time_range_aggregate_chunk";
+        for default in [false, true] {
+            let engine = QueryEngineFactory::new(
+                catalog::memory::MemoryCatalogManager::with_default_setup(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                crate::options::QueryOptions {
+                    experimental_time_range_aggregate_chunk: default,
+                    ..Default::default()
+                },
+            )
+            .query_engine();
+            let query_ctx = Arc::new(QueryContextBuilder::default().build());
+            assert_eq!(
+                default.to_string(),
+                exec_show_option(engine.as_ref(), query_ctx.clone(), AGGREGATE)
+            );
+            query_ctx
+                .configuration_parameter()
+                .set_query_option(AGGREGATE, &(!default).to_string())
+                .unwrap();
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), query_ctx.clone(), AGGREGATE)
+            );
+
+            let mut request = QueryContextBuilder::default().build();
+            request
+                .configuration_parameter()
+                .set_query_option(AGGREGATE, &default.to_string())
+                .unwrap();
+            request.set_extension(AGGREGATE, (!default).to_string());
+            assert_eq!(
+                (!default).to_string(),
+                exec_show_option(engine.as_ref(), Arc::new(request), AGGREGATE)
             );
         }
     }

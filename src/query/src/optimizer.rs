@@ -36,6 +36,7 @@ pub(crate) mod sst_manifest_aggregate;
 pub mod string_normalization;
 #[cfg(test)]
 pub(crate) mod test_util;
+pub(crate) mod time_range_chunk;
 pub mod topk_filter_batch;
 pub mod transcribe_atat;
 pub mod type_conversion;
