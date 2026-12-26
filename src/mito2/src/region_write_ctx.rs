@@ -1053,14 +1053,30 @@ mod tests {
         assert_eq!(ctx.memtable_mutations.len(), 1);
         assert_eq!(ctx.next_entry_id(), 1);
         assert_eq!(ctx.next_sequence, 3);
-        ctx.set_error(Arc::new(
+        let error = Arc::new(
             UnexpectedSnafu {
                 reason: "wal failed".to_string(),
             }
             .build(),
-        ));
+        );
+        ctx.set_error(error.clone());
         drop(ctx);
-        assert!(rx.blocking_recv().unwrap().is_err());
+        check_waiter_error(rx, &error);
+    }
+
+    /// Checks that the waiter gets the `expected` error itself.
+    fn check_waiter_error(
+        rx: oneshot::Receiver<Result<store_api::region_request::AffectedRows>>,
+        expected: &Arc<Error>,
+    ) {
+        let error = rx.blocking_recv().unwrap().unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            Arc::ptr_eq(expected, source),
+            "unexpected error: {source:?}"
+        );
     }
 
     #[test]
@@ -1127,16 +1143,15 @@ mod tests {
         assert!(ctx.push_bulk(OptionOutputTx::from(tx), new_bulk_part(), None, skip_wal));
         assert_eq!(ctx.wal_entry.bulk_entries.len(), usize::from(!skip_wal));
         assert_eq!(ctx.bulk_parts.len(), 1);
-        ctx.set_error(Arc::new(
+        let error = Arc::new(
             UnexpectedSnafu {
                 reason: "wal failed".to_string(),
             }
             .build(),
-        ));
+        );
+        ctx.set_error(error.clone());
         drop(ctx);
-
-        let result = rx.blocking_recv().unwrap();
-        assert!(result.is_err(), "bulk notifier should report WAL error");
+        check_waiter_error(rx, &error);
     }
 
     #[tokio::test]

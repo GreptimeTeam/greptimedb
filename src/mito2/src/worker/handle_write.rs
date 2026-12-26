@@ -1638,59 +1638,66 @@ pub(crate) mod tests {
             ObjectStoreLogStore::try_new(backend.clone(), &config, 0, FIXED_DIRECTORY_GENERATION)
                 .await
                 .unwrap();
-        let filler = RegionId::new(1, 1);
-        let provider = Provider::object_store_provider(filler, prefix.clone());
-        store.hold_creates();
-        let mut tickets = Vec::new();
-        // Seven batches can seal. One more waits in the actor and 16 in the append channel.
-        for i in 1..=24 {
-            let entry = store.entry(vec![i as u8], i, filler, &provider).unwrap();
-            let ticket =
-                tokio::time::timeout(Duration::from_secs(5), store.submit_batch(vec![entry]))
-                    .await
-                    .unwrap()
-                    .unwrap();
-            tickets.push(ticket);
-        }
-        let id = RegionId::new(1, 2);
-        let vc = Arc::new(VersionControlBuilder::new().build());
-        let (ctx, mut rx) =
-            ctx_with_provider(id, &vc, Provider::object_store_provider(id, prefix), false);
         let wal = Wal::new(store.clone());
-        let mut owner = Box::pin(async move {
-            let mut contexts = HashMap::from([(id, ctx)]);
-            submit_wal(&wal, &mut contexts).await
-        });
-        assert!(owner.as_mut().now_or_never().is_none());
-        assert!(matches!(
-            rx.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        drop(owner);
-        let result = rx.await.unwrap();
+        store.hold_creates();
+        // Submits writes until the store, which cannot upload, makes one wait.
+        let mut controls = Vec::new();
+        let mut cancelled = None;
+        for region_number in 1..=1000 {
+            let id = RegionId::new(1, region_number);
+            let vc = Arc::new(VersionControlBuilder::new().build());
+            let provider = Provider::object_store_provider(id, prefix.clone());
+            let (ctx, mut rx) = ctx_with_provider(id, &vc, provider, false);
+            let wal = &wal;
+            // Unconstrained, so that only the store can suspend the submission.
+            let mut owner = Box::pin(tokio::task::unconstrained(async move {
+                let mut contexts = HashMap::from([(id, ctx)]);
+                submit_wal(wal, &mut contexts).await
+            }));
+            match owner.as_mut().now_or_never() {
+                Some(Submitted::Ticket(ticket)) => controls.push((id, ticket)),
+                Some(_) => panic!("the write of region {id} is not submitted"),
+                None => {
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    drop(owner);
+                    cancelled = Some((id, vc, rx.await.unwrap()));
+                    break;
+                }
+            }
+        }
+        let (id, vc, result) = cancelled.expect("the store never made a submission wait");
+        assert!(!controls.is_empty());
         store.release_creates();
-        for ticket in tickets {
-            tokio::time::timeout(Duration::from_secs(5), ticket)
+        let mut acknowledged = Vec::new();
+        for (control, ticket) in controls {
+            let response = tokio::time::timeout(Duration::from_secs(5), ticket)
                 .await
                 .unwrap()
                 .unwrap();
+            acknowledged.push((control, vec![response.last_entry_ids[&control]]));
         }
         assert_eq!(0, vc.committed_sequence());
         store.stop().await.unwrap();
-        drop(store);
+        drop((wal, store));
         let reopened =
             ObjectStoreLogStore::try_new(backend, &config, 0, FIXED_DIRECTORY_GENERATION)
                 .await
                 .unwrap();
-        let controls = stored_entry_ids(&reopened, filler).await;
+        let mut recovered = Vec::new();
+        for (control, _) in &acknowledged {
+            recovered.push((*control, stored_entry_ids(&reopened, *control).await));
+        }
         let target = stored_entry_ids(&reopened, id).await;
         reopened.stop().await.unwrap();
-        assert_eq!(24, controls.len());
+        assert_eq!(acknowledged, recovered);
         assert!(target.is_empty());
         assert!(
             result.is_err(),
             "cancelled write returned {result:?}, recovered {} control entries and {target:?} for the cancelled region",
-            controls.len()
+            recovered.len()
         );
     }
 
@@ -1798,7 +1805,7 @@ pub(crate) mod tests {
         );
 
         drop(region_ctxs);
-        assert!(failing_rx.await.unwrap().is_err());
+        check_build_entry_error(failing_rx, failing_region).await;
         assert_eq!(1, ok_rx.await.unwrap().unwrap());
     }
 
@@ -1897,7 +1904,7 @@ pub(crate) mod tests {
 
         assert!(region_ctxs[&failing_region].is_failed());
         drop(region_ctxs);
-        assert!(rx.await.unwrap().is_err());
+        check_build_entry_error(rx, failing_region).await;
     }
 
     #[tokio::test]
@@ -2010,6 +2017,24 @@ pub(crate) mod tests {
             "unexpected error: {source:?}"
         );
         assert_eq!(0, batches.get());
+    }
+
+    /// Checks that the waiter gets the error of building the WAL entry of `failing_region`.
+    async fn check_build_entry_error(
+        rx: oneshot::Receiver<Result<AffectedRows>>,
+        failing_region: RegionId,
+    ) {
+        let error = rx.await.unwrap().unwrap_err();
+        let Error::WriteGroup { source, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert!(
+            matches!(
+                source.as_ref(),
+                Error::BuildEntry { region_id, .. } if *region_id == failing_region
+            ),
+            "unexpected error: {source:?}"
+        );
     }
 
     async fn check_wal_failure(
