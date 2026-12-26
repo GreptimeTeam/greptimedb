@@ -2031,8 +2031,10 @@ impl RowGroupReaderBuilder {
         &self,
         mut build_ctx: RowGroupBuildContext<'_>,
     ) -> Result<ProjectedRecordBatchStream> {
-        if let Some(topk) = &self.time_topk {
-            build_ctx.row_selection = self.select_time_topk(topk, &build_ctx).await?;
+        if let Some(topk) = &self.time_topk
+            && let Some(selection) = self.select_time_topk(topk, &build_ctx).await?
+        {
+            build_ctx.row_selection = Some(selection);
         }
         let prefilter_ctx = self
             .prefilter_builder
@@ -2180,7 +2182,8 @@ impl RowGroupReaderBuilder {
     /// the time index can keep. A proven row strictly worse than the
     /// `fetch`-th best proven row of the selection is beaten by `fetch` rows
     /// that satisfy every filter, so it can't be among the first `fetch`.
-    /// Ties are kept for the other sort keys.
+    /// Ties are kept for the other sort keys. Returns `None` to keep the
+    /// selection.
     async fn select_time_topk(
         &self,
         topk: &TimeTopKRead,
@@ -2194,14 +2197,14 @@ impl RowGroupReaderBuilder {
         let len = self.parquet_meta.row_group(row_group_idx).num_rows() as u64;
         // The bitmap holds offsets below 2^32 only.
         if len == 0 || start + len > u64::from(u32::MAX) + 1 {
-            return Ok(build_ctx.row_selection.clone());
+            return Ok(None);
         }
         let proven = selection
             .rows
             .range_cardinality(start as u32..=(start + len - 1) as u32)
             as usize;
         if proven <= selection.fetch {
-            return Ok(build_ctx.row_selection.clone());
+            return Ok(None);
         }
         // At its peak the scratch space holds, per proven row of the row
         // group, its offset, time and sorted time, and the selectors of the
@@ -2214,7 +2217,7 @@ impl RowGroupReaderBuilder {
         let _reservation = match &self.memory_tracker {
             Some(tracker) => match tracker.try_reserve_optional(scratch) {
                 Some(reservation) => Some(reservation),
-                None => return Ok(build_ctx.row_selection.clone()),
+                None => return Ok(None),
             },
             None => None,
         };
@@ -2227,7 +2230,7 @@ impl RowGroupReaderBuilder {
         );
         let count = offsets.len();
         if count <= selection.fetch {
-            return Ok(build_ctx.row_selection.clone());
+            return Ok(None);
         }
         let select = |offsets: &mut dyn Iterator<Item = usize>| {
             let mut offsets = offsets.peekable();
