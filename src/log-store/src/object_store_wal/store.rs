@@ -8422,6 +8422,22 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// Grants the permission and counts the checks made on `thread`, which
+    /// leaves out those of the actor.
+    struct CountingIoPermit {
+        thread: std::thread::ThreadId,
+        checks: AtomicUsize,
+    }
+
+    impl ObjectStoreWalIoPermit for CountingIoPermit {
+        fn allows_object_store_io(&self) -> bool {
+            if std::thread::current().id() == self.thread {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+            }
+            true
+        }
+    }
+
     /// Leaves room in the append budget for `entry` alone.
     fn leave_budget_for(store: &ObjectStoreLogStore, entry: &Entry) {
         let taken = MAX_PENDING_APPEND_BYTES - entry.estimated_size();
@@ -8472,7 +8488,13 @@ mod tests {
     #[tokio::test]
     async fn test_store_append_over_the_whole_budget_goes_alone() {
         let _serialized = SERIALIZED.lock().await;
-        let (store, _, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let config = config(MIN_FLUSH_INTERVAL, 1);
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &config).await;
+        let permit = Arc::new(CountingIoPermit {
+            thread: std::thread::current().id(),
+            checks: AtomicUsize::new(0),
+        });
+        store.set_io_permit(permit.clone()).unwrap();
         let region_id = region(1);
         let before = store
             .submit_batch(vec![entry(&store, region_id, "a1")])
@@ -8483,11 +8505,27 @@ mod tests {
         let large = store
             .entry(data, 0, region_id, &provider(region_id))
             .unwrap();
+        let stalled = METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get();
+        let stalled_waits = METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS.get_sample_count();
         let mut large = store.submit_batch(vec![large]);
         assert!(futures::poll!(&mut large).is_pending());
         // The budget has room for this append, but the large one came first.
         let mut after = store.submit_batch(vec![entry(&store, region_id, "a3")]);
         assert!(futures::poll!(&mut after).is_pending());
+
+        // A timeout of a wait that has the permission changes nothing. A poll
+        // that checks the permission is one in which the wait timed out.
+        for waiting in [&mut large, &mut after] {
+            timeout(WAIT, async {
+                let checks = permit.checks.load(Ordering::SeqCst);
+                while permit.checks.load(Ordering::SeqCst) == checks {
+                    tokio::time::sleep(MIN_FLUSH_INTERVAL).await;
+                    assert!(futures::poll!(&mut *waiting).is_pending());
+                }
+            })
+            .await
+            .unwrap();
+        }
 
         create_before.send(true).unwrap();
         let before = timeout(WAIT, before).await.unwrap().unwrap();
@@ -8504,6 +8542,14 @@ mod tests {
         create_after.send(true).unwrap();
         let after = timeout(WAIT, after).await.unwrap().unwrap();
         assert_eq!(id(3, 1), after.last_entry_ids[&region_id]);
+        assert_eq!(
+            stalled + 2,
+            METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.get()
+        );
+        assert_eq!(
+            stalled_waits + 2,
+            METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS.get_sample_count()
+        );
         wait_until(|| store.append_budget.available_permits() == MAX_PENDING_APPEND_BYTES).await;
         store.stop().await.unwrap();
     }
