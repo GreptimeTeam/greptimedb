@@ -12004,12 +12004,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quoted-string"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a206a30ce37189d1340e7da2ee0b4d65e342590af676541c23a4f3959ba272e"
-
-[[package]]
 name = "quoted_printable"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13690,7 +13684,6 @@ dependencies = [
  "promql-parser",
  "prost 0.14.1",
  "query",
- "quoted-string",
  "rand 0.9.4",
  "rcgen",
  "regex",
