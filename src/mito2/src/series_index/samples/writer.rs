@@ -45,7 +45,6 @@ use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
-use crate::series_index::samples::codec::DecimalFit;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
@@ -1268,15 +1267,16 @@ impl FormatWriter for SamplesWriter {
 const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 
 /// Appends a null-free Float64 column as packed decimals or shuffled planes, whichever is
-/// smaller. Both are built only when the packed form does not settle it.
+/// smaller.
 fn pack_dense_float(
     values: &[f64],
     compressor: &mut zstd::bulk::Compressor<'_>,
     scratch: &mut BlockScratch,
 ) -> Result<PayloadReference> {
     let start = scratch.encoded.len();
-    let fit = codec::pack_decimal_float(values, &mut scratch.decimals, &mut scratch.packed);
-    if fit != DecimalFit::Smaller {
+    let decimal = codec::pack_decimal_float(values, &mut scratch.decimals, &mut scratch.packed);
+    // A block with a constant delta skips Zstd.
+    if !decimal || scratch.packed.len() > codec::LINEAR_DECIMAL_SIZE {
         codec::append_shuffled_float(values, &mut scratch.encoded);
         let payload = metadata::pack_chunk_tail(
             compressor,
@@ -1285,7 +1285,7 @@ fn pack_dense_float(
             start,
             SHUFFLED_FLOAT64_ENCODING,
         )?;
-        if fit == DecimalFit::Rejected || (payload.stored as usize) < scratch.packed.len() {
+        if !decimal || (payload.stored as usize) < scratch.packed.len() {
             return Ok(payload);
         }
         scratch.encoded.truncate(start);
@@ -1418,11 +1418,10 @@ mod tests {
     #[test]
     fn dense_floats_take_the_smaller_form() {
         let noisy = |i: u64| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 44) as f64;
-        let cases: [(&str, Vec<f64>, DecimalFit, u16); 5] = [
+        let cases: [(&str, Vec<f64>, u16); 7] = [
             (
                 "counter",
                 (0..2048).map(|i| (i * 50 + i * i % 97) as f64).collect(),
-                DecimalFit::Smaller,
                 DECIMAL_FLOAT64_ENCODING,
             ),
             (
@@ -1430,13 +1429,11 @@ mod tests {
                 (0..2048)
                     .map(|i| (i / 100 % 2 * (64 << 20)) as f64)
                     .collect(),
-                DecimalFit::Rejected,
                 SHUFFLED_FLOAT64_ENCODING,
             ),
             (
                 "single spike",
                 (0..2048).map(|i| f64::from(i == 1000)).collect(),
-                DecimalFit::Rejected,
                 SHUFFLED_FLOAT64_ENCODING,
             ),
             (
@@ -1447,18 +1444,22 @@ mod tests {
                         Some(*value)
                     })
                     .collect(),
-                DecimalFit::Unsure,
                 DECIMAL_FLOAT64_ENCODING,
             ),
             (
                 "random cycle",
                 (0..2048).map(|i| noisy(i % 8)).collect(),
-                DecimalFit::Unsure,
                 SHUFFLED_FLOAT64_ENCODING,
             ),
+            (
+                "alternating",
+                (0..2048).map(|i| (i % 2 * 512) as f64).collect(),
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+            ("constant", vec![0.25; 2048], DECIMAL_FLOAT64_ENCODING),
         ];
         let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
-        for (name, values, fit, encoding) in cases {
+        for (name, values, encoding) in cases {
             let mut scratch = BlockScratch::default();
             // The column follows others in the block buffer.
             scratch.encoded.extend([42; 13]);
@@ -1467,11 +1468,6 @@ mod tests {
             assert_eq!(13, payload.offset);
             assert_eq!([42; 13], scratch.encoded[..13]);
             assert_eq!(13 + payload.stored as usize, scratch.encoded.len());
-            assert_eq!(
-                fit,
-                codec::pack_decimal_float(&values, &mut Vec::new(), &mut Vec::new()),
-                "{name}"
-            );
             let mut planes = Vec::new();
             codec::append_shuffled_float(&values, &mut planes);
             let planes = compressor.compress(&planes).unwrap();

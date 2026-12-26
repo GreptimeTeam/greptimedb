@@ -413,6 +413,8 @@ fn interleave_bytes<const SHIFT: u32, const MASK: u64>(left: u64, right: u64) ->
 const DECIMAL_RUN: usize = 256;
 /// First value, smallest delta and bit width.
 const DECIMAL_RUN_HEADER: usize = 17;
+/// A block with a constant delta: the exponent and one header.
+pub(crate) const LINEAR_DECIMAL_SIZE: usize = 1 + DECIMAL_RUN_HEADER;
 /// Widest delta that one unaligned eight-byte read covers at any bit offset.
 const MAX_DELTA_BITS: usize = 56;
 /// Set beside the exponent when one run with a constant delta covers the whole block.
@@ -422,16 +424,6 @@ const POWERS_OF_TEN: [f64; 13] = [
 ];
 /// Scaled values below 2^53 are exact.
 const MAX_DECIMAL: u64 = 9_000_000_000_000_000;
-
-/// How the packed form of a block compares with shuffled planes under Zstd.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DecimalFit {
-    /// Some value is no short decimal, or repeated values make the planes much smaller.
-    Rejected,
-    /// Either form can be the smaller one.
-    Unsure,
-    Smaller,
-}
 
 /// Scales `values` to integers by the smallest power of ten that restores each of them bit for
 /// bit. NaNs, infinities and negative zeros have none.
@@ -462,29 +454,24 @@ fn put_decimal_header(out: &mut Vec<u8>, first: i64, min: i64, bits: usize) {
 
 /// Replaces `out` with a null-free block as bit-packed deltas of integers scaled by a power of
 /// ten: the exponent, then the header of every [`DECIMAL_RUN`] rows, then their deltas above the
-/// smallest one. `out` is complete unless the block is rejected.
-///
-/// Zstd spends a few bytes on each change of the value and next to nothing on repeats, while
-/// packing spends the widest delta of a run on every row. The packed size per change therefore
-/// tells which form is smaller, without compressing the block.
+/// smallest one. Returns false if some value is no short decimal.
 pub(crate) fn pack_decimal_float(
     values: &[f64],
     decimals: &mut Vec<i64>,
     out: &mut Vec<u8>,
-) -> DecimalFit {
+) -> bool {
     out.clear();
     let Some(exponent) = scale_decimals(values, decimals) else {
-        return DecimalFit::Rejected;
+        return false;
     };
     let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
     if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
         out.push(exponent | LINEAR_BLOCK);
         put_decimal_header(out, decimals[0], step, 0);
-        return DecimalFit::Smaller;
+        return true;
     }
     out.push(exponent);
     let mut packed = 0;
-    let mut changes = 0;
     let mut widths = Vec::with_capacity(decimals.len().div_ceil(DECIMAL_RUN));
     for run in decimals.chunks(DECIMAL_RUN) {
         // Scaled values stay below 2^53, so their differences cannot overflow.
@@ -493,7 +480,6 @@ pub(crate) fn pack_decimal_float(
             let delta = pair[1] - pair[0];
             min = min.min(delta);
             max = max.max(delta);
-            changes += usize::from(delta != 0);
         }
         if run.len() == 1 {
             (min, max) = (0, 0);
@@ -503,10 +489,6 @@ pub(crate) fn pack_decimal_float(
         packed += ((run.len() - 1) * bits).div_ceil(8);
         widths.push((min, bits));
     }
-    let size = out.len() + packed;
-    if size > 4 * changes + 32 {
-        return DecimalFit::Rejected;
-    }
     out.reserve(packed);
     for (run, (min, bits)) in decimals.chunks(DECIMAL_RUN).zip(widths) {
         pack_bits(
@@ -515,11 +497,7 @@ pub(crate) fn pack_decimal_float(
             out,
         );
     }
-    if size > changes + changes / 2 + 32 {
-        DecimalFit::Unsure
-    } else {
-        DecimalFit::Smaller
-    }
+    true
 }
 
 /// Reads a run header and refuses values that no encoder writes.

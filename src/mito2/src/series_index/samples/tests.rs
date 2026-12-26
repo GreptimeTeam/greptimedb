@@ -1092,10 +1092,11 @@ fn frozen_decimal_float_bytes() {
     ];
     for (values, bytes) in cases {
         let mut encoded = Vec::new();
-        assert_eq!(
-            codec::DecimalFit::Smaller,
-            codec::pack_decimal_float(&values, &mut Vec::new(), &mut encoded)
-        );
+        assert!(codec::pack_decimal_float(
+            &values,
+            &mut Vec::new(),
+            &mut encoded
+        ));
         assert_eq!(bytes, encoded);
         assert_eq!(
             values,
@@ -1135,8 +1136,10 @@ fn decimal_float_restores_every_range() {
     ];
     for (name, values) in cases {
         let mut bytes = Vec::new();
-        let fit = codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes);
-        assert_ne!(codec::DecimalFit::Rejected, fit, "{name}");
+        assert!(
+            codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes),
+            "{name}"
+        );
         let rows = values.len();
         if name.starts_with("widest") {
             assert_eq!(55, bytes[17]);
@@ -1189,10 +1192,11 @@ fn values_without_a_short_decimal_are_rejected() {
     ] {
         let mut values = vec![1.0; 64];
         values[40] = value;
-        assert_eq!(
-            codec::DecimalFit::Rejected,
-            codec::pack_decimal_float(&values, &mut Vec::new(), &mut Vec::new())
-        );
+        assert!(!codec::pack_decimal_float(
+            &values,
+            &mut Vec::new(),
+            &mut Vec::new()
+        ));
     }
 }
 
