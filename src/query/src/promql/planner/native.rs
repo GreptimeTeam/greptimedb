@@ -2698,7 +2698,7 @@ impl PromPlanner {
         // the routing fact once per table, before folding the tree from those occurrences.
         let placement = if spans_regions
             && !partial_candidate
-            && statement_kind == Some(FieldKind::Float)
+            && let Some(kind) = statement_kind
         {
             let mut routes = vec![SelectorRoute::default(); prepared.len()];
             let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
@@ -2745,7 +2745,7 @@ impl PromPlanner {
             }
             let candidates = single_bare_scan && subquery_root.is_none();
             if routes.iter().any(|route| route.whole_series) {
-                regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                regional_placement(&tree, &routes, kind, &runtime_source_tags, candidates)
                     .context(DataFusionPlanningSnafu)?
             } else {
                 None
@@ -2811,8 +2811,6 @@ impl PromPlanner {
         let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
             && (regional_pair_placed || !required_placement);
         let window_on_regions = single_bare_scan && placed_root;
-        // A regional pair is a root placement too: the regions evaluate the match, so its scans
-        // stay bare.
         let regional_scan = partial_on_regions || window_on_regions || regional_pair_placed;
         let per_source_inputs = !placed_root
             && (cross_table
@@ -2822,7 +2820,6 @@ impl PromPlanner {
                     && (any_partitioned
                         || required_placement
                         || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan)))));
-
         let any_split_series = !regional_scan && has_split_series;
         let per_source = prepared
             .iter()
@@ -3052,8 +3049,7 @@ impl PromPlanner {
             let direct_scans = !placed_operands
                 && !any_split_series
                 && !(per_source_inputs
-                    && ((spans_regions && statement_kind == Some(FieldKind::Float))
-                        || any_partitioned));
+                    && ((spans_regions && statement_kind.is_some()) || any_partitioned));
             let segment_bare_scans = if direct_scans {
                 Some(bare_scans.as_slice())
             } else {
@@ -3112,7 +3108,7 @@ impl PromPlanner {
         if window_on_regions {
             let [child] = children.as_slice() else {
                 return Err(DataFusionError::Internal(
-                    "a regional window over one bare scan reads one child".to_string(),
+                    "a direct evaluated frame over one bare scan reads one child".to_string(),
                 ))
                 .context(DataFusionPlanningSnafu);
             };
@@ -4547,6 +4543,14 @@ mod tests {
     }
 
     fn compiled_test_tree_with_fields(query: &str, fields: &[&str]) -> NativeTree {
+        compiled_test_tree_of_kind(query, fields, FieldKind::Float)
+    }
+
+    fn compiled_histogram_tree(query: &str) -> NativeTree {
+        compiled_test_tree_of_kind(query, &["v0"], FieldKind::Histogram)
+    }
+
+    fn compiled_test_tree_of_kind(query: &str, fields: &[&str], kind: FieldKind) -> NativeTree {
         let statement = promql_parser::parser::EvalStmt {
             expr: promql_parser::parser::parse(query).unwrap(),
             start: UNIX_EPOCH,
@@ -4568,7 +4572,7 @@ mod tests {
             &statement,
             &|_| Ok(Arc::clone(&schema)),
             SeriesOrdering::KeyThenTime,
-            Some(FieldKind::Float),
+            Some(kind),
         )
         .unwrap()
         .tree
@@ -5012,12 +5016,56 @@ mod tests {
                 keys_survive_metadata_drop: true,
                 ..Default::default()
             }];
-            let placement = regional_placement(&tree, &routes, &[], true)
+            let placement = regional_placement(&tree, &routes, FieldKind::Float, &[], true)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(
                 !placement.at_root(),
                 "`{query}` cuts its instant prefix as a regional producer and gathers above it"
+            );
+        }
+    }
+
+    /// A proven histogram tree places every per-series prefix its frames carry: the route keeps
+    /// each series complete in one region, and an evaluated frame carries both float and histogram
+    /// fields. Windows that record annotations stay on the frontend.
+    #[test]
+    fn regional_placement_publishes_histogram_tree_prefixes_and_keeps_boundaries() {
+        use promql::native::segment::{SelectorRoute, regional_placement};
+
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+            ..Default::default()
+        }];
+        for (query, at_root) in [
+            ("x", true),
+            ("last_over_time(x[5m])", true),
+            ("first_over_time(x[5m])", true),
+            ("histogram_count(x)", true),
+            ("histogram_count(x) * 2", true),
+            ("count_over_time(x[5m])", true),
+            ("timestamp(x)", true),
+            ("topk(1, count_over_time(x[5m]))", false),
+            ("histogram_quantile(0.9, x)", false),
+            ("topk(1, x)", false),
+            ("x * 2", false),
+        ] {
+            let tree = compiled_histogram_tree(query);
+            let placement =
+                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
+            let placement =
+                placement.unwrap_or_else(|| panic!("`{query}` has a placeable prefix: {tree}"));
+            assert_eq!(at_root, placement.at_root(), "`{query}`: {tree}");
+        }
+
+        for query in ["rate(x[5m])", "min_over_time(x[5m])", "deriv(x[5m])"] {
+            let tree = compiled_histogram_tree(query);
+            let placement =
+                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
+            assert!(
+                placement.is_none(),
+                "`{query}` records histogram annotations and stays on the frontend: {tree}"
             );
         }
     }

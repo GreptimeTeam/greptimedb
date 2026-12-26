@@ -2009,6 +2009,15 @@ fn assert_native_partition_output(
     );
 }
 
+/// The fused node `plan` is, rejecting any other operator.
+fn fused_series_exec(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> &promql::extension_plan::FusedSeriesExec {
+    plan.as_ref()
+        .downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+        .unwrap_or_else(|| panic!("the plan is a FusedSeriesExec, not {}", plan.name()))
+}
+
 /// The registrations the fused node's tree made, exactly as they were recorded.
 ///
 /// [`datafusion::physical_plan::ExecutionPlan::metrics`] leaves them out: a flat set cannot say
@@ -2016,9 +2025,7 @@ fn assert_native_partition_output(
 fn node_metric_set(
     plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) -> datafusion::physical_plan::metrics::MetricsSet {
-    plan.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
-        .unwrap_or_else(|| panic!("the plan is a FusedSeriesExec, not {}", plan.name()))
-        .node_metric_set()
+    fused_series_exec(plan).node_metric_set()
 }
 
 /// The columns of a result as (name, type, nullable).
@@ -3356,17 +3363,49 @@ impl NativeFusedObserver {
         self.1.lock().unwrap().clear();
     }
 
-    /// The one fused node the request just executed.
-    fn take(&self, context: &str) -> Arc<dyn ExecutionPlan> {
-        let mut captured = std::mem::take(&mut *self.0.lock().unwrap());
-        assert_eq!(
-            captured.len(),
-            1,
-            "`{context}`: the request executed {} fused nodes: {:?}",
-            captured.len(),
-            describe_nodes(&captured)
+    /// The regional frame producer of a statement whose per-series tree runs where its scan is
+    /// read.
+    ///
+    /// The producer runs the tree over the raw scan and publishes a `SeriesFrame`, while the
+    /// frontend rows consumer above it reads that frame as its evaluated input. Standalone shares
+    /// the installed plugin with its datanode's query engine, so a request that crosses this
+    /// boundary reports both nodes; the producer is returned because only it records the scan's
+    /// partition figures.
+    fn take_frame_producer(&self, context: &str) -> Arc<dyn ExecutionPlan> {
+        let captured = self.take_all(context);
+        let described = describe_nodes(&captured);
+        let (producers, consumers): (Vec<_>, Vec<_>) = captured
+            .into_iter()
+            .partition(|node| fused_series_exec(node).hands_over_series());
+        let ([producer], [consumer]) = (producers.as_slice(), consumers.as_slice()) else {
+            panic!(
+                "`{context}`: expected the regional frame producer and its rows consumer, got {} \
+                 producers and {} consumers: {described:?}",
+                producers.len(),
+                consumers.len()
+            );
+        };
+        assert!(
+            !promql::extension_plan::is_canonical_producer_exec(producer.as_ref()),
+            "`{context}`: expected the regional frame producer, got a canonical producer: {}",
+            describe_node(producer)
         );
-        captured.remove(0)
+        let producer_line = describe_node(producer);
+        assert!(
+            producer_line.contains("Instant:")
+                && producer_line.contains("Input: raw samples source=0")
+                && !producer_line.contains("evaluated samples"),
+            "`{context}`: the regional producer did not evaluate the selector over its raw scan: \
+             {producer_line}"
+        );
+        let consumer_line = describe_node(consumer);
+        assert!(
+            consumer_line.contains("Input: evaluated samples source=0")
+                && !consumer_line.contains("raw samples"),
+            "`{context}`: the rows consumer did not read the producer's evaluated frame: \
+             {consumer_line}"
+        );
+        Arc::clone(producer)
     }
 
     /// The fused node that ran the statement's own tree.
@@ -6419,7 +6458,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let first: Value = first.json().await;
     assert_eq!(first["data"]["result"][0]["histogram"][1]["count"], "5");
     assert_eq!(first["data"]["result"][0]["histogram"][1]["sum"], "10");
-    observer.take("histogram before flush");
+    observer.take_frame_producer("histogram before flush");
     tests_integration::test_util::execute_sql(
         instance.fe_instance(),
         "ADMIN FLUSH_TABLE('native_histogram_flush')",
@@ -6451,7 +6490,7 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let second: Value = second.json().await;
     assert_eq!(second["data"]["result"][0]["histogram"][1]["count"], "8");
     assert_eq!(second["data"]["result"][0]["histogram"][1]["sum"], "20");
-    observer.take("histogram after flush");
+    observer.take_frame_producer("histogram after flush");
 }
 
 pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
@@ -6518,8 +6557,10 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
         );
     }
     assert!(written.is_empty(), "missing series: {written:?}");
-    let fused = observer.take("histogram partitions");
-    let metrics = node_metric_set(&fused);
+    // The region runs the selector as a frame producer on the scan's partitions while the
+    // frontend consumer reads one assembled frame, so the partition figures are the producer's.
+    let producer = observer.take_frame_producer("histogram partitions");
+    let metrics = node_metric_set(&producer);
     let mut partitions = BTreeMap::new();
     let mut samples = BTreeMap::new();
     for metric in metrics.iter() {
@@ -6862,18 +6903,10 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
             (expected_count.to_string(), expected_sum.to_string()),
             "{query}: {body}"
         );
-        // Scalar arithmetic over a histogram drops the metadata labels, and the labels prove that
-        // drop here: the table binds one metric and carries no metadata label among its tags, so
-        // nothing is collected and the statement runs as one fused node. A shape whose drop is not
-        // proved - a rewrite that folds label sets, or a tag such as `__unit__` - keeps the pair a
-        // canonical merge lowers to, a producer that scales each partition's histograms and the
-        // consumer above the router. Either way every node is the fused route, and the scaled counts
-        // and sums asserted above are what proves the payload survived.
-        let fused = observer.take_all(query);
-        assert!(
-            (1..=2).contains(&fused.len()),
-            "{query}: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-        );
+        // The scalar binary stays on the frontend and its instant selector runs in the region as
+        // an evaluated frame, so the scaled counts and sums above prove the histogram payload
+        // survived the boundary.
+        observer.take_frame_producer(query);
     }
 
     // `2 / h` admits but has no histogram answer: the position is dropped, so the query succeeds
@@ -6891,16 +6924,9 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
         Some(0),
         "`2 / h` should drop the histogram position: {body}"
     );
-    // `2 / h` drops the histogram position and answers nothing, but it is still the same statement
-    // kind on the same drop: the labels prove that drop here, so nothing is collected and the
-    // statement runs as one fused node that scales each partition's histograms, drops them and
-    // answers the empty result. A shape whose drop is not proved keeps the producer/consumer pair a
-    // canonical merge lowers to, which is why either count is the route's own.
-    let fused = observer.take_all("histogram arithmetic: scalar over histogram");
-    assert!(
-        (1..=2).contains(&fused.len()),
-        "`2 / h`: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-    );
+    // `2 / h` drops the histogram position and answers nothing from the same scalar boundary: the
+    // region evaluates the selector and the frontend drops the frames' histograms.
+    observer.take_frame_producer("histogram arithmetic: scalar over histogram");
 }
 
 /// Executes a public PromQL request and checks the binary node actually used, without assuming how
@@ -7570,7 +7596,7 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
         bucket_counts.contains(&"3"),
         "bucket counts: {bucket_counts:?}"
     );
-    observer.take("remote-write native histogram selector");
+    observer.take_frame_producer("remote-write native histogram selector");
 }
 
 /// A statement that reads histograms and answers floats stays on the native route.

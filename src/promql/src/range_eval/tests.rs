@@ -5033,6 +5033,166 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
     );
 }
 
+/// Every [`RangeFunction`], one arm per variant so a variant added to the enum has to join the
+/// list.
+fn every_range_function() -> Vec<RangeFunction> {
+    use RangeFunction::*;
+    let functions = [
+        Rate,
+        Increase,
+        Delta,
+        Irate,
+        Idelta,
+        AvgOverTime,
+        MinOverTime,
+        MaxOverTime,
+        SumOverTime,
+        CountOverTime,
+        LastOverTime,
+        PresentOverTime,
+        StddevOverTime,
+        StdvarOverTime,
+        QuantileOverTime(0.5),
+        Resets,
+        Changes,
+        Deriv,
+        PredictLinear(1.0),
+        DoubleExponentialSmoothing {
+            smoothing: 0.5,
+            trend: 0.5,
+        },
+        FirstOverTime,
+        MadOverTime,
+        TsOfFirstOverTime,
+        TsOfLastOverTime,
+        TsOfMinOverTime,
+        TsOfMaxOverTime,
+    ];
+    for function in functions {
+        match function {
+            Rate
+            | Increase
+            | Delta
+            | Irate
+            | Idelta
+            | AvgOverTime
+            | MinOverTime
+            | MaxOverTime
+            | SumOverTime
+            | CountOverTime
+            | LastOverTime
+            | PresentOverTime
+            | StddevOverTime
+            | StdvarOverTime
+            | QuantileOverTime(_)
+            | Resets
+            | Changes
+            | Deriv
+            | PredictLinear(_)
+            | DoubleExponentialSmoothing { .. }
+            | FirstOverTime
+            | MadOverTime
+            | TsOfFirstOverTime
+            | TsOfLastOverTime
+            | TsOfMinOverTime
+            | TsOfMaxOverTime => {}
+        }
+    }
+    functions.to_vec()
+}
+
+/// One raw chunk holding a single histogram sample in the `/`-separated layout the generators
+/// write.
+fn histogram_chunk_text(
+    schema: &SeriesSchema,
+    ts: i64,
+    text: &str,
+    is_last: bool,
+) -> RawSeriesChunk {
+    let mut builder = HistogramBatchBuilder::new();
+    let index = builder.push(OwnedHistogram::parse(text).view()).unwrap();
+    let samples = Samples::try_from_histogram(
+        UInt32Array::from(vec![Some(index)]),
+        builder.finish().unwrap(),
+    )
+    .unwrap();
+    RawSeriesChunk::try_new(
+        schema,
+        Buffer::from(0u64.to_le_bytes().to_vec()),
+        Some(metric(0)),
+        RawTimestamps::try_new(ScalarBuffer::from(vec![ts])).unwrap(),
+        SeriesFields::try_from_vec(vec![samples]).unwrap(),
+        is_last,
+    )
+    .unwrap()
+}
+
+/// A range function outside [`RangeFunction::records_histogram_annotations`] records nothing over a
+/// window holding histograms, so a region that runs one drops no annotation.
+#[test]
+fn functions_outside_the_histogram_annotation_list_record_nothing() {
+    let schema = raw_schema(1);
+    // One exponential histogram and two histograms with custom buckets, whose bounds differ from
+    // each other and from the exponential layout.
+    let exponential = "0/0/0/4014000000000000/4014000000000000/0/0_1/4014000000000000///";
+    let custom = "-53/0/0/4018000000000000/4028000000000000/0/0_3/\
+                  4010000000000000,4014000000000000,4018000000000000///\
+                  4010000000000000,4024000000000000";
+    let other_custom = "-53/0/0/4018000000000000/4028000000000000/0/0_3/\
+                        4008000000000000,4010000000000000,4014000000000000///\
+                        4024000000000000,4034000000000000";
+    let rows = vec![(2_000, vec![Some(1.0)]), (3_000, vec![Some(2.0)])];
+    let mut mixed = vec![chunk(&rows, 1, 0, true)];
+    mix_in_histograms(&mut mixed, 0, &BTreeSet::from([1]));
+    let windows = [
+        ("a window of floats and histograms", mixed),
+        (
+            "histograms with exponential and custom buckets",
+            vec![
+                histogram_chunk_text(&schema, 2_000, exponential, false),
+                histogram_chunk_text(&schema, 3_000, custom, true),
+            ],
+        ),
+        (
+            "histograms with different custom buckets",
+            vec![
+                histogram_chunk_text(&schema, 2_000, custom, false),
+                histogram_chunk_text(&schema, 3_000, other_custom, true),
+            ],
+        ),
+    ];
+    for function in every_range_function() {
+        if function.records_histogram_annotations() {
+            continue;
+        }
+        for (what, chunks) in &windows {
+            let mut evaluator = RangeEvaluator::try_new(
+                &schema,
+                grid(3_000, 1_000, 1),
+                RangeWindow {
+                    range_ms: 2_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                function,
+            )
+            .unwrap();
+            let collector = common_query::promql_annotations::PromqlAnnotationCollector::default();
+            evaluator.set_annotations(Some(collector.clone()));
+            let _ = collect_chunks(&mut evaluator, chunks);
+            let mut warnings = Vec::new();
+            let mut infos = Vec::new();
+            collector.append_to(&mut warnings, &mut infos);
+            assert!(
+                warnings.is_empty() && infos.is_empty(),
+                "{function:?} over {what} recorded {warnings:?} and {infos:?}, which a region \
+                 running it would drop"
+            );
+        }
+    }
+}
+
 /// A parent grid of no points names no child point, with or without an `@` anchor, even when the
 /// anchor and offset overflow a non-empty fold offset.
 #[test]

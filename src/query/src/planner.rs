@@ -2498,6 +2498,191 @@ mod tests {
         ]
     }
 
+    /// The unified regional placement pushes a proven per-series prefix of a histogram statement,
+    /// including histogram-valued frames. Annotated windows, binaries with a histogram operand,
+    /// histogram rankings and whole-vector consumers stay on the frontend above the frames.
+    #[tokio::test]
+    async fn test_native_histogram_consumers_keep_their_prefix_and_boundaries() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = native_promql_query_ctx();
+
+        // (query, the regional producer's evaluated prefix, the frontend consumer above it,
+        //  the statement end; a root subquery is planned as the one-point instant query)
+        for (query, prefix, consumer, end) in [
+            (
+                "histogram_quantile(0.9, hist_metric)",
+                "Instant:",
+                Some("Vector: histogram_quantile 0.9"),
+                "10",
+            ),
+            ("hist_metric", "Instant:", None, "10"),
+            (
+                "topk(1, hist_metric)",
+                "Instant:",
+                Some("Vector: topk 1 by []"),
+                "10",
+            ),
+            (
+                "quantile(0.5, histogram_count(hist_metric))",
+                "Map: histogram_count",
+                Some("Aggregate: quantile 0.5"),
+                "10",
+            ),
+            (
+                "topk(1, histogram_count(hist_metric))",
+                "Map: histogram_count",
+                Some("Vector: topk 1 by []"),
+                "10",
+            ),
+            (
+                "count_over_time(hist_metric[5m])",
+                "Window: count_over_time",
+                None,
+                "10",
+            ),
+            (
+                "present_over_time(hist_metric[5m])",
+                "Window: present_over_time",
+                None,
+                "10",
+            ),
+            (
+                "last_over_time(hist_metric[5m])",
+                "Window: last_over_time",
+                None,
+                "10",
+            ),
+            (
+                "first_over_time(hist_metric[5m])",
+                "Window: first_over_time",
+                None,
+                "10",
+            ),
+            ("resets(hist_metric[5m])", "Window: resets", None, "10"),
+            ("changes(hist_metric[5m])", "Window: changes", None, "10"),
+            ("hist_metric * 2", "Instant:", Some("Binary: *"), "10"),
+            (
+                "max_over_time(histogram_quantile(0.9, hist_metric)[10m:1m])",
+                "Instant:",
+                Some("Window: max_over_time"),
+                "10",
+            ),
+            (
+                "max_over_time(histogram_count(hist_metric)[10m:1m])",
+                "Map: histogram_count",
+                Some("Window: max_over_time"),
+                "10",
+            ),
+            (
+                "histogram_count(hist_metric)[5m:1m]",
+                "Map: histogram_count",
+                Some("Input: evaluated samples"),
+                "0",
+            ),
+        ] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "0".to_string(),
+                    end: end.to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            let producer = fused
+                .iter()
+                .find(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(node.children(), [LogicalPlan::TableScan(_)])
+                })
+                .unwrap_or_else(|| panic!("{query}: the regional producer: {display}"));
+            assert!(
+                producer.tree().to_string().contains(prefix),
+                "{query}: the regional producer evaluates `{prefix}`: {display}"
+            );
+            if let Some(consumer) = consumer {
+                let rows = fused
+                    .iter()
+                    .find(|node| {
+                        node.format() == promql::extension_plan::FusedOutputFormat::PlainRows
+                    })
+                    .unwrap_or_else(|| panic!("{query}: the rows consumer: {display}"));
+                assert!(
+                    rows.tree().to_string().contains(consumer),
+                    "{query}: the frontend keeps `{consumer}`: {display}"
+                );
+            }
+        }
+
+        // A histogram-valued ranking is not a regional candidate: the frontend keeps the ranking
+        // over the histogram frame the region publishes.
+        let query = "topk(1, hist_metric)";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            topk_candidates(&plan).is_empty(),
+            "{query}: a histogram ranking is not a regional candidate: {display}"
+        );
+        let producer = fused_series_nodes(&plan)
+            .into_iter()
+            .find(|node| {
+                node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(node.children(), [LogicalPlan::TableScan(_)])
+            })
+            .unwrap_or_else(|| panic!("{query}: the histogram prefix producer: {display}"));
+        assert!(
+            !producer.tree().to_string().contains("Vector: topk"),
+            "{query}: the ranking stays on the frontend: {display}"
+        );
+
+        // An annotated histogram window stays on the frontend, and a consumer above it reads the
+        // raw source instead of evaluating the window in the regions.
+        for (query, window) in [
+            ("rate(hist_metric[5m])", "Window: rate"),
+            ("min_over_time(hist_metric[5m])", "Window: min_over_time"),
+            ("sum_over_time(hist_metric[5m])", "Window: sum_over_time"),
+            (
+                "histogram_quantile(0.9, rate(hist_metric[5m]))",
+                "Window: rate",
+            ),
+            ("topk(1, rate(hist_metric[5m]))", "Window: rate"),
+            ("absent(rate(hist_metric[5m]))", "Window: rate"),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert!(
+                !fused.iter().any(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(node.children(), [LogicalPlan::TableScan(_)])
+                }),
+                "{query}: an annotated histogram window publishes no bare-scan frame: {display}"
+            );
+            assert!(
+                fused
+                    .iter()
+                    .any(|node| node.tree().to_string().contains(window)),
+                "{query}: the frontend owns `{window}`: {display}"
+            );
+        }
+    }
+
     /// The region evaluates the entire pointwise chain, leaving only frame-to-row conversion
     /// on the frontend. Adding a new label preserves the original series keys.
     #[tokio::test]
@@ -2771,43 +2956,55 @@ mod tests {
                 .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
                 .build(),
         );
+        let cases: [(u32, &[&str]); 2] = [
+            (
+                1029,
+                &[
+                    "sum(rerouted_metric)",
+                    "topk(1, rerouted_metric)",
+                    "rate(rerouted_metric[5m])",
+                    "clamp_min(rate(rerouted_metric[5m]), 0.08)",
+                    "abs(rate(rerouted_metric[5m]))",
+                    "clamp_max(rate(rerouted_metric[5m]), 0.08)",
+                    "clamp_min(increase(rerouted_metric[5m]), 0.08)",
+                    "increase(rerouted_metric[5m])",
+                ],
+            ),
+            (
+                1027,
+                &["histogram_count(hist_metric)", "histogram_sum(hist_metric)"],
+            ),
+        ];
         let mut plans = Vec::new();
-        for query in [
-            "sum(rerouted_metric)",
-            "topk(1, rerouted_metric)",
-            "rate(rerouted_metric[5m])",
-            "clamp_min(rate(rerouted_metric[5m]), 0.08)",
-            "abs(rate(rerouted_metric[5m]))",
-            "clamp_max(rate(rerouted_metric[5m]), 0.08)",
-            "clamp_min(increase(rerouted_metric[5m]), 0.08)",
-            "increase(rerouted_metric[5m])",
-        ] {
-            let stmt = QueryLanguageParser::parse_promql(
-                &PromQuery {
-                    query: query.to_string(),
-                    start: "300".to_string(),
-                    end: "300".to_string(),
-                    step: "1s".to_string(),
-                    lookback: "300s".to_string(),
-                    alias: None,
-                },
-                &query_ctx,
-            )
-            .unwrap();
-            let plan = engine
-                .planner()
-                .plan(&stmt, query_ctx.clone())
-                .await
+        for &(table_id, queries) in &cases {
+            for &query in queries {
+                let stmt = QueryLanguageParser::parse_promql(
+                    &PromQuery {
+                        query: query.to_string(),
+                        start: "300".to_string(),
+                        end: "300".to_string(),
+                        step: "1s".to_string(),
+                        lookback: "300s".to_string(),
+                        alias: None,
+                    },
+                    &query_ctx,
+                )
                 .unwrap();
-            assert!(
-                !plan
-                    .display_indent()
-                    .to_string()
-                    .contains("RawSeriesSource"),
-                "{query}: {}",
-                plan.display_indent()
-            );
-            plans.push((query, plan));
+                let plan = engine
+                    .planner()
+                    .plan(&stmt, query_ctx.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    !plan
+                        .display_indent()
+                        .to_string()
+                        .contains("RawSeriesSource"),
+                    "{query}: {}",
+                    plan.display_indent()
+                );
+                plans.push((table_id, query, plan));
+            }
         }
         let topk_stmt = QueryLanguageParser::parse_promql(
             &PromQuery {
@@ -2843,7 +3040,7 @@ mod tests {
             .await
             .unwrap();
         let state = engine.engine_state().session_state();
-        for (query, plan) in &plans {
+        for (_, query, plan) in &plans {
             state
                 .create_physical_plan(plan)
                 .await
@@ -2865,54 +3062,67 @@ mod tests {
         assert_eq!(wires, [FrameContent::Evaluated]);
         state.create_physical_plan(&sql_plan).await.unwrap();
 
-        let split_by_time = TableRouteValue::physical(vec![
-            test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
-            test_region_route(1029, 2, Some(col("timestamp").gt_eq(Value::Int64(150_000)))),
-        ]);
-        backend
-            .put(
-                PutRequest::new()
-                    .with_key(TableRouteKey::new(1029).to_bytes())
-                    .with_value(split_by_time.try_as_raw_value().unwrap()),
-            )
-            .await
-            .unwrap();
-        routes
-            .invalidate(&[CacheIdent::TableId(1029)])
-            .await
-            .unwrap();
+        for &(table_id, _) in &cases {
+            let split_by_time = TableRouteValue::physical(vec![
+                test_region_route(
+                    table_id,
+                    1,
+                    Some(col("timestamp").lt(Value::Int64(150_000))),
+                ),
+                test_region_route(
+                    table_id,
+                    2,
+                    Some(col("timestamp").gt_eq(Value::Int64(150_000))),
+                ),
+            ]);
+            backend
+                .put(
+                    PutRequest::new()
+                        .with_key(TableRouteKey::new(table_id).to_bytes())
+                        .with_value(split_by_time.try_as_raw_value().unwrap()),
+                )
+                .await
+                .unwrap();
+            routes
+                .invalidate(&[CacheIdent::TableId(table_id)])
+                .await
+                .unwrap();
 
-        for (query, plan) in &plans {
-            let error =
-                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
-            assert_eq!(
-                error.status_code(),
-                StatusCode::RequestOutdated,
-                "{query}: {error}"
-            );
-            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{query}: {error}");
-        }
-        for plan in [&topk_plan, &sql_plan] {
-            let error =
-                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
-            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
-            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
-        }
+            for (_, query, plan) in plans.iter().filter(|(id, ..)| *id == table_id) {
+                let error =
+                    crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+                assert_eq!(
+                    error.status_code(),
+                    StatusCode::RequestOutdated,
+                    "{query}: {error}"
+                );
+                assert_eq!(error.retry_hint(), RetryHint::Retryable, "{query}: {error}");
+            }
+            if table_id == 1029 {
+                for plan in [&topk_plan, &sql_plan] {
+                    let error = crate::error::Error::from(
+                        state.create_physical_plan(plan).await.unwrap_err(),
+                    );
+                    assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+                    assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+                }
+            }
 
-        backend
-            .delete(&TableRouteKey::new(1029).to_bytes(), false)
-            .await
-            .unwrap();
-        routes
-            .invalidate(&[CacheIdent::TableId(1029)])
-            .await
-            .unwrap();
-        for (query, plan) in &plans {
-            let error = state.create_physical_plan(plan).await.unwrap_err();
-            assert!(
-                error.to_string().contains("Partition rule manager error"),
-                "{query}: {error}"
-            );
+            backend
+                .delete(&TableRouteKey::new(table_id).to_bytes(), false)
+                .await
+                .unwrap();
+            routes
+                .invalidate(&[CacheIdent::TableId(table_id)])
+                .await
+                .unwrap();
+            for (_, query, plan) in plans.iter().filter(|(id, ..)| *id == table_id) {
+                let error = state.create_physical_plan(plan).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("Partition rule manager error"),
+                    "{query}: {error}"
+                );
+            }
         }
     }
 
