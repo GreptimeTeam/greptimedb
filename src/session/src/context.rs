@@ -419,6 +419,7 @@ impl From<QueryContext> for api::v1::QueryContext {
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
+        strip_frontend_only_extensions(&mut extensions);
         if mutable_inner.read_preference != ReadPreference::Leader {
             extensions.insert(
                 READ_PREFERENCE_EXTENSION_KEY.to_string(),
@@ -721,6 +722,14 @@ impl QueryContext {
 
     pub fn extensions(&self) -> HashMap<String, String> {
         self.extensions.clone()
+    }
+
+    /// Returns extensions safe to send over RPCs or persist in cluster metadata,
+    /// stripping options consumed solely on the Frontend.
+    pub fn remote_extensions(&self) -> HashMap<String, String> {
+        let mut extensions = self.extensions.clone();
+        strip_frontend_only_extensions(&mut extensions);
+        extensions
     }
 
     /// Returns normalized query options from the request over session defaults.
@@ -1163,6 +1172,10 @@ impl ConfigurationVariables {
     }
 }
 
+fn strip_frontend_only_extensions(extensions: &mut HashMap<String, String>) {
+    extensions.retain(|key, _| !crate::query_options::is_frontend_only_query_option(key));
+}
+
 #[cfg(test)]
 mod test {
     use std::collections::HashMap;
@@ -1539,5 +1552,72 @@ mod test {
         let wire: api::v1::QueryContext = ctx.into();
         let restored = QueryContext::try_from(wire).unwrap();
         assert!(restored.memory_scope().is_none());
+    }
+
+    #[test]
+    fn test_frontend_join_options_stay_off_the_wire() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+        let names = [
+            "query.enable_join_scan_bounds",
+            "datafusion.optimizer.join_reordering",
+        ];
+        for name in names {
+            ctx.configuration_parameter()
+                .set_query_option(name, "false")
+                .unwrap();
+        }
+        ctx.configuration_parameter()
+            .set_query_option("query.enable_remote_dynamic_filter_pushdown", "false")
+            .unwrap();
+        let snapshot = ctx.query_option_snapshot().unwrap();
+        for name in names {
+            assert_eq!(snapshot.extension(name), Some("false"));
+        }
+        let remote = snapshot.remote_extensions();
+        for name in names {
+            assert!(!remote.contains_key(name));
+        }
+        assert_eq!(
+            remote
+                .get("query.enable_remote_dynamic_filter_pushdown")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        let wire: api::v1::QueryContext = snapshot.into();
+        for name in names {
+            assert!(!wire.extensions.contains_key(name));
+        }
+        assert_eq!(
+            wire.extensions
+                .get("query.enable_remote_dynamic_filter_pushdown")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        // Mixed-case direct request extensions must also be stripped.
+        let direct = QueryContextBuilder::default()
+            .set_extension(
+                "QUERY.ENABLE_JOIN_SCAN_BOUNDS".to_string(),
+                "true".to_string(),
+            )
+            .set_extension(
+                "DataFusion.Optimizer.Join_Reordering".to_string(),
+                "false".to_string(),
+            )
+            .set_extension("flow.return_region_seq".to_string(), "true".to_string())
+            .build();
+        let direct_remote = direct.remote_extensions();
+        assert!(
+            !direct_remote
+                .keys()
+                .any(|key| crate::query_options::is_frontend_only_query_option(key))
+        );
+        assert_eq!(
+            direct_remote
+                .get("flow.return_region_seq")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }
