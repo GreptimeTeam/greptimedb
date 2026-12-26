@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression coverage for the OTLP trace GitHub summary."""
+"""Regression coverage for the query regression GitHub summary."""
 
 import json
 import subprocess
@@ -82,6 +82,80 @@ class OtlpTraceSummaryTest(unittest.TestCase):
             result.stdout,
         )
         self.assertNotIn("### Query comparison", result.stdout)
+
+
+class RangeCacheSummaryTest(unittest.TestCase):
+    def render(self, report: dict) -> str:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            report_path = Path(tmpdir) / "query-regression-report.json"
+            report_path.write_text(json.dumps(report))
+            result = subprocess.run(
+                [sys.executable, str(SUMMARY), "--report", str(report_path)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        return result.stdout
+
+    def measurement(self, median: float, cache: dict | None) -> dict:
+        return {
+            "name": "selector_10d",
+            "latency_ms_median": median,
+            "latency_ms_p95": median + 10.0,
+            "range_cache": cache,
+        }
+
+    def comparison_report(self, base: dict, candidate: dict) -> dict:
+        return {
+            "status": "ok",
+            "case": {"name": "prom_remote_write_integer_counter"},
+            "scenario": {"kind": "prom_remote_write_then_query"},
+            "targets": [
+                {"name": "base", "status": "measured", "measurements": [base]},
+                {"name": "candidate", "status": "measured", "measurements": [candidate]},
+            ],
+            "thresholds": [],
+        }
+
+    def test_renders_cache_totals_and_every_iteration(self) -> None:
+        base = self.measurement(
+            100.0,
+            {
+                "hits_per_iteration": [9, 10],
+                "misses_per_iteration": [1, 0],
+                "total_hits": 19,
+                "total_misses": 1,
+                "unmeasured_iterations": 0,
+            },
+        )
+        candidate = self.measurement(
+            180.0,
+            {
+                "hits_per_iteration": [2, None],
+                "misses_per_iteration": [8, None],
+                "total_hits": 2,
+                "total_misses": 8,
+                "unmeasured_iterations": 1,
+            },
+        )
+        output = self.render(self.comparison_report(base, candidate))
+
+        self.assertIn("| Base hit/miss |", output)
+        self.assertIn("| 19/1 |", output)
+        # An iteration without counters stays visible as such instead of as 0/0.
+        self.assertIn("| 2/8 (1 without counters) |", output)
+        self.assertIn("### Range cache per iteration", output)
+        self.assertIn("| selector_10d | base | 9/1 10/0 |", output)
+        self.assertIn("| selector_10d | candidate | 2/8 ? |", output)
+        self.assertIn("+80.0%", output)
+
+    def test_measurement_without_cache_counters_renders_na(self) -> None:
+        output = self.render(
+            self.comparison_report(self.measurement(100.0, None), self.measurement(110.0, None))
+        )
+
+        self.assertIn("| N/A |", output)
+        self.assertNotIn("### Range cache per iteration", output)
 
 
 if __name__ == "__main__":
