@@ -21,9 +21,10 @@ use arrow_array::types::{
     UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef, GenericListArray, StructArray, new_null_array};
+use arrow_schema::extension::ExtensionType;
 use arrow_schema::{DataType, Field};
 use parquet_variant::{VariantPath, VariantPathElement};
-use parquet_variant_compute::{GetOptions, variant_get};
+use parquet_variant_compute::{GetOptions, VariantType, variant_get};
 use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
@@ -121,8 +122,15 @@ impl JsonArray<'_> {
 
     /// Projects a scalar field stored only in the JSON2 v2 remainder at `path`.
     ///
-    /// `path` holds already-parsed non-empty object key segments. Rows with a
-    /// null root or a missing path project as null.
+    /// The physical root must be a struct containing a Variant remainder and
+    /// any expanded fields. The path must be non-empty, with already-parsed
+    /// literal object keys (including empty strings). Expanded paths and paths
+    /// beneath expanded non-struct or Variant fields are rejected. Unexpanded
+    /// siblings under expanded structs are allowed. Rows with a null root or a
+    /// missing path project as null.
+    ///
+    /// A `Float32` target converts directly; a query's narrow projection through
+    /// `Float64` may round differently.
     pub fn project_remainder_path(&self, path: &[String], target: &DataType) -> Result<ArrayRef> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
@@ -133,6 +141,35 @@ impl JsonArray<'_> {
                 .context(AlignJsonArraySnafu {
                     reason: "JSON2 layout v2 root array must contain a remainder field",
                 })?;
+        if path.is_empty() {
+            return AlignJsonArraySnafu {
+                reason: "JSON2 remainder path must contain at least one segment",
+            }
+            .fail();
+        }
+        let mut fields = structs.fields();
+        for (i, segment) in path.iter().enumerate() {
+            let Some(child) = fields.iter().find(|field| {
+                field.name() == segment && (i > 0 || field.name() != JSON2_REMAINDER_FIELD_NAME)
+            }) else {
+                break;
+            };
+            if i + 1 == path.len() || child.extension_type_name() == Some(VariantType::NAME) {
+                return AlignJsonArraySnafu {
+                    reason: "JSON2 remainder path overlaps an expanded field",
+                }
+                .fail();
+            }
+            match child.data_type() {
+                DataType::Struct(children) => fields = children,
+                _ => {
+                    return AlignJsonArraySnafu {
+                        reason: "JSON2 remainder path overlaps an expanded field",
+                    }
+                    .fail();
+                }
+            }
+        }
         let variant_path = VariantPath::new(
             path.iter()
                 .map(|segment| VariantPathElement::field(segment.as_str()))
@@ -999,6 +1036,11 @@ mod test {
         let settings = JsonSettings::try_new(vec![], Some(0))?;
         let array = build_json2_v2(&settings, &[None, None])?;
         let field = json2_v2_field(&settings, array.data_type().clone());
+        assert!(
+            JsonArray::from(&array)
+                .project_remainder_path(&[], &DataType::Utf8View)
+                .is_err()
+        );
         for target in [DataType::Utf8View, DataType::UInt64, DataType::Boolean] {
             let extracted =
                 assert_remainder_path_matches_project_to_v2(&array, &field, &["n"], &target)?;
@@ -1034,7 +1076,7 @@ mod test {
             Some(json!({})),
             Some(json!({"hot": 1, "cold": "a"})),
             Some(json!({"hot": null, "cold": null})),
-            Some(json!({"nested": {"hot": "h", "cold": "b"}})),
+            Some(json!({"nested": {"hot": "h", "cold": "b", "!__remainder__!": "user value"}})),
             Some(json!({"nested": {"cold": "c"}})),
         ];
         let array = build_json2_v2(&settings, &values)?;
@@ -1072,6 +1114,62 @@ mod test {
         assert_eq!(Value::Null, nested_cold.try_get_value(3)?);
         assert_eq!(json!("b"), nested_cold.try_get_value(4)?);
         assert_eq!(json!("c"), nested_cold.try_get_value(5)?);
+        let nested_remainder_key = assert_remainder_path_matches_project_to_v2(
+            &array,
+            &field,
+            &["nested", JSON2_REMAINDER_FIELD_NAME],
+            &DataType::Utf8View,
+        )?;
+        assert_eq!(
+            json!("user value"),
+            JsonArray::from(&nested_remainder_key).try_get_value(4)?
+        );
+        let reserved_root = JsonArray::from(&array).project_remainder_path(
+            &[JSON2_REMAINDER_FIELD_NAME.to_string()],
+            &DataType::Utf8View,
+        )?;
+        assert_eq!(
+            Value::Null,
+            JsonArray::from(&reserved_root).try_get_value(4)?
+        );
+
+        let hot = vec!["hot".to_string()];
+        let nested_hot = vec!["nested".to_string(), "hot".to_string()];
+        let projected_hot = JsonArray::from(&array)
+            .project_to_v2(&field, &narrow_struct_type(&hot, &DataType::Int64))?;
+        let projected_nested_hot = JsonArray::from(&array).project_to_v2(
+            &field,
+            &narrow_struct_type(&nested_hot, &DataType::Utf8View),
+        )?;
+        assert_eq!(
+            json!({"hot": 1}),
+            JsonArray::from(&projected_hot).try_get_value(2)?
+        );
+        assert_eq!(
+            json!({"nested": {"hot": "h"}}),
+            JsonArray::from(&projected_nested_hot).try_get_value(4)?
+        );
+
+        for (path, target) in [
+            (hot, DataType::Int64),
+            (nested_hot, DataType::Utf8View),
+            (vec!["nested".to_string()], DataType::Utf8View),
+            (
+                vec!["hot".to_string(), "child".to_string()],
+                DataType::Utf8View,
+            ),
+            (
+                vec!["nested".to_string(), "hot".to_string(), "child".to_string()],
+                DataType::Utf8View,
+            ),
+        ] {
+            assert!(
+                JsonArray::from(&array)
+                    .project_remainder_path(&path, &target)
+                    .is_err(),
+                "expanded path {path:?}"
+            );
+        }
         Ok(())
     }
 
@@ -1140,6 +1238,27 @@ mod test {
             .project_remainder_path(&["n".to_string()], &DataType::Int64)
             .unwrap_err();
         assert!(error.to_string().contains("Arrow failed to compute"));
+
+        let fields = Fields::from(vec![
+            Arc::new(variant_field(JSON2_REMAINDER_FIELD_NAME, true)),
+            Arc::new(variant_field("expanded", true)),
+        ]);
+        let variant: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![
+                json_values_to_variant(&[Some(json!({}))])?,
+                json_values_to_variant(&[Some(json!({"user": 1}))])?,
+            ],
+            None,
+        ));
+        assert!(
+            JsonArray::from(&variant)
+                .project_remainder_path(
+                    &["expanded".to_string(), "user".to_string()],
+                    &DataType::Int64,
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

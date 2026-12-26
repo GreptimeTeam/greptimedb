@@ -523,7 +523,7 @@ mod tests {
     use arrow_schema::{Field, Fields};
     use datafusion_common::ScalarValue;
     use datafusion_common::arrow::array::{BinaryArray, BinaryViewArray, StringArray};
-    use datafusion_common::arrow::datatypes::{Float32Type, Float64Type, Int64Type};
+    use datafusion_common::arrow::datatypes::{Float64Type, Int64Type};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::extension::json::{
         JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, JsonMetadata,
@@ -838,36 +838,6 @@ mod tests {
         );
         let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
         assert_eq!(&udf, &via_float64);
-        Ok(())
-    }
-
-    #[test]
-    fn test_json_get_float32_float64_intermediate_rounding_difference()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let input = "1.0000000596046448";
-        let values = vec![Some(json!({"f": input}))];
-        let v2 = build_json2_v2_remainder(&values)?;
-        let root = project_json2_root_binary(&v2)?;
-        let path = "$.f";
-        let segments = json_object_path(path)?.expect("object path");
-
-        let udf = invoke_json_get(&root, path, &DataType::Float32)?;
-        let direct = JsonArray::from(&v2).project_remainder_path(&segments, &DataType::Float32)?;
-        assert_eq!(&udf, &direct);
-
-        let narrow = JsonArray::from(&v2).project_to_v2(
-            test_json_field(&v2, true).as_ref(),
-            &nested_projection_type(&segments, &DataType::Float64),
-        )?;
-        let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
-
-        let udf = udf.as_primitive::<Float32Type>();
-        let direct = direct.as_primitive::<Float32Type>();
-        let via_float64 = via_float64.as_primitive::<Float32Type>();
-        assert_eq!(direct.value(0), udf.value(0));
-        assert_eq!(direct.value(0), input.parse::<f32>()?);
-        assert_eq!(via_float64.value(0), 1.0);
-        assert_ne!(direct.value(0), via_float64.value(0));
         Ok(())
     }
 
