@@ -63,34 +63,12 @@ pub(crate) struct JsonLeafBinding {
 }
 
 impl JsonLeafBinding {
-    pub(crate) fn root_column_name(&self) -> &str {
-        &self.root_column_name
-    }
-
-    pub(crate) fn root_column_id(&self) -> ColumnId {
-        self.root_column_id
-    }
-
     pub(crate) fn leaf_index(&self) -> usize {
         self.leaf_index
     }
 
     pub(crate) fn leaf_type(&self) -> &ArrowDataType {
         &self.leaf_type
-    }
-
-    /// Returns whether the bound root still matches both metadata views.
-    pub(crate) fn validate_root(
-        &self,
-        sst_meta: &RegionMetadataRef,
-        expected_meta: Option<&RegionMetadata>,
-    ) -> bool {
-        let Some(column) = root_column(sst_meta, expected_meta, &self.root_column_name) else {
-            return false;
-        };
-        column.column_id == self.root_column_id
-            && column.semantic_type == SemanticType::Field
-            && column.column_schema.data_type.is_json2()
     }
 }
 

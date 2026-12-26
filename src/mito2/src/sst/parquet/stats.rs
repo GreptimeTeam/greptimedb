@@ -76,20 +76,6 @@ impl<'a, T> RowGroupPruningStats<'a, T> {
         self.bindings?.by_name(name)
     }
 
-    /// Gates a bound leaf through its root column's metadata identity and skip_fields rule.
-    fn validated_binding(&self, binding: &JsonLeafBinding) -> Option<()> {
-        let root_id = self.column_id_to_prune(binding.root_column_name())?;
-        if root_id != binding.root_column_id() {
-            return None;
-        }
-        binding
-            .validate_root(
-                self.read_format.metadata(),
-                self.expected_metadata.as_deref(),
-            )
-            .then_some(())
-    }
-
     /// Returns the column id of specific column name if we need to read it.
     /// Prefers the column id in the expected metadata if it exists.
     /// Returns None if skip_fields is true and the column is a Field.
@@ -204,7 +190,6 @@ impl<T: Borrow<RowGroupMetaData>> RowGroupPruningStats<'_, T> {
 impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_, T> {
     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            self.validated_binding(binding)?;
             return leaf_values_by_type(
                 self.row_groups,
                 binding.leaf_type(),
@@ -222,7 +207,6 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            self.validated_binding(binding)?;
             return leaf_values_by_type(
                 self.row_groups,
                 binding.leaf_type(),
@@ -244,7 +228,6 @@ impl<T: Borrow<RowGroupMetaData>> PruningStatistics for RowGroupPruningStats<'_,
 
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         if let Some(binding) = self.binding(&column.name) {
-            self.validated_binding(binding)?;
             return leaf_null_counts(self.row_groups, binding.leaf_index());
         }
         let column_id = self.column_id_to_prune(&column.name)?;
