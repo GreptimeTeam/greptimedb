@@ -20,7 +20,7 @@ from pathlib import Path
 
 from benchmark_resource_summary import render_resources
 
-TARGETS = ('greptimedb', 'clickhouse', 'victorialogs')
+TARGETS = ('greptimedb', 'clickhouse', 'victorialogs', 'elasticsearch', 'loki')
 
 
 def duration(ms):
@@ -94,6 +94,11 @@ def benchmark(root, targets):
     for t, s in summaries.items():
         lines.append(f'- **{t}**: {"passed" if s.get("passed") is True else "failed / unavailable"}; '
                      f'warmup/query: {cell(s.get("warmup_runs"))}; measured/query: {cell(s.get("measured_runs"))}.')
+        coverage = s.get('coverage', {})
+        if coverage.get('queries'):
+            lines += [f"  - Coverage: {coverage['counts']['passed']}/{coverage['total']} passed."]
+            lines += [f"  - {cell(q['query_id'])}: {cell(q['status'])}. {cell(q.get('reason'))}"
+                      for q in coverage['queries'] if q['status'] != 'passed']
     rows = []
     for qid in ids:
         for t, s in summaries.items():
@@ -111,6 +116,10 @@ def benchmark(root, targets):
     comparison = read(root / 'comparison.json')
     lines += ['', 'Cross-target comparison: ' + ('passed' if comparison.get('passed') is True else
                                                'failed' if comparison else 'not available / not run'), '']
+    extended = read(root / 'comparison-extended.json')
+    if extended:
+        status = 'passed' if extended.get('passed') is True else 'failed'
+        lines += [f"Extended comparison: {status}. Common passing queries: {cell(extended.get('common_count'))}.", '']
     lines += ['<details>', '<summary>EXPLAIN diagnostics (after measurement)</summary>', '']
     for t in targets:
         plans = read(result_dir(root, t) / 'query-plans.json')
@@ -218,7 +227,7 @@ def main():
     args = parser.parse_args()
     targets = args.targets.split(',')
     if not targets or any(t not in TARGETS for t in targets) or len(set(targets)) != len(targets):
-        parser.error('targets must be a comma-separated subset of greptimedb,clickhouse,victorialogs')
+        parser.error('targets must be a comma-separated subset of ' + ','.join(TARGETS))
     print((benchmark if args.section == 'benchmark' else lifecycle)(args.root, targets))
 
 
