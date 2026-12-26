@@ -207,24 +207,30 @@ fn emit_git_watch_list(repository: Option<&Repository>) {
     };
     let git_dir = repository.path();
 
-    for path in [
-        git_dir.join("HEAD"),
-        git_dir.join("index"),
-        git_dir.join("packed-refs"),
-    ] {
+    for path in [git_dir.join("HEAD"), git_dir.join("index")] {
         println!("cargo:rerun-if-changed={}", path.display());
+    }
+
+    // Linked worktrees share branch references and packed refs.
+    let common_dir = repository.commondir();
+    let packed_refs = common_dir.join("packed-refs");
+    if packed_refs.exists() {
+        println!("cargo:rerun-if-changed={}", packed_refs.display());
     }
 
     if let Some(head_ref) = repository
         .head()
         .ok()
         .and_then(|head| head.name().map(str::to_string))
-        .filter(|head_ref| head_ref.starts_with("refs/"))
+        .filter(|head_ref| head_ref.starts_with("refs/heads/"))
     {
-        println!(
-            "cargo:rerun-if-changed={}",
-            git_dir.join(head_ref).display()
-        );
+        let path = common_dir.join(head_ref);
+        // A packed branch gets a loose ref on the next commit.
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        } else if let Some(parent) = path.ancestors().find(|dir| dir.is_dir()) {
+            println!("cargo:rerun-if-changed={}", parent.display());
+        }
     }
 }
 
