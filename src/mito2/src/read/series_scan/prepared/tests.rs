@@ -655,6 +655,8 @@ async fn last_row_overlapping_ssts_skip_only_strictly_newer_series() {
 
 #[tokio::test]
 async fn witness_soft_cap_replays_in_order_and_releases_on_drop() {
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     for early_drop in [false, true] {
         let inputs = [1, 2, 3].map(|tsid| RawInput::FloatPut {

@@ -27,9 +27,7 @@ use std::time::Instant;
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{
-    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
-};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
@@ -48,6 +46,7 @@ use futures::{StreamExt, TryStreamExt};
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
+use store_api::memory_pool::is_unbounded;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
@@ -1345,8 +1344,7 @@ impl PreparedData {
                         .is_none_or(|column| column.semantic_type != SemanticType::Tag)
                 }) || (explicit_labels
                     // Tagged pages can reserve more memory than the per-series path.
-                    // A wrapper may report an infinite limit but enforce a parent budget.
-                    && scan_pool.is::<UnboundedMemoryPool>()
+                    && is_unbounded(scan_pool.as_ref())
                     && output_keeps_tag_dictionary(&context)
                     && !has_large_tag));
             let mut filtered_selection: Option<MemoryReservation> = None;
@@ -1532,7 +1530,7 @@ impl PreparedData {
                         (0..samples.len()).map(|_| None).collect();
                     // Only this pool cannot deny later reads while buffered siblings
                     // are live. Other pools must be able to retry before any output.
-                    let unbounded = scan_pool.as_ref().is::<UnboundedMemoryPool>();
+                    let unbounded = is_unbounded(scan_pool.as_ref());
                     let mut remaining = selection.clone();
                     let buffer_reservation = Arc::new(
                         MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),

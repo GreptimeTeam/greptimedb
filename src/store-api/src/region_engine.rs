@@ -31,7 +31,7 @@ use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::{EmptyRecordBatchStream, QueryMemoryTracker, SendableRecordBatchStream};
 use common_time::Timestamp;
 use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr};
 use datatypes::schema::SchemaRef;
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::logstore::entry;
+use crate::memory_pool::StripedUnboundedPool;
 use crate::metadata::RegionMetadataRef;
 use crate::region_request::{
     BatchRegionDdlRequest, RegionCatchupRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
@@ -725,7 +726,7 @@ impl Default for QueryScanContext {
     fn default() -> Self {
         Self {
             explain_verbose: false,
-            memory_pool: Arc::new(UnboundedMemoryPool::default()),
+            memory_pool: Arc::new(StripedUnboundedPool::default()),
         }
     }
 }
