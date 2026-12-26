@@ -1008,6 +1008,271 @@ fn frozen_shuffled_float_byte_planes() {
 }
 
 #[test]
+fn frozen_grid_time_bytes() {
+    // One row in 34 is 3 ms late and the last one 5 ms, so the distances take two bits.
+    let mut times: Vec<_> = (0..34).map(|row| 1_000 + row * 15_000).collect();
+    times[9] += 3;
+    times[33] += 5;
+    let (encoding, bytes) = codec::encode_time(&times);
+    let expected = [
+        &15_000i64.to_le_bytes()[..],
+        &1_000i64.to_le_bytes(),
+        &[2],
+        &3i64.to_le_bytes(),
+        &[0, 2, 0, 0, 2],
+        &[0b1000],
+    ]
+    .concat();
+    assert_eq!((GRID_TIME_ENCODING, expected), (encoding, bytes));
+}
+
+#[test]
+fn grid_times_round_trip_and_refuse_damage() {
+    let grid = |rows: i64| (0..rows).map(|row| row * 15_000).collect::<Vec<_>>();
+    let jitter = |row: usize| {
+        let mixed = (row * row + row) as i64;
+        mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15u64 as i64) >> 60
+    };
+    let mut late = grid(700);
+    late.iter_mut().step_by(7).for_each(|time| *time += 12);
+    let mut shaken = grid(700);
+    for (row, time) in shaken.iter_mut().enumerate() {
+        *time += jitter(row);
+    }
+    let mut first_off = grid(513);
+    first_off[0] -= 40;
+    first_off[512] += 9;
+    // The gap moves later rows of its run off the grid and leaves the next run on it.
+    let mut gap = grid(700);
+    gap.drain(250..253);
+    for times in [late, shaken, first_off, gap] {
+        let (encoding, bytes) = codec::encode_time(&times);
+        assert_eq!(GRID_TIME_ENCODING, encoding);
+        let decode = |bytes: &[u8]| codec::decode_numbers(bytes, encoding, times.len());
+        assert_eq!(
+            times,
+            decode(&bytes)
+                .unwrap()
+                .into_iter()
+                .map(|time| time as i64)
+                .collect::<Vec<_>>()
+        );
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(decode(&[&bytes[..], &[0]].concat()).is_err());
+        let run = bytes[16] as usize;
+        for (at, value) in [
+            // A step of about -2^62 breaks the order, 57 bits exceed the widest distance.
+            (7, 0xc0),
+            (16, if run == 0xff { 0xfe } else { 57 }),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[at] = value;
+            assert!(decode(&damaged).is_err());
+        }
+    }
+    // With a zero step these times stay in order and keep both ends of the block.
+    let mut times: Vec<_> = (0..256).collect();
+    times.push(300);
+    let (encoding, mut bytes) = codec::encode_time(&times);
+    assert_eq!(GRID_TIME_ENCODING, encoding);
+    bytes[0] = 0;
+    assert!(codec::decode_numbers(&bytes, encoding, times.len()).is_err());
+    // Times without a grid keep the older encoding.
+    let bursts: Vec<_> = (0..700i64).map(|row| row * row * 977).collect();
+    assert_eq!(2, codec::encode_time(&bursts).0);
+}
+
+fn pack_decimal(values: &[f64]) -> Option<Vec<u8>> {
+    let mut packer = codec::DecimalPacker::default();
+    let size = packer.prepare(values)?;
+    let mut bytes = Vec::new();
+    packer.append(&mut bytes);
+    assert_eq!(size, bytes.len());
+    Some(bytes)
+}
+
+fn decimal_planes(values: &[f64]) -> Vec<u8> {
+    let mut packer = codec::DecimalPacker::default();
+    packer.prepare(values).unwrap();
+    let mut bytes = Vec::new();
+    packer.append_planes(&mut bytes);
+    bytes
+}
+
+#[test]
+fn frozen_decimal_float_bytes() {
+    let header = |first: i64, min: i64, bits: u8| {
+        [&first.to_le_bytes()[..], &min.to_le_bytes(), &[bits]].concat()
+    };
+    let cases = [
+        (
+            vec![100.0, 150.0, 201.0, 250.0],
+            [vec![0, 0], header(100, 49, 2), vec![0x09]].concat(),
+        ),
+        (
+            vec![8193.0, 12289.0, 4097.0],
+            [vec![0, 12], header(8193, -2, 2), vec![0x03]].concat(),
+        ),
+        (
+            vec![0.75, 0.5, 0.25],
+            [vec![0x80 | 2], header(75, -25, 0)].concat(),
+        ),
+    ];
+    for (values, bytes) in cases {
+        assert_eq!(Some(&bytes), pack_decimal(&values).as_ref());
+        assert_eq!(
+            values,
+            codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
+        );
+    }
+}
+
+#[test]
+fn frozen_decimal_planes_bytes() {
+    let values = [81.93, 122.89, 40.97, 10526.73];
+    let bytes = [&[2, 12, 2][..], &8193i64.to_le_bytes(), &[2, 3, 0, 0, 0, 2]].concat();
+    assert_eq!(bytes, decimal_planes(&values));
+    assert_eq!(
+        values.to_vec(),
+        codec::decode_decimal_planes(&bytes, 4, 0..4).unwrap()
+    );
+}
+
+#[test]
+fn decimal_float_restores_every_range() {
+    let counter = |i: i64| (300_000 + i * 50 + (i * i) % 97) as f64;
+    let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let cases: [(&str, Vec<f64>); 8] = [
+        (
+            "whole pages above an odd start",
+            (0..700)
+                .map(|i| (7 + (i * i % 89 - 40) * 4096) as f64)
+                .collect(),
+        ),
+        ("counter", (0..700).map(counter).collect()),
+        (
+            "falling gauge",
+            (0..700).map(|i| (i % 13 * 3 - i) as f64 / 100.0).collect(),
+        ),
+        (
+            "nine digits",
+            (0..700).map(|i| (i * i % 89) as f64 / 1e9).collect(),
+        ),
+        ("reset", (0..700).map(|i| counter(i % 300)).collect()),
+        ("constant", vec![0.25; 700]),
+        ("last run holds one row", (0..513).map(counter).collect()),
+        (
+            "widest deltas in one run",
+            (0..768)
+                .map(|i| {
+                    if i < 256 {
+                        [8.9e15, -8.9e15, 0.0][i % 3]
+                    } else {
+                        i as f64
+                    }
+                })
+                .collect(),
+        ),
+    ];
+    for (name, values) in cases {
+        let bytes = pack_decimal(&values).expect(name);
+        let rows = values.len();
+        let linear = bytes[0] & 0x80 != 0;
+        let planes = (!linear).then(|| decimal_planes(&values));
+        if name.starts_with("widest") {
+            assert_eq!(55, bytes[18]);
+        }
+        for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
+            let decoded = codec::decode_decimal_float(&bytes, rows, selected.clone()).unwrap();
+            assert_eq!(bits(&values[selected.clone()]), bits(&decoded), "{name}");
+            if let Some(planes) = &planes {
+                let decoded = codec::decode_decimal_planes(planes, rows, selected.clone()).unwrap();
+                assert_eq!(bits(&values[selected]), bits(&decoded), "{name}");
+            }
+        }
+        // Damage is refused whichever rows are selected.
+        for damaged in [&bytes[..bytes.len() - 1], &[&bytes[..], &[0]].concat()] {
+            assert!(
+                codec::decode_decimal_float(damaged, rows, 0..1).is_err(),
+                "{name}"
+            );
+        }
+        // Exponent, high bytes of the first value and of the smallest delta, bit width. A block
+        // with a constant delta has no shift before them.
+        let header = usize::from(!linear);
+        for (at, value) in [
+            (0, bytes[0] | 0x7f),
+            (header + 8, 0x40),
+            (header + 16, 0x40),
+            (header + 17, 57),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[at] = value;
+            assert!(
+                codec::decode_decimal_float(&damaged, rows, 0..1).is_err(),
+                "{name} at {at}"
+            );
+        }
+        if let Some(planes) = planes {
+            for damaged in [&planes[..planes.len() - 1], &[&planes[..], &[0]].concat()] {
+                assert!(
+                    codec::decode_decimal_planes(damaged, rows, 0..1).is_err(),
+                    "{name}"
+                );
+            }
+            // Exponent, shift, number of planes, high byte of the first value.
+            for (at, value) in [(0, 13), (1, 56), (2, 8), (10, 0x40)] {
+                let mut damaged = planes.clone();
+                damaged[at] = value;
+                assert!(
+                    codec::decode_decimal_planes(&damaged, rows, 0..1).is_err(),
+                    "{name} at {at}"
+                );
+            }
+        }
+    }
+    // The smallest delta is in range, the values it leads to are not.
+    let values: Vec<_> = (0..32).map(|i| f64::from(i + i / 2)).collect();
+    let mut bytes = pack_decimal(&values).unwrap();
+    bytes[16] ^= 0x10;
+    assert!(codec::decode_decimal_float(&bytes, 32, 2..3).is_err());
+    let mut planes = decimal_planes(&values);
+    planes[1] = 53;
+    assert!(codec::decode_decimal_planes(&planes, 32, 2..3).is_err());
+    // A larger shift drops the high bits of the deltas and leaves values that are in range.
+    let wide = 1u64 << 32;
+    let values: Vec<_> = (0..64).map(|i| (i * wide + i / 2) as f64).collect();
+    let mut bytes = pack_decimal(&values).unwrap();
+    assert_eq!(0, std::mem::replace(&mut bytes[1], 32));
+    assert!(codec::decode_decimal_float(&bytes, 64, 0..64).is_err());
+    let values: Vec<_> = (0..64).map(|i| (i % 2 * (wide + 1)) as f64).collect();
+    let mut planes = decimal_planes(&values);
+    assert_eq!(0, std::mem::replace(&mut planes[1], 32));
+    assert!(codec::decode_decimal_planes(&planes, 64, 0..64).is_err());
+    // Each field is in range, the last value is not.
+    let linear = pack_decimal(&[0.0, 1e15]).unwrap();
+    assert!(codec::decode_decimal_float(&linear, 10, 0..1).is_err());
+}
+
+#[test]
+fn values_without_a_short_decimal_are_rejected() {
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    for value in [
+        -0.0,
+        f64::NAN,
+        stale,
+        f64::INFINITY,
+        1.0 / 3.0,
+        1e16,
+        5e-324,
+    ] {
+        let mut values = vec![1.0; 64];
+        values[40] = value;
+        assert_eq!(None, pack_decimal(&values));
+    }
+}
+
+#[test]
 fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
     let bits: Vec<_> = (1..=267u64)
         .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
@@ -1085,6 +1350,54 @@ async fn clipped_nullable_float_reads_keep_sequence_and_value_alignment() {
         let full = collect_rows(&full);
         assert_eq!(full, rows);
         assert_eq!(collect_rows(&clipped), full[1..4]);
+    }
+}
+
+#[tokio::test]
+async fn decimal_float_sst_round_trip() {
+    let mixed = |i: i64| {
+        let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as i64
+    };
+    let counter: Vec<_> = (0..2048i64).map(|i| i * 50 + i * i % 97).collect();
+    let random_steps: Vec<_> = (0..2048i64)
+        .scan(1_000_000_000, |value, i| {
+            *value += mixed(i) / 256;
+            Some(*value)
+        })
+        .collect();
+    for (values, encoding) in [
+        (counter, DECIMAL_PLANES_ENCODING),
+        (random_steps, DECIMAL_FLOAT64_ENCODING),
+    ] {
+        let store = store();
+        let meta = metadata();
+        let format = ColumnarSamplesFormat::default();
+        let rows: Vec<Sample> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (1, 7, i as i64, 1, 1, Some((v as f64).to_bits())))
+            .collect();
+        let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+        let (_, _, page, _) = root_page(&store, &handle).await;
+        let Page::Leaf(blocks) = page else {
+            panic!("expected a leaf");
+        };
+        assert_eq!(encoding, blocks[0].columns[3].payload.encoding);
+
+        let reader = format.reader(store, handle).await.unwrap();
+        for (start, end) in [(0, 2048), (300, 1301)] {
+            let mut request = full_request();
+            request.start = Some(start);
+            request.end = Some(end);
+            let batches = reader
+                .read(request)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(rows[start as usize..end as usize], collect_rows(&batches));
+        }
     }
 }
 
@@ -3058,21 +3371,18 @@ async fn malformed_framing_and_payload_corruption() {
     assert!(format.reader(store, bad).await.is_err());
 }
 
-/// Rewrites the stored root page so every field column carries an unknown codec, and returns a
-/// handle whose descriptor sizes match the rewritten bytes. Everything else stays valid.
-async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHandle {
+/// Rewrites the stored root page with edited blocks, and returns a handle whose descriptor sizes
+/// match the rewritten bytes. Everything else stays valid.
+async fn rewrite_blocks(
+    store: &ObjectStore,
+    handle: FileHandle,
+    edit: impl FnOnce(&mut [metadata::Block]),
+) -> FileHandle {
     let (manifest, mut trailer, page, mut bytes) = root_page(store, &handle).await;
     let Page::Leaf(mut blocks) = page else {
         panic!("the root page must be a leaf")
     };
-    let mut patched = 0;
-    for column in blocks.iter_mut().flat_map(|block| block.columns.iter_mut()) {
-        if column.role == 4 {
-            column.payload.encoding = 99;
-            patched += 1;
-        }
-    }
-    assert_eq!(1, patched, "the fixture must store one field column");
+    edit(&mut blocks);
     let start = trailer.root.payload.offset as usize;
     let encoded = Page::Leaf(blocks).encode();
     bytes.truncate(start);
@@ -3104,7 +3414,15 @@ async fn unknown_field_codec_can_only_be_skipped() {
         &[batch(&m, &[(1, 1, 100, 1, 1, Some(7))], false)],
     )
     .await;
-    let handle = unknown_field_codec(&store, handle).await;
+    let handle = rewrite_blocks(&store, handle, |blocks| {
+        let mut fields = blocks
+            .iter_mut()
+            .flat_map(|block| block.columns.iter_mut())
+            .filter(|column| column.role == 4);
+        fields.next().unwrap().payload.encoding = 99;
+        assert!(fields.next().is_none());
+    })
+    .await;
     let reader = format.reader(store, handle).await.unwrap();
     let timestamps = reader
         .read(request(&["ts"]))
@@ -3123,6 +3441,210 @@ async fn unknown_field_codec_can_only_be_skipped() {
         error.to_string().contains("samples column encoding"),
         "{error}"
     );
+}
+
+fn leaf_blocks(page: Page) -> Vec<metadata::Block> {
+    match page {
+        Page::Leaf(blocks) => blocks,
+        Page::Internal(_) => panic!("the root page must be a leaf"),
+    }
+}
+
+#[tokio::test]
+async fn equal_timestamps_share_one_payload() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Series 2 differs from the others in one timestamp that the lookup hash does not cover.
+    let rows = (0..3)
+        .flat_map(|id| {
+            (0..1024).map(move |i| {
+                let ts = i * 10 + i64::from(i % 7 == 0 || id == 2 && i == 1);
+                (1, id, ts, 1, 1, Some(id * 10_000 + i as u64))
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut handles = Vec::new();
+    for legacy in [false, true] {
+        let input = [batch(&m, &rows, true)];
+        let handle = build_samples(&format, &store, m.clone(), &input, legacy).await;
+        let (_, _, page, _) = root_page(&store, &handle).await;
+        let blocks = leaf_blocks(page);
+        assert!(blocks.iter().all(|block| block.shares_time()));
+        let times = blocks.iter().map(|block| block.columns[0].payload.offset);
+        let times = times.collect::<Vec<_>>();
+        assert_eq!(times[0], times[1]);
+        assert_ne!(times[0], times[2]);
+        assert_ne!(1, blocks[0].columns[0].payload.encoding);
+        handles.push(handle);
+    }
+    // One block per part: the parts have different timestamps at the same offset.
+    let parts = ColumnarSamplesFormat {
+        part_bytes: 1,
+        ..Default::default()
+    };
+    handles.push(build(&parts, &store, m.clone(), &[batch(&m, &rows, true)]).await);
+
+    for handle in handles {
+        let reader = format.reader(store.clone(), handle).await.unwrap();
+        for (start, end) in [(None, None), (Some(5), Some(5000))] {
+            let mut request = full_request();
+            (request.start, request.end) = (start, end);
+            let batches = reader.read(request).unwrap();
+            let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+            let expected = rows.iter().copied().filter(|row| {
+                start.is_none_or(|start| row.2 >= start) && end.is_none_or(|end| row.2 < end)
+            });
+            assert_eq!(expected.collect::<Vec<_>>(), collect_rows(&batches));
+        }
+    }
+}
+
+#[tokio::test]
+async fn timestamps_beyond_the_shared_limit_stay_with_their_block() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut rows = Vec::new();
+    for id in 0..100 {
+        let mut ts = 0;
+        for i in 0..2048 {
+            ts += rng.random_range(1..1i64 << 50);
+            rows.push((1, id, ts, 1, 1, Some(i)));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let blocks = leaf_blocks(page);
+    let shared = blocks.iter().filter(|block| block.shares_time()).count();
+    assert!(0 < shared && shared < blocks.len(), "{shared}");
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let batches = reader.read(full_request()).unwrap();
+    let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+    assert!(rows == collect_rows(&batches));
+}
+
+#[tokio::test]
+async fn damaged_shared_timestamp_references_are_errors() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..3)
+        .flat_map(|id| {
+            let points = if id == 2 { 20 } else { 40 };
+            (0..points).map(move |i| (1, id, i * i, 1, 1, Some(id)))
+        })
+        .collect::<Vec<_>>();
+    type Edit = fn(&mut [metadata::Block]);
+    let edits: [(&str, Edit); 6] = [
+        ("none", |_| {}),
+        ("own column", |b| {
+            b[1].columns[0].payload.offset = b[1].columns[3].payload.offset
+        }),
+        ("column of the next block", |b| {
+            b[1].columns[0].payload.offset = b[2].columns[1].payload.offset
+        }),
+        ("other timestamps", |b| {
+            b[1].columns[0].payload = b[2].columns[0].payload
+        }),
+        ("more timestamps with equal bounds", |b| {
+            b[2].columns[0].payload = b[0].columns[0].payload
+        }),
+        ("behind the payloads", |b| {
+            b[1].columns[0].payload.offset += 1 << 20
+        }),
+    ];
+    for (name, edit) in edits {
+        let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+        let handle = rewrite_blocks(&store, handle, edit).await;
+        let result = async {
+            let reader = format.reader(store.clone(), handle).await?;
+            reader.read(full_request())?.try_collect::<Vec<_>>().await
+        }
+        .await;
+        match result {
+            Ok(batches) => {
+                assert_eq!("none", name);
+                assert_eq!(rows, collect_rows(&batches));
+            }
+            Err(_) => assert_ne!("none", name),
+        }
+    }
+}
+
+/// Rows of `series` series with incompressible values that use `targets` different irregular
+/// timestamps in turn.
+fn scraped_rows(series: u64, targets: u64, points: i64) -> Vec<Sample> {
+    (0..series)
+        .flat_map(|id| {
+            let target = (id * 37 % targets) as i64;
+            (0..points).map(move |i| {
+                let jitter = i64::from((i * 31 + target) % 11 == 0);
+                let value = (id * 1_000_003 + i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                (1, id, i * 1000 + target + jitter, 1, 1, Some(value))
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn full_scan_reads_shared_timestamps_once() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // More targets than a stream keeps decoded, used again in later prefetch windows. The blocks
+    // keep the first window too far from the shared timestamps to read what lies between.
+    let rows = scraped_rows(400, 100, 256);
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (store, reads) = record_reads(store);
+    let path = sample_part_path(&handle, 0);
+    let group = part_groups(&store.read(&path).await.unwrap().to_vec()).remove(0);
+    let reader = format.reader(store, handle).await.unwrap();
+    reads.clear();
+    let batches = reader.read(full_request()).unwrap();
+    let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+    assert!(rows == collect_rows(&batches));
+    // Payloads cover the area without gaps, so reading each once adds up to its size.
+    let areas = group.areas();
+    let payload_bytes = reads
+        .take()
+        .iter()
+        .map(|(_, range)| (range.offset(), range.offset() + range.size().unwrap()))
+        .filter(|(start, _)| (areas.payload_start..areas.payload_end).contains(start))
+        .map(|(start, end)| end.min(areas.payload_end) - start)
+        .sum::<u64>();
+    assert_eq!(areas.payload_end - areas.payload_start, payload_bytes);
+}
+
+#[tokio::test]
+async fn larger_memory_pools_do_not_fail_scans_that_smaller_ones_admit() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = scraped_rows(100, 80, 512);
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    for projection in [&["ts"][..], &["ts", "field_0"]] {
+        let mut admitted = false;
+        for capacity in (16 * 1024..1024 * 1024).step_by(8 * 1024) {
+            let pool = Arc::new(GreedyMemoryPool::new(capacity));
+            let mut request = request(projection);
+            request.memory_pool = Some(pool.clone());
+            let result = reader.read(request).unwrap();
+            let result = result.try_collect::<Vec<_>>().await;
+            assert_eq!(0, pool.reserved());
+            assert!(result.is_ok() || !admitted, "{projection:?} {capacity}");
+            admitted |= result.is_ok();
+        }
+        assert!(admitted, "{projection:?}");
+    }
 }
 
 #[tokio::test]
@@ -3893,19 +4415,13 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .unwrap();
     assert!(batches.is_empty());
     assert_eq!(2, creations.load(Ordering::Relaxed));
-    // Anchor the timestamp read by provenance rather than by position: the timestamp chunk is
-    // the first chunk of a part, so its read starts at the payload header. Positional indexing
-    // would silently point at the key-area read instead.
-    let timestamp_read = {
+    {
         let reads = reads.take();
-        // Only the first part reads its root, key frames, and timestamps.
+        // Only the first part reads its root, key frames, and timestamps. The other columns
+        // start at the payload header.
         assert_eq!(4, reads.len());
-        reads
-            .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
-            .cloned()
-            .expect("the timestamp chunk must be read")
-    };
+        assert!(reads.iter().all(|(_, range)| range.offset() != HEADER_SIZE));
+    }
 
     reads.clear();
     let mut partial = full_request();
@@ -3922,11 +4438,10 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     let partial_reads = reads.take();
     // Both blocks are fetched whole.
     assert_eq!(8, partial_reads.len());
-    let payload = partial_reads
+    let payloads = partial_reads
         .iter()
-        .find(|(_, range)| range.offset() == HEADER_SIZE)
-        .unwrap();
-    assert!(payload.1.size() > timestamp_read.1.size());
+        .filter(|(_, range)| range.offset() == HEADER_SIZE);
+    assert_eq!(2, payloads.count());
 
     // Pools that admit the prefetch but not the decoded block fall back to reading it again.
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -3961,7 +4476,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    // Incompressible values separate consecutive timestamp chunks by more
+    // Incompressible values separate consecutive sequence chunks by more
     // than the selective read gap.
     let mut rng = StdRng::seed_from_u64(42);
     let mut rows = Vec::new();
@@ -3974,7 +4489,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     let (store, reads) = record_reads(store);
     let reader = format.reader(store, handle).await.unwrap();
 
-    let all = request(&["ts"]);
+    let all = request(&["ts", SEQUENCE]);
     let mut bounded = all.clone();
     bounded.start = Some(0);
     bounded.end = Some(1024);
@@ -4006,7 +4521,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
         first.1.size().unwrap()
     };
 
-    // A selective read stops after the first timestamp chunk. A full
+    // A selective read stops after the first sequence chunk. A full
     // scan reaches the next block in that same physical read.
     let selective_size = first_read_size(table, 4, 1024).await;
     for (req, series, points, coalesced) in [
@@ -4114,10 +4629,10 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
             .find(|(_, range)| range.offset() == HEADER_SIZE)
             .expect("the initial payload window must be read");
         let window_size = window.size().unwrap() as usize;
-        // One row per block and four payload columns: 8 + 8 + 1 + 8 bytes each. A read that
+        // One row per block and three payload columns: 8 + 1 + 8 bytes each. A read that
         // spans the whole 128-block window is far larger than a single block's columns.
         assert!(
-            window_size >= 128 * (8 + 8 + 1 + 8),
+            window_size >= 128 * (8 + 1 + 8),
             "the anchored read must be the initial 128-block window, not one block: {window_size}"
         );
         (
@@ -4155,18 +4670,19 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
         .unwrap();
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
-    // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(2, reads.take().len());
+    // leaf that owns both selected blocks, one payload window and the shared timestamps behind
+    // all blocks are fetched.
+    assert_eq!(3, reads.take().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    // The first pool rejects read-ahead outright. The second admits the first 128-block,
-    // four-column window but leaves no room for block decoding. Both also hold the part's
-    // retained exact keys, which are charged to the scan pool before the window is attempted:
-    // 260 series x (key bytes + the struct + allocator rounding).
+    // The first pool rejects read-ahead outright. The second admits the first window, three columns
+    // of 128 blocks and 16 bytes of shared timestamps, but leaves no room for block decoding. Both
+    // also hold the part's retained exact keys, which are charged to the scan pool before the
+    // window is attempted: 260 series x (key bytes + the struct + allocator rounding).
     let keys_bytes = 260 * (new_sparse_primary_key(&["a", "b"], &m, 1, 0).len() + 32 + 64);
     for capacity in [
         64 * 1024,
-        2 * first_window_bytes + 128 * 4 * 256 + keys_bytes,
+        2 * (first_window_bytes + 16) + (128 * 3 + 1) * 256 + keys_bytes,
     ] {
         reads.clear();
         let pool = Arc::new(GreedyMemoryPool::new(capacity));
@@ -4247,8 +4763,10 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
         block_rows: 1024,
         ..Default::default()
     };
+    // Not a short decimal, which would be bit-packed instead of compressed.
+    let value = (1.0f64 / 3.0).to_bits();
     let rows: Vec<_> = (0..4096)
-        .map(|index| (1, 7, index as i64, 1, 1, Some(0)))
+        .map(|index| (1, 7, index as i64, 1, 1, Some(value)))
         .collect();
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, false)]).await;
     let manifest = manifest(&store, &handle).await;

@@ -108,6 +108,7 @@ reject the new layout names.
 series_blocks_id
 [group start]
     timestamp / sequence / operation / value chunks
+    shared timestamp chunks
     descriptor pages [leaf … | root if depth = 2]
 [group end]
 
@@ -142,6 +143,13 @@ the table ID (u32), TSID (u64), time bounds, ordinal,
 row count, and column descriptors. Each column descriptor records the
 role, column ID, payload reference, and null count.
 
+Blocks of a group with equal timestamps reference one timestamp chunk, which lies
+behind the chunks of all blocks and before `payload_end`. A block uses a shared
+chunk when its timestamp offset is larger than the offset of its next column.
+Otherwise its timestamps precede its other columns, as in files of older versions
+and in groups with more than 1 MiB of distinct timestamp chunks. The other columns
+of a block are contiguous and follow the order of the blocks.
+
 Legacy `series_blocks` descriptors include a key offset (u64) and length (u32)
 immediately after the TSID. The key frames lie between the column payloads and
 the descriptor pages. Their stored lengths (u32 each) precede the frame bytes.
@@ -151,14 +159,54 @@ stored length equals its logical length and Zstd-compressed otherwise.
 
 | Column | Encoding ID and representation |
 | --- | --- |
-| Timestamp | 1 constant step, 2 delta of delta |
+| Timestamp | 1 constant step, 2 delta of delta, 11 grid |
 | Sequence | 3 constant, 4 delta |
-| Float64 | 5 nullable XOR, 9 byte-shuffled |
+| Float64 | 5 nullable XOR, 9 byte-shuffled, 10 packed decimal deltas, 12 decimal delta planes |
 | Operation | 6 constant, 7 raw |
 | Native histogram | 8 Arrow struct encoded by child |
 
-Dense null-free Float64 chunks of at least 32 rows use encoding 9. The
-chunk stores eight little-endian byte planes. Each plane contains one byte
+Encoding 11 stores increasing timestamps that mostly fall on a fixed grid, in at
+most one byte per row and without Zstd. A step (i64) is followed by runs of 256 rows:
+
+| Run part | Fields in byte order |
+| --- | --- |
+| Base | Time of the first row on the grid i64 |
+| Width | u8, up to 56, or 0xff when every row is on the grid and nothing follows |
+| Smallest distance | i64 |
+| Bitmap | One bit per row off `base + row * step`, lowest bit first |
+| Distances | One per set bit, minus the smallest, packed lowest bit first and padded to a byte |
+
+Dense null-free Float64 chunks of at least 32 rows use encoding 9, 10 or 12.
+
+Encodings 10 and 12 apply when one exponent from 0 to 12 turns every value into an
+integer below 9e15 that restores the exact bits after division by that power of
+ten. Other chunks use encoding 9. Both store the deltas of these integers, shifted
+right by the number of low zero bits that all deltas of the chunk share. The shift
+and the bits of a shifted delta take at most 56 bits together. The writer
+uses encoding 12 when it takes at least a fifth less than encoding 10, and always
+uses encoding 10 for a constant delta.
+
+Encoding 10 is stored without Zstd. The exponent and the shift are followed by one
+header per run of 256 rows, then by the packed deltas of all runs:
+
+| Part | Fields in byte order |
+| --- | --- |
+| Exponent | u8, bit 7 set for a constant delta |
+| Shift | u8, up to 55, absent for a constant delta |
+| Run header | First integer i64, smallest shifted delta i64, bit width u8 (up to 56) |
+| Run deltas | `rows - 1` shifted deltas minus the smallest one, lowest bit first, padded to a byte |
+
+With bit 7 set, one header with bit width 0 covers the whole chunk and no deltas
+follow. A run decodes without the others.
+
+Encoding 12 has one header for the chunk:
+
+| Part | Fields in byte order |
+| --- | --- |
+| Header | Exponent u8, shift u8 (up to 55), number of planes u8 (up to 7), first integer i64 |
+| Planes | `rows - 1` bytes each, one per delta, from the least significant byte. A delta is shifted first, then zigzag-encoded |
+
+Encoding 9 stores eight little-endian byte planes. Each plane contains one byte
 per row, ordered from the least to the most significant byte.
 
 ### Arrow IPC pages

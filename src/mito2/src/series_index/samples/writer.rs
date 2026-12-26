@@ -15,6 +15,8 @@
 //! Streaming sample writing with bounded blocks and owned outputs.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -47,12 +49,15 @@ use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
-use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
+use crate::series_index::samples::metadata::{
+    self, Block, Column, KeyRef, Page, PageReference, PayloadReference,
+};
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MemorySamplePart, MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
-    invalid, require, valid_rows, validate_narthex_metadata,
+    ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
+    MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part,
+    PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema, TimestampColumn,
+    TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
+    validate_narthex_metadata,
 };
 use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
@@ -223,8 +228,73 @@ impl SampleBuffer {
 #[derive(Default)]
 struct BlockScratch {
     nullable: Vec<Option<u64>>,
+    decimals: codec::DecimalPacker,
     encoded: Vec<u8>,
+    /// Timestamps written with their block because the shared area is full.
+    time: Vec<u8>,
     compressed: Vec<u8>,
+}
+
+/// Distinct timestamps of the pending group up to a size limit, written behind its blocks. Series of
+/// one scrape target have the same ones.
+#[derive(Default)]
+struct SharedTimes {
+    encoded: Vec<u8>,
+    /// Row count and payload by a hash of a few timestamps.
+    payloads: HashMap<u64, (usize, PayloadReference)>,
+}
+
+impl SharedTimes {
+    /// Irregular timestamps repeat too rarely to buffer more of them.
+    const LIMIT: usize = 1024 * 1024;
+    /// Added to offsets in `encoded` until the group is written.
+    const PENDING: u64 = 1 << 63;
+
+    /// Refers to equal timestamps of an earlier block or encodes them. Appends them to `own` when
+    /// the shared area is full.
+    fn place(
+        &mut self,
+        times: &[i64],
+        compressor: &mut zstd::bulk::Compressor<'_>,
+        own: &mut Vec<u8>,
+        compressed: &mut Vec<u8>,
+    ) -> Result<PayloadReference> {
+        let mut hasher = DefaultHasher::new();
+        times.len().hash(&mut hasher);
+        times.last().hash(&mut hasher);
+        for time in times.iter().step_by((times.len() / 16).max(1)) {
+            time.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        if let Some(&(rows, payload)) = self.payloads.get(&hash)
+            && rows == times.len()
+        {
+            let at = payload.offset as usize;
+            let bytes = payload.unpack(&self.encoded[at..at + payload.stored as usize])?;
+            let stored = codec::decode_numbers(&bytes, payload.encoding, rows)?;
+            if stored.iter().zip(times).all(|(&a, &b)| a as i64 == b) {
+                return Ok(PayloadReference {
+                    offset: payload.offset + Self::PENDING,
+                    ..payload
+                });
+            }
+        }
+        let shared = self.encoded.len() < Self::LIMIT;
+        let out = if shared { &mut self.encoded } else { own };
+        let start = out.len();
+        let encoding = codec::append_time(times, out);
+        let mut payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+        if shared {
+            self.payloads.insert(hash, (times.len(), payload));
+            payload.offset += Self::PENDING;
+        }
+        Ok(payload)
+    }
+
+    fn clear(&mut self) {
+        self.encoded.clear();
+        self.payloads.clear();
+    }
 }
 
 #[derive(Default)]
@@ -349,6 +419,7 @@ pub(crate) struct SamplesWriter {
     /// Exact keys for the active group. Pending blocks reference offsets
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
+    times: SharedTimes,
     /// Cache decisions of the series index this writer feeds.
     selection: SeriesSelection,
     /// Rows appended to the series index, ignoring skipped ones.
@@ -495,6 +566,7 @@ impl SamplesWriter {
             group_rows: 0,
             group_blocks: 0,
             keys: Vec::new(),
+            times: SharedTimes::default(),
             selection: SeriesSelection::disabled(),
             index_rows: 0,
             failed: false,
@@ -1004,7 +1076,6 @@ impl SamplesWriter {
             &mut self.compressor,
             &mut self.scratch,
         )?;
-        self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
         let key_len = key_len as u64;
         self.ordinal = self
@@ -1047,13 +1118,23 @@ impl SamplesWriter {
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
-        for column in &mut block.columns {
+        self.scratch.time.clear();
+        let time = self.times.place(
+            &self.rows.timestamps,
+            &mut self.compressor,
+            &mut self.scratch.time,
+            &mut self.scratch.compressed,
+        )?;
+        self.rows.clear();
+        let shared = usize::from(time.offset >= SharedTimes::PENDING);
+        block.columns[0].payload = time;
+        for column in &mut block.columns[shared..] {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
         }
-        self.output_buffer
-            .write(&mut self.outputs, &self.scratch.encoded)
-            .await?;
+        for bytes in [&self.scratch.time, &self.scratch.encoded] {
+            self.output_buffer.write(&mut self.outputs, bytes).await?;
+        }
         if !self.manifest.schema.layout.by_id() {
             if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
                 block.key = previous.key;
@@ -1082,7 +1163,8 @@ impl SamplesWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing sample leaf"))?
             .push(block);
-        if self.position.saturating_add(self.keys.len() as u64) >= self.options.part_bytes {
+        let pending = (self.keys.len() + self.times.encoded.len()) as u64;
+        if self.position.saturating_add(pending) >= self.options.part_bytes {
             self.finish_part().await?;
         }
         Ok(())
@@ -1106,6 +1188,19 @@ impl SamplesWriter {
     async fn finish_group(&mut self) -> Result<()> {
         if self.leaves.is_empty() {
             return Ok(());
+        }
+        if !self.times.encoded.is_empty() {
+            for block in self.leaves.iter_mut().flatten() {
+                let offset = &mut block.columns[0].payload.offset;
+                if *offset >= SharedTimes::PENDING {
+                    *offset = *offset - SharedTimes::PENDING + self.position;
+                }
+            }
+            self.output_buffer
+                .write(&mut self.outputs, &self.times.encoded)
+                .await?;
+            self.position += self.times.encoded.len() as u64;
+            self.times.clear();
         }
         let payload_end = self.position;
         let logical_key_end = payload_end
@@ -1260,7 +1355,41 @@ impl FormatWriter for SamplesWriter {
         self.outputs.cleanup().await
     }
 }
-const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
+const MIN_DENSE_FLOAT_ROWS: usize = 32;
+
+/// Appends a null-free Float64 column. Values that are no short decimals keep their raw byte
+/// planes.
+fn pack_dense_float(
+    values: &[f64],
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    scratch: &mut BlockScratch,
+) -> Result<PayloadReference> {
+    let start = scratch.encoded.len();
+    let mut pack = |encoded: &mut Vec<u8>, encoding| {
+        metadata::pack_chunk_tail(
+            compressor,
+            encoded,
+            &mut scratch.compressed,
+            start,
+            encoding,
+        )
+    };
+    let Some(packed) = scratch.decimals.prepare(values) else {
+        codec::append_shuffled_float(values, &mut scratch.encoded);
+        return pack(&mut scratch.encoded, SHUFFLED_FLOAT64_ENCODING);
+    };
+    if packed != codec::LINEAR_DECIMAL_SIZE {
+        scratch.decimals.append_planes(&mut scratch.encoded);
+        let payload = pack(&mut scratch.encoded, DECIMAL_PLANES_ENCODING)?;
+        // Packed deltas decode faster, so the planes have to save a fifth.
+        if payload.stored as usize * 5 <= packed * 4 {
+            return Ok(payload);
+        }
+        scratch.encoded.truncate(start);
+    }
+    scratch.decimals.append(&mut scratch.encoded);
+    pack(&mut scratch.encoded, DECIMAL_FLOAT64_ENCODING)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn encode_block(
@@ -1289,42 +1418,34 @@ fn encode_block(
         rows: rows.len() as u32,
         columns: Vec::new(),
     };
-    let mut push = |role,
-                    id,
-                    encoding,
-                    bytes: &mut Vec<u8>,
-                    nulls,
-                    start,
-                    compressed: &mut Vec<u8>|
-     -> Result<()> {
-        let payload = metadata::pack_chunk_tail(compressor, bytes, compressed, start, encoding)?;
+    let mut push = |role, id, payload, nulls| {
         block.columns.push(Column {
             role,
             id,
             payload,
             nulls,
         });
-        Ok(())
     };
     let out = &mut scratch.encoded;
     out.clear();
     let start = out.len();
-    let encoding = codec::append_time(&rows.timestamps, out);
-    push(
-        1,
-        manifest.schema.timestamp.column_id,
-        encoding,
-        out,
-        0,
-        start,
-        &mut scratch.compressed,
-    )?;
-    let start = out.len();
+    let compressed = &mut scratch.compressed;
+    // The timestamps are encoded once the group of the block is known.
+    let unplaced = PayloadReference {
+        offset: 0,
+        stored: 0,
+        decoded: 0,
+        encoding: 0,
+        compression: 0,
+    };
+    push(1, manifest.schema.timestamp.column_id, unplaced, 0);
     let encoding = codec::append_sequence(&rows.sequences, out);
-    push(2, 0, encoding, out, 0, start, &mut scratch.compressed)?;
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(2, 0, payload, 0);
     let start = out.len();
     let encoding = codec::append_operations(&rows.operations, out);
-    push(3, 0, encoding, out, 0, start, &mut scratch.compressed)?;
+    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+    push(3, 0, payload, 0);
     for (field, pending) in manifest.schema.fields.iter().zip(fields) {
         match pending {
             PendingField::Float { values, nulls } => {
@@ -1334,9 +1455,8 @@ fn encode_block(
                 )?;
                 if nulls.len() != rows.len() {
                     let start = scratch.encoded.len();
-                    let encoding = if nulls.is_empty() && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
-                        codec::append_shuffled_float(values, &mut scratch.encoded);
-                        SHUFFLED_FLOAT64_ENCODING
+                    let payload = if nulls.is_empty() && rows.len() >= MIN_DENSE_FLOAT_ROWS {
+                        pack_dense_float(values, compressor, scratch)?
                     } else {
                         scratch.nullable.clear();
                         scratch
@@ -1346,17 +1466,15 @@ fn encode_block(
                             scratch.nullable[row] = None;
                         }
                         codec::append_float(&scratch.nullable, &mut scratch.encoded);
-                        FLOAT64_ENCODING
+                        metadata::pack_chunk_tail(
+                            compressor,
+                            &mut scratch.encoded,
+                            &mut scratch.compressed,
+                            start,
+                            FLOAT64_ENCODING,
+                        )?
                     };
-                    push(
-                        4,
-                        field.column_id,
-                        encoding,
-                        &mut scratch.encoded,
-                        nulls.len() as u32,
-                        start,
-                        &mut scratch.compressed,
-                    )?;
+                    push(4, field.column_id, payload, nulls.len() as u32);
                 }
             }
             PendingField::Histogram { runs, .. } => {
@@ -1374,15 +1492,14 @@ fn encode_block(
                 if array.null_count() != rows.len() {
                     let start = scratch.encoded.len();
                     histogram::encode(array, &mut scratch.encoded)?;
-                    push(
-                        4,
-                        field.column_id,
-                        histogram::ENCODING,
+                    let payload = metadata::pack_chunk_tail(
+                        compressor,
                         &mut scratch.encoded,
-                        array.null_count() as u32,
-                        start,
                         &mut scratch.compressed,
+                        start,
+                        histogram::ENCODING,
                     )?;
+                    push(4, field.column_id, payload, array.null_count() as u32);
                 }
             }
         }
@@ -1393,6 +1510,84 @@ fn encode_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_floats_take_the_expected_form() {
+        let noisy = |i: u64| {
+            let mixed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            ((mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 44) as f64
+        };
+        let cases: [(&str, Vec<f64>, u16); 8] = [
+            (
+                "no short decimal",
+                (0..2048).map(|i| noisy(i) / 3.0).collect(),
+                SHUFFLED_FLOAT64_ENCODING,
+            ),
+            (
+                "counter",
+                (0..2048).map(|i| (i * 50 + i * i % 97) as f64).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "rare jumps",
+                (0..2048)
+                    .map(|i| (i / 100 % 2 * (64 << 20)) as f64)
+                    .collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "single spike",
+                (0..2048).map(|i| f64::from(i == 1000)).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "random steps",
+                (0..2048)
+                    .scan(1e9, |value, i| {
+                        *value += (noisy(i) / 256.0).floor();
+                        Some(*value)
+                    })
+                    .collect(),
+                DECIMAL_FLOAT64_ENCODING,
+            ),
+            (
+                "random cycle",
+                (0..2048).map(|i| noisy(i % 8)).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            (
+                "alternating",
+                (0..2048).map(|i| (i % 2 * 512) as f64).collect(),
+                DECIMAL_PLANES_ENCODING,
+            ),
+            ("constant", vec![0.25; 2048], DECIMAL_FLOAT64_ENCODING),
+        ];
+        let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+        // Blocks share the scratch, as they do in a file.
+        let mut scratch = BlockScratch::default();
+        for (name, values, encoding) in cases {
+            scratch.encoded.clear();
+            // The column follows others in the block buffer.
+            scratch.encoded.extend([42; 13]);
+            let payload = pack_dense_float(&values, &mut compressor, &mut scratch).unwrap();
+            assert_eq!(encoding, payload.encoding, "{name}");
+            assert_eq!(13, payload.offset);
+            assert_eq!([42; 13], scratch.encoded[..13]);
+            assert_eq!(13 + payload.stored as usize, scratch.encoded.len());
+
+            let bytes = payload.unpack(&scratch.encoded[13..]).unwrap();
+            let rows = values.len();
+            let decoded = match payload.encoding {
+                SHUFFLED_FLOAT64_ENCODING => codec::decode_shuffled_float(&bytes, rows, 0..rows),
+                DECIMAL_FLOAT64_ENCODING => codec::decode_decimal_float(&bytes, rows, 0..rows),
+                DECIMAL_PLANES_ENCODING => codec::decode_decimal_planes(&bytes, rows, 0..rows),
+                other => panic!("{name}: unexpected encoding {other}"),
+            }
+            .unwrap();
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&values), bits(&decoded), "{name}");
+        }
+    }
 
     fn outputs() -> (Destination, ObjectStore) {
         let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();

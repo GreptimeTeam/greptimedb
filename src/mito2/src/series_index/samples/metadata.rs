@@ -17,8 +17,9 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
-    invalid, require, unsupported, valid_rows,
+    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest, MetricSeriesId,
+    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_dense_float, require,
+    unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -133,7 +134,10 @@ pub(super) fn pack_chunk_tail(
         "sample encoded payload exceeds limit",
     )?;
     let mut compression = 0;
-    if decoded > SMALL_CHUNK_BYTES {
+    // One Zstd frame would make a reader decompress every run to decode one.
+    if decoded > SMALL_CHUNK_BYTES
+        && !matches!(encoding, DECIMAL_FLOAT64_ENCODING | GRID_TIME_ENCODING)
+    {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
         compressor
@@ -491,6 +495,26 @@ impl Block {
             .precedes(&self.order(PAGE_SCOPE), adjacent)
     }
 
+    /// Whether the timestamps are in the shared area behind the blocks of the group, and not in
+    /// front of the other columns.
+    pub(crate) fn shares_time(&self) -> bool {
+        matches!(&self.columns[..], [time, next, ..] if time.payload.offset > next.payload.offset)
+    }
+
+    /// Checks that the block's own payloads follow `start` in column order and returns their end.
+    /// Shared timestamps have to lie between them and `end`.
+    pub(crate) fn validate_payloads(&self, mut start: u64, end: u64) -> Result<u64> {
+        let shared = usize::from(self.shares_time());
+        for column in &self.columns[shared..] {
+            column.payload.validate(start, end, false)?;
+            start = column.payload.end()?;
+        }
+        for column in &self.columns[..shared] {
+            column.payload.validate(start, end, false)?;
+        }
+        Ok(start)
+    }
+
     /// The coarse bounds used for pruning. Exact ownership lives in `key`.
     pub fn bounds(&self) -> Bounds {
         Bounds {
@@ -564,7 +588,8 @@ impl Block {
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
             let known_encoding = payload.encoding <= histogram::ENCODING
-                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
+                || is_dense_float(payload.encoding)
+                || payload.encoding == GRID_TIME_ENCODING;
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -594,29 +619,28 @@ impl Block {
                     let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
-                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+                            || (is_dense_float(payload.encoding)
                                 && field_encoding == FLOAT64_ENCODING
                                 && nulls == 0
-                                && payload.decoded == rows * 8),
+                                && (payload.encoding != SHUFFLED_FLOAT64_ENCODING
+                                    || payload.decoded == rows * 8)),
                         "sample field codec does not match its field type, null count, or length",
                     )?;
                 }
             }
             if known_encoding {
                 let valid = match role {
-                    1 => matches!(payload.encoding, 1 | 2),
+                    1 => matches!(payload.encoding, 1 | 2 | GRID_TIME_ENCODING),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
-                    4 => matches!(
-                        payload.encoding,
-                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-                    ),
+                    4 => {
+                        matches!(payload.encoding, FLOAT64_ENCODING | histogram::ENCODING)
+                            || is_dense_float(payload.encoding)
+                    }
                     _ => false,
                 };
                 require(valid, "sample codec role mismatch")?;
             }
-            payload.validate(*previous_end, areas.payload_end, false)?;
-            *previous_end = payload.end()?;
             columns.push(Column {
                 role,
                 id: column_id,
@@ -624,7 +648,7 @@ impl Block {
                 nulls,
             });
         }
-        Ok(Self {
+        let block = Self {
             id,
             key,
             min,
@@ -632,7 +656,9 @@ impl Block {
             ordinal,
             rows,
             columns,
-        })
+        };
+        *previous_end = block.validate_payloads(*previous_end, areas.payload_end)?;
+        Ok(block)
     }
 }
 #[derive(Debug)]
