@@ -200,7 +200,8 @@ impl CreateTableProcedure {
     ///
     /// Abort(non-retry):
     /// - TableName exists and `create_if_not_exists` is false.
-    /// - Failed to allocate [TableMetadata].
+    /// - Failed to allocate [TableMetadata] with a non-retryable error. A retryable error, such
+    ///   as a Kafka timeout while allocating WAL options, retries this step.
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         let table_id = self
             .executor

@@ -19,6 +19,7 @@ use common_telemetry::info;
 use common_wal::TopicSelectorType;
 use common_wal::config::kafka::MetasrvKafkaConfig;
 use snafu::ensure;
+use tokio::sync::OnceCell;
 
 use crate::error::{InvalidNumTopicsSnafu, Result};
 use crate::kv_backend::KvBackendRef;
@@ -39,6 +40,8 @@ pub struct KafkaTopicPool {
     topic_creator: KafkaTopicCreator,
     pub(crate) selector: TopicSelectorRef,
     auto_create_topics: bool,
+    // Set once all topics are prepared and persisted.
+    activated: OnceCell<()>,
 }
 
 impl fmt::Debug for KafkaTopicPool {
@@ -74,18 +77,30 @@ impl KafkaTopicPool {
             topic_creator,
             selector: Arc::new(selector),
             auto_create_topics: config.auto_create_topics,
+            activated: OnceCell::new(),
         }
     }
 
-    /// Tries to activate the topic manager when metasrv becomes the leader.
+    /// Activates the topic pool. It is a no-op once an activation has succeeded.
     ///
+    /// The activation that runs when metasrv becomes the leader can fail, for example when
+    /// newly created topics have no leader yet. Callers must activate the pool before they
+    /// hand a selected topic to a region: the first entry written to an empty topic lands at
+    /// offset 0, which replay skips, and WAL pruning ignores a topic that isn't persisted.
+    pub async fn activate(&self) -> Result<()> {
+        self.activated
+            .get_or_try_init(|| self.prepare_topics())
+            .await?;
+        Ok(())
+    }
+
     /// First tries to restore persisted topics from the kv backend.
     /// If there are unprepared topics (topics that exist in the configuration but not in the kv backend),
     /// it will create these topics in Kafka if `auto_create_topics` is enabled.
     ///
     /// Then it prepares all unprepared topics by appending a noop record if the topic is empty,
     /// and persists them in the kv backend for future use.
-    pub async fn activate(&self) -> Result<()> {
+    async fn prepare_topics(&self) -> Result<()> {
         let num_topics = self.topics.len();
         ensure!(num_topics > 0, InvalidNumTopicsSnafu { num_topics });
 
@@ -137,12 +152,17 @@ impl KafkaTopicPool {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use common_wal::maybe_skip_kafka_integration_test;
     use common_wal::test_util::get_kafka_endpoints;
+    use rskafka::client::partition::OffsetAt;
+    use uuid::Uuid;
 
     use super::*;
-    use crate::error::Error;
+    use crate::error::{Error, UnexpectedSnafu};
+    use crate::kv_backend::test_util::MockKvBackendBuilder;
+    use crate::rpc::store::{BatchPutResponse, RangeResponse};
     use crate::test_util::test_kafka_topic_pool;
     use crate::wal_provider::selector::RoundRobinTopicSelector;
 
@@ -185,6 +205,68 @@ mod tests {
         pool.activate().await.unwrap();
         let topics = topic_manager.list_topics().await.unwrap();
         assert_eq!(topics.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_pool_activate_after_failed_persist() {
+        common_telemetry::init_default_ut_logging();
+        maybe_skip_kafka_integration_test!();
+        let prefix = format!("pool_activate_after_failed_persist_{}", Uuid::new_v4());
+        let mut pool = test_kafka_topic_pool(get_kafka_endpoints(), 1, true, Some(&prefix)).await;
+        let kv_available = Arc::new(AtomicBool::new(false));
+        let put_available = kv_available.clone();
+        let persisted = Arc::new(AtomicBool::new(false));
+        let put_persisted = persisted.clone();
+        let range_persisted = persisted.clone();
+        let kv_backend = MockKvBackendBuilder::default()
+            .range_fn(Arc::new(move |_| {
+                // Once the topic is persisted, the pool doesn't read the kv backend again.
+                ensure!(
+                    !range_persisted.load(Ordering::Relaxed),
+                    UnexpectedSnafu {
+                        err_msg: "read after activation"
+                    }
+                );
+                Ok(RangeResponse {
+                    kvs: vec![],
+                    more: false,
+                })
+            }))
+            .batch_put_fn(Arc::new(move |_| {
+                ensure!(
+                    put_available.load(Ordering::Relaxed),
+                    UnexpectedSnafu {
+                        err_msg: "kv backend is unavailable"
+                    }
+                );
+                put_persisted.store(true, Ordering::Relaxed);
+                Ok(BatchPutResponse::default())
+            }))
+            .build()
+            .unwrap();
+        pool.topic_manager = KafkaTopicManager::new(Arc::new(kv_backend));
+
+        // The noop record is appended, but the topic isn't persisted.
+        let err = pool.activate().await.unwrap_err();
+        assert_matches!(err, Error::Unexpected { .. });
+
+        kv_available.store(true, Ordering::Relaxed);
+        pool.activate().await.unwrap();
+        assert!(persisted.load(Ordering::Relaxed));
+        pool.activate().await.unwrap();
+        let end_offset = pool
+            .topic_creator()
+            .get_partition_client(&pool.topics[0])
+            .await
+            .get_offset(OffsetAt::Latest)
+            .await
+            .unwrap();
+        assert_eq!(end_offset, 1);
+
+        pool.topic_creator()
+            .delete_topics(&pool.topics)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
