@@ -176,9 +176,12 @@ async fn catalog_cases(source: &Client, uri: &str, schema: &str, db: &mut MySqlC
         &["exact type match"],
     )
     .await;
-    execute(db, ddl(uri, schema, "mixed", "(`Title` STRING, `id` BIGINT)"))
-        .await
-        .unwrap();
+    execute(
+        db,
+        ddl(uri, schema, "mixed", "(`Title` STRING, `id` BIGINT)"),
+    )
+    .await
+    .unwrap();
     describe(db, &[("Title", "String"), ("id", "Int64")]).await;
     drop_local(db).await;
     offline_case(db, uri, schema).await;
@@ -223,8 +226,8 @@ async fn offline_case(db: &mut MySqlConnection, uri: &str, schema: &str) {
         let err = sqlx::query("SELECT `id` FROM pg_ext")
             .fetch_all(&mut *db)
             .await
-            .err()
-            .expect("scan must fail");
+            .map(|_| ())
+            .expect_err("scan must fail");
         assert!(err.to_string().contains("PostgreSQL external table scans"));
         drop_local(db).await;
     };
