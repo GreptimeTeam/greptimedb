@@ -13,10 +13,13 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use common_cache::Cache;
 use common_cache::metrics::CacheMetrics;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::Expr;
 use index::bloom_filter::applier::InListPredicate;
 use index::inverted_index::search::predicate::{Predicate, RangePredicate};
 use index::target::IndexTarget;
@@ -304,7 +307,7 @@ impl PredicateKey {
     }
 
     /// Creates a new min-max pruning key.
-    pub fn new_minmax(exprs: Arc<Vec<String>>, schema_version: u64, skip_fields: bool) -> Self {
+    pub fn new_minmax(exprs: Arc<[Expr]>, schema_version: u64, skip_fields: bool) -> Self {
         Self::MinMax(MinMaxKey::new(exprs, schema_version, skip_fields))
     }
 
@@ -448,20 +451,48 @@ impl InvertedIndexKey {
 }
 
 /// Key for min-max pruning.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MinMaxKey {
-    exprs: Arc<Vec<String>>,
+    exprs: Arc<[Expr]>,
     schema_version: u64,
     skip_fields: bool,
     mem_usage: usize,
 }
 
+impl PartialEq for MinMaxKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.exprs == other.exprs
+            && self.schema_version == other.schema_version
+            && self.skip_fields == other.skip_fields
+    }
+}
+
+impl Eq for MinMaxKey {}
+
+impl Hash for MinMaxKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.exprs.hash(state);
+        self.schema_version.hash(state);
+        self.skip_fields.hash(state);
+    }
+}
+
 impl MinMaxKey {
-    pub fn new(exprs: Arc<Vec<String>>, schema_version: u64, skip_fields: bool) -> Self {
-        let mem_usage = size_of::<Self>()
-            + size_of::<Vec<String>>()
-            + exprs.len() * size_of::<String>()
-            + exprs.iter().map(|s| s.len()).sum::<usize>();
+    pub fn new(exprs: Arc<[Expr]>, schema_version: u64, skip_fields: bool) -> Self {
+        let mut mem_usage = size_of::<Self>();
+        for expr in exprs.iter() {
+            expr.apply(|node| {
+                mem_usage += size_of::<Expr>()
+                    + match node {
+                        Expr::Literal(value, _) => value.size() - size_of_val(value),
+                        Expr::Column(column) => column.name.capacity(),
+                        Expr::Cast(cast) => cast.field.size(),
+                        _ => 0,
+                    };
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("size calculation is infallible");
+        }
         Self {
             exprs,
             schema_version,
@@ -473,6 +504,8 @@ impl MinMaxKey {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::{col, lit};
     use index::inverted_index::search::predicate::Range;
 
     use super::*;
@@ -503,18 +536,75 @@ mod tests {
 
     #[test]
     fn test_minmax_key_should_distinguish_schema_version_and_skip_fields() {
-        let exprs = Arc::new(vec!["col > 1".to_string()]);
+        let exprs: Arc<[Expr]> = Arc::from(vec![col("col").gt(lit(1_i64))]);
         let key = PredicateKey::new_minmax(exprs.clone(), 1, false);
         assert_ne!(key, PredicateKey::new_minmax(exprs.clone(), 1, true));
         assert_ne!(key, PredicateKey::new_minmax(exprs, 2, false));
     }
 
+    #[test]
+    fn test_minmax_key_uses_expr_identity_not_debug_or_estimate() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let d = "\"), None), Literal(Utf8View(\"";
+        let (a, b, c) = ("a", "b", "c");
+        let in_list = |values: Vec<String>| {
+            let list = values
+                .into_iter()
+                .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                .collect();
+            col("label").in_list(list, false)
+        };
+        let colliding = in_list(vec![format!("{a}{d}{b}"), c.to_string()]);
+        let matching = in_list(vec![a.to_string(), format!("{b}{d}{c}")]);
+        assert_eq!(format!("{colliding:?}"), format!("{matching:?}"));
+
+        let colliding_key = PredicateKey::new_minmax(Arc::from(vec![colliding]), 0, false);
+        let matching_key = PredicateKey::new_minmax(Arc::from(vec![matching]), 0, false);
+        assert_ne!(colliding_key, matching_key);
+
+        let mut padded = String::with_capacity(64);
+        padded.push('a');
+        let padded_expr = col("label").in_list(
+            vec![Expr::Literal(ScalarValue::Utf8View(Some(padded)), None)],
+            false,
+        );
+        let exact_expr = col("label").in_list(
+            vec![Expr::Literal(
+                ScalarValue::Utf8View(Some("a".to_string())),
+                None,
+            )],
+            false,
+        );
+        let padded_key = PredicateKey::new_minmax(Arc::from(vec![padded_expr]), 0, false);
+        let exact_key = PredicateKey::new_minmax(Arc::from(vec![exact_expr]), 0, false);
+        assert_ne!(padded_key.mem_usage(), exact_key.mem_usage());
+        assert_eq!(padded_key, exact_key);
+        let hash = |key: &PredicateKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&padded_key), hash(&exact_key));
+
+        let first = col("a").eq(lit(1_i64));
+        let second = col("b").eq(lit(2_i64));
+        let ordered =
+            PredicateKey::new_minmax(Arc::from(vec![first.clone(), second.clone()]), 0, false);
+        let reversed = PredicateKey::new_minmax(Arc::from(vec![second, first]), 0, false);
+        assert_ne!(ordered, reversed);
+    }
+
     #[tokio::test]
     async fn test_cache_capacity_limit() {
-        let cache = IndexResultCache::new((ENTRY_OVERHEAD + 256) as u64);
         let file = FileId::random();
-        let predicate = PredicateKey::new_minmax(Arc::new(vec!["tag = 'foo'".into()]), 1, false);
+        let predicate =
+            PredicateKey::new_minmax(Arc::from(vec![col("tag").eq(lit("foo"))]), 1, false);
         let selection = Arc::new(RowGroupSelection::new(10, 10));
+        let cache = IndexResultCache::new(
+            (ENTRY_OVERHEAD + predicate.mem_usage() + selection.mem_usage()) as u64,
+        );
         let block_key = SeriesIndexKey {
             generation: file,
             part_id: 0,
