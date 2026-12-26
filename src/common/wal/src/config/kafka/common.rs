@@ -141,9 +141,14 @@ pub struct KafkaClientTls {
 }
 
 impl KafkaClientTls {
-    /// Builds the [`ClientConfig`].
+    /// Builds the [`ClientConfig`] with an explicit crypto provider (see the
+    /// workspace `rustls` dependency).
     pub async fn to_tls_config(&self) -> Result<Arc<ClientConfig>> {
-        let builder = ClientConfig::builder();
+        let builder = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context(error::BuildClientConfigSnafu)?;
         let mut roots = RootCertStore::empty();
 
         if let Some(server_ca_cert_path) = &self.server_ca_cert_path {
