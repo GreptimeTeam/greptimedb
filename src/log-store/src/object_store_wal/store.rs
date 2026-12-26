@@ -69,7 +69,7 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES, init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
-use crate::object_store_wal::catalog::ObjectCatalog;
+use crate::object_store_wal::catalog::{ObjectCatalog, oldest_pinned_first};
 use crate::object_store_wal::format::{
     ChainLink, EncodedObject, FooterEntry, HEADER_LEN, Header, RELEASE_REGION_ID, Record, Release,
     decode_header, decode_releases, decode_segment, encode_object, encode_releases, object_len,
@@ -1108,10 +1108,14 @@ impl LogStore for ObjectStoreLogStore {
         if self.stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.catalog
+        // The sort runs without the guard, which the actor waits for to index
+        // an object.
+        let candidates = self
+            .catalog
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .flush_candidates(FLUSH_OBJECT_THRESHOLD, FLUSH_DESCRIPTOR_THRESHOLD)
+            .flush_candidates(FLUSH_OBJECT_THRESHOLD, FLUSH_DESCRIPTOR_THRESHOLD);
+        oldest_pinned_first(candidates)
     }
 
     /// Stops the store. While the I/O permit remains valid, creates in flight
