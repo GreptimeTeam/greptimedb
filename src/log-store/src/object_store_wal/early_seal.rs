@@ -173,8 +173,8 @@ enum State {
     Testing(Test),
 }
 
-/// Decides whether durable batches seal early, which creates more objects and
-/// raises the throughput only while the writers wait for the WAL.
+/// Decides whether durable batches seal early, which can create more objects
+/// and raises the throughput only while the writers wait for the WAL.
 ///
 /// The policy compares the throughput with and without early sealing in tests.
 /// A test is a series of pairs of halves of [`HALF_TICKS`] ticks: batches seal
