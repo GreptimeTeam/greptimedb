@@ -680,6 +680,284 @@ mod test {
     }
 
     #[test]
+    fn test_json2_shape_column_probe() -> Result<()> {
+        use std::collections::HashMap;
+
+        use arrow::compute::{
+            concat_batches, filter_record_batch, sort_to_indices, take_record_batch,
+        };
+        use arrow_array::DictionaryArray;
+        use arrow_array::RecordBatch;
+        use arrow_schema::Schema;
+
+        fn with_shape(
+            batch: &RecordBatch,
+            keys: Vec<Option<u32>>,
+            values: Vec<Option<&[u8]>>,
+        ) -> RecordBatch {
+            let original = batch.column(0).as_struct();
+            let shape = DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from(keys),
+                Arc::new(BinaryArray::from(values)),
+            )
+            .unwrap();
+            let mut fields = original.fields().to_vec();
+            fields.push(Arc::new(
+                Field::new("__remainder_shape", shape.data_type().clone(), true).with_metadata(
+                    HashMap::from([("greptime:json2:internal".to_string(), "shape".to_string())]),
+                ),
+            ));
+            let mut columns = original.columns().to_vec();
+            columns.push(Arc::new(shape));
+            let array: ArrayRef = Arc::new(StructArray::new(
+                fields.into(),
+                columns,
+                original.nulls().cloned(),
+            ));
+            let field = batch
+                .schema_ref()
+                .field(0)
+                .clone()
+                .with_data_type(array.data_type().clone());
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![field],
+                batch.schema_ref().metadata().clone(),
+            ));
+            RecordBatch::try_new(schema, vec![array]).unwrap()
+        }
+
+        fn check(batch: &RecordBatch, original: &RecordBatch, shapes: &[Option<&[u8]>]) {
+            assert_eq!(batch.num_rows(), shapes.len());
+            assert_eq!(batch.num_rows(), original.num_rows());
+            let array = batch.column(0).as_struct();
+            let shape_index = array.num_columns() - 1;
+            let shape_field = &array.fields()[shape_index];
+            let DataType::Struct(schema_fields) = batch.schema_ref().field(0).data_type() else {
+                panic!("expected JSON2 struct field");
+            };
+            assert_eq!(shape_field, &schema_fields[shape_index]);
+            assert_eq!(shape_field.name(), "__remainder_shape");
+            assert_eq!(
+                shape_field
+                    .metadata()
+                    .get("greptime:json2:internal")
+                    .map(String::as_str),
+                Some("shape")
+            );
+            let shape = array.column(shape_index).as_dictionary::<UInt32Type>();
+            let values = shape.values().as_binary::<i32>();
+            for (row, expected) in shapes.iter().enumerate() {
+                let actual = shape
+                    .key(row)
+                    .and_then(|key| values.is_valid(key).then(|| values.value(key)));
+                assert_eq!(actual, *expected, "shape at row {row}");
+                assert_eq!(
+                    array.slice(row, 1).columns()[..shape_index]
+                        .iter()
+                        .map(|column| column.slice(0, 1))
+                        .collect::<Vec<_>>(),
+                    original.column(0).as_struct().slice(row, 1).columns(),
+                    "payload at row {row}"
+                );
+            }
+
+            let stripped: ArrayRef = Arc::new(StructArray::new(
+                array.fields()[..shape_index].to_vec().into(),
+                array.columns()[..shape_index].to_vec(),
+                array.nulls().cloned(),
+            ));
+            let field = batch
+                .schema_ref()
+                .field(0)
+                .clone()
+                .with_data_type(stripped.data_type().clone());
+            let schema =
+                Schema::new_with_metadata(vec![field], batch.schema_ref().metadata().clone());
+            assert_eq!(&schema, original.schema_ref().as_ref());
+            assert_eq!(stripped.as_ref(), original.column(0).as_ref());
+            let original_struct = original.column(0).as_struct();
+            assert_eq!(stripped.as_struct().fields(), original_struct.fields());
+            assert_eq!(
+                stripped.as_struct().num_columns(),
+                original_struct.num_columns()
+            );
+            for (actual, expected) in stripped
+                .as_struct()
+                .columns()
+                .iter()
+                .zip(original_struct.columns())
+            {
+                assert_eq!(actual.as_ref(), expected.as_ref());
+            }
+            assert_eq!(
+                JsonArray::from(&stripped).json2_values().unwrap(),
+                JsonArray::from(original.column(0)).json2_values().unwrap()
+            );
+        }
+
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["kind".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let rows = vec![
+            Some(json!({"kind": "zulu", "cold": 1})),
+            Some(json!({"kind": "alpha", "cold": {"x": true}})),
+            Some(json!({"kind": null, "cold": null})),
+            None,
+            Some(json!({"kind": "omega", "cold": [1, 2]})),
+            Some(json!({"kind": "beta", "cold": 9})),
+        ];
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, rows.len(), JsonStringEncoding::Utf8View);
+        for row in &rows {
+            match row {
+                Some(value) => {
+                    let encoded = settings.encode(value.clone())?;
+                    builder.try_push_value_ref(&encoded.as_value_ref())?;
+                }
+                None => builder.push_null(),
+            }
+        }
+        let array = builder.try_build()?.to_arrow_array();
+        let structs = array.as_struct();
+        assert!(structs.column_by_name("kind").is_some());
+        let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME).unwrap();
+        assert_eq!(
+            variant_to_json_values(remainder)?,
+            vec![
+                Some(json!({"cold": 1})),
+                Some(json!({"cold": {"x": true}})),
+                Some(json!({"kind": null, "cold": null})),
+                None,
+                Some(json!({"cold": [1, 2]})),
+                Some(json!({"cold": 9})),
+            ]
+        );
+        assert!(!array.is_null(2));
+        assert!(array.is_null(3));
+        assert_eq!(
+            JsonArray::from(&array).json2_values()?,
+            rows.iter()
+                .map(|row| row.clone().unwrap_or(Value::Null))
+                .collect::<Vec<_>>()
+        );
+        let field = Field::new("data", array.data_type().clone(), true).with_extension_type(
+            Json2ExtensionType::new(Arc::new(JsonMetadata::new(settings))),
+        );
+        assert!(json2_remainder_field(&field)?.is_some());
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![field],
+            HashMap::from([("probe".to_string(), "preserved".to_string())]),
+        ));
+        let original = RecordBatch::try_new(schema, vec![array]).unwrap();
+        let a = with_shape(
+            &original,
+            vec![Some(0), Some(1), Some(0), None, None, Some(3)],
+            vec![Some(b"shape-A"), Some(b"shared"), Some(b"unused-A"), None],
+        );
+        let b = with_shape(
+            &original,
+            vec![Some(0), Some(2), Some(0), None, Some(1), Some(3)],
+            vec![Some(b"shape-B"), Some(b"other"), Some(b"shared"), None],
+        );
+        let shapes_a: Vec<Option<&[u8]>> = vec![
+            Some(b"shape-A"),
+            Some(b"shared"),
+            Some(b"shape-A"),
+            None,
+            None,
+            None,
+        ];
+        let shapes_b: Vec<Option<&[u8]>> = vec![
+            Some(b"shape-B"),
+            Some(b"shared"),
+            Some(b"shape-B"),
+            None,
+            Some(b"other"),
+            None,
+        ];
+        check(&a, &original, &shapes_a);
+        check(&b, &original, &shapes_b);
+
+        let sorted = sort_to_indices(
+            original
+                .column(0)
+                .as_struct()
+                .column_by_name("kind")
+                .unwrap()
+                .as_ref(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut indices = sorted.values().to_vec();
+        indices.insert(indices.iter().position(|&index| index == 1).unwrap(), 1);
+        let selected: Vec<_> = indices
+            .iter()
+            .map(|&index| shapes_a[index as usize])
+            .collect();
+        let indices = UInt32Array::from(indices);
+        check(
+            &take_record_batch(&a, &indices).unwrap(),
+            &take_record_batch(&original, &indices).unwrap(),
+            &selected,
+        );
+
+        let filter = BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(true),
+            None,
+            Some(true),
+        ]);
+        check(
+            &filter_record_batch(&a, &filter).unwrap(),
+            &filter_record_batch(&original, &filter).unwrap(),
+            &[shapes_a[0], shapes_a[2], shapes_a[3], shapes_a[5]],
+        );
+        check(&a.slice(1, 4), &original.slice(1, 4), &shapes_a[1..5]);
+        check(&a.slice(0, 0), &original.slice(0, 0), &[]);
+
+        let mut combined = shapes_a.clone();
+        combined.extend_from_slice(&shapes_b);
+        check(
+            &concat_batches(
+                &a.schema(),
+                &[a.slice(0, 0), a.clone(), b.clone(), b.slice(0, 0)],
+            )
+            .unwrap(),
+            &concat_batches(
+                &original.schema(),
+                &[
+                    original.slice(0, 0),
+                    original.clone(),
+                    original.clone(),
+                    original.slice(0, 0),
+                ],
+            )
+            .unwrap(),
+            &combined,
+        );
+        check(
+            &concat_batches(&a.schema(), &[a.slice(0, 0), b.slice(0, 0)]).unwrap(),
+            &concat_batches(
+                &original.schema(),
+                &[original.slice(0, 0), original.slice(0, 0)],
+            )
+            .unwrap(),
+            &[],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_rewrite_to_v2_reuses_matching_layout() -> Result<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {
