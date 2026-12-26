@@ -1611,15 +1611,27 @@ fn filter_column_array(
     batch: &RecordBatch,
     column_name: &str,
     leaf: Option<&JsonLeafBinding>,
-) -> Option<ArrayRef> {
+    file_path: &str,
+) -> Result<Option<ArrayRef>> {
     if let Some(binding) = leaf {
-        return binding.array_in_batch(batch);
+        return binding
+            .array_in_batch(batch)
+            .with_context(|| UnexpectedSnafu {
+                reason: format!(
+                    "Bound JSON2 leaf for column '{}' (id {}) path {:?}, expected type {:?}, is missing or incompatible in prefilter batch for file {}",
+                    binding.root_column_name(),
+                    binding.root_column_id(),
+                    binding.path(),
+                    binding.leaf_type(),
+                    file_path
+                ),
+            })
+            .map(Some);
     }
-    let (idx, _) = batch.schema().column_with_name(column_name)?;
-    Some(batch.column(idx).clone())
+    Ok(batch.column_by_name(column_name).cloned())
 }
 
-fn eval_simple_filter_mask(
+pub(crate) fn eval_simple_filter_mask(
     batch: &RecordBatch,
     filter_ctx: &SimpleFilterContext,
     file_path: &str,
@@ -1630,16 +1642,13 @@ fn eval_simple_filter_mask(
         MaybeFilter::Pruned => return Ok(BooleanBuffer::new_unset(batch.num_rows())),
     };
 
-    let binding = filter_ctx.leaf_binding();
-    let Some(column) = filter_column_array(batch, filter.column_name(), binding) else {
-        if binding.is_some() {
-            debug!(
-                "Kept all rows: prefilter batch of file {} has no leaf of column {}",
-                file_path,
-                filter.column_name()
-            );
-            return Ok(BooleanBuffer::new_set(batch.num_rows()));
-        }
+    let Some(column) = filter_column_array(
+        batch,
+        filter.column_name(),
+        filter_ctx.leaf_binding(),
+        file_path,
+    )?
+    else {
         return UnexpectedSnafu {
             reason: format!(
                 "Prefilter column '{}' (id {}) not found in batch for file {}",
@@ -1665,16 +1674,13 @@ pub(crate) fn evaluate_physical_mask(
     filter: &Arc<dyn PhysicalExpr>,
     file_path: &str,
 ) -> Result<BooleanBuffer> {
-    let binding = filter_ctx.leaf_binding();
-    let Some(column) = filter_column_array(batch, filter_ctx.column_name(), binding) else {
-        if binding.is_some() {
-            debug!(
-                "Kept all rows: prefilter batch of file {} has no leaf of column {}",
-                file_path,
-                filter_ctx.column_name()
-            );
-            return Ok(BooleanBuffer::new_set(batch.num_rows()));
-        }
+    let Some(column) = filter_column_array(
+        batch,
+        filter_ctx.column_name(),
+        filter_ctx.leaf_binding(),
+        file_path,
+    )?
+    else {
         return UnexpectedSnafu {
             reason: format!(
                 "Prefilter physical column '{}' (id {}) not found in batch for file {}",
