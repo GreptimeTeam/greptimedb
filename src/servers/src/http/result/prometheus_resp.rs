@@ -162,7 +162,17 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        let mut resp = Json(self).into_response();
+        let mut resp = if let PrometheusResponse::PromData(PromData {
+            result_type,
+            result: PromQueryResult::Matrix(series),
+        }) = &self.data
+        {
+            let mut body = Vec::with_capacity(matrix_json_capacity(series));
+            let written = write_matrix_json(&mut body, &self, result_type, series).map(|()| body);
+            matrix_json_response(written)
+        } else {
+            Json(self).into_response()
+        };
 
         if let Some(http_code) = http_code {
             *resp.status_mut() = http_code;
@@ -173,6 +183,189 @@ impl IntoResponse for PrometheusJsonResponse {
         }
 
         resp
+    }
+}
+
+const MATRIX_JSON_MIN_CAPACITY: usize = 256;
+const MATRIX_JSON_MAX_PREALLOC: usize = 8 * 1024 * 1024;
+
+fn matrix_json_capacity(series: &[PromSeriesMatrix]) -> usize {
+    let mut capacity = MATRIX_JSON_MIN_CAPACITY;
+    for series in series {
+        let PromSeriesMatrix {
+            metric,
+            values,
+            histograms,
+        } = series;
+        capacity = capacity
+            .saturating_add(metric.len().saturating_mul(32))
+            .saturating_add(values.len().saturating_mul(32))
+            .saturating_add(histograms.len().saturating_mul(256));
+        if capacity >= MATRIX_JSON_MAX_PREALLOC {
+            return MATRIX_JSON_MAX_PREALLOC;
+        }
+    }
+    capacity
+}
+
+/// Writes the Matrix JSON body; its field order and optional-field inclusion must stay in
+/// sync with the serde attributes on [`PrometheusJsonResponse`] and [`PromSeriesMatrix`].
+fn write_matrix_json(
+    out: &mut Vec<u8>,
+    response: &PrometheusJsonResponse,
+    result_type: &str,
+    series: &[PromSeriesMatrix],
+) -> serde_json::Result<()> {
+    let PrometheusJsonResponse {
+        status,
+        data: _,
+        error,
+        error_type,
+        warnings,
+        infos,
+        // Both are `#[serde(skip)]`; `IntoResponse` applies them outside the body.
+        status_code: _,
+        resp_metrics: _,
+    } = response;
+    out.extend_from_slice(b"{\"status\":");
+    serde_json::to_writer(&mut *out, status)?;
+    out.extend_from_slice(b",\"data\":{\"resultType\":");
+    serde_json::to_writer(&mut *out, result_type)?;
+    out.extend_from_slice(b",\"result\":[");
+    for (index, series) in series.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write_series(out, series)?;
+    }
+    out.extend_from_slice(b"]}");
+    if let Some(error) = error {
+        out.extend_from_slice(b",\"error\":");
+        serde_json::to_writer(&mut *out, error)?;
+    }
+    if let Some(error_type) = error_type {
+        out.extend_from_slice(b",\"errorType\":");
+        serde_json::to_writer(&mut *out, error_type)?;
+    }
+    if let Some(warnings) = warnings {
+        out.extend_from_slice(b",\"warnings\":");
+        serde_json::to_writer(&mut *out, warnings)?;
+    }
+    if let Some(infos) = infos {
+        out.extend_from_slice(b",\"infos\":");
+        serde_json::to_writer(&mut *out, infos)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+fn write_series(out: &mut Vec<u8>, series: &PromSeriesMatrix) -> serde_json::Result<()> {
+    let PromSeriesMatrix {
+        metric,
+        values,
+        histograms,
+    } = series;
+    out.extend_from_slice(b"{\"metric\":");
+    serde_json::to_writer(&mut *out, metric)?;
+    if !values.is_empty() {
+        out.extend_from_slice(b",\"values\":[");
+        write_values(out, values)?;
+        out.push(b']');
+    }
+    if !histograms.is_empty() {
+        out.extend_from_slice(b",\"histograms\":");
+        serde_json::to_writer(&mut *out, histograms)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+fn write_values(out: &mut Vec<u8>, values: &[(f64, PromSampleValue)]) -> serde_json::Result<()> {
+    let mut ryu = Buffer::new();
+    for (position, (timestamp, value)) in values.iter().enumerate() {
+        if position > 0 {
+            out.push(b',');
+        }
+        out.push(b'[');
+        write_timestamp(out, *timestamp)?;
+        out.push(b',');
+        write_sample_value(out, value, &mut ryu)?;
+        out.push(b']');
+    }
+    Ok(())
+}
+
+// Below 2^32 seconds, exact millisecond values have at most 13 significant
+// digits and serde_json prints them in fixed decimal, matching seconds.fraction.
+const TIMESTAMP_FAST_PATH_RANGE: Range<f64> = 0.0..4_294_967_296.0;
+
+fn write_timestamp(out: &mut Vec<u8>, timestamp: f64) -> serde_json::Result<()> {
+    let Some(millis) = timestamp_fast_path_millis(timestamp) else {
+        return serde_json::to_writer(&mut *out, &timestamp);
+    };
+    let fraction = millis % 1000;
+    let digits = [
+        b'0' + (fraction / 100) as u8,
+        b'0' + (fraction / 10 % 10) as u8,
+        b'0' + (fraction % 10) as u8,
+    ];
+    let mut len = digits.len();
+    while len > 1 && digits[len - 1] == b'0' {
+        len -= 1;
+    }
+    serde_json::to_writer(&mut *out, &(millis / 1000))?;
+    out.push(b'.');
+    out.extend_from_slice(&digits[..len]);
+    Ok(())
+}
+
+#[inline]
+fn timestamp_fast_path_millis(timestamp: f64) -> Option<u64> {
+    if !TIMESTAMP_FAST_PATH_RANGE.contains(&timestamp) {
+        return None;
+    }
+    let millis = (timestamp * 1000.0).round() as u64;
+    ((millis as f64 / 1000.0).to_bits() == timestamp.to_bits()).then_some(millis)
+}
+
+fn write_sample_value(
+    out: &mut Vec<u8>,
+    value: &PromSampleValue,
+    ryu: &mut Buffer,
+) -> serde_json::Result<()> {
+    if let PromSampleValue::Number(number) = value
+        && number.is_finite()
+    {
+        let formatted = ryu.format_finite(*number);
+        out.reserve(formatted.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(formatted.as_bytes());
+        out.push(b'"');
+        Ok(())
+    } else {
+        serde_json::to_writer(&mut *out, value)
+    }
+}
+
+fn matrix_json_response(result: serde_json::Result<Vec<u8>>) -> Response {
+    match result {
+        Ok(body) => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            err.to_string(),
+        )
+            .into_response(),
     }
 }
 
@@ -812,6 +1005,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::StringViewArray;
+    use axum::body::to_bytes;
+    use axum::http;
     use common_query::native_histogram::{
         CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, Span, build_histogram_array,
         native_histogram_value_type,
@@ -2423,5 +2618,236 @@ mod tests {
                 [0, f64::MAX.to_string(), "+Inf", "1"]
             ])
         );
+    }
+
+    fn matrix_response(series: Vec<PromSeriesMatrix>) -> PrometheusJsonResponse {
+        PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+            result_type: "matrix".to_string(),
+            result: PromQueryResult::Matrix(series),
+        }))
+    }
+
+    fn numeric_series(
+        host: &str,
+        timestamps: impl IntoIterator<Item = f64>,
+        value: impl Fn(usize) -> f64,
+    ) -> PromSeriesMatrix {
+        PromSeriesMatrix {
+            metric: BTreeMap::from([("host".to_string(), host.to_string())]),
+            values: timestamps
+                .into_iter()
+                .enumerate()
+                .map(|(position, timestamp)| (timestamp, PromSampleValue::Number(value(position))))
+                .collect(),
+            histograms: Vec::new(),
+        }
+    }
+
+    fn timestamp_differential_cases() -> Vec<f64> {
+        let mut timestamps = vec![
+            0.0,
+            -0.0,
+            1.001,
+            0.0005,
+            0.000999,
+            -1e-7,
+            123456789012345.0,
+            -1.0,
+            -1.5,
+            -2.0,
+            -4096.0,
+            f64::from_bits(1),
+            1e21,
+            -1e21,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            4_294_967_295.0,
+            4_294_967_295.999,
+            f64::from_bits(0x41ef_ffff_ffff_ffff),
+            4_294_967_296.0,
+            f64::from_bits(0x41f0_0000_0000_0001),
+        ];
+        timestamps.extend((0..1000_i64).map(|millis| millis as f64 / 1000.0));
+        timestamps.extend((0..1000_i64).map(|millis| (1_700_000_000_000 + millis) as f64 / 1000.0));
+        timestamps
+    }
+
+    async fn assert_http_json_matches_serde_json(response: PrometheusJsonResponse) {
+        let expected_body = serde_json::to_vec(&response).unwrap();
+        let expected_status = response
+            .status_code
+            .as_ref()
+            .map(status_code_to_http_status)
+            .unwrap_or(http::StatusCode::OK);
+        let expected_metrics = (!response.resp_metrics.is_empty())
+            .then(|| serde_json::to_string(&response.resp_metrics).unwrap());
+        let response = response.into_response();
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(&GREPTIME_DB_HEADER_METRICS)
+                .map(|value| value.to_str().unwrap()),
+            expected_metrics.as_deref()
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], expected_body.as_slice());
+    }
+
+    #[test]
+    fn timestamp_fast_path_is_conservative() {
+        assert_eq!(timestamp_fast_path_millis(0.0), Some(0));
+        assert_eq!(
+            timestamp_fast_path_millis(1_700_000_000.123),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(
+            timestamp_fast_path_millis(4_294_967_295.999),
+            Some(4_294_967_295_999)
+        );
+        for timestamp in [
+            -0.0,
+            f64::from_bits(1),
+            0.0005,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MAX,
+            f64::from_bits(0x41ef_ffff_ffff_ffff),
+            4_294_967_296.0,
+        ] {
+            assert_eq!(timestamp_fast_path_millis(timestamp), None, "{timestamp:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_http_json_matches_serde_json_for_timestamp_boundaries_and_fractional_endings() {
+        let series = vec![numeric_series(
+            "timestamps",
+            timestamp_differential_cases(),
+            |_| 1.5,
+        )];
+        assert_http_json_matches_serde_json(matrix_response(series)).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_http_json_matches_serde_json_for_signed_zero_and_nonfinite() {
+        let timestamps = || {
+            (0..24).map(|position| match position % 8 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => -0.0,
+                4 => 0.0,
+                5 => f64::from_bits(1),
+                6 => -1e-7,
+                _ => 1e21,
+            })
+        };
+        let sample_values = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::MIN,
+            1.0 / 3.0,
+        ];
+        let mut other_timestamps = timestamps().collect::<Vec<_>>();
+        other_timestamps[0] = f64::from_bits(0x7ff8_0000_0000_0001);
+        other_timestamps[1] = 1.0;
+        other_timestamps[3] = 0.0;
+        let series = vec![
+            numeric_series("a", timestamps(), |position| {
+                sample_values[position % sample_values.len()]
+            }),
+            numeric_series("b", other_timestamps, |position| {
+                sample_values[(position + 3) % sample_values.len()]
+            }),
+        ];
+        assert_http_json_matches_serde_json(matrix_response(series)).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_http_json_matches_serde_json_for_escaped_values_and_response_fields() {
+        let timestamps = (0..24)
+            .map(|position| -1.0 + position as f64 * 0.25)
+            .collect::<Vec<_>>();
+        let special_text = "quote\" slash\\ newline\n tab\t control\u{0001} unicode λ😀";
+        let special_label = "label\" backslash\\ newline\n control\u{001f} λ";
+        let text_series = PromSeriesMatrix {
+            metric: BTreeMap::from([
+                ("weird\"key".to_string(), special_label.to_string()),
+                ("normal".to_string(), "ok\\".to_string()),
+            ]),
+            values: timestamps
+                .iter()
+                .enumerate()
+                .map(|(position, timestamp)| {
+                    let text = if position % 2 == 0 {
+                        special_text.to_string()
+                    } else {
+                        format!("value {position}\n\"\\\u{0001}")
+                    };
+                    (*timestamp, PromSampleValue::Text(text))
+                })
+                .collect(),
+            histograms: Vec::new(),
+        };
+        let mut response = matrix_response(vec![
+            text_series,
+            numeric_series("plain", timestamps.iter().copied(), |_| 1.5),
+        ]);
+        response.status = "error".to_string();
+        response.error = Some("query \"failed\"\nline".to_string());
+        response.error_type = Some("BadData \\ type".to_string());
+        response.warnings = Some(vec!["warn \"one\"".to_string(), "warn\t二".to_string()]);
+        response.infos = Some(vec!["info\\path".to_string()]);
+        response.status_code = Some(StatusCode::InvalidArguments);
+        response.resp_metrics = HashMap::from([("plan".to_string(), Value::from(7))]);
+        assert_http_json_matches_serde_json(response).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_http_json_matches_serde_json_for_native_histograms_and_empty() {
+        let histogram = || PromNativeHistogram {
+            count: "3".to_string(),
+            sum: "-1.5".to_string(),
+            buckets: vec![
+                (0, "-Inf".to_string(), "0.5".to_string(), "1".to_string()),
+                (
+                    3,
+                    "\"quoted\"".to_string(),
+                    "slash\\".to_string(),
+                    "line\nbreak".to_string(),
+                ),
+            ],
+        };
+        let series = vec![
+            PromSeriesMatrix {
+                metric: BTreeMap::from([("kind".to_string(), "mixed".to_string())]),
+                values: vec![
+                    (1.0, PromSampleValue::Number(1.25)),
+                    (2.0, PromSampleValue::Number(f64::NAN)),
+                ],
+                histograms: vec![(1.5, histogram())],
+            },
+            PromSeriesMatrix {
+                metric: BTreeMap::from([("kind".to_string(), "histogram".to_string())]),
+                values: Vec::new(),
+                histograms: vec![(1.0, histogram()), (2.5, histogram())],
+            },
+            PromSeriesMatrix::default(),
+        ];
+        assert_http_json_matches_serde_json(matrix_response(series)).await;
+        assert_http_json_matches_serde_json(matrix_response(Vec::new())).await;
     }
 }
