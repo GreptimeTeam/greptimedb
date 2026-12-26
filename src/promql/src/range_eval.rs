@@ -377,8 +377,8 @@ fn expired_float_tail(timestamps: &[i64], lower: i64) -> usize {
 }
 
 /// The first position from `from` on whose timestamp is after `bound`, if that is `stride`
-/// positions ahead. Evenly spaced samples move both ends of a window by the same count at every
-/// step, so the previous step's count is tried before searching.
+/// positions ahead. Successive windows often advance by the same number of samples, so the
+/// previous step's count is tried before searching.
 fn predict_boundary(timestamps: &[i64], from: usize, stride: usize, bound: i128) -> Option<usize> {
     let bound = i64::try_from(bound).ok()?;
     let at = from + stride;
