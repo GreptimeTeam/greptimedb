@@ -56,8 +56,8 @@ use crate::series_index::samples::metadata::{
 use crate::series_index::samples::{
     CachedPage, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
     GRID_TIME_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, is_seekable_float,
-    require, unsupported,
+    SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, is_dense_float, require,
+    unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -92,7 +92,7 @@ fn decode_float_column(
         )));
     }
     require(
-        !is_seekable_float(encoding),
+        !is_dense_float(encoding),
         "null-free samples float chunk has nulls",
     )?;
     if encoding != FLOAT64_ENCODING {
@@ -1286,7 +1286,7 @@ fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_
             .is_some_and(|column| column.payload.encoding == 6)
         && block
             .field_column(*index, payload_projection.manifest_fields)
-            .is_some_and(|column| column.nulls == 0 && is_seekable_float(column.payload.encoding))
+            .is_some_and(|column| column.nulls == 0 && is_dense_float(column.payload.encoding))
 }
 
 fn leaf_tail_runs(
@@ -1497,7 +1497,7 @@ fn load_column_chunk<'a>(
             matches!(
                 column.payload.encoding,
                 FLOAT64_ENCODING | histogram::ENCODING
-            ) || is_seekable_float(column.payload.encoding)
+            ) || is_dense_float(column.payload.encoding)
         }
         _ => false,
     };
@@ -1844,14 +1844,13 @@ async fn read_block(
     let float_put_request = allow_float_put
         && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && float_value.is_some_and(|column| {
-            column.payload.encoding == FLOAT64_ENCODING
-                || is_seekable_float(column.payload.encoding)
+            column.payload.encoding == FLOAT64_ENCODING || is_dense_float(column.payload.encoding)
         });
     let last_row_tail_request = request.last_row_block_tail
         && manifest.schema.layout.by_id()
         && request.selection.by_id()
         && selected.len() > 2
-        && float_value.is_some_and(|column| is_seekable_float(column.payload.encoding));
+        && float_value.is_some_and(|column| is_dense_float(column.payload.encoding));
     let put_block = (float_put_request || last_row_tail_request)
         && times
             .as_ref()

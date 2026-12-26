@@ -18,7 +18,7 @@ use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
     DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, GRID_TIME_ENCODING, Manifest, MetricSeriesId,
-    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_seekable_float, require,
+    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_dense_float, require,
     unsupported, valid_rows,
 };
 
@@ -568,7 +568,7 @@ impl Block {
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
             let known_encoding = payload.encoding <= histogram::ENCODING
-                || is_seekable_float(payload.encoding)
+                || is_dense_float(payload.encoding)
                 || payload.encoding == GRID_TIME_ENCODING;
             if index < 3 {
                 require(
@@ -599,7 +599,7 @@ impl Block {
                     let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
-                            || (is_seekable_float(payload.encoding)
+                            || (is_dense_float(payload.encoding)
                                 && field_encoding == FLOAT64_ENCODING
                                 && nulls == 0
                                 && (payload.encoding != SHUFFLED_FLOAT64_ENCODING
@@ -615,7 +615,7 @@ impl Block {
                     3 => matches!(payload.encoding, 6 | 7),
                     4 => {
                         matches!(payload.encoding, FLOAT64_ENCODING | histogram::ENCODING)
-                            || is_seekable_float(payload.encoding)
+                            || is_dense_float(payload.encoding)
                     }
                     _ => false,
                 };

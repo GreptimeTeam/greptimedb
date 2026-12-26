@@ -173,7 +173,8 @@ Dense null-free Float64 chunks of at least 32 rows use encoding 9, 10 or 12.
 Encodings 10 and 12 apply when one exponent from 0 to 12 turns every value into an
 integer below 9e15 that restores the exact bits after division by that power of
 ten. Other chunks use encoding 9. Both store the deltas of these integers, shifted
-right by the number of low zero bits that all deltas of the chunk share. The writer
+right by the number of low zero bits that all deltas of the chunk share. The shift
+and the bits of a shifted delta take at most 56 bits together. The writer
 uses encoding 12 when it takes at least a fifth less than encoding 10, and always
 uses encoding 10 for a constant delta.
 

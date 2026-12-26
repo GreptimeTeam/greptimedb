@@ -1239,6 +1239,16 @@ fn decimal_float_restores_every_range() {
     let mut planes = decimal_planes(&values);
     planes[1] = 53;
     assert!(codec::decode_decimal_planes(&planes, 32, 2..3).is_err());
+    // A larger shift drops the high bits of the deltas and leaves values that are in range.
+    let wide = 1u64 << 32;
+    let values: Vec<_> = (0..64).map(|i| (i * wide + i / 2) as f64).collect();
+    let mut bytes = pack_decimal(&values).unwrap();
+    assert_eq!(0, std::mem::replace(&mut bytes[1], 32));
+    assert!(codec::decode_decimal_float(&bytes, 64, 0..64).is_err());
+    let values: Vec<_> = (0..64).map(|i| (i % 2 * (wide + 1)) as f64).collect();
+    let mut planes = decimal_planes(&values);
+    assert_eq!(0, std::mem::replace(&mut planes[1], 32));
+    assert!(codec::decode_decimal_planes(&planes, 64, 0..64).is_err());
     // Each field is in range, the last value is not.
     let linear = pack_decimal(&[0.0, 1e15]).unwrap();
     assert!(codec::decode_decimal_float(&linear, 10, 0..1).is_err());

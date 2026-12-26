@@ -74,8 +74,7 @@ fn common_value(values: &[i64]) -> i64 {
 
 /// Appends increasing timestamps as a step and runs of [`TIME_RUN`] rows. A run stores its base,
 /// a bitmap of the rows off `base + row * step`, and their bit-packed distances. Appends nothing
-/// and returns `false` when this takes more than a byte per row, which irregular timestamps show
-/// in the first run.
+/// and returns `false` when this takes more than a byte per row.
 fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
     let distance = |to: i64, from: i64| to.wrapping_sub(from);
     let mut deltas = [0; TIME_RUN];
@@ -630,6 +629,15 @@ fn decimal_shift(cursor: &mut Cursor<'_>) -> Result<u32> {
     Ok(shift)
 }
 
+/// Refuses deltas that lose high bits when they are shifted back. `used` has every bit set that
+/// one of the zigzag deltas uses.
+fn check_shifted_width(used: u64, shift: u32) -> Result<()> {
+    require(
+        used.leading_zeros() + MAX_DELTA_BITS as u32 >= u64::BITS + shift,
+        "decimal samples float delta too wide",
+    )
+}
+
 /// Appends the `selected` values of a decoded run and checks the range of all of them.
 fn append_decimals(
     run: &[i64],
@@ -687,6 +695,7 @@ pub(crate) fn decode_decimal_float(
     for start in (0..rows).step_by(DECIMAL_RUN) {
         let end = rows.min(start + DECIMAL_RUN);
         let (mut value, min, bits) = decimal_header(&mut headers)?;
+        check_shifted_width(zig(min) | ((1 << bits) - 1), shift)?;
         let deltas = cursor.take(((end - start - 1) * bits).div_ceil(8))?;
         if end <= selected.start || start >= selected.end {
             continue;
@@ -749,6 +758,8 @@ pub(crate) fn decode_decimal_planes(
                 *slot |= i64::from(byte) << (plane * 8);
             }
         }
+        let used = run.iter().fold(0, |used, &delta| used | delta as u64);
+        check_shifted_width(used, shift)?;
         for slot in run.iter_mut() {
             value = value.wrapping_add((unzig(*slot as u64) << shift) as i64);
             *slot = value;

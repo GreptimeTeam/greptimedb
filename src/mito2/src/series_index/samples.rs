@@ -214,8 +214,8 @@ const DECIMAL_PLANES_ENCODING: u16 = 12;
 /// Sample column encoding ID for timestamps stored as a grid and the rows that miss it.
 const GRID_TIME_ENCODING: u16 = 11;
 
-/// Whether a payload of `encoding` holds a null-free Float64 block that decodes from any row.
-fn is_seekable_float(encoding: u16) -> bool {
+/// Whether a payload of `encoding` holds a null-free Float64 block that decodes into any row range.
+fn is_dense_float(encoding: u16) -> bool {
     matches!(
         encoding,
         SHUFFLED_FLOAT64_ENCODING | DECIMAL_FLOAT64_ENCODING | DECIMAL_PLANES_ENCODING
