@@ -524,7 +524,13 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_common::arrow::array::{BinaryArray, BinaryViewArray, StringArray};
     use datafusion_common::arrow::datatypes::{Float64Type, Int64Type};
-    use datatypes::extension::json::Json2ExtensionType;
+    use datatypes::data_type::ConcreteDataType;
+    use datatypes::extension::json::{
+        JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, JsonMetadata,
+    };
+    use datatypes::json::JsonSettings;
+    use datatypes::schema::ColumnSchema;
+    use datatypes::types::json_type::JsonNativeType;
     use datatypes::types::parse_string_to_jsonb;
     use serde_json::{Value, json};
 
@@ -688,6 +694,151 @@ mod tests {
             }
             _ => assert_eq!(actual, expected),
         }
+    }
+
+    fn build_json2_v2_remainder(
+        values: &[Option<Value>],
+    ) -> std::result::Result<ArrayRef, Box<dyn std::error::Error>> {
+        let settings = JsonSettings::try_new(vec![], Some(0))?;
+        let mut column = ColumnSchema::new(
+            "json",
+            ConcreteDataType::json2(JsonNativeType::object()),
+            true,
+        );
+        column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            settings.clone(),
+        ))));
+        let mut builder = column.create_mutable_vector(values.len());
+        for value in values {
+            match value {
+                Some(value) => {
+                    let encoded = settings.encode(value.clone())?;
+                    builder.try_push_value_ref(&encoded.as_value_ref())?;
+                }
+                None => builder.push_null(),
+            }
+        }
+        let array = builder.to_vector().to_arrow_array();
+        let structs = array.as_struct();
+        assert_eq!(1, structs.num_columns());
+        assert_eq!(JSON2_REMAINDER_FIELD_NAME, structs.fields()[0].name());
+        Ok(array)
+    }
+
+    fn project_json2_root_binary(
+        array: &ArrayRef,
+    ) -> std::result::Result<ArrayRef, Box<dyn std::error::Error>> {
+        let field = test_json_field(array, true);
+        let target = JsonNativeType::Variant.as_arrow_type();
+        Ok(JsonArray::from(array).project_to_v2(field.as_ref(), &target)?)
+    }
+
+    fn invoke_json_get(
+        root: &ArrayRef,
+        path: &str,
+        target: &DataType,
+    ) -> std::result::Result<ArrayRef, Box<dyn std::error::Error>> {
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(root.clone()),
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some(path.to_string()))),
+                ColumnarValue::Scalar(ScalarValue::try_new_null(target)?),
+            ],
+            arg_fields: vec![
+                test_json_field(root, true),
+                Arc::new(Field::new("path", DataType::Utf8, false)),
+                Arc::new(Field::new("with_type", target.clone(), true)),
+            ],
+            number_rows: root.len(),
+            return_field: Arc::new(Field::new("x", target.clone(), true)),
+            config_options: Arc::new(Default::default()),
+        };
+        Ok(JsonGetWithType::default()
+            .invoke_with_args(args)?
+            .to_array(root.len())?)
+    }
+
+    #[test]
+    fn test_project_remainder_path_matches_json_get_with_type()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let values = vec![
+            None,
+            Some(json!({})),
+            Some(json!({"n": null})),
+            Some(json!({
+                "n": 42,
+                "a.b": 7,
+                "obj": {"x": 1},
+                "arr": [1, 2],
+                "u64": u64::MAX,
+            })),
+            Some(json!({
+                "n": "001",
+                "a.b": "8",
+                "obj": 1,
+                "arr": {"x": 1},
+                "u64": "18446744073709551615",
+            })),
+            Some(json!({"n": true, "a.b": null, "obj": null, "arr": null, "u64": null})),
+            Some(json!({"n": false, "a.b": true})),
+            Some(json!({"n": 3.75, "a.b": 2.5})),
+            Some(json!({"n": u64::MAX})),
+            Some(json!({"n": "not-int"})),
+        ];
+        let v2 = build_json2_v2_remainder(&values)?;
+        let root = project_json2_root_binary(&v2)?;
+        assert_eq!(&DataType::Binary, root.data_type());
+
+        for path in ["$.n", r#"$."a.b""#, "$.obj", "$.arr", "$.u64"] {
+            let segments = json_object_path(path)?.expect("object path");
+            for target in [DataType::Int64, DataType::Utf8View] {
+                let udf = invoke_json_get(&root, path, &target)?;
+                let prefiltered =
+                    JsonArray::from(&v2).project_remainder_path(&segments, &target)?;
+                assert_eq!(
+                    &udf, &prefiltered,
+                    "path {path}, target {target:?} mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_json_get_float32_matches_narrow_float64_projection()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let values = vec![
+            None,
+            Some(json!({})),
+            Some(json!({"f": null})),
+            Some(json!({"f": "1.5"})),
+            Some(json!({"f": 2.25})),
+            Some(json!({"f": 42})),
+            Some(json!({"f": true})),
+            Some(json!({"f": "001"})),
+            Some(json!({"f": {"x": 1}})),
+            Some(json!({"f": [1, 2]})),
+        ];
+        let v2 = build_json2_v2_remainder(&values)?;
+        let root = project_json2_root_binary(&v2)?;
+        let path = "$.f";
+        let segments = json_object_path(path)?.expect("object path");
+
+        let udf = invoke_json_get(&root, path, &DataType::Float32)?;
+        let direct = JsonArray::from(&v2).project_remainder_path(&segments, &DataType::Float32)?;
+        assert_eq!(&udf, &direct);
+
+        let narrow = JsonArray::from(&v2).project_to_v2(
+            test_json_field(&v2, true).as_ref(),
+            &nested_projection_type(&segments, &DataType::Float64),
+        )?;
+        assert_eq!(
+            &DataType::Struct(vec![Arc::new(Field::new("f", DataType::Float64, true))].into()),
+            narrow.data_type()
+        );
+        let via_float64 = invoke_json_get(&narrow, path, &DataType::Float32)?;
+        assert_eq!(&udf, &via_float64);
+        Ok(())
     }
 
     #[test]
