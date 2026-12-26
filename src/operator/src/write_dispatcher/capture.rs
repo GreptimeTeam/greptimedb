@@ -44,11 +44,9 @@ use session::write_progress::WriteProgress;
 use snafu::{IntoError, ResultExt};
 use store_api::storage::RegionId;
 
-use super::{
-    WriteAttribution, WriteDispatcher, get_peer, resolve_peers, split_request, write_region_id,
-    write_row_count,
-};
-use crate::write_queue::FirstRoundDisposition;
+use super::{WriteAttribution, WriteDispatcher, get_peer, resolve_peers, split_request};
+use crate::write_queue::FirstRoundOutcome as QueueOutcome;
+use crate::write_request::{write_region_id, write_row_count};
 
 /// One original region attempt and its first-round outcome.
 ///
@@ -56,25 +54,25 @@ use crate::write_queue::FirstRoundDisposition;
 /// peer grouping. `peer_batch_slot` is the position of the attempt inside the
 /// single peer batch that carried it.
 #[derive(Debug)]
-pub struct FirstRoundEntry {
+pub(crate) struct FirstRoundEntry {
     /// The ordinal of the original region attempt within the call.
-    pub ordinal: u32,
+    ordinal: u32,
     /// The region targeted by the attempt.
-    pub region_id: RegionId,
+    region_id: RegionId,
     /// The peer that received the attempt.
-    pub peer: Peer,
+    peer: Peer,
     /// The slot of the attempt within its peer batch.
-    pub peer_batch_slot: u32,
+    peer_batch_slot: u32,
     /// The immutable first-round outcome.
-    pub outcome: FirstRoundOutcome,
+    outcome: FirstRoundOutcome,
     /// Transport evidence about whether the attempt was submitted.
     ///
     /// An applied attempt was submitted, so it carries
     /// [`SubmissionDisposition::PotentiallySubmitted`]; `NotSubmitted` is only
     /// produced from typed transport evidence.
-    pub disposition: SubmissionDisposition,
+    disposition: SubmissionDisposition,
     /// Row ownership retained for replay acknowledgement.
-    pub attribution: WriteAttribution,
+    attribution: WriteAttribution,
     /// The single-region request as submitted for this attempt.
     ///
     /// Only entries that may still become replay candidates (`Retryable` or
@@ -85,9 +83,44 @@ pub struct FirstRoundEntry {
 }
 
 impl FirstRoundEntry {
+    /// The ordinal of the original region attempt within the call.
+    pub(crate) fn ordinal(&self) -> u32 {
+        self.ordinal
+    }
+
+    /// The region targeted by the attempt.
+    pub(crate) fn region_id(&self) -> RegionId {
+        self.region_id
+    }
+
+    /// The peer that received the attempt.
+    pub(crate) fn peer(&self) -> &Peer {
+        &self.peer
+    }
+
+    /// The slot of the attempt within its peer batch.
+    pub(crate) fn peer_batch_slot(&self) -> u32 {
+        self.peer_batch_slot
+    }
+
+    /// The immutable first-round outcome.
+    pub(crate) fn outcome(&self) -> FirstRoundOutcome {
+        self.outcome
+    }
+
+    /// Transport evidence about whether the attempt was submitted.
+    pub(crate) fn disposition(&self) -> SubmissionDisposition {
+        self.disposition
+    }
+
+    /// Row ownership retained for replay acknowledgement.
+    pub(crate) fn attribution(&self) -> &WriteAttribution {
+        &self.attribution
+    }
+
     /// Returns the retained single-region request, if this entry may still
     /// become a replay candidate.
-    pub fn request(&self) -> Option<&RegionRequest> {
+    pub(crate) fn request(&self) -> Option<&RegionRequest> {
         self.request.as_deref()
     }
 
@@ -98,7 +131,7 @@ impl FirstRoundEntry {
     /// `Arc` is still shared, the payload is cloned instead of panicking; right
     /// after [`WriteDispatcher::execute_first_round`] the allocation is unique,
     /// so the common path transfers ownership without copying.
-    pub fn take_request(&mut self) -> Option<RegionRequest> {
+    pub(crate) fn take_request(&mut self) -> Option<RegionRequest> {
         self.request
             .take()
             .map(|request| match Arc::try_unwrap(request) {
@@ -107,40 +140,38 @@ impl FirstRoundEntry {
             })
     }
 
-    /// Maps the captured first-round facts to PR1's [`FirstRoundDisposition`].
+    /// Maps the captured first-round facts to the write queue's first-round
+    /// outcome.
     ///
-    /// This is a pure fact mapping, not a production eligibility decision. It
-    /// does not run the RFC eligibility preflight, does not choose whole-call
-    /// retry ownership, and does not construct or publish a `Record`. PR2c must
-    /// complete whole-call eligibility and retry-owner selection before the
-    /// first RPC.
+    /// This is a pure fact mapping, not a queue-admission or replay-eligibility
+    /// decision. It does not choose retry ownership or construct a record, and
+    /// it never rewrites the recorded retry hint.
     ///
-    /// The mapping reports [`FirstRoundDisposition::ObservedRetryableFailure`]
+    /// The mapping reports [`QueueOutcome::RetryableFailure`](crate::write_queue::FirstRoundOutcome::RetryableFailure)
     /// for an observed retryable failure,
-    /// [`FirstRoundDisposition::FirstRoundNotSubmitted`] for typed
-    /// not-submitted evidence, and [`FirstRoundDisposition::FirstRoundUnknown`]
+    /// [`QueueOutcome::NotSubmitted`](crate::write_queue::FirstRoundOutcome::NotSubmitted)
+    /// for typed not-submitted evidence, and
+    /// [`QueueOutcome::Unknown`](crate::write_queue::FirstRoundOutcome::Unknown)
     /// for an unconfirmed retryable failure. Applied, terminal, and unadmittable
-    /// entries yield `None`.
+    /// entries yield `None`. Callers must still check the recorded retry hint
+    /// and replay budget before admitting a request.
     ///
     /// Not-submitted evidence is kept independent of the retry hint: a typed
-    /// `NotSubmitted` attempt is reported even when its hint is non-retryable
-    /// (RFC: admit a confirmed not-submitted attempt "even without a normal
-    /// retry hint"). The recorded hint is not rewritten, so PR2c must still
-    /// check it, together with the replay budget, before authorizing a replay.
-    pub fn queue_disposition(&self) -> Option<FirstRoundDisposition> {
+    /// `NotSubmitted` attempt is mapped even when its hint is non-retryable.
+    pub(crate) fn queue_disposition(&self) -> Option<QueueOutcome> {
         match self.outcome {
             FirstRoundOutcome::Applied { .. }
             | FirstRoundOutcome::Terminal { .. }
             | FirstRoundOutcome::Unadmittable { .. } => None,
             FirstRoundOutcome::Retryable { hint } | FirstRoundOutcome::Unknown { hint } => {
                 if self.disposition == SubmissionDisposition::NotSubmitted {
-                    Some(FirstRoundDisposition::FirstRoundNotSubmitted)
+                    Some(QueueOutcome::NotSubmitted)
                 } else if !hint.is_retryable() {
                     None
                 } else if matches!(self.outcome, FirstRoundOutcome::Retryable { .. }) {
-                    Some(FirstRoundDisposition::ObservedRetryableFailure)
+                    Some(QueueOutcome::RetryableFailure)
                 } else {
-                    Some(FirstRoundDisposition::FirstRoundUnknown)
+                    Some(QueueOutcome::Unknown)
                 }
             }
         }
@@ -149,7 +180,7 @@ impl FirstRoundEntry {
 
 /// The first-round outcome of one region attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstRoundOutcome {
+pub(crate) enum FirstRoundOutcome {
     /// The server acknowledged the write.
     Applied {
         /// Rows acknowledged for this attempt.
@@ -160,9 +191,12 @@ pub enum FirstRoundOutcome {
         /// The retry hint observed during the first round.
         hint: RetryHint,
     },
-    /// The first round did not confirm whether this attempt was applied. This
-    /// includes whole-peer-RPC failures, collapsed single-entry failures, and
-    /// entries reported not submitted by typed transport evidence.
+    /// The first round did not confirm a per-entry applied or terminal result
+    /// for this attempt. This includes whole-peer-RPC failures and single-entry
+    /// failures collapsed by the transport, including failures whose typed
+    /// transport evidence reports the attempt as not submitted; a
+    /// [`SubmissionDisposition::NotSubmitted`] entry still retains its request
+    /// and records that evidence in its disposition.
     Unknown {
         /// The retry hint observed during the first round.
         hint: RetryHint,
@@ -182,14 +216,26 @@ pub enum FirstRoundOutcome {
 
 /// The complete first-round report for one call.
 #[derive(Debug)]
-pub struct FirstRoundReport {
+pub(crate) struct FirstRoundReport {
     /// One entry per original region attempt, in ordinal order.
-    pub entries: Vec<FirstRoundEntry>,
+    entries: Vec<FirstRoundEntry>,
+}
+
+impl FirstRoundReport {
+    /// Returns one entry per original region attempt, in ordinal order.
+    pub(crate) fn entries(&self) -> &[FirstRoundEntry] {
+        &self.entries
+    }
+
+    /// Consumes the report and returns its entries in ordinal order.
+    pub(crate) fn into_entries(self) -> Vec<FirstRoundEntry> {
+        self.entries
+    }
 }
 
 /// The aggregated first-round result and its per-Region report.
 #[derive(Debug)]
-pub struct CapturedFirstRound {
+pub(crate) struct CapturedFirstRound {
     /// The first-round write result, before any retry.
     pub result: Result<RegionResponse>,
     /// The complete per-Region report.
@@ -200,12 +246,8 @@ pub struct CapturedFirstRound {
 ///
 /// Ordinal, Region, peer, peer-batch slot, attribution and the original
 /// single-region request are fixed during preparation and never recomputed.
-/// PR2c must bind the planning-time compatibility metadata, replay policy,
-/// retry budget and record charge against these ordinals before
-/// [`WriteDispatcher::execute_first_round`]; it must not reconstruct them from
-/// the execute result.
 #[derive(Debug)]
-pub struct PreparedAttempt {
+pub(crate) struct PreparedAttempt {
     ordinal: u32,
     region_id: RegionId,
     peer: PeerRef,
@@ -216,32 +258,32 @@ pub struct PreparedAttempt {
 
 impl PreparedAttempt {
     /// The ordinal of the original region attempt within the call.
-    pub fn ordinal(&self) -> u32 {
+    pub(crate) fn ordinal(&self) -> u32 {
         self.ordinal
     }
 
     /// The region targeted by the attempt.
-    pub fn region_id(&self) -> RegionId {
+    pub(crate) fn region_id(&self) -> RegionId {
         self.region_id
     }
 
     /// The peer that will receive the attempt.
-    pub fn peer(&self) -> &Peer {
+    pub(crate) fn peer(&self) -> &Peer {
         self.peer.as_ref()
     }
 
     /// The slot of the attempt within its peer batch.
-    pub fn peer_batch_slot(&self) -> u32 {
+    pub(crate) fn peer_batch_slot(&self) -> u32 {
         self.peer_batch_slot
     }
 
     /// Row ownership retained for replay acknowledgement.
-    pub fn attribution(&self) -> &WriteAttribution {
+    pub(crate) fn attribution(&self) -> &WriteAttribution {
         &self.attribution
     }
 
     /// The original single-region request.
-    pub fn request(&self) -> &RegionRequest {
+    pub(crate) fn request(&self) -> &RegionRequest {
         &self.request
     }
 }
@@ -261,12 +303,11 @@ struct CaptureBatch {
 /// A first round that has been split and peer-grouped but not sent.
 ///
 /// Preparation assigns every original region attempt a stable ordinal, retains
-/// its exact request and provenance, and sends no write RPC. PR2c binds
-/// planning-time metadata before [`WriteDispatcher::execute_first_round`];
-/// execution consumes this value and never re-splits requests, recomputes
-/// ordinals, or re-derives peers or batch slots.
+/// its exact request and provenance, and sends no write RPC. Execution consumes
+/// this value and never re-splits requests, recomputes ordinals, or re-derives
+/// peers or batch slots.
 #[derive(Debug)]
-pub struct PreparedFirstRound {
+pub(crate) struct PreparedFirstRound {
     attempts: Vec<PreparedAttempt>,
     batches: Vec<CaptureBatch>,
     progress: Option<Arc<WriteProgress>>,
@@ -274,7 +315,7 @@ pub struct PreparedFirstRound {
 
 impl PreparedFirstRound {
     /// Returns every prepared attempt in ordinal order.
-    pub fn attempts(&self) -> &[PreparedAttempt] {
+    pub(crate) fn attempts(&self) -> &[PreparedAttempt] {
         &self.attempts
     }
 }
@@ -287,14 +328,7 @@ impl WriteDispatcher {
     /// peer batches. The returned [`PreparedFirstRound`] retains the exact
     /// mapping from every attempt to its Region, peer, peer-batch slot,
     /// attribution, and original single-region request.
-    ///
-    /// Planning metadata for a future `RecordInit` (`CompatibilitySidecar`,
-    /// `ReplayPolicy`, retry budget, and record charge) is a planning-time
-    /// fact: PR2c must bind it against these ordinals before
-    /// [`Self::execute_first_round`] and must not re-query mutable catalog,
-    /// schema, or route state after the first round to reconstruct it. Retry
-    /// budget, record charge, and admission decisions also belong to PR2c.
-    pub async fn prepare_first_round(
+    pub(crate) async fn prepare_first_round(
         &self,
         requests: Vec<RegionRequest>,
         progress: Option<Arc<WriteProgress>>,
@@ -407,7 +441,10 @@ impl WriteDispatcher {
     /// Consumes the prepared provenance as-is: it never re-splits the original
     /// requests, reassigns ordinals, or re-derives peers or batch slots. This
     /// path never performs a legacy retry.
-    pub async fn execute_first_round(&self, prepared: PreparedFirstRound) -> CapturedFirstRound {
+    pub(crate) async fn execute_first_round(
+        &self,
+        prepared: PreparedFirstRound,
+    ) -> CapturedFirstRound {
         let PreparedFirstRound {
             attempts,
             batches,
@@ -426,7 +463,7 @@ impl WriteDispatcher {
     ///
     /// Compatibility wrapper for callers that do not bind planning metadata
     /// between preparation and execution.
-    pub async fn capture_first_round(
+    pub(crate) async fn capture_first_round(
         &self,
         requests: Vec<RegionRequest>,
         progress: Option<Arc<WriteProgress>>,
@@ -532,6 +569,7 @@ fn classify_first_round(
             affected_rows: capture.affected_rows,
             extensions: capture.extensions,
             metadata: capture.metadata,
+            sketch: None,
         }),
     };
     CapturedFirstRound {
