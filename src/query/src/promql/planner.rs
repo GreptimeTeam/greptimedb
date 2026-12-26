@@ -123,6 +123,7 @@ use crate::promql::error::{
     ZeroSubqueryStepSnafu,
 };
 use crate::promql::label_values::signed_millis_since_epoch;
+use crate::promql::planner::native::{AlternativeFilters, alternative_conjuncts};
 use crate::query_engine::QueryEngineState;
 
 /// Step of a subquery without an explicit one (`x[5m:]`). Prometheus uses the global
@@ -333,140 +334,6 @@ impl PromPlannerContext {
     /// Check if `le` is present in tag columns
     fn has_le_tag(&self) -> bool {
         self.tag_columns.iter().any(|c| c.eq(&LE_COLUMN_NAME))
-    }
-}
-
-/// What a selector reads, and the rows each of its `or` alternatives keeps.
-///
-/// Alternatives are row filters over one table, so they become one scan's predicate rather than one
-/// scan each: a scan per group would report a twice-kept series twice and hand rows in group order.
-/// What the groups must agree on is what is read: an alternative's `__field__` selection and its
-/// `__name__` / `__schema__` / `__database__` are its own, so one scan refuses what they disagree on.
-#[derive(Debug, Clone)]
-struct AlternativeFilters {
-    shared: Matchers,
-    /// One per alternative; empty when the selector states no alternatives.
-    groups: Vec<AlternativeGroup>,
-    alternative_names_a_table: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct AlternativeGroup {
-    rows: Matchers,
-    /// The `__field__` matchers this group states; `None` reads every field.
-    fields: Option<Vec<Matcher>>,
-}
-
-fn names_what_is_read(matcher: &Matcher) -> bool {
-    matches!(
-        matcher.name.as_str(),
-        FIELD_COLUMN_MATCHER | METRIC_NAME | SCHEMA_COLUMN_MATCHER | DB_COLUMN_MATCHER
-    )
-}
-
-/// The selection plus `matcher`'s column, or `None` when it disagrees about the table.
-fn merge_into_selection(selection: &mut Vec<Matcher>, matcher: &Matcher) -> Option<()> {
-    match matcher.name.as_str() {
-        FIELD_COLUMN_MATCHER => {
-            if !selection.contains(matcher) {
-                selection.push(matcher.clone());
-            }
-        }
-        _ => match selection.iter().find(|held| held.name == matcher.name) {
-            Some(held) if held != matcher => return None,
-            Some(_) => {}
-            None => selection.push(matcher.clone()),
-        },
-    }
-    Some(())
-}
-
-impl AlternativeFilters {
-    /// Splits `selector`'s matchers into what it reads and the rows each group keeps.
-    fn of_selector(selector: &VectorSelector) -> Option<Self> {
-        if selector.matchers.or_matchers.is_empty() {
-            return Some(Self {
-                shared: selector.matchers.clone(),
-                groups: Vec::new(),
-                alternative_names_a_table: false,
-            });
-        }
-        // promql-parser moves the matchers before the first `or` into that `or`'s own group, so
-        // `selector.matchers.matchers` is empty here and every matcher arrives through a group.
-        let mut selection = Vec::new();
-        let mut alternative_names_a_table = false;
-        let mut groups: Vec<AlternativeGroup> =
-            Vec::with_capacity(selector.matchers.or_matchers.len());
-        for group in &selector.matchers.or_matchers {
-            let mut rows = Vec::new();
-            let mut fields = Vec::new();
-            for matcher in group {
-                if matcher.name == FIELD_COLUMN_MATCHER {
-                    merge_into_selection(&mut selection, matcher)?;
-                    fields.push(matcher.clone());
-                } else if names_what_is_read(matcher) {
-                    merge_into_selection(&mut selection, matcher)?;
-                    alternative_names_a_table = true;
-                } else {
-                    rows.push(matcher.clone());
-                }
-            }
-            let group = AlternativeGroup {
-                rows: Matchers::new(rows),
-                fields: (!fields.is_empty()).then_some(fields),
-            };
-            if !groups.contains(&group) {
-                groups.push(group);
-            }
-        }
-        Some(Self {
-            shared: Matchers::new(selection),
-            groups,
-            alternative_names_a_table,
-        })
-    }
-
-    fn merge_refusal(&self) -> Option<&'static str> {
-        if self.alternative_names_a_table {
-            return Some("or_alternatives_name_a_table");
-        }
-        if !self
-            .groups
-            .windows(2)
-            .all(|pair| pair[0].fields == pair[1].fields)
-        {
-            return Some("or_alternatives_select_different_fields");
-        }
-        None
-    }
-}
-
-/// The conjuncts a selector's alternatives add to its scan.
-///
-/// A group with no row filter keeps every row the shared matchers keep, so nothing narrows the scan.
-fn alternative_conjuncts(groups: &[AlternativeGroup], schema: &DFSchemaRef) -> Result<Vec<DfExpr>> {
-    let conjunctions = groups
-        .iter()
-        .map(|group| {
-            Ok(PromPlanner::matchers_to_expr(group.rows.clone(), schema)?
-                .into_iter()
-                .reduce(|left, right| left.and(right)))
-        })
-        .collect::<Result<Vec<Option<DfExpr>>>>()?;
-    match conjunctions.len() {
-        0 => Ok(Vec::new()),
-        1 => Ok(conjunctions.into_iter().flatten().collect()),
-        _ => {
-            if conjunctions.iter().any(Option::is_none) {
-                return Ok(Vec::new());
-            }
-            Ok(conjunctions
-                .into_iter()
-                .flatten()
-                .reduce(|left, right| left.or(right))
-                .into_iter()
-                .collect())
-        }
     }
 }
 
