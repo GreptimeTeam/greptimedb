@@ -14,13 +14,12 @@
 
 //! Scans a region according to the scan request.
 
-mod aggr;
+pub(crate) mod aggr;
 pub(crate) mod bounds;
-pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -57,8 +56,8 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
-    TimeRangeFingerprint, TimeRangeRows,
+    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScanSplit, ScanSplitKind,
+    ScannerProperties, StatisticsSplit, TermRowsSplit, TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
     ColumnId, MetadataTagScan, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber,
@@ -498,6 +497,11 @@ impl ScanRegion {
                 .read_cols
                 .column_ids_iter()
                 .any(|id| id == input.region_metadata().time_index_column().column_id);
+        // Each part reads a subset of the columns of `input`.
+        if let Some(ScanSplitPlan::TermRows(plan)) = &mut input.split {
+            plan.proven.skip_fixed_columns = input.skip_fixed_columns;
+            plan.residual.skip_fixed_columns = input.skip_fixed_columns;
+        }
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -543,7 +547,7 @@ impl ScanRegion {
 
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    async fn scan_input(self) -> Result<ScanInput> {
+    pub(crate) async fn scan_input(self) -> Result<ScanInput> {
         self.scan_input_with_keys_only(false).await
     }
 
@@ -653,6 +657,12 @@ impl ScanRegion {
             mapper.with_pk_dictionary_encoding()
         } else {
             mapper
+        };
+        let proven_reader = match aggr::term_column(metadata, &self.request) {
+            Some(column_id) if self.experimental_metadata_aggr && !self.ignore_fulltext_index => {
+                self.proven_reader(column_id)?
+            }
+            _ => None,
         };
 
         let (files, sequence_range) =
@@ -881,11 +891,58 @@ impl ScanRegion {
                 .await
             {
                 Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
-                Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
+                Some(aggr::MetadataAggr::Split(plan)) => {
+                    input.split = Some(ScanSplitPlan::Statistics(plan));
+                }
                 None => {}
             }
         }
+        if input.can_narrow_file_rows() {
+            if let Some(plan) = proven_reader
+                .and_then(|reader| TermSelectionPlan::new(&input, &self.request, reader))
+            {
+                input.split = Some(ScanSplitPlan::TermRows(Box::new(plan)));
+            } else if self.experimental_metadata_aggr
+                && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
+            {
+                input.file_rows = Some(aggr::FileRows::TimeTopK(Arc::new(topk)));
+            }
+        }
         Ok(input)
+    }
+
+    /// Builds how the files whose postings prove the rows of the term filters
+    /// on `column_id` are read: without the term filters and without that
+    /// column.
+    fn proven_reader(&self, column_id: ColumnId) -> Result<Option<ProvenReader>> {
+        let metadata = &self.version.metadata;
+        let Some(column_index) = metadata.column_index_by_id(column_id) else {
+            return Ok(None);
+        };
+        let projection: Vec<usize> = self
+            .request
+            .projection
+            .clone()
+            .unwrap_or_else(|| (0..metadata.column_metadatas.len()).collect())
+            .into_iter()
+            .filter(|index| *index != column_index)
+            .collect();
+        let filters = aggr::without_term_filters(&self.request.filters);
+        let predicate = PredicateGroup::new(metadata, &filters)?;
+        let read_col_ids = self.build_read_col_ids(Some(&projection), &predicate)?;
+        let read_cols = self.build_read_columns(&read_col_ids)?;
+        let mapper =
+            FlatProjectionMapper::new_with_read_columns(metadata, projection, read_cols.clone())?;
+        let mapper = if self.request.preserve_pk_dictionary_encoding {
+            mapper.with_pk_dictionary_encoding()
+        } else {
+            mapper
+        };
+        Ok(Some(ProvenReader {
+            predicate,
+            read_cols,
+            mapper: Arc::new(mapper),
+        }))
     }
 
     /// Builds the deduplicated root column ids required by the projection and
@@ -1185,14 +1242,115 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
     time_range.contains(&start) && time_range.contains(&end)
 }
 
+/// A scan of the rows matching term filters split into the files whose
+/// postings prove those rows, read without the filtered column, and the rest.
+/// Which files are proven is decided once when either part first reads a
+/// file, so the parts read disjoint files whose union is every source.
+pub(crate) struct TermSelectionPlan {
+    /// Input of the files that may be proven.
+    pub(crate) proven: ScanInput,
+    /// Input of every source, skipping the files that turn out proven.
+    pub(crate) residual: ScanInput,
+}
+
+/// How the files of a [TermSelectionPlan] whose rows postings prove are read.
+pub(crate) struct ProvenReader {
+    predicate: PredicateGroup,
+    read_cols: ReadColumns,
+    mapper: Arc<FlatProjectionMapper>,
+}
+
+impl TermSelectionPlan {
+    fn new(input: &ScanInput, request: &ScanRequest, reader: ProvenReader) -> Option<Self> {
+        let decision = Arc::new(aggr::TermDecision::new(input, request)?);
+        let mut proven = input.with_sources(decision.files().to_vec(), Vec::new())?;
+        proven.region_partition_expr = reader.predicate.region_partition_expr().cloned();
+        proven.predicate = reader.predicate;
+        proven.read_cols = reader.read_cols;
+        proven.mapper = reader.mapper;
+        proven.file_rows = Some(aggr::FileRows::Proven(decision.clone()));
+        let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
+        residual.file_rows = Some(aggr::FileRows::Residual(decision));
+        // Neither part is a series scan, so neither keeps the distribution.
+        proven.distribution = None;
+        residual.distribution = None;
+        Some(Self { proven, residual })
+    }
+}
+
+/// Sources of a scan split off for an optimizer rule. See [ScanSplit].
+pub(crate) enum ScanSplitPlan {
+    Statistics(aggr::StatisticsSplitPlan),
+    TermRows(Box<TermSelectionPlan>),
+}
+
+impl ScanSplitPlan {
+    fn kind(&self) -> ScanSplitKind {
+        match self {
+            ScanSplitPlan::Statistics(_) => ScanSplitKind::Statistics,
+            ScanSplitPlan::TermRows(_) => ScanSplitKind::TermRows,
+        }
+    }
+}
+
+/// Returns the metadata statistics of `split`, prepared for a scanner with
+/// `properties`. See [RegionScanner::statistics_split_stats].
+pub(crate) fn split_stats<'a>(
+    split: &'a Option<ScanSplitPlan>,
+    properties: &ScannerProperties,
+) -> Option<&'a MetadataAggrStats> {
+    match split {
+        Some(ScanSplitPlan::Statistics(plan)) if !properties.distinguish_partition_range => {
+            Some(&plan.stats)
+        }
+        _ => None,
+    }
+}
+
+/// Takes `split`, prepared for a scanner of `input` with `properties`, if it
+/// is of `kind`. `part` builds the scanner of each part from its input. The
+/// residual of a statistics split reads the remaining files and every
+/// memtable of `input`. See [RegionScanner::take_split].
+pub(crate) fn take_split(
+    split: &mut Option<ScanSplitPlan>,
+    kind: ScanSplitKind,
+    properties: &ScannerProperties,
+    input: &ScanInput,
+    part: impl Fn(ScanInput) -> RegionScannerRef,
+) -> Option<ScanSplit> {
+    if properties.distinguish_partition_range || split.as_ref()?.kind() != kind {
+        return None;
+    }
+    match split.take()? {
+        ScanSplitPlan::Statistics(plan) => {
+            let files = plan
+                .remaining_file_indices
+                .iter()
+                .map(|&index| input.files[index].clone())
+                .collect();
+            let residual = input.with_sources(files, input.memtables.clone())?;
+            Some(ScanSplit::Statistics(StatisticsSplit {
+                stats: plan.stats,
+                residual: part(residual),
+            }))
+        }
+        ScanSplitPlan::TermRows(plan) => Some(ScanSplit::TermRows(TermRowsSplit {
+            proven: part(plan.proven),
+            residual: part(plan.residual),
+        })),
+    }
+}
+
 /// Common input for different scanners.
 pub struct ScanInput {
     /// Statistics proven against this read view and the complete static predicate.
     pub(crate) metadata_aggr_stats: Option<MetadataAggrStats>,
     /// Whether the request leaves the source rows visible before predicates.
     row_preserving_request: bool,
-    /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
-    pub(crate) statistics_split: Option<StatisticsSplitPlan>,
+    /// Sources split off for an optimizer rule, taken by the scanner.
+    pub(crate) split: Option<ScanSplitPlan>,
+    /// How the scan narrows the rows it reads of each file, if it does.
+    pub(crate) file_rows: Option<aggr::FileRows>,
     /// Region SST access layer.
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
@@ -1309,7 +1467,8 @@ impl ScanInput {
         Some(Self {
             metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
-            statistics_split: None,
+            split: None,
+            file_rows: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
@@ -1362,7 +1521,8 @@ impl ScanInput {
             input: ScanInput {
                 metadata_aggr_stats: None,
                 row_preserving_request: true,
-                statistics_split: None,
+                split: None,
+                file_rows: None,
                 metadata_tag_scan: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
@@ -1429,6 +1589,10 @@ impl ScanInput {
 
     /// Returns the fingerprint for partition range caching.
     pub(crate) fn scan_fingerprint(&self) -> Option<&ScanRequestFingerprint> {
+        // Cached ranges hold every row of their sources.
+        if self.file_rows.is_some() {
+            return None;
+        }
         self.scan_analysis
             .as_ref()
             .expect("ScanInput must be built")
@@ -1803,6 +1967,13 @@ impl ScanInput {
         self.narthex_format
     }
 
+    /// Whether the scan may read only some rows of its files: it has no
+    /// statistics split, and Narthex series preparation doesn't need every
+    /// row.
+    fn can_narrow_file_rows(&self) -> bool {
+        self.split.is_none() && !self.requires_narthex_preparation()
+    }
+
     #[cfg(feature = "enterprise")]
     pub(crate) fn has_flat_extension_ranges(&self) -> bool {
         self.extension_ranges
@@ -1986,7 +2157,17 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let may_build_selective_row_selection = predicate.is_some();
+        let (proven_rows, footer_cache_miss) = match &self.file_rows {
+            None => (None, false),
+            Some(file_rows) => match file_rows.select(file).await {
+                aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
+                aggr::FileSelection::Read {
+                    rows,
+                    footer_cache_miss,
+                } => (rows, footer_cache_miss),
+            },
+        };
+        let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
             .access_layer
@@ -2016,6 +2197,8 @@ impl ScanInput {
             .skip_fixed_columns(
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
+            .proven_rows(proven_rows)
+            .footer_cache_miss(footer_cache_miss)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -2572,8 +2755,9 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
-/// Properties of the residual scanner of a statistics split: its rows are no
-/// longer the whole result, and it keeps the region identity of `parent`.
+/// Properties of a scanner that reads part of the sources of `parent`, such as
+/// the residual of a statistics split: its rows are no longer the whole result,
+/// and it keeps the region identity of `parent`.
 pub(crate) fn residual_properties(
     residual: ScannerProperties,
     parent: &ScannerProperties,
@@ -2617,11 +2801,14 @@ impl StreamContext {
         // scans of the same files can bind different bounds. A series row selector picks
         // rows across the whole scan, so a file outside the range can change the rows
         // selected inside it.
+        // Which rows of a file a narrowed scan reads isn't part of the file
+        // metadata: a postings read that fails once leaves a file whole.
         if input.sequence_range.is_some()
             || input.snapshot_sequence.is_some()
             || input.compaction
             || !input.filter_deleted
             || input.series_row_selector.is_some()
+            || input.file_rows.is_some()
         {
             return unknown();
         }
@@ -2749,28 +2936,33 @@ impl StreamContext {
             .collect()
     }
 
-    /// Returns a context that reads the memtables and only the files at
-    /// `remaining_file_indices`, keeping the current grouping of their ranges.
-    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+    /// Returns a context that reads `part`, keeping the current grouping of
+    /// its ranges. The sources of `part` must be some files of this context
+    /// and either all or none of its memtables.
+    pub(crate) fn with_part(&self, part: ScanInput) -> Self {
         let input = &self.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
-        let files = remaining_file_indices
+        debug_assert!(part.num_memtables() == 0 || part.num_memtables() == input.num_memtables());
+        let part_files: HashMap<_, _> = part
+            .files
             .iter()
             .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
+            .map(|(index, file)| (file.file_id(), part.num_memtables() + index))
             .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
+        let mapping: Vec<_> = (0..input.num_memtables())
+            .map(|index| (index < part.num_memtables()).then_some(index))
+            .chain(
+                input
+                    .files
+                    .iter()
+                    .map(|file| part_files.get(&file.file_id()).copied()),
+            )
+            .collect();
         let ranges = self
             .ranges
             .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .filter_map(|range| range.remap_sources(&mapping, &part))
             .collect();
-        Some(Self::with_ranges(residual, ranges, self.query_start))
+        Self::with_ranges(part, ranges, self.query_start)
     }
 
     /// Formats a region scanner for an EXPLAIN plan.

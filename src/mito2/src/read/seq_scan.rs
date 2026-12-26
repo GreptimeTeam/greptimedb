@@ -31,7 +31,7 @@ use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
-    RegionScannerRef, ScannerProperties, StatisticsSplit, TableScanProgress,
+    RegionScannerRef, ScanSplit, ScanSplitKind, ScannerProperties, TableScanProgress,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
@@ -47,7 +47,7 @@ use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{
-    ScanInput, StatisticsSplitPlan, StreamContext, residual_properties,
+    ScanInput, ScanSplitPlan, StreamContext, residual_properties, split_stats, take_split,
 };
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
@@ -88,8 +88,8 @@ pub(crate) enum FlatReadMode {
 pub struct SeqScan {
     /// Shares narthex candidate discovery across batch-output partitions.
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
-    /// Exact and residual sources prepared for a scalar COUNT, if any.
-    statistics_split: Option<StatisticsSplitPlan>,
+    /// Sources split off for an optimizer rule, if any.
+    split: Option<ScanSplitPlan>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -123,7 +123,7 @@ impl SeqScan {
     }
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
-        let statistics_split = stream_ctx.input.statistics_split.take();
+        let split = stream_ctx.input.split.take();
         let mut properties = stream_ctx.input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -137,7 +137,7 @@ impl SeqScan {
                 .input
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
-            statistics_split,
+            split,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -146,11 +146,12 @@ impl SeqScan {
         }
     }
 
-    /// Keeps the original deduplication groups when removing exact files.
-    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
-        let mut part = Self::with_stream_ctx(self.stream_ctx.residual(remaining_file_indices)?);
-        part.properties = residual_properties(part.properties, &self.properties);
-        Some(Box::new(part))
+    /// Returns a scanner of `stream_ctx`, which reads part of the sources of
+    /// a scanner with `parent` properties.
+    pub(crate) fn part(stream_ctx: StreamContext, parent: &ScannerProperties) -> RegionScannerRef {
+        let mut part = Self::with_stream_ctx(stream_ctx);
+        part.properties = residual_properties(part.properties, parent);
+        Box::new(part)
     }
 
     /// Builds a stream for the query.
@@ -712,23 +713,18 @@ impl RegionScanner for SeqScan {
     }
 
     fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
-        if self.properties.distinguish_partition_range {
-            return None;
-        }
-        self.statistics_split.as_ref().map(|plan| &plan.stats)
+        split_stats(&self.split, &self.properties)
     }
 
-    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
-        if self.properties.distinguish_partition_range {
-            return None;
-        }
-        let residual =
-            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
-        let plan = self.statistics_split.take()?;
-        Some(StatisticsSplit {
-            stats: plan.stats,
-            residual,
-        })
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        // Parts keep the original deduplication groups.
+        take_split(
+            &mut self.split,
+            kind,
+            &self.properties,
+            &self.stream_ctx.input,
+            |input| Self::part(self.stream_ctx.with_part(input), &self.properties),
+        )
     }
 
     fn properties(&self) -> &ScannerProperties {
@@ -758,7 +754,7 @@ impl RegionScanner for SeqScan {
             *preparation = Arc::new(crate::read::series_scan::prepared::Preparation::default());
         }
         if !self.properties.prepare(request) {
-            self.statistics_split = None;
+            self.split = None;
             self.ranges_narrowed = true;
         }
 
@@ -799,7 +795,7 @@ impl RegionScanner for SeqScan {
         if matched.iter().copied().any(std::convert::identity) {
             // Prepared counts did not see the dynamic predicate.
             self.properties.mask_for_dyn_filters();
-            self.statistics_split = None;
+            self.split = None;
         }
         matched
     }
