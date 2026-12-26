@@ -114,6 +114,40 @@ async fn build_set_operator_test_planner() -> PromPlanner {
     }
 }
 
+#[tokio::test]
+async fn binary_join_pairs_differently_named_time_columns() {
+    let planner = build_set_operator_test_planner().await;
+    let left = LogicalPlanBuilder::from(scan(&job_source("a", DirectOrValue::Float64(1.0))))
+        .project([col("ts").alias("event_ts"), col("job"), col("v")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let right = scan(&job_source("b", DirectOrValue::Float64(2.0)));
+    let mut lhs = direct_or_context("a", &["job"], "v");
+    lhs.time_index_column = Some("event_ts".to_string());
+    let rhs = direct_or_context("b", &["job"], "v");
+    let plan = planner
+        .join_on_non_field_columns(
+            left,
+            right,
+            "lhs".into(),
+            "rhs".into(),
+            lhs.time_index_column.clone(),
+            rhs.time_index_column.clone(),
+            false,
+            &None,
+            &lhs,
+            &rhs,
+        )
+        .unwrap();
+    let LogicalPlan::Join(join) = plan else {
+        panic!("expected an inner join");
+    };
+    assert_eq!(join.on.len(), 2);
+    assert!(join.on.contains(&(col("lhs.event_ts"), col("rhs.ts"))));
+    assert!(join.on.contains(&(col("lhs.job"), col("rhs.job"))));
+}
+
 fn build_query_engine_state() -> QueryEngineState {
     QueryEngineState::new(
         new_memory_catalog_manager().unwrap(),

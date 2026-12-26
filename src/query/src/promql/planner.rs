@@ -6015,6 +6015,30 @@ impl PromPlanner {
         Ok((left_tag_columns, right_tag_columns, force_empty_join))
     }
 
+    /// DataFusion pairs join keys by position. Keep the left-side ordering even when
+    /// the two time column names sort on opposite sides of a label.
+    fn paired_binary_join_keys(
+        left_tags: BTreeSet<String>,
+        right_tags: BTreeSet<String>,
+        time_columns: Option<(&str, &str)>,
+        aliases: Option<(&TableReference, &TableReference)>,
+    ) -> (Vec<Column>, Vec<Column>) {
+        let (left_alias, right_alias) = aliases.unzip();
+        let columns = |tags: BTreeSet<String>, alias: Option<&TableReference>| {
+            tags.into_iter()
+                .map(|tag| Column::new(alias.cloned(), tag))
+                .collect::<Vec<_>>()
+        };
+        let mut left = columns(left_tags, left_alias);
+        let mut right = columns(right_tags, right_alias);
+        if let Some((left_time, right_time)) = time_columns {
+            let index = left.partition_point(|key| key.name.as_str() < left_time);
+            left.insert(index, Column::new(left_alias.cloned(), left_time));
+            right.insert(index, Column::new(right_alias.cloned(), right_time));
+        }
+        (left, right)
+    }
+
     /// Result labels of a vector-vector binary operation, following Prometheus `resultMetric`:
     /// `on(...)` keeps only the matching labels, `ignoring(...)` drops them, and a group modifier
     /// keeps the "many" side's labels plus the `group_x(...)` labels taken from the "one" side.
@@ -6377,14 +6401,14 @@ impl PromPlanner {
             )
         };
 
-        // push time index column if it exists
-        if let (Some(left_time_index_column), Some(right_time_index_column)) = (
-            left_time_index_column.clone(),
-            right_time_index_column.clone(),
-        ) {
-            left_tag_columns.insert(left_time_index_column);
-            right_tag_columns.insert(right_time_index_column);
-        }
+        let join_keys = Self::paired_binary_join_keys(
+            left_tag_columns,
+            right_tag_columns,
+            left_time_index_column
+                .as_deref()
+                .zip(right_time_index_column.as_deref()),
+            None,
+        );
 
         let right = LogicalPlanBuilder::from(right)
             .alias(right_table_ref.clone())
@@ -6399,16 +6423,7 @@ impl PromPlanner {
             .join_detailed(
                 right,
                 JoinType::Inner,
-                (
-                    left_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                    right_tag_columns
-                        .into_iter()
-                        .map(Column::from_name)
-                        .collect::<Vec<_>>(),
-                ),
+                join_keys,
                 force_empty_join.then_some(lit(false)),
                 NullEquality::NullEqualsNull,
             )
