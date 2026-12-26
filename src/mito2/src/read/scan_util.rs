@@ -1824,7 +1824,39 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
     }
 }
 
-/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+/// File ranges built for one file of a scan, not read yet.
+pub(crate) struct FlatFileRanges {
+    ranges: SmallVec<[FileRange; 2]>,
+    read_type: &'static str,
+    per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+}
+
+impl FlatFileRanges {
+    /// Returns whether any row group to read may contain deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.ranges.iter().any(FileRange::may_contain_delete)
+    }
+
+    /// Reads the ranges. `pre_merge_last_row` allows a `LastRow { after_merge: false }`
+    /// selector to pick the last row of each series in a row group before the merge.
+    pub(crate) fn into_stream(
+        self,
+        stream_ctx: Arc<StreamContext>,
+        part_metrics: PartitionMetrics,
+        pre_merge_last_row: bool,
+    ) -> BoxedRecordBatchStream {
+        Box::pin(build_flat_file_range_scan_stream(
+            stream_ctx,
+            part_metrics,
+            self.read_type,
+            self.ranges,
+            self.per_file_metrics,
+            pre_merge_last_row,
+        ))
+    }
+}
+
+/// Builds the file ranges at `index` for the flat reader.
 #[tracing::instrument(
     skip_all,
     fields(
@@ -1833,25 +1865,25 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
         source = read_type
     )
 )]
-pub(crate) async fn scan_flat_file_ranges(
-    stream_ctx: Arc<StreamContext>,
-    part_metrics: PartitionMetrics,
+pub(crate) async fn build_flat_file_ranges(
+    stream_ctx: &StreamContext,
+    part_metrics: &PartitionMetrics,
     index: RowGroupIndex,
     read_type: &'static str,
-    partition_pruner: Arc<PartitionPruner>,
-) -> Result<BoxedRecordBatchStream> {
+    partition_pruner: &PartitionPruner,
+) -> Result<FlatFileRanges> {
     let mut reader_metrics = ReaderMetrics {
         filter_metrics: new_filter_metrics(part_metrics.explain_verbose()),
         ..Default::default()
     };
     let ranges = partition_pruner
-        .build_file_ranges(index, &part_metrics, &mut reader_metrics)
+        .build_file_ranges(index, part_metrics, &mut reader_metrics)
         .await?;
     part_metrics.inc_num_file_ranges(ranges.len());
     part_metrics.merge_reader_metrics(&reader_metrics, None);
 
     // Creates initial per-file metrics with build_part_cost.
-    let init_per_file_metrics = if part_metrics.explain_verbose() {
+    let per_file_metrics = if part_metrics.explain_verbose() {
         let file = stream_ctx.input.file_from_index(index);
         let file_id = file.file_id();
 
@@ -1868,13 +1900,31 @@ pub(crate) async fn scan_flat_file_ranges(
         None
     };
 
-    Ok(Box::pin(build_flat_file_range_scan_stream(
-        stream_ctx,
-        part_metrics,
-        read_type,
+    Ok(FlatFileRanges {
         ranges,
-        init_per_file_metrics,
-    )))
+        read_type,
+        per_file_metrics,
+    })
+}
+
+/// Scans file ranges at `index` using flat reader that returns RecordBatch.
+pub(crate) async fn scan_flat_file_ranges(
+    stream_ctx: Arc<StreamContext>,
+    part_metrics: PartitionMetrics,
+    index: RowGroupIndex,
+    read_type: &'static str,
+    partition_pruner: Arc<PartitionPruner>,
+) -> Result<BoxedRecordBatchStream> {
+    let ranges = build_flat_file_ranges(
+        &stream_ctx,
+        &part_metrics,
+        index,
+        read_type,
+        &partition_pruner,
+    )
+    .await?;
+    let pre_merge_last_row = stream_ctx.input.append_mode;
+    Ok(ranges.into_stream(stream_ctx, part_metrics, pre_merge_last_row))
 }
 
 /// Filters a flat-format record batch by the exact sequence range.
@@ -1953,6 +2003,7 @@ pub fn build_flat_file_range_scan_stream(
     read_type: &'static str,
     ranges: SmallVec<[FileRange; 2]>,
     mut per_file_metrics: Option<HashMap<RegionFileId, FileScanMetrics>>,
+    pre_merge_last_row: bool,
 ) -> impl Stream<Item = Result<RecordBatch>> {
     Box::pin(try_stream! {
         let fetch_metrics = if part_metrics.explain_verbose() {
@@ -1982,11 +2033,8 @@ pub fn build_flat_file_range_scan_stream(
             let Some(mut reader) = range
                 .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
-                        // A newer source of a non-append region may delete the file's last
-                        // row, so only append regions can pick it before the merge.
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
-                            if stream_ctx.input.append_mode
-                                && stream_ctx.input.sequence_range.is_none() =>
+                            if pre_merge_last_row && stream_ctx.input.sequence_range.is_none() =>
                         {
                             stream_ctx.input.series_row_selector
                         }

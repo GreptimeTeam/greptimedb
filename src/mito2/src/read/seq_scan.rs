@@ -51,8 +51,8 @@ use crate::read::scan_region::{
 };
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
-    SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
-    scan_flat_file_ranges, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
+    SplitRecordBatchStream, build_flat_file_ranges, compute_parallel_channel_size,
+    prepare_flat_mem_stream, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
 };
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_compact_stream};
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
@@ -897,10 +897,13 @@ pub(crate) async fn build_flat_sources(
     let mut ordered_sources = Vec::with_capacity(num_indices);
     ordered_sources.resize_with(num_indices, || None);
     let mut file_scan_tasks = Vec::new();
+    let mut file_ranges = Vec::new();
+    let mut has_other_sources = false;
     let pre_filter_mode = stream_ctx.range_pre_filter_mode(part_range);
 
     for (position, index) in range_meta.row_group_indices.iter().enumerate() {
         if stream_ctx.is_mem_range_index(*index) {
+            has_other_sources = true;
             let stream = scan_flat_mem_ranges(
                 stream_ctx.clone(),
                 part_metrics.clone(),
@@ -925,29 +928,30 @@ pub(crate) async fn build_flat_sources(
                 let row_group_index = *index;
                 file_scan_tasks.push(async move {
                     let _permit = semaphore.acquire().await.unwrap();
-                    let stream = scan_flat_file_ranges(
-                        stream_ctx,
-                        part_metrics,
+                    let ranges = build_flat_file_ranges(
+                        &stream_ctx,
+                        &part_metrics,
                         row_group_index,
                         read_type,
-                        partition_pruner,
+                        &partition_pruner,
                     )
                     .await?;
-                    Ok((position, Box::pin(stream) as _))
+                    Ok((position, ranges))
                 });
             } else {
                 // no semaphore, run sequentially
-                let stream = scan_flat_file_ranges(
-                    stream_ctx.clone(),
-                    part_metrics.clone(),
+                let ranges = build_flat_file_ranges(
+                    stream_ctx,
+                    part_metrics,
                     *index,
                     read_type,
-                    partition_pruner.clone(),
+                    &partition_pruner,
                 )
                 .await?;
-                ordered_sources[position] = Some(Box::pin(stream) as _);
+                file_ranges.push((position, ranges));
             }
         } else {
+            has_other_sources = true;
             let stream = scan_util::maybe_scan_flat_other_ranges(
                 stream_ctx,
                 *index,
@@ -960,10 +964,22 @@ pub(crate) async fn build_flat_sources(
     }
 
     if !file_scan_tasks.is_empty() {
-        let results = futures::future::try_join_all(file_scan_tasks).await?;
-        for (position, stream) in results {
-            ordered_sources[position] = Some(stream);
-        }
+        file_ranges.extend(futures::future::try_join_all(file_scan_tasks).await?);
+    }
+    // Picking the last row of each series in a row group before the merge is wrong only if
+    // a delete in another row group hides that row. The delete has the key of that row, so
+    // both are in this partition range. Memtables and other ranges do not report deletes.
+    let pre_merge_last_row = stream_ctx.input.append_mode
+        || (matches!(
+            stream_ctx.input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: false })
+        ) && !has_other_sources
+            && file_ranges
+                .iter()
+                .all(|(_, ranges)| !ranges.may_contain_delete()));
+    for (position, ranges) in file_ranges {
+        ordered_sources[position] =
+            Some(ranges.into_stream(stream_ctx.clone(), part_metrics.clone(), pre_merge_last_row));
     }
 
     // SeriesScan also merges range outputs. Split at the source, before deduplication

@@ -24,6 +24,7 @@ use store_api::region_engine::RegionEngine;
 use store_api::region_request::RegionRequest;
 use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
 
+use crate::cache::SelectorResultKey;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::read::scan_region::Scanner;
@@ -498,6 +499,57 @@ async fn test_pre_merge_last_row_returns_older_put_after_newest_delete() {
             last_row_values(&scan_last_row_batches(&scanner).await),
             "flat_format: {flat_format}, flush_delete: {flush_delete}"
         );
+    }
+}
+
+/// Without deletes among overlapping SSTs, each row group still picks its last row before
+/// the merge, so the selector results are cached per row group.
+#[tokio::test]
+async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
+    for flat_format in [false, true] {
+        let (_env, engine, region_id, schema, _delete_schema) =
+            new_merge_last_row_engine(flat_format).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![value_row("a", 1.0, 1000), value_row("a", 2.0, 3000)],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: vec![value_row("a", 3.0, 2000), value_row("a", 4.0, 4000)],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+
+        let scanner = last_row_scanner(&engine, region_id).await;
+        assert_eq!(
+            vec![("a".to_string(), 4.0, 4000)],
+            last_row_values(&scan_last_row_batches(&scanner).await),
+            "flat_format: {flat_format}"
+        );
+        let file_ids = scanner.file_ids();
+        assert_eq!(2, file_ids.len());
+        let cache_manager = engine.cache_manager();
+        for file_id in file_ids {
+            let key = SelectorResultKey {
+                file_id: file_id.file_id(),
+                row_group_idx: 0,
+                selector: TimeSeriesRowSelector::LastRow { after_merge: false },
+            };
+            assert!(
+                cache_manager.get_selector_result(&key).is_some(),
+                "flat_format: {flat_format}, file: {file_id}"
+            );
+        }
     }
 }
 

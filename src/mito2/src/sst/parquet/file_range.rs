@@ -116,6 +116,14 @@ impl FileRange {
         self.prefetched = Some(prefetched);
     }
 
+    /// Returns whether the row group may contain deletes. Undecodable statistics count
+    /// as deletes.
+    pub(crate) fn may_contain_delete(&self) -> bool {
+        self.context
+            .contains_delete(self.row_group_idx)
+            .unwrap_or(true)
+    }
+
     pub(crate) fn take_prefetched(&mut self) -> Option<PrefetchedRanges> {
         self.prefetched.take()
     }
