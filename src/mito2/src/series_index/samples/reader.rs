@@ -712,6 +712,8 @@ impl SamplesFormatReader for SamplesReader {
             // uses the current worker's Zstd context, so waiting for I/O never pins it.
             let mut decoder = codec::PayloadDecoder::default();
             let mut scratch = ReadScratch::for_stream();
+            scratch.times.reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesTimes").register(pool));
             let mut current = Block::empty();
             // Holds the probed tail block while `current` holds the first block of its run.
             let mut tail_block = Block::empty();
@@ -789,6 +791,8 @@ impl SamplesFormatReader for SamplesReader {
                     let mut next_leaf = 0;
                     let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
+                    // Offsets repeat in other parts.
+                    scratch.times.clear();
                     // Exact keys live in the group's key area, outside every metadata page. Every
                     // block of one series references the same copy, so one load serves them all.
                     let keys_reservation = request.memory_pool.as_ref()
@@ -968,7 +972,7 @@ impl SamplesFormatReader for SamplesReader {
                                         // Release the previous window before reserving the next one.
                                         drop(std::mem::take(&mut prefetched));
                                         let protect_from = tail_runs.as_deref().and_then(|runs| next_tail_run_start(runs, block_index));
-                                        prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, protect_from, metrics).await?;
+                                        prefetched = prefetch_blocks(&payload, leaf, block_index, &payload_projection, &request, ids, group.areas(), max_gap, protect_from, &mut scratch.times, metrics).await?;
                                     }
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
@@ -1346,7 +1350,7 @@ fn validate_leaf_block(
     complete: bool,
     previous: Option<BlockOrder>,
     adjacent: bool,
-    mut payload_position: u64,
+    payload_position: u64,
     payload_end: u64,
 ) -> Result<u64> {
     if let Some(prior) = &previous {
@@ -1365,13 +1369,7 @@ fn validate_leaf_block(
     } else if complete {
         require(block.ordinal == 0, "initial sample ordinal is not zero")?;
     }
-    for column in &block.columns {
-        column
-            .payload
-            .validate(payload_position, payload_end, false)?;
-        payload_position = column.payload.end()?;
-    }
-    Ok(payload_position)
+    block.validate_payloads(payload_position, payload_end)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1551,6 +1549,66 @@ struct ReadScratch {
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
     arrays: BTreeMap<usize, ArrayRef>,
+    times: GroupTimes,
+}
+
+/// Shared timestamps of the current group by their stored offset. They stay until the group ends,
+/// so a scan reads each of them once. The writer bounds their stored size.
+#[derive(Default)]
+struct GroupTimes {
+    values: HashMap<u64, SharedTime>,
+    decoded: usize,
+    reservation: Option<MemoryReservation>,
+}
+
+#[derive(Clone)]
+enum SharedTime {
+    Stored(bytes::Bytes),
+    Decoded(SampleTimestamps),
+}
+
+impl GroupTimes {
+    /// At most 64 KiB each. Other timestamps are decoded for every block.
+    const MAX_DECODED: usize = 64;
+
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.reservation
+            .as_ref()
+            .is_none_or(|reservation| reservation.try_grow(bytes).is_ok())
+    }
+
+    /// Copies `bytes` out of their read when the pool has room for them.
+    fn insert_stored(&mut self, offset: u64, bytes: &[u8]) {
+        if self.try_reserve(bytes.len()) {
+            let bytes = bytes::Bytes::copy_from_slice(bytes);
+            self.values.insert(offset, SharedTime::Stored(bytes));
+        }
+    }
+
+    fn insert_decoded(&mut self, offset: u64, values: &SampleTimestamps) {
+        let bytes = match values {
+            SampleTimestamps::Explicit(values) => values.inner().len(),
+            SampleTimestamps::Regular(_) => 0,
+        };
+        if self.decoded == Self::MAX_DECODED || !self.try_reserve(bytes) {
+            return;
+        }
+        self.decoded += 1;
+        let decoded = SharedTime::Decoded(values.clone());
+        if let Some(SharedTime::Stored(stored)) = self.values.insert(offset, decoded)
+            && let Some(reservation) = &self.reservation
+        {
+            reservation.shrink(stored.len());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.decoded = 0;
+        if let Some(reservation) = &self.reservation {
+            reservation.free();
+        }
+    }
 }
 
 impl ReadScratch {
@@ -1692,6 +1750,12 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || payload_projection.time;
+    let shared_time = needs_time && block.shares_time();
+    let own_time = needs_time && !shared_time;
+    let time_payload = block.columns[0].payload;
+    let group_time = shared_time
+        .then(|| scratch.times.values.get(&time_payload.offset).cloned())
+        .flatten();
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
         .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
@@ -1699,13 +1763,25 @@ async fn read_block(
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
     let mut columns = Vec::new();
     let payload_bytes = if let Some(plan) = &prepared {
-        plan.payload_bytes
+        let time = if shared_time {
+            payload_reservation_bytes(
+                time_payload.stored as usize,
+                time_payload.stored as usize,
+                time_payload.decoded as usize,
+                1,
+            )
+        } else {
+            0
+        };
+        plan.payload_bytes + time
     } else {
-        columns.extend(payload_projection.columns(block, needs_time));
+        columns.extend(payload_projection.columns(block, own_time));
         scratch.ranges.clear();
         let mut stored = 0;
         let mut decoded = 0;
-        for column in &columns {
+        // Shared timestamps lie behind the other columns.
+        let time = shared_time.then_some(&block.columns[0]);
+        for column in columns.iter().copied().chain(time) {
             scratch
                 .ranges
                 .push(column.payload.offset..column.payload.end()?);
@@ -1718,7 +1794,7 @@ async fn read_block(
             .iter()
             .map(|range| (range.end - range.start) as usize)
             .sum();
-        payload_reservation_bytes(merged, stored, decoded, columns.len())
+        payload_reservation_bytes(merged, stored, decoded, scratch.ranges.len())
     };
     // Each batch carries one ID or one legacy key, regardless of its row count.
     let key_bytes = if block.key.length == 0 || request.selection.by_id() {
@@ -1739,14 +1815,19 @@ async fn read_block(
         if result.is_err() && !prefetched.buffers.is_empty() {
             release_read_ahead(prefetched, &mut scratch.buffers);
             if prepared.take().is_some() {
-                columns.extend(payload_projection.columns(block, needs_time));
+                columns.extend(payload_projection.columns(block, own_time));
             }
+            result = reservation.try_grow(bytes);
+        }
+        if result.is_err() {
+            scratch.times.clear();
             result = reservation.try_grow(bytes);
         }
         result.context(crate::error::ScanMemoryExhaustedSnafu)?;
     }
     // The map keeps its allocation; the previous block's slices were already released.
     scratch.buffers.clear();
+    let mut missing = Vec::new();
     if let Some(plan) = prepared {
         for (offset, bytes) in &mut prefetched.buffers[plan.ranges] {
             if let Some(bytes) = bytes.take() {
@@ -1759,25 +1840,29 @@ async fn read_block(
                 scratch.buffers.insert(column.payload.offset, bytes);
             }
         }
-        if boundary {
-            fetch_columns(
-                reader,
-                &[&block.columns[0]],
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
-        } else {
-            fetch_columns(
-                reader,
-                &columns,
-                &mut scratch.buffers,
-                reservation.as_ref(),
-                metrics,
-            )
-            .await?;
+        if !boundary {
+            missing.extend(&columns);
+        } else if own_time {
+            missing.push(&block.columns[0]);
         }
+    }
+    match &group_time {
+        Some(SharedTime::Stored(bytes)) => {
+            scratch.buffers.insert(time_payload.offset, bytes.clone());
+        }
+        Some(SharedTime::Decoded(_)) => {}
+        None if shared_time => missing.push(&block.columns[0]),
+        None => {}
+    }
+    if !missing.is_empty() {
+        fetch_columns(
+            reader,
+            &missing,
+            &mut scratch.buffers,
+            reservation.as_ref(),
+            metrics,
+        )
+        .await?;
     }
     let decode_started = Instant::now();
     let rows = block.rows as usize;
@@ -1785,14 +1870,26 @@ async fn read_block(
     let mut times = None;
     if needs_time {
         let column = &block.columns[0];
-        let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
-        let values = if column.payload.encoding == 1 {
-            SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
+        let values = if let Some(SharedTime::Decoded(values)) = group_time {
+            values
         } else {
-            let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
-            SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            let payload = load_column_chunk(&scratch.buffers, column, decoder)?;
+            let values = if column.payload.encoding == 1 {
+                SampleTimestamps::Regular(codec::decode_regular_time(payload, rows)?)
+            } else {
+                let decoded = codec::decode_numbers(payload, column.payload.encoding, rows)?;
+                SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
+            };
+            if shared_time {
+                scratch.times.insert_decoded(time_payload.offset, &values);
+            }
+            values
         };
         let timestamps = values.view();
+        require(
+            timestamps.len() == rows,
+            "shared sample timestamp count mismatch",
+        )?;
         require(
             timestamps.timestamp(0) == block.min && timestamps.timestamp(rows - 1) == block.max,
             "sample timestamp bounds mismatch",
@@ -2013,6 +2110,7 @@ async fn read_block(
                                         histogram::decoded_bytes(bytes, block.rows as usize)?;
                                     if reservation.try_grow(decoded).is_err() {
                                         release_read_ahead(prefetched, &mut scratch.buffers);
+                                        scratch.times.clear();
                                         reservation
                                             .try_grow(decoded)
                                             .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -2398,10 +2496,13 @@ async fn prefetch_blocks(
     areas: Areas,
     max_gap: u64,
     protect_from: Option<usize>,
+    times: &mut GroupTimes,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
-    let mut ranges = Vec::new();
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    let mut shared_times = BTreeMap::new();
+    let mut shared_bytes = 0;
     let mut plans = Vec::new();
     let mut size = CoalescedReadSize::default();
 
@@ -2421,8 +2522,9 @@ async fn prefetch_blocks(
         // A block the window may well miss reads its timestamps first, so its other columns
         // are fetched only if some rows are selected.
         let timestamps_only = boundary && !window_expects_samples(block, request);
+        let needs_time = boundary || payload_projection.time;
         let selected = payload_projection
-            .columns(block, boundary || payload_projection.time)
+            .columns(block, needs_time && !block.shares_time())
             .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
@@ -2440,9 +2542,20 @@ async fn prefetch_blocks(
             stored += column.payload.stored as usize;
             decoded += column.payload.decoded as usize;
         }
-        if next_size.bytes > MAX_READ_BYTES as usize {
+        let time = &block.columns[0].payload;
+        let new_time = needs_time
+            && block.shares_time()
+            && !times.values.contains_key(&time.offset)
+            && !shared_times.contains_key(&time.offset);
+        let time_bytes = if new_time { time.stored as usize } else { 0 };
+        if next_size.bytes + shared_bytes + time_bytes > MAX_READ_BYTES as usize {
             ranges.truncate(first);
             break;
+        }
+        if new_time {
+            time.validate(areas.payload_start, areas.payload_end, false)?;
+            shared_times.insert(time.offset, time.end()?);
+            shared_bytes += time_bytes;
         }
         size = next_size;
         if !timestamps_only {
@@ -2467,6 +2580,17 @@ async fn prefetch_blocks(
         .memory_pool
         .as_ref()
         .map(|pool| MemoryConsumer::new("ColumnarSamplesPrefetch").register(pool));
+    let own_ranges = ranges.len();
+    ranges.extend(shared_times.into_iter().map(|(start, end)| start..end));
+    // The leaf validates nonempty payloads in offset order across its blocks.
+    // Selecting projected columns retains that order. Shared timestamps follow all blocks.
+    require(
+        ranges.is_sorted_by(|a, b| a.end <= b.start),
+        "sample payload ranges overlap",
+    )?;
+    for range in &ranges[own_ranges..] {
+        size.push(range.clone(), max_gap);
+    }
     // Include aligned payload buffers in the optional read-ahead reservation.
     if let Some(reservation) = &reservation
         && reservation
@@ -2482,23 +2606,26 @@ async fn prefetch_blocks(
             ..Default::default()
         });
     }
-    // The leaf validates nonempty payloads in offset order across its blocks.
-    // Selecting projected columns retains that order.
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
         fetch_ranges(reader, &ranges, max_gap, reservation.as_ref(), metrics).await?
     };
-    let buffers = ranges
-        .into_iter()
-        .map(|range| range.start)
-        .zip(fetched.into_iter().map(Some))
+    let mut fetched = ranges.into_iter().map(|range| range.start).zip(fetched);
+    let buffers = fetched
+        .by_ref()
+        .take(own_ranges)
+        .map(|(offset, bytes)| (offset, Some(bytes)))
         .collect();
+    for (offset, bytes) in fetched {
+        times.insert_stored(offset, &bytes);
+    }
     Ok(PrefetchedBlocks {
         end,
         buffers,
         plans,
-        _reservation: reservation,
+        // Nothing of a read without own columns is left.
+        _reservation: reservation.filter(|_| own_ranges > 0),
         ..Default::default()
     })
 }

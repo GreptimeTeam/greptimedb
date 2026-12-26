@@ -495,6 +495,26 @@ impl Block {
             .precedes(&self.order(PAGE_SCOPE), adjacent)
     }
 
+    /// Whether the timestamps are in the shared area behind the blocks of the group, and not in
+    /// front of the other columns.
+    pub(crate) fn shares_time(&self) -> bool {
+        matches!(&self.columns[..], [time, next, ..] if time.payload.offset > next.payload.offset)
+    }
+
+    /// Checks that the block's own payloads follow `start` in column order and returns their end.
+    /// Shared timestamps have to lie between them and `end`.
+    pub(crate) fn validate_payloads(&self, mut start: u64, end: u64) -> Result<u64> {
+        let shared = usize::from(self.shares_time());
+        for column in &self.columns[shared..] {
+            column.payload.validate(start, end, false)?;
+            start = column.payload.end()?;
+        }
+        for column in &self.columns[..shared] {
+            column.payload.validate(start, end, false)?;
+        }
+        Ok(start)
+    }
+
     /// The coarse bounds used for pruning. Exact ownership lives in `key`.
     pub fn bounds(&self) -> Bounds {
         Bounds {
@@ -621,8 +641,6 @@ impl Block {
                 };
                 require(valid, "sample codec role mismatch")?;
             }
-            payload.validate(*previous_end, areas.payload_end, false)?;
-            *previous_end = payload.end()?;
             columns.push(Column {
                 role,
                 id: column_id,
@@ -630,7 +648,7 @@ impl Block {
                 nulls,
             });
         }
-        Ok(Self {
+        let block = Self {
             id,
             key,
             min,
@@ -638,7 +656,9 @@ impl Block {
             ordinal,
             rows,
             columns,
-        })
+        };
+        *previous_end = block.validate_payloads(*previous_end, areas.payload_end)?;
+        Ok(block)
     }
 }
 #[derive(Debug)]

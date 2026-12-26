@@ -149,8 +149,8 @@ series JSON written by mito2. The samples tests also verify descriptor ownership
 `frozen_shuffled_float_byte_planes`, `frozen_decimal_float_bytes` and
 `frozen_decimal_planes_bytes` pin the bytes of Float64 encodings 9, 10 and 12, and
 `frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
-encodings 10 to 12 cannot read blocks that use them, so downgrading below them is
-not supported.
+encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
+downgrading below them is not supported.
 `narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
 verifies that neither layout writes key frames, and reads legacy samples after
 corrupting only their key frames.

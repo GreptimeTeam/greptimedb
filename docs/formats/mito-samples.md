@@ -108,6 +108,7 @@ reject the new layout names.
 series_blocks_id
 [group start]
     timestamp / sequence / operation / value chunks
+    shared timestamp chunks
     descriptor pages [leaf … | root if depth = 2]
 [group end]
 
@@ -141,6 +142,13 @@ A one-leaf group uses that leaf as its root. A block descriptor records
 the table ID (u32), TSID (u64), time bounds, ordinal,
 row count, and column descriptors. Each column descriptor records the
 role, column ID, payload reference, and null count.
+
+Blocks of a group with equal timestamps reference one timestamp chunk, which lies
+behind the chunks of all blocks and before `payload_end`. A block uses a shared
+chunk when its timestamp offset is larger than the offset of its next column.
+Otherwise its timestamps precede its other columns, as in files of older versions
+and in groups with more than 1 MiB of distinct timestamp chunks. The other columns
+of a block are contiguous and follow the order of the blocks.
 
 Legacy `series_blocks` descriptors include a key offset (u64) and length (u32)
 immediately after the TSID. The key frames lie between the column payloads and

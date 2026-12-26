@@ -3371,21 +3371,18 @@ async fn malformed_framing_and_payload_corruption() {
     assert!(format.reader(store, bad).await.is_err());
 }
 
-/// Rewrites the stored root page so every field column carries an unknown codec, and returns a
-/// handle whose descriptor sizes match the rewritten bytes. Everything else stays valid.
-async fn unknown_field_codec(store: &ObjectStore, handle: FileHandle) -> FileHandle {
+/// Rewrites the stored root page with edited blocks, and returns a handle whose descriptor sizes
+/// match the rewritten bytes. Everything else stays valid.
+async fn rewrite_blocks(
+    store: &ObjectStore,
+    handle: FileHandle,
+    edit: impl FnOnce(&mut [metadata::Block]),
+) -> FileHandle {
     let (manifest, mut trailer, page, mut bytes) = root_page(store, &handle).await;
     let Page::Leaf(mut blocks) = page else {
         panic!("the root page must be a leaf")
     };
-    let mut patched = 0;
-    for column in blocks.iter_mut().flat_map(|block| block.columns.iter_mut()) {
-        if column.role == 4 {
-            column.payload.encoding = 99;
-            patched += 1;
-        }
-    }
-    assert_eq!(1, patched, "the fixture must store one field column");
+    edit(&mut blocks);
     let start = trailer.root.payload.offset as usize;
     let encoded = Page::Leaf(blocks).encode();
     bytes.truncate(start);
@@ -3417,7 +3414,15 @@ async fn unknown_field_codec_can_only_be_skipped() {
         &[batch(&m, &[(1, 1, 100, 1, 1, Some(7))], false)],
     )
     .await;
-    let handle = unknown_field_codec(&store, handle).await;
+    let handle = rewrite_blocks(&store, handle, |blocks| {
+        let mut fields = blocks
+            .iter_mut()
+            .flat_map(|block| block.columns.iter_mut())
+            .filter(|column| column.role == 4);
+        fields.next().unwrap().payload.encoding = 99;
+        assert!(fields.next().is_none());
+    })
+    .await;
     let reader = format.reader(store, handle).await.unwrap();
     let timestamps = reader
         .read(request(&["ts"]))
@@ -3436,6 +3441,210 @@ async fn unknown_field_codec_can_only_be_skipped() {
         error.to_string().contains("samples column encoding"),
         "{error}"
     );
+}
+
+fn leaf_blocks(page: Page) -> Vec<metadata::Block> {
+    match page {
+        Page::Leaf(blocks) => blocks,
+        Page::Internal(_) => panic!("the root page must be a leaf"),
+    }
+}
+
+#[tokio::test]
+async fn equal_timestamps_share_one_payload() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Series 2 differs from the others in one timestamp that the lookup hash does not cover.
+    let rows = (0..3)
+        .flat_map(|id| {
+            (0..1024).map(move |i| {
+                let ts = i * 10 + i64::from(i % 7 == 0 || id == 2 && i == 1);
+                (1, id, ts, 1, 1, Some(id * 10_000 + i as u64))
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut handles = Vec::new();
+    for legacy in [false, true] {
+        let input = [batch(&m, &rows, true)];
+        let handle = build_samples(&format, &store, m.clone(), &input, legacy).await;
+        let (_, _, page, _) = root_page(&store, &handle).await;
+        let blocks = leaf_blocks(page);
+        assert!(blocks.iter().all(|block| block.shares_time()));
+        let times = blocks.iter().map(|block| block.columns[0].payload.offset);
+        let times = times.collect::<Vec<_>>();
+        assert_eq!(times[0], times[1]);
+        assert_ne!(times[0], times[2]);
+        assert_ne!(1, blocks[0].columns[0].payload.encoding);
+        handles.push(handle);
+    }
+    // One block per part: the parts have different timestamps at the same offset.
+    let parts = ColumnarSamplesFormat {
+        part_bytes: 1,
+        ..Default::default()
+    };
+    handles.push(build(&parts, &store, m.clone(), &[batch(&m, &rows, true)]).await);
+
+    for handle in handles {
+        let reader = format.reader(store.clone(), handle).await.unwrap();
+        for (start, end) in [(None, None), (Some(5), Some(5000))] {
+            let mut request = full_request();
+            (request.start, request.end) = (start, end);
+            let batches = reader.read(request).unwrap();
+            let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+            let expected = rows.iter().copied().filter(|row| {
+                start.is_none_or(|start| row.2 >= start) && end.is_none_or(|end| row.2 < end)
+            });
+            assert_eq!(expected.collect::<Vec<_>>(), collect_rows(&batches));
+        }
+    }
+}
+
+#[tokio::test]
+async fn timestamps_beyond_the_shared_limit_stay_with_their_block() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut rows = Vec::new();
+    for id in 0..100 {
+        let mut ts = 0;
+        for i in 0..2048 {
+            ts += rng.random_range(1..1i64 << 50);
+            rows.push((1, id, ts, 1, 1, Some(i)));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let blocks = leaf_blocks(page);
+    let shared = blocks.iter().filter(|block| block.shares_time()).count();
+    assert!(0 < shared && shared < blocks.len(), "{shared}");
+
+    let reader = format.reader(store, handle).await.unwrap();
+    let batches = reader.read(full_request()).unwrap();
+    let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+    assert!(rows == collect_rows(&batches));
+}
+
+#[tokio::test]
+async fn damaged_shared_timestamp_references_are_errors() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = (0..3)
+        .flat_map(|id| {
+            let points = if id == 2 { 20 } else { 40 };
+            (0..points).map(move |i| (1, id, i * i, 1, 1, Some(id)))
+        })
+        .collect::<Vec<_>>();
+    type Edit = fn(&mut [metadata::Block]);
+    let edits: [(&str, Edit); 6] = [
+        ("none", |_| {}),
+        ("own column", |b| {
+            b[1].columns[0].payload.offset = b[1].columns[3].payload.offset
+        }),
+        ("column of the next block", |b| {
+            b[1].columns[0].payload.offset = b[2].columns[1].payload.offset
+        }),
+        ("other timestamps", |b| {
+            b[1].columns[0].payload = b[2].columns[0].payload
+        }),
+        ("more timestamps with equal bounds", |b| {
+            b[2].columns[0].payload = b[0].columns[0].payload
+        }),
+        ("behind the payloads", |b| {
+            b[1].columns[0].payload.offset += 1 << 20
+        }),
+    ];
+    for (name, edit) in edits {
+        let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+        let handle = rewrite_blocks(&store, handle, edit).await;
+        let result = async {
+            let reader = format.reader(store.clone(), handle).await?;
+            reader.read(full_request())?.try_collect::<Vec<_>>().await
+        }
+        .await;
+        match result {
+            Ok(batches) => {
+                assert_eq!("none", name);
+                assert_eq!(rows, collect_rows(&batches));
+            }
+            Err(_) => assert_ne!("none", name),
+        }
+    }
+}
+
+/// Rows of `series` series with incompressible values that use `targets` different irregular
+/// timestamps in turn.
+fn scraped_rows(series: u64, targets: u64, points: i64) -> Vec<Sample> {
+    (0..series)
+        .flat_map(|id| {
+            let target = (id * 37 % targets) as i64;
+            (0..points).map(move |i| {
+                let jitter = i64::from((i * 31 + target) % 11 == 0);
+                let value = (id * 1_000_003 + i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                (1, id, i * 1000 + target + jitter, 1, 1, Some(value))
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn full_scan_reads_shared_timestamps_once() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // More targets than a stream keeps decoded, used again in later prefetch windows. The blocks
+    // keep the first window too far from the shared timestamps to read what lies between.
+    let rows = scraped_rows(400, 100, 256);
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (store, reads) = record_reads(store);
+    let path = sample_part_path(&handle, 0);
+    let group = part_groups(&store.read(&path).await.unwrap().to_vec()).remove(0);
+    let reader = format.reader(store, handle).await.unwrap();
+    reads.clear();
+    let batches = reader.read(full_request()).unwrap();
+    let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+    assert!(rows == collect_rows(&batches));
+    // Payloads cover the area without gaps, so reading each once adds up to its size.
+    let areas = group.areas();
+    let payload_bytes = reads
+        .take()
+        .iter()
+        .map(|(_, range)| (range.offset(), range.offset() + range.size().unwrap()))
+        .filter(|(start, _)| (areas.payload_start..areas.payload_end).contains(start))
+        .map(|(start, end)| end.min(areas.payload_end) - start)
+        .sum::<u64>();
+    assert_eq!(areas.payload_end - areas.payload_start, payload_bytes);
+}
+
+#[tokio::test]
+async fn larger_memory_pools_do_not_fail_scans_that_smaller_ones_admit() {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let rows = scraped_rows(100, 80, 512);
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    for projection in [&["ts"][..], &["ts", "field_0"]] {
+        let mut admitted = false;
+        for capacity in (16 * 1024..1024 * 1024).step_by(8 * 1024) {
+            let pool = Arc::new(GreedyMemoryPool::new(capacity));
+            let mut request = request(projection);
+            request.memory_pool = Some(pool.clone());
+            let result = reader.read(request).unwrap();
+            let result = result.try_collect::<Vec<_>>().await;
+            assert_eq!(0, pool.reserved());
+            assert!(result.is_ok() || !admitted, "{projection:?} {capacity}");
+            admitted |= result.is_ok();
+        }
+        assert!(admitted, "{projection:?}");
+    }
 }
 
 #[tokio::test]
@@ -4206,19 +4415,13 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
         .unwrap();
     assert!(batches.is_empty());
     assert_eq!(2, creations.load(Ordering::Relaxed));
-    // Anchor the timestamp read by provenance rather than by position: the timestamp chunk is
-    // the first chunk of a part, so its read starts at the payload header. Positional indexing
-    // would silently point at the key-area read instead.
-    let timestamp_read = {
+    {
         let reads = reads.take();
-        // Only the first part reads its root, key frames, and timestamps.
+        // Only the first part reads its root, key frames, and timestamps. The other columns
+        // start at the payload header.
         assert_eq!(4, reads.len());
-        reads
-            .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
-            .cloned()
-            .expect("the timestamp chunk must be read")
-    };
+        assert!(reads.iter().all(|(_, range)| range.offset() != HEADER_SIZE));
+    }
 
     reads.clear();
     let mut partial = full_request();
@@ -4235,11 +4438,10 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     let partial_reads = reads.take();
     // Both blocks are fetched whole.
     assert_eq!(8, partial_reads.len());
-    let payload = partial_reads
+    let payloads = partial_reads
         .iter()
-        .find(|(_, range)| range.offset() == HEADER_SIZE)
-        .unwrap();
-    assert!(payload.1.size() > timestamp_read.1.size());
+        .filter(|(_, range)| range.offset() == HEADER_SIZE);
+    assert_eq!(2, payloads.count());
 
     // Pools that admit the prefetch but not the decoded block fall back to reading it again.
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -4274,7 +4476,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    // Incompressible values separate consecutive timestamp chunks by more
+    // Incompressible values separate consecutive sequence chunks by more
     // than the selective read gap.
     let mut rng = StdRng::seed_from_u64(42);
     let mut rows = Vec::new();
@@ -4287,7 +4489,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     let (store, reads) = record_reads(store);
     let reader = format.reader(store, handle).await.unwrap();
 
-    let all = request(&["ts"]);
+    let all = request(&["ts", SEQUENCE]);
     let mut bounded = all.clone();
     bounded.start = Some(0);
     bounded.end = Some(1024);
@@ -4319,7 +4521,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
         first.1.size().unwrap()
     };
 
-    // A selective read stops after the first timestamp chunk. A full
+    // A selective read stops after the first sequence chunk. A full
     // scan reaches the next block in that same physical read.
     let selective_size = first_read_size(table, 4, 1024).await;
     for (req, series, points, coalesced) in [
@@ -4427,10 +4629,10 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
             .find(|(_, range)| range.offset() == HEADER_SIZE)
             .expect("the initial payload window must be read");
         let window_size = window.size().unwrap() as usize;
-        // One row per block and four payload columns: 8 + 8 + 1 + 8 bytes each. A read that
+        // One row per block and three payload columns: 8 + 1 + 8 bytes each. A read that
         // spans the whole 128-block window is far larger than a single block's columns.
         assert!(
-            window_size >= 128 * (8 + 8 + 1 + 8),
+            window_size >= 128 * (8 + 1 + 8),
             "the anchored read must be the initial 128-block window, not one block: {window_size}"
         );
         (
@@ -4468,18 +4670,19 @@ async fn series_read_windows_are_bounded_and_gap_rows_are_not_returned() {
         .unwrap();
     assert_eq!(vec![input[0], input[2]], collect_rows(&selected));
     // The intervening series is read as a gap, but never decoded or returned: only the
-    // leaf that owns both selected blocks and one payload window are fetched.
-    assert_eq!(2, reads.take().len());
+    // leaf that owns both selected blocks, one payload window and the shared timestamps behind
+    // all blocks are fetched.
+    assert_eq!(3, reads.take().len());
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    // The first pool rejects read-ahead outright. The second admits the first 128-block,
-    // four-column window but leaves no room for block decoding. Both also hold the part's
-    // retained exact keys, which are charged to the scan pool before the window is attempted:
-    // 260 series x (key bytes + the struct + allocator rounding).
+    // The first pool rejects read-ahead outright. The second admits the first window, three columns
+    // of 128 blocks and 16 bytes of shared timestamps, but leaves no room for block decoding. Both
+    // also hold the part's retained exact keys, which are charged to the scan pool before the
+    // window is attempted: 260 series x (key bytes + the struct + allocator rounding).
     let keys_bytes = 260 * (new_sparse_primary_key(&["a", "b"], &m, 1, 0).len() + 32 + 64);
     for capacity in [
         64 * 1024,
-        2 * first_window_bytes + 128 * 4 * 256 + keys_bytes,
+        2 * (first_window_bytes + 16) + (128 * 3 + 1) * 256 + keys_bytes,
     ] {
         reads.clear();
         let pool = Arc::new(GreedyMemoryPool::new(capacity));

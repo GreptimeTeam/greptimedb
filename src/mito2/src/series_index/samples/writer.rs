@@ -15,6 +15,8 @@
 //! Streaming sample writing with bounded blocks and owned outputs.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -228,7 +230,71 @@ struct BlockScratch {
     nullable: Vec<Option<u64>>,
     decimals: codec::DecimalPacker,
     encoded: Vec<u8>,
+    /// Timestamps written with their block because the shared area is full.
+    time: Vec<u8>,
     compressed: Vec<u8>,
+}
+
+/// Distinct timestamps of the pending group up to a size limit, written behind its blocks. Series of
+/// one scrape target have the same ones.
+#[derive(Default)]
+struct SharedTimes {
+    encoded: Vec<u8>,
+    /// Row count and payload by a hash of a few timestamps.
+    payloads: HashMap<u64, (usize, PayloadReference)>,
+}
+
+impl SharedTimes {
+    /// Irregular timestamps repeat too rarely to buffer more of them.
+    const LIMIT: usize = 1024 * 1024;
+    /// Added to offsets in `encoded` until the group is written.
+    const PENDING: u64 = 1 << 63;
+
+    /// Refers to equal timestamps of an earlier block or encodes them. Appends them to `own` when
+    /// the shared area is full.
+    fn place(
+        &mut self,
+        times: &[i64],
+        compressor: &mut zstd::bulk::Compressor<'_>,
+        own: &mut Vec<u8>,
+        compressed: &mut Vec<u8>,
+    ) -> Result<PayloadReference> {
+        let mut hasher = DefaultHasher::new();
+        times.len().hash(&mut hasher);
+        times.last().hash(&mut hasher);
+        for time in times.iter().step_by((times.len() / 16).max(1)) {
+            time.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        if let Some(&(rows, payload)) = self.payloads.get(&hash)
+            && rows == times.len()
+        {
+            let at = payload.offset as usize;
+            let bytes = payload.unpack(&self.encoded[at..at + payload.stored as usize])?;
+            let stored = codec::decode_numbers(&bytes, payload.encoding, rows)?;
+            if stored.iter().zip(times).all(|(&a, &b)| a as i64 == b) {
+                return Ok(PayloadReference {
+                    offset: payload.offset + Self::PENDING,
+                    ..payload
+                });
+            }
+        }
+        let shared = self.encoded.len() < Self::LIMIT;
+        let out = if shared { &mut self.encoded } else { own };
+        let start = out.len();
+        let encoding = codec::append_time(times, out);
+        let mut payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
+        if shared {
+            self.payloads.insert(hash, (times.len(), payload));
+            payload.offset += Self::PENDING;
+        }
+        Ok(payload)
+    }
+
+    fn clear(&mut self) {
+        self.encoded.clear();
+        self.payloads.clear();
+    }
 }
 
 #[derive(Default)]
@@ -353,6 +419,7 @@ pub(crate) struct SamplesWriter {
     /// Exact keys for the active group. Pending blocks reference offsets
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
+    times: SharedTimes,
     /// Cache decisions of the series index this writer feeds.
     selection: SeriesSelection,
     /// Rows appended to the series index, ignoring skipped ones.
@@ -499,6 +566,7 @@ impl SamplesWriter {
             group_rows: 0,
             group_blocks: 0,
             keys: Vec::new(),
+            times: SharedTimes::default(),
             selection: SeriesSelection::disabled(),
             index_rows: 0,
             failed: false,
@@ -1008,7 +1076,6 @@ impl SamplesWriter {
             &mut self.compressor,
             &mut self.scratch,
         )?;
-        self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
         let key_len = key_len as u64;
         self.ordinal = self
@@ -1051,13 +1118,23 @@ impl SamplesWriter {
                 .await?;
             self.position = metadata::HEADER_SIZE;
         }
-        for column in &mut block.columns {
+        self.scratch.time.clear();
+        let time = self.times.place(
+            &self.rows.timestamps,
+            &mut self.compressor,
+            &mut self.scratch.time,
+            &mut self.scratch.compressed,
+        )?;
+        self.rows.clear();
+        let shared = usize::from(time.offset >= SharedTimes::PENDING);
+        block.columns[0].payload = time;
+        for column in &mut block.columns[shared..] {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
         }
-        self.output_buffer
-            .write(&mut self.outputs, &self.scratch.encoded)
-            .await?;
+        for bytes in [&self.scratch.time, &self.scratch.encoded] {
+            self.output_buffer.write(&mut self.outputs, bytes).await?;
+        }
         if !self.manifest.schema.layout.by_id() {
             if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
                 block.key = previous.key;
@@ -1086,7 +1163,8 @@ impl SamplesWriter {
             .last_mut()
             .ok_or_else(|| invalid("missing sample leaf"))?
             .push(block);
-        if self.position.saturating_add(self.keys.len() as u64) >= self.options.part_bytes {
+        let pending = (self.keys.len() + self.times.encoded.len()) as u64;
+        if self.position.saturating_add(pending) >= self.options.part_bytes {
             self.finish_part().await?;
         }
         Ok(())
@@ -1110,6 +1188,19 @@ impl SamplesWriter {
     async fn finish_group(&mut self) -> Result<()> {
         if self.leaves.is_empty() {
             return Ok(());
+        }
+        if !self.times.encoded.is_empty() {
+            for block in self.leaves.iter_mut().flatten() {
+                let offset = &mut block.columns[0].payload.offset;
+                if *offset >= SharedTimes::PENDING {
+                    *offset = *offset - SharedTimes::PENDING + self.position;
+                }
+            }
+            self.output_buffer
+                .write(&mut self.outputs, &self.times.encoded)
+                .await?;
+            self.position += self.times.encoded.len() as u64;
+            self.times.clear();
         }
         let payload_end = self.position;
         let logical_key_end = payload_end
@@ -1339,10 +1430,15 @@ fn encode_block(
     out.clear();
     let start = out.len();
     let compressed = &mut scratch.compressed;
-    let encoding = codec::append_time(&rows.timestamps, out);
-    let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
-    push(1, manifest.schema.timestamp.column_id, payload, 0);
-    let start = out.len();
+    // The timestamps are encoded once the group of the block is known.
+    let unplaced = PayloadReference {
+        offset: 0,
+        stored: 0,
+        decoded: 0,
+        encoding: 0,
+        compression: 0,
+    };
+    push(1, manifest.schema.timestamp.column_id, unplaced, 0);
     let encoding = codec::append_sequence(&rows.sequences, out);
     let payload = metadata::pack_chunk_tail(compressor, out, compressed, start, encoding)?;
     push(2, 0, payload, 0);
