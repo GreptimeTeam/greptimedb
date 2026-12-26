@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use api::v1::SemanticType;
-use api::v1::region::RegionRequestHeader;
+use api::v1::region::{self, RegionRequestHeader, ScanBoundsColumnBinding, ScanBoundsEnvelope};
 use bytes::Bytes;
 use datafusion_execution::TaskContext;
 use datafusion_expr::Expr;
@@ -78,7 +78,7 @@ impl BatchScanBoundsRequest {
         let column_bindings = self
             .expected_columns
             .iter()
-            .map(|col| WireColumnBinding {
+            .map(|col| ScanBoundsColumnBinding {
                 column_id: Some(col.binding.column_id),
                 semantic_type: Some(col.binding.semantic_type as i32),
             })
@@ -96,7 +96,7 @@ impl BatchScanBoundsRequest {
             .collect();
 
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        Ok(ScanBoundsEnvelope::encode_v1(&BatchScanBoundsWireRequest {
+        Ok(encode_v1(&region::BatchScanBoundsRequest {
             header: self.header.clone(),
             table_id: Some(self.table_id),
             region_ids: self.region_ids.iter().map(|id| id.as_u64()).collect(),
@@ -146,15 +146,15 @@ impl BatchScanBoundsResponse {
         let regions = self
             .regions
             .iter()
-            .map(|entry| WireRegionScanBoundsEntry {
+            .map(|entry| region::RegionScanBoundsEntry {
                 region_id: Some(entry.region_id.as_u64()),
-                bounds: entry.bounds.map(|bounds| WireRegionScanBounds {
+                bounds: entry.bounds.map(|bounds| region::RegionScanBounds {
                     max_rows: Some(bounds.max_rows),
                     scan_cost_bytes: Some(bounds.scan_cost_bytes),
                 }),
             })
             .collect();
-        ScanBoundsEnvelope::encode_v1(&BatchScanBoundsWireResponse {
+        encode_v1(&region::BatchScanBoundsResponse {
             regions,
             consumed_work_units: Some(self.consumed_work_units as u64),
         })
@@ -162,8 +162,7 @@ impl BatchScanBoundsResponse {
 
     /// Rejects incomplete responses so missing bounds or work cannot be mistaken for zeros.
     pub fn decode_flight_metadata(metadata: Bytes) -> Result<Self, String> {
-        let response: BatchScanBoundsWireResponse =
-            ScanBoundsEnvelope::decode_v1(metadata, "response")?;
+        let response: region::BatchScanBoundsResponse = decode_v1(metadata, "response")?;
         let consumed_work_units = usize::try_from(required(
             response.consumed_work_units,
             "consumed_work_units",
@@ -204,69 +203,58 @@ impl BatchScanBoundsResponse {
     }
 }
 
-/// The v1 request inside a version-checked `FlightDescriptor::cmd`. Keeping the region IDs
-/// available lets a Datanode return unknown bounds if it cannot interpret the schema or filters.
-#[derive(Clone, PartialEq, Message)]
+/// A Flight request with a checked wire version and region count.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BatchScanBoundsWireRequest {
-    #[prost(message, optional, tag = "1")]
-    header: Option<RegionRequestHeader>,
-    #[prost(uint32, optional, tag = "2")]
-    table_id: Option<TableId>,
-    /// Region identifiers in this peer's batch.
-    #[prost(uint64, repeated, packed, tag = "3")]
-    pub region_ids: Vec<u64>,
-    #[prost(bytes = "bytes", tag = "4")]
-    expected_schema_ipc: Bytes,
-    #[prost(message, repeated, tag = "5")]
-    column_bindings: Vec<WireColumnBinding>,
-    #[prost(bytes = "bytes", repeated, tag = "6")]
-    filter_exprs_proto: Vec<Bytes>,
-    #[prost(uint64, optional, tag = "7")]
-    timeout_micros: Option<u64>,
-    #[prost(uint64, optional, tag = "8")]
-    max_work_units: Option<u64>,
+    proto: region::BatchScanBoundsRequest,
 }
 
 impl BatchScanBoundsWireRequest {
     /// Decodes the envelope before interpreting its version-specific request body.
     pub fn from_cmd(cmd: Bytes) -> Result<Self, String> {
-        let request: Self = ScanBoundsEnvelope::decode_v1(cmd, "request")?;
-        check_region_count(request.region_ids.len())?;
-        Ok(request)
+        let proto: region::BatchScanBoundsRequest = decode_v1(cmd, "request")?;
+        check_region_count(proto.region_ids.len())?;
+        Ok(Self { proto })
+    }
+
+    /// Lets the datanode return unknown bounds if it cannot decode the schema or filters.
+    pub fn region_ids(&self) -> &[u64] {
+        &self.proto.region_ids
     }
 
     /// Restores column bindings and filters and anchors the remaining time at receipt.
     pub fn into_request(self, received_at: Instant) -> Result<BatchScanBoundsRequest, String> {
-        let table_id = required(self.table_id, "table_id")?;
-        let timeout = Duration::from_micros(required(self.timeout_micros, "timeout_micros")?);
+        let request = self.proto;
+        let table_id = required(request.table_id, "table_id")?;
+        let timeout = Duration::from_micros(required(request.timeout_micros, "timeout_micros")?);
         let deadline = received_at
             .checked_add(timeout)
             .ok_or("Invalid scan bounds timeout")?;
-        let max_work_units = self
+        let max_work_units = request
             .max_work_units
             .map(usize::try_from)
             .transpose()
             .map_err(|err| err.to_string())?;
 
-        if self.expected_schema_ipc.len() > MAX_FLIGHT_SCAN_BOUNDS_SCHEMA_BYTES
-            || self.filter_exprs_proto.len() > MAX_FLIGHT_SCAN_BOUNDS_FILTERS
-            || self
+        if request.expected_schema_ipc.len() > MAX_FLIGHT_SCAN_BOUNDS_SCHEMA_BYTES
+            || request.filter_exprs_proto.len() > MAX_FLIGHT_SCAN_BOUNDS_FILTERS
+            || request
                 .filter_exprs_proto
                 .iter()
                 .any(|expr| expr.len() > MAX_FLIGHT_SCAN_BOUNDS_EXPR_BYTES)
         {
             return Err("Batch scan bounds wire request exceeds decode budget".to_string());
         }
-        let schema = decode_arrow_schema_ipc(&self.expected_schema_ipc)?;
-        if schema.fields().len() != self.column_bindings.len() {
+        let schema = decode_arrow_schema_ipc(&request.expected_schema_ipc)?;
+        if schema.fields().len() != request.column_bindings.len() {
             return Err(format!(
                 "Expected column count mismatch: {} schema fields vs {} bindings",
                 schema.fields().len(),
-                self.column_bindings.len()
+                request.column_bindings.len()
             ));
         }
-        let mut expected_columns = Vec::with_capacity(self.column_bindings.len());
-        for (field, binding) in schema.fields().iter().zip(self.column_bindings) {
+        let mut expected_columns = Vec::with_capacity(request.column_bindings.len());
+        for (field, binding) in schema.fields().iter().zip(request.column_bindings) {
             let semantic_type = required(binding.semantic_type, "semantic_type")?;
             expected_columns.push(ExpectedScanColumn {
                 name: field.name().clone(),
@@ -282,8 +270,8 @@ impl BatchScanBoundsWireRequest {
 
         let task_ctx = TaskContext::default();
         let codec = DefaultLogicalExtensionCodec {};
-        let mut filters = Vec::with_capacity(self.filter_exprs_proto.len());
-        for bytes in self.filter_exprs_proto {
+        let mut filters = Vec::with_capacity(request.filter_exprs_proto.len());
+        for bytes in request.filter_exprs_proto {
             let proto = LogicalExprNode::decode(bytes).map_err(|err| err.to_string())?;
             // Dropping an unsupported conjunct can only widen the bound.
             if let Ok(expr) = parse_expr(&proto, &task_ctx, &codec) {
@@ -292,9 +280,9 @@ impl BatchScanBoundsWireRequest {
         }
 
         Ok(BatchScanBoundsRequest {
-            header: self.header,
+            header: request.header,
             table_id,
-            region_ids: self
+            region_ids: request
                 .region_ids
                 .into_iter()
                 .map(RegionId::from_u64)
@@ -307,69 +295,23 @@ impl BatchScanBoundsWireRequest {
     }
 }
 
-// Flight carries opaque bytes in both directions. Keep the envelope stable so even a receiver
-// that cannot parse a future payload can reject its version first.
-#[derive(Clone, PartialEq, Message)]
-struct ScanBoundsEnvelope {
-    #[prost(uint32, tag = "1")]
-    version: u32,
-    #[prost(bytes = "bytes", tag = "2")]
-    payload: Bytes,
-}
-
-impl ScanBoundsEnvelope {
-    fn encode_v1(body: &impl Message) -> Vec<u8> {
-        Self {
-            version: BATCH_SCAN_BOUNDS_WIRE_VERSION,
-            payload: body.encode_to_vec().into(),
-        }
-        .encode_to_vec()
+fn encode_v1(body: &impl Message) -> Vec<u8> {
+    ScanBoundsEnvelope {
+        version: BATCH_SCAN_BOUNDS_WIRE_VERSION,
+        payload: body.encode_to_vec().into(),
     }
+    .encode_to_vec()
+}
 
-    fn decode_v1<T: Message + Default>(bytes: Bytes, kind: &str) -> Result<T, String> {
-        let envelope = Self::decode(bytes).map_err(|err| err.to_string())?;
-        if envelope.version != BATCH_SCAN_BOUNDS_WIRE_VERSION {
-            return Err(format!(
-                "Unsupported batch scan bounds {kind} wire version: {}",
-                envelope.version
-            ));
-        }
-        T::decode(envelope.payload).map_err(|err| err.to_string())
+fn decode_v1<T: Message + Default>(bytes: Bytes, kind: &str) -> Result<T, String> {
+    let envelope = ScanBoundsEnvelope::decode(bytes).map_err(|err| err.to_string())?;
+    if envelope.version != BATCH_SCAN_BOUNDS_WIRE_VERSION {
+        return Err(format!(
+            "Unsupported batch scan bounds {kind} wire version: {}",
+            envelope.version
+        ));
     }
-}
-
-// v1 checks scalar presence explicitly. A missing ID, bound or work count must never
-// acquire protobuf's implicit zero value.
-#[derive(Clone, PartialEq, Message)]
-struct WireColumnBinding {
-    #[prost(uint32, optional, tag = "1")]
-    column_id: Option<u32>,
-    #[prost(enumeration = "SemanticType", optional, tag = "2")]
-    semantic_type: Option<i32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct BatchScanBoundsWireResponse {
-    #[prost(message, repeated, tag = "1")]
-    regions: Vec<WireRegionScanBoundsEntry>,
-    #[prost(uint64, optional, tag = "2")]
-    consumed_work_units: Option<u64>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct WireRegionScanBoundsEntry {
-    #[prost(uint64, optional, tag = "1")]
-    region_id: Option<u64>,
-    #[prost(message, optional, tag = "2")]
-    bounds: Option<WireRegionScanBounds>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct WireRegionScanBounds {
-    #[prost(uint64, optional, tag = "1")]
-    max_rows: Option<u64>,
-    #[prost(uint64, optional, tag = "2")]
-    scan_cost_bytes: Option<u64>,
+    T::decode(envelope.payload).map_err(|err| err.to_string())
 }
 
 fn required<T>(value: Option<T>, field: &str) -> Result<T, String> {
@@ -423,13 +365,10 @@ mod tests {
         let err = BatchScanBoundsResponse::decode_flight_metadata(bytes.clone()).unwrap_err();
         assert!(err.contains("consumed_work_units"), "{err}");
 
-        let mut reply: BatchScanBoundsWireResponse =
-            ScanBoundsEnvelope::decode_v1(bytes, "response").unwrap();
+        let mut reply: region::BatchScanBoundsResponse = decode_v1(bytes, "response").unwrap();
         reply.consumed_work_units = Some(0);
-        let response = BatchScanBoundsResponse::decode_flight_metadata(
-            ScanBoundsEnvelope::encode_v1(&reply).into(),
-        )
-        .unwrap();
+        let response =
+            BatchScanBoundsResponse::decode_flight_metadata(encode_v1(&reply).into()).unwrap();
         assert_eq!(response.consumed_work_units, 0);
         assert!(response.regions[0].bounds.is_some());
     }
@@ -452,8 +391,7 @@ mod tests {
             response
         );
 
-        let wire: BatchScanBoundsWireResponse =
-            ScanBoundsEnvelope::decode_v1(bytes, "response").unwrap();
+        let wire: region::BatchScanBoundsResponse = decode_v1(bytes, "response").unwrap();
         for field in ["region_id", "max_rows", "scan_cost_bytes"] {
             let mut incomplete = wire.clone();
             let entry = &mut incomplete.regions[0];
@@ -462,7 +400,7 @@ mod tests {
                 "max_rows" => entry.bounds.as_mut().unwrap().max_rows = None,
                 _ => entry.bounds.as_mut().unwrap().scan_cost_bytes = None,
             }
-            let bytes = ScanBoundsEnvelope::encode_v1(&incomplete);
+            let bytes = encode_v1(&incomplete);
             let err = BatchScanBoundsResponse::decode_flight_metadata(bytes.into()).unwrap_err();
             assert!(err.contains(field), "{err}");
         }
@@ -494,18 +432,50 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_bounds_v1_request_scalar_presence() {
+        let received_at = Instant::now();
+        let mut request: region::BatchScanBoundsRequest =
+            decode_v1(fixture("request_v1.pb"), "request").unwrap();
+        let decode = |request: &region::BatchScanBoundsRequest| {
+            BatchScanBoundsWireRequest::from_cmd(encode_v1(request).into())?
+                .into_request(received_at)
+        };
+
+        request.timeout_micros = Some(0);
+        request.max_work_units = Some(0);
+        let decoded = decode(&request).unwrap();
+        assert_eq!(decoded.deadline, received_at);
+        assert_eq!(decoded.max_work_units, Some(0));
+
+        request.max_work_units = None;
+        assert_eq!(decode(&request).unwrap().max_work_units, None);
+
+        request.timeout_micros = None;
+        assert!(decode(&request).unwrap_err().contains("timeout_micros"));
+
+        // The datanode still needs the IDs for its unknown-bounds reply.
+        request.timeout_micros = Some(0);
+        request.table_id = None;
+        let wire = BatchScanBoundsWireRequest::from_cmd(encode_v1(&request).into()).unwrap();
+        assert_eq!(wire.region_ids(), request.region_ids);
+        let err = wire.into_request(received_at).unwrap_err();
+        assert!(err.contains("table_id"), "{err}");
+    }
+
+    #[test]
     fn test_scan_bounds_wire_checks_bindings_and_expression_budget() {
         let request = BatchScanBoundsWireRequest::from_cmd(fixture("request_v1.pb")).unwrap();
         for role in [None, Some(999)] {
             let mut invalid = request.clone();
-            invalid.column_bindings[0].semantic_type = role;
+            invalid.proto.column_bindings[0].semantic_type = role;
             assert!(invalid.into_request(Instant::now()).is_err());
         }
         let mut invalid = request.clone();
-        invalid.column_bindings[0].column_id = None;
+        invalid.proto.column_bindings[0].column_id = None;
         assert!(invalid.into_request(Instant::now()).is_err());
         let mut oversized = request;
-        oversized.filter_exprs_proto[0] = vec![0; MAX_FLIGHT_SCAN_BOUNDS_EXPR_BYTES + 1].into();
+        oversized.proto.filter_exprs_proto[0] =
+            vec![0; MAX_FLIGHT_SCAN_BOUNDS_EXPR_BYTES + 1].into();
         let err = oversized.into_request(Instant::now()).unwrap_err();
         assert!(err.contains("decode budget"), "{err}");
     }
@@ -557,7 +527,7 @@ mod tests {
 
         let frozen = fixture("request_v1.pb");
         let wire = BatchScanBoundsWireRequest::from_cmd(frozen.clone()).unwrap();
-        assert_eq!(ScanBoundsEnvelope::encode_v1(&wire), frozen);
+        assert_eq!(encode_v1(&wire.proto), frozen);
         let received_at = Instant::now();
         let decoded = wire.into_request(received_at).unwrap();
         assert_eq!(decoded.deadline, received_at + Duration::from_millis(150));

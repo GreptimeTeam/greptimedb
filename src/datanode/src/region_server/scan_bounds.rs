@@ -176,7 +176,7 @@ impl RegionServer {
         let wire_request = BatchScanBoundsWireRequest::from_cmd(descriptor.cmd)
             .map_err(TonicStatus::invalid_argument)?;
         let fallback_regions: Vec<_> = wire_request
-            .region_ids
+            .region_ids()
             .iter()
             .copied()
             .map(store_api::storage::RegionId::from_u64)
