@@ -24,7 +24,8 @@ use common_time::{DatabaseTimeToLive, Timestamp};
 use datafusion_expr::{col, lit};
 use futures::FutureExt;
 use store_api::mito_engine_options::{
-    COMPACTION_TYPE, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM,
+    COMPACTION_TYPE, COMPACTION_TYPE_TWCS, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TIME_WINDOW,
+    TWCS_TRIGGER_FILE_NUM,
 };
 use store_api::region_request::{
     EnterStagingRequest, RegionTruncateRequest, StagingPartitionDirective,
@@ -232,9 +233,6 @@ async fn test_find_compaction_options_db_level_prefers_canonical_trigger_alias()
     let mut schema_value = SchemaNameValue::default();
     schema_value
         .extra_options
-        .insert(COMPACTION_TYPE.to_string(), "twcs".to_string());
-    schema_value
-        .extra_options
         .insert(TWCS_TRIGGER_FILE_NUM.to_string(), "7".to_string());
     schema_value.extra_options.insert(
         TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM.to_string(),
@@ -263,35 +261,57 @@ async fn test_find_compaction_options_db_level_prefers_canonical_trigger_alias()
 
 #[tokio::test]
 async fn test_find_compaction_options_priority() {
-    fn schema_value_with_twcs(time_window: &str) -> SchemaNameValue {
+    fn schema_value_with_twcs(compaction_type: Option<&str>) -> SchemaNameValue {
         let mut schema_value = SchemaNameValue {
             ttl: Some(DatabaseTimeToLive::default()),
             ..Default::default()
         };
+        if let Some(value) = compaction_type {
+            schema_value
+                .extra_options
+                .insert(COMPACTION_TYPE.to_string(), value.to_string());
+        }
         schema_value
             .extra_options
-            .insert("compaction.type".to_string(), "twcs".to_string());
-        schema_value.extra_options.insert(
-            "compaction.twcs.time_window".to_string(),
-            time_window.to_string(),
-        );
+            .insert(TWCS_TIME_WINDOW.to_string(), "2h".to_string());
         schema_value
     }
 
     let cases = [
         (
-            "db options set and table override set",
-            Some(schema_value_with_twcs("2h")),
+            "table override wins over explicit database TWCS",
+            Some(schema_value_with_twcs(Some(COMPACTION_TYPE_TWCS))),
             true,
             Some(Duration::from_secs(5 * 3600)),
             Some(5 * 3600),
         ),
         (
-            "db options set and table override not set",
-            Some(schema_value_with_twcs("2h")),
+            "inherit explicit database TWCS",
+            Some(schema_value_with_twcs(Some(COMPACTION_TYPE_TWCS))),
             false,
             None,
             Some(2 * 3600),
+        ),
+        (
+            "inherit database TWCS without a type",
+            Some(schema_value_with_twcs(None)),
+            false,
+            None,
+            Some(2 * 3600),
+        ),
+        (
+            "table override wins over inferred database TWCS",
+            Some(schema_value_with_twcs(None)),
+            true,
+            Some(Duration::from_secs(5 * 3600)),
+            Some(5 * 3600),
+        ),
+        (
+            "invalid explicit database type falls back to region options",
+            Some(schema_value_with_twcs(Some("invalid"))),
+            false,
+            None,
+            None,
         ),
         (
             "db options not set and table override set",
