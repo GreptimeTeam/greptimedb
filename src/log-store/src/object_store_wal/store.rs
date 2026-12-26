@@ -69,7 +69,7 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES, init_object_store_wal_metrics,
 };
 use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
-use crate::object_store_wal::catalog::ObjectCatalog;
+use crate::object_store_wal::catalog::{ObjectCatalog, oldest_pinned_first};
 use crate::object_store_wal::format::{
     ChainLink, EncodedObject, FooterEntry, HEADER_LEN, Header, RELEASE_REGION_ID, Record, Release,
     decode_header, decode_releases, decode_segment, encode_object, encode_releases, object_len,
@@ -95,8 +95,20 @@ const CREATE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// rollback retaining releases. Both double from [`CREATE_RETRY_DELAY`].
 /// The cap bounds recovery delay after storage becomes available.
 const MAX_FAILING_RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Minimum interval between repeated warnings about upload failures or retained releases.
+/// Minimum interval between repeated warnings about upload failures, retained
+/// releases or a long history.
 const FAILING_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Descriptors, see [`ObjectCatalog::descriptors_from`], that the newest
+/// objects may hold before the regions of older objects become flush
+/// candidates. The catalog keeps every descriptor in memory, so objects of
+/// many regions ask for flushes earlier. The unit tests of this crate use a
+/// value that a few objects reach.
+const FLUSH_DESCRIPTOR_THRESHOLD: usize = if cfg!(test) { 8 } else { 1 << 20 };
+/// Time without a move of the reclaim boundary after which the store warns
+/// about a history above [`FLUSH_DESCRIPTOR_THRESHOLD`].
+const LONG_HISTORY_STALL: Duration = Duration::from_secs(300);
+/// Regions that the warning about a long history lists at most.
+const MAX_LOGGED_REGIONS: usize = 10;
 /// Number of sealed batches that may wait to be created or indexed. One
 /// admission can seal two batches, the open batch before an append that would
 /// exhaust its positions and the append's own batch, so the actor admits an
@@ -472,6 +484,7 @@ impl ObjectStoreLogStore {
             epoch,
             last_indexed: start,
             reclaim_boundary: writer_reclaim_boundary,
+            reclaim_boundary_moved_at: Instant::now(),
             durable_reclaim_boundary: reclaim_boundary,
             unindexed: unindexed.into_iter().chain(moved_past).collect(),
             pending_releases: BTreeMap::new(),
@@ -479,6 +492,7 @@ impl ObjectStoreLogStore {
             deferred_handoffs: HashMap::new(),
             release_retry: RetryBackoff::default(),
             release_retry_logged_at: None,
+            long_history_warned_at: None,
             creating: HashSet::new(),
             deleting: deleting.clone(),
             deletes: FuturesUnordered::new(),
@@ -496,6 +510,8 @@ impl ObjectStoreLogStore {
             parked_creates: Arc::new(parked_creates_tx),
             #[cfg(any(test, feature = "testing"))]
             durability_waits: durability_waits_tx,
+            #[cfg(test)]
+            long_history_clock_offset: Duration::ZERO,
         };
         #[cfg(test)]
         LIVE_ACTORS.fetch_add(1, Ordering::SeqCst);
@@ -593,10 +609,15 @@ impl ObjectStoreLogStore {
     /// obsolete only in memory, see [`obsolete`](LogStore::obsolete), is listed
     /// again by a store opened later.
     pub fn unreleased_regions(&self) -> UnreleasedRegions {
-        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        // Limits of zero select every region with a live segment. The sort
+        // runs without the guard, as in `flush_candidates`.
+        let (candidates, entry_id_bound) = {
+            let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+            (catalog.flush_candidates(0, 0), catalog.max_entry_id())
+        };
         UnreleasedRegions {
-            region_ids: catalog.live_regions(),
-            entry_id_bound: catalog.max_entry_id(),
+            region_ids: oldest_pinned_first(candidates),
+            entry_id_bound,
         }
     }
 
@@ -1087,16 +1108,20 @@ impl LogStore for ObjectStoreLogStore {
     }
 
     fn flush_candidates(&self) -> Vec<RegionId> {
-        // A soft threshold: closed regions and recovery retention can still
+        // Soft thresholds: closed regions and recovery retention can still
         // pin objects. The engine decides which candidates it can flush.
         const FLUSH_OBJECT_THRESHOLD: usize = 1_200;
         if self.stopped.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.catalog
+        // The sort runs without the guard, which the actor waits for to index
+        // an object.
+        let candidates = self
+            .catalog
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .flush_candidates(FLUSH_OBJECT_THRESHOLD)
+            .flush_candidates(FLUSH_OBJECT_THRESHOLD, FLUSH_DESCRIPTOR_THRESHOLD);
+        oldest_pinned_first(candidates)
     }
 
     /// Stops the store. While the I/O permit remains valid, creates in flight
@@ -1825,6 +1850,8 @@ struct Actor {
     last_indexed: ChainLink,
     /// The reclaim boundary the next sealed batch carries.
     reclaim_boundary: u64,
+    /// When the reclaim boundary last moved, or the store opened.
+    reclaim_boundary_moved_at: Instant,
     /// The reclaim boundary of the last indexed object.
     durable_reclaim_boundary: u64,
     /// Sequences of objects that may be present but are not indexed: the
@@ -1847,6 +1874,9 @@ struct Actor {
     release_retry: RetryBackoff,
     /// Last warning about retained release records after a durable rollback.
     release_retry_logged_at: Option<Instant>,
+    /// Last warning about a long history behind a reclaim boundary that does
+    /// not move.
+    long_history_warned_at: Option<Instant>,
     /// Sequences whose create is in flight.
     creating: HashSet<u64>,
     deleting: Arc<DeletingObjects>,
@@ -1866,6 +1896,9 @@ struct Actor {
     parked_creates: Arc<watch::Sender<usize>>,
     #[cfg(any(test, feature = "testing"))]
     durability_waits: watch::Sender<usize>,
+    /// Moves the clock of the check for a long history forward.
+    #[cfg(test)]
+    long_history_clock_offset: Duration,
 }
 
 impl Actor {
@@ -1894,6 +1927,8 @@ impl Actor {
                             self.start_deletes();
                         }
                     }
+                    // A history can stall after the last object was indexed.
+                    self.warn_long_history();
                 }
                 Some((object_seq, result)) = self.creates.next(), if !self.creates.is_empty() => {
                     self.on_create_completed(object_seq, result);
@@ -2554,6 +2589,7 @@ impl Actor {
             self.durable_reclaim_boundary = batch.reclaim_boundary;
             self.collect();
         }
+        self.warn_long_history();
         for waiter in batch.waiters {
             waiter.response.acknowledge(AppendBatchResponse {
                 last_entry_ids: waiter.last_entry_ids,
@@ -2572,6 +2608,56 @@ impl Actor {
         }
         self.resolve_durable_waiters();
         true
+    }
+
+    fn long_history_clock(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.long_history_clock_offset;
+        now
+    }
+
+    fn warn_long_history(&mut self) {
+        let now = self.long_history_clock();
+        if let Some((descriptors, region_ids)) = self.long_history(now, FLUSH_DESCRIPTOR_THRESHOLD)
+        {
+            warn!(
+                "Object store WAL needs a long history of {} objects and segments. Its reclaim boundary has been {} for {:?}. Regions with a live segment in that object: {:?} (at most {} are listed)",
+                descriptors,
+                self.reclaim_boundary,
+                now.saturating_duration_since(self.reclaim_boundary_moved_at),
+                region_ids,
+                MAX_LOGGED_REGIONS
+            );
+        }
+    }
+
+    /// Returns the descriptors of the objects from the reclaim boundary on,
+    /// and at most [`MAX_LOGGED_REGIONS`] regions with a live segment in the
+    /// object at the boundary, if those descriptors exceed `threshold` and
+    /// the boundary has not moved for [`LONG_HISTORY_STALL`]. Returns them at
+    /// most once per [`FAILING_LOG_INTERVAL`]; a history within `threshold`
+    /// does not start that interval. Objects below the boundary do not count:
+    /// they only wait for their deletion.
+    fn long_history(&mut self, now: Instant, threshold: usize) -> Option<(usize, Vec<RegionId>)> {
+        if now.saturating_duration_since(self.reclaim_boundary_moved_at) < LONG_HISTORY_STALL
+            || self
+                .long_history_warned_at
+                .is_some_and(|at| now.saturating_duration_since(at) < FAILING_LOG_INTERVAL)
+        {
+            return None;
+        }
+        let catalog = self.catalog.read().unwrap_or_else(PoisonError::into_inner);
+        let descriptors = catalog.descriptors_from(self.reclaim_boundary);
+        if descriptors <= threshold {
+            return None;
+        }
+        self.long_history_warned_at = Some(now);
+        let region_ids = catalog
+            .live_regions_in(self.reclaim_boundary)
+            .take(MAX_LOGGED_REGIONS)
+            .collect();
+        Some((descriptors, region_ids))
     }
 
     fn resolve_durable_waiters(&mut self) {
@@ -3029,11 +3115,15 @@ impl Actor {
     /// Raises the reclaim boundary to what the catalog and the obsolete
     /// watermarks allow.
     fn update_reclaim_boundary(&mut self) {
-        self.reclaim_boundary = self
+        let reclaim_boundary = self
             .catalog
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .reclaim_boundary(self.reclaim_boundary);
+        if reclaim_boundary != self.reclaim_boundary {
+            self.reclaim_boundary = reclaim_boundary;
+            self.reclaim_boundary_moved_at = self.long_history_clock();
+        }
     }
 
     /// Starts a collection, which also attempts the deletes that failed since
@@ -10607,6 +10697,268 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// Runs the check for a long history once the reclaim boundary has not
+    /// moved for [`LONG_HISTORY_STALL`], as if it did not warn before.
+    async fn stalled_long_history(
+        store: &ObjectStoreLogStore,
+        threshold: usize,
+    ) -> Option<(usize, Vec<RegionId>)> {
+        inspect_actor(store, move |actor| {
+            actor.long_history_warned_at = None;
+            let now = actor.reclaim_boundary_moved_at + LONG_HISTORY_STALL;
+            actor.long_history(now, threshold)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_store_long_history_counts_objects_from_the_reclaim_boundary() {
+        let _serialized = SERIALIZED.lock().await;
+        let object_store = memory_store();
+        let store = open(object_store.clone(), &eager()).await;
+        let (one, two) = (region(1), region(2));
+
+        // Objects 1 to 3 hold two descriptors each, and region one holds the
+        // boundary at object 1.
+        append(&store, one, "a1").await.unwrap();
+        append(&store, two, "b1").await.unwrap();
+        append(&store, two, "b2").await.unwrap();
+        assert_eq!(Some((6, vec![one])), stalled_long_history(&store, 5).await);
+        assert_eq!(None, stalled_long_history(&store, 6).await);
+
+        // A watermark moves the boundary to object 2. Object 1 stays indexed
+        // until the next object makes the boundary durable, and no longer
+        // counts.
+        store.obsolete(&provider(one), one, id(1, 1)).await.unwrap();
+        assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
+        assert_eq!(Some((4, vec![two])), stalled_long_history(&store, 3).await);
+        store.stop().await.unwrap();
+
+        // The watermark was not durable, so recovery counts object 1 again,
+        // and the start object 4 without segments.
+        let store = open(object_store, &eager()).await;
+        assert_eq!(Some((7, vec![one])), stalled_long_history(&store, 6).await);
+
+        // Nothing is needed any more, although four objects are indexed.
+        store.obsolete(&provider(one), one, id(1, 1)).await.unwrap();
+        store.obsolete(&provider(two), two, id(3, 1)).await.unwrap();
+        assert_eq!(vec![1, 2, 3, 4], collected_object_seqs(&store).await);
+        assert_eq!(None, stalled_long_history(&store, 0).await);
+
+        // The next object is the boundary, and the others are deleted.
+        append(&store, two, "b3").await.unwrap();
+        assert_eq!(vec![5], collected_object_seqs(&store).await);
+        assert_eq!(Some((2, vec![two])), stalled_long_history(&store, 1).await);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_warns_about_a_long_history_at_a_limited_rate() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &eager()).await;
+        append_regions(&store, 12).await;
+
+        let nanosecond = Duration::from_nanos(1);
+        let due = inspect_actor(&store, move |actor| {
+            let due = actor.reclaim_boundary_moved_at + LONG_HISTORY_STALL;
+            assert_eq!(None, actor.long_history(due - nanosecond, 12));
+            // A look at the threshold must leave the next warning available.
+            assert_eq!(None, actor.long_history(due, 13));
+            due
+        })
+        .await;
+
+        // The next object exceeds the threshold within the same minute.
+        append(&store, region(1), "b").await.unwrap();
+        inspect_actor(&store, move |actor| {
+            let expected = Some((15, (1..=10).map(region).collect::<Vec<_>>()));
+            let crossed = due + Duration::from_secs(1);
+            assert_eq!(expected, actor.long_history(crossed, 13));
+            let next = crossed + FAILING_LOG_INTERVAL;
+            assert_eq!(None, actor.long_history(next - nanosecond, 13));
+            assert_eq!(expected, actor.long_history(next, 13));
+        })
+        .await;
+
+        // Regions 11 and 12 still pin object 1, behind ten obsolete segments.
+        for number in 1..=10 {
+            let region_id = region(number);
+            store
+                .obsolete(&provider(region_id), region_id, id(1, 1))
+                .await
+                .unwrap();
+        }
+        let pinning = vec![region(11), region(12)];
+        let expected = Some((15, pinning.clone()));
+        let logs = inspect_actor(&store, move |actor| {
+            let next = due + Duration::from_secs(1) + 2 * FAILING_LOG_INTERVAL;
+            assert_eq!(expected, actor.long_history(next, 13));
+            // The actor's own check is due again and logs the warning.
+            actor.long_history_clock_offset = LONG_HISTORY_STALL + 4 * FAILING_LOG_INTERVAL;
+            capture_logs(|| actor.warn_long_history())
+        })
+        .await;
+        assert!(
+            logs.contains("WARN") && logs.contains(&format!("{pinning:?}")),
+            "{logs}"
+        );
+        store.stop().await.unwrap();
+    }
+
+    /// Returns what `f` logs on this thread.
+    fn capture_logs(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = common_telemetry::tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        common_telemetry::tracing::subscriber::with_default(subscriber, f);
+        let logs = buffer.0.lock().unwrap().clone();
+        String::from_utf8(logs).unwrap()
+    }
+
+    /// Appends one entry to each of the regions 1 to `regions` as one object
+    /// and waits until it is indexed.
+    async fn append_regions(store: &ObjectStoreLogStore, regions: u32) {
+        let entries = (1..=regions)
+            .map(|number| entry(store, region(number), "a"))
+            .collect();
+        let response = store.append_batch(entries).await.unwrap();
+        for (region_id, entry_id) in response.last_entry_ids {
+            timeout(WAIT, store.wait_durable(&provider(region_id), entry_id))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_asks_for_flushes_and_warns_above_the_descriptor_threshold() {
+        let _serialized = SERIALIZED.lock().await;
+        for config in [eager(), enqueued(eager())] {
+            let store = open(memory_store(), &config).await;
+            append_regions(&store, 3).await;
+            inspect_actor(&store, |actor| {
+                actor.long_history_clock_offset = LONG_HISTORY_STALL;
+            })
+            .await;
+
+            // Two objects of three segments hold exactly the threshold.
+            append_regions(&store, 3).await;
+            assert!(store.flush_candidates().is_empty());
+            let warned_at = inspect_actor(&store, |actor| actor.long_history_warned_at).await;
+            assert_eq!(None, warned_at);
+
+            append_regions(&store, 3).await;
+            assert_eq!([1, 2, 3].map(region).to_vec(), store.flush_candidates());
+            let warned_at = inspect_actor(&store, |actor| actor.long_history_warned_at).await;
+            assert!(warned_at.is_some());
+            store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_warns_only_while_the_reclaim_boundary_stands() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &eager()).await;
+        let region_id = region(1);
+        append(&store, region_id, "a1").await.unwrap();
+        append_regions(&store, 8).await;
+        let stalled_since = inspect_actor(&store, |actor| {
+            assert_eq!(None, actor.long_history_warned_at);
+            actor.long_history_clock_offset = LONG_HISTORY_STALL;
+            actor.reclaim_boundary_moved_at
+        })
+        .await;
+
+        // Region one still holds the boundary at object 1.
+        append(&store, region_id, "a3").await.unwrap();
+        inspect_actor(&store, move |actor| {
+            assert!(actor.long_history_warned_at.is_some());
+            assert_eq!(stalled_since, actor.reclaim_boundary_moved_at);
+        })
+        .await;
+
+        // A move of the boundary starts the five minutes again, although the
+        // objects from object 2 on still exceed the threshold.
+        store
+            .obsolete(&provider(region_id), region_id, id(1, 1))
+            .await
+            .unwrap();
+        inspect_actor(&store, move |actor| {
+            assert!(actor.reclaim_boundary_moved_at >= stalled_since + LONG_HISTORY_STALL);
+            actor.long_history_warned_at = None;
+        })
+        .await;
+        append(&store, region_id, "a4").await.unwrap();
+        inspect_actor(&store, |actor| {
+            assert_eq!(None, actor.long_history_warned_at);
+        })
+        .await;
+        store.stop().await.unwrap();
+    }
+
+    /// Waits for a warning about a long history other than the one at
+    /// `previous` and returns its time.
+    async fn next_long_history_warning(
+        store: &ObjectStoreLogStore,
+        previous: Option<Instant>,
+    ) -> Instant {
+        timeout(WAIT, async {
+            loop {
+                let warned_at = inspect_actor(store, |actor| actor.long_history_warned_at).await;
+                if warned_at != previous
+                    && let Some(warned_at) = warned_at
+                {
+                    return warned_at;
+                }
+                tokio::time::sleep(MIN_FLUSH_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_store_warns_about_a_long_history_after_writes_stop() {
+        let _serialized = SERIALIZED.lock().await;
+        // The actor ticks every 10 ms, and no object follows the first.
+        let store = open(memory_store(), &config(MIN_FLUSH_INTERVAL, 1)).await;
+        append_regions(&store, 8).await;
+        inspect_actor(&store, |actor| {
+            assert_eq!(None, actor.long_history_warned_at);
+            actor.long_history_clock_offset = LONG_HISTORY_STALL;
+        })
+        .await;
+        let warned_at = next_long_history_warning(&store, None).await;
+
+        // Within the minute no check warns again.
+        inspect_actor(&store, move |actor| {
+            actor.warn_long_history();
+            assert_eq!(Some(warned_at), actor.long_history_warned_at);
+            actor.long_history_clock_offset += FAILING_LOG_INTERVAL;
+        })
+        .await;
+        let again = next_long_history_warning(&store, Some(warned_at)).await;
+        assert!(again >= warned_at + FAILING_LOG_INTERVAL);
+        store.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_store_collects_failed_batches_below_a_durable_boundary() {
         let _serialized = SERIALIZED.lock().await;
@@ -10685,6 +11037,45 @@ mod tests {
         release.send(true).unwrap();
         assert_eq!(vec![1, 2, 3], collected_object_seqs(&store).await);
         assert!(!store.catalog.read().unwrap().contains_object(0));
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_counts_the_history_after_deletes_out_of_order() {
+        let _serialized = SERIALIZED.lock().await;
+        let (io, mut parked) = ParkedIo::parking_creates(memory_store());
+        let store = open_over(io.clone(), &eager()).await;
+        let region_id = region(1);
+        for data in ["a1", "a2", "a3", "a4", "a5"] {
+            append(&store, region_id, data).await.unwrap();
+        }
+        assert_eq!(vec![1, 2, 3, 4, 5], collected_object_seqs(&store).await);
+        store
+            .obsolete(&provider(region_id), region_id, id(4, 1))
+            .await
+            .unwrap();
+
+        // Object 6 makes boundary 5 durable. The deletes of objects 1 and 2
+        // fail, and those of objects 3 and 4 succeed.
+        io.deletes_parked.store(true, Ordering::SeqCst);
+        append(&store, region_id, "a6").await.unwrap();
+        let mut releases = parked_operations(&mut parked, 4).await;
+        for (object_seq, deleted) in [(1, false), (2, false), (3, true), (4, true)] {
+            releases.remove(&object_seq).unwrap().send(deleted).unwrap();
+        }
+        assert_eq!(vec![1, 2, 5, 6], collected_object_seqs(&store).await);
+        let expected = Some((4, vec![region_id]));
+        assert_eq!(expected, stalled_long_history(&store, 3).await);
+        assert_eq!(None, stalled_long_history(&store, 4).await);
+
+        // The next collection deletes them.
+        io.deletes_parked.store(false, Ordering::SeqCst);
+        store
+            .obsolete(&provider(region_id), region_id, id(4, 1))
+            .await
+            .unwrap();
+        assert_eq!(vec![5, 6], collected_object_seqs(&store).await);
+        assert_eq!(expected, stalled_long_history(&store, 3).await);
         store.stop().await.unwrap();
     }
 
