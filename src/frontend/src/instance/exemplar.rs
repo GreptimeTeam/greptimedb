@@ -18,11 +18,12 @@ use std::sync::Arc;
 use auth::{PermissionTableTarget, PermissionTableTargets};
 use catalog::process_manager::QueryStatement as CatalogQueryStatement;
 use common_base::cancellation::CancellableFuture;
-use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
+use common_catalog::consts::{is_metrics_exemplar_table_name, metrics_exemplar_table_name};
 use common_error::ext::BoxedError;
 use common_query::OutputData;
 use common_query::prelude::{
-    EXEMPLAR_METRIC_COLUMN, greptime_exemplar_labels, greptime_timestamp, greptime_value,
+    EXEMPLAR_METRIC_COLUMN, GREPTIME_PHYSICAL_TABLE, greptime_exemplar_labels, greptime_timestamp,
+    greptime_value,
 };
 use common_query::prometheus::format_prometheus_float;
 use common_recordbatch::RecordBatch;
@@ -70,37 +71,44 @@ impl Instance {
                 .or_default()
                 .push(selector);
         }
-        // Authorizes every branch before any exemplar scan, including absent destinations.
+        // Authorize every selector branch before resolving exemplar destinations.
+        let catalog = ctx.current_catalog();
+        let mut branches = Vec::new();
         for (schema, selectors) in &groups {
             let local = ctx.fork();
             local.set_current_schema(schema);
             let local = Arc::new(local);
-            let mut targets = vec![PermissionTableTarget::new(
-                ctx.current_catalog(),
-                schema,
-                METRICS_EXEMPLARS_TABLE,
-            )];
+            let mut sources = BTreeSet::new();
+            let mut broad = false;
             for selector in selectors {
-                let sources = selector
-                    .matchers
-                    .iter()
-                    .filter(|matcher| {
-                        matcher.name == METRIC_NAME
-                            && matches!(matcher.op, MatchOp::Equal)
-                            && !matcher.value.is_empty()
-                    })
-                    .map(|matcher| &matcher.value)
-                    .collect::<BTreeSet<_>>();
-                if sources.is_empty() {
-                    self.check_query_target_permission(PermissionTableTargets::Unresolved, &local)
-                        .await?;
+                let mut exact = false;
+                for matcher in &selector.matchers {
+                    if matcher.name == METRIC_NAME
+                        && matches!(matcher.op, MatchOp::Equal)
+                        && !matcher.value.is_empty()
+                    {
+                        sources.insert(matcher.value.as_str());
+                        exact = true;
+                    }
                 }
-                targets.extend(sources.into_iter().map(|source| {
-                    PermissionTableTarget::new(ctx.current_catalog(), schema, source)
-                }));
+                broad |= !exact;
             }
-            self.check_query_target_permission(PermissionTableTargets::resolved(targets), &local)
+            if broad {
+                self.check_query_target_permission(PermissionTableTargets::Unresolved, &local)
+                    .await?;
+            }
+            if !sources.is_empty() {
+                let targets = sources
+                    .iter()
+                    .map(|name| PermissionTableTarget::new(catalog, schema, *name))
+                    .collect();
+                self.check_query_target_permission(
+                    PermissionTableTargets::resolved(targets),
+                    &local,
+                )
                 .await?;
+            }
+            branches.push((schema, selectors, local, (!broad).then_some(sources)));
         }
         let raw_query = format!(
             "query_exemplars({}, start_ns={}, end_ns={})",
@@ -127,72 +135,114 @@ impl Instance {
                 MemoryConsumer::new("Prometheus exemplar response").register(&pool);
             let mut observations = Observations::new();
             let mut skipped = 0;
-            for (schema, selectors) in groups {
-                let local = ctx.fork();
-                local.set_current_schema(&schema);
-                let local = Arc::new(local);
-                let Some(table) = self
-                    .catalog_manager
-                    .table(
-                        ctx.current_catalog(),
-                        &schema,
-                        METRICS_EXEMPLARS_TABLE,
-                        Some(&local),
-                    )
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?
-                else {
-                    continue;
+            let mut scans = Vec::new();
+            for (schema, selectors, local, sources) in branches {
+                let exact = match sources {
+                    Some(sources) => self.exemplar_destinations(sources, &local).await?,
+                    None => None,
                 };
-                let info = table.table_info();
-                operator::insert::validate_exemplar_table(&info)
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                let filter = filter(&info, &selectors, query.bounds)?;
-                let source_tags = self.exemplar_source_tags(&selectors, &local).await?;
-                let (projection, tags) = exemplar_projection(&info, source_tags.as_ref());
-                let frame = self
-                    .query_engine
-                    .read_table(table)
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                let plan = frame
-                    .filter(filter)
-                    .context(error::DataFusionSnafu)?
-                    .select(projection)
-                    .context(error::DataFusionSnafu)?
-                    .into_unoptimized_plan();
-                interceptor.pre_execute_exemplars(&query, info.table_ref(), local.clone())?;
-                let output = self
-                    .statement_executor
-                    .exec_plan(plan, local)
-                    .await
-                    .map_err(BoxedError::new)
-                    .context(error::ExecuteQuerySnafu)?;
-                match output.data {
-                    OutputData::Stream(mut stream) => {
-                        while let Some(batch) = stream.next().await {
-                            skipped += collect(
-                                batch.context(error::CollectRecordbatchSnafu)?,
-                                &tags,
-                                &mut observations,
-                                &mut reservation,
-                            )?;
-                            tokio::task::yield_now().await;
+                let mut tables = BTreeMap::new();
+                let (names, source_tags) = if let Some((names, tags)) = exact {
+                    for name in &names {
+                        if let Some(table) = self
+                            .catalog_manager
+                            .table(catalog, schema, name, Some(&local))
+                            .await
+                            .map_err(BoxedError::new)
+                            .context(error::ExecuteQuerySnafu)?
+                        {
+                            tables.insert(name.clone(), table);
                         }
                     }
-                    OutputData::RecordBatches(batches) => {
-                        for batch in batches.take() {
-                            skipped += collect(batch, &tags, &mut observations, &mut reservation)?;
-                            tokio::task::yield_now().await;
+                    (names, Some(tags))
+                } else {
+                    // Missing or dropped sources may still have stored observations.
+                    let mut stream = self.catalog_manager.tables(catalog, schema, Some(&local));
+                    while let Some(table) = stream.next().await {
+                        if matches!(
+                            table,
+                            Err(catalog::error::Error::SchemaNotFound { .. }
+                                | catalog::error::Error::CatalogNotFound { .. })
+                        ) {
+                            break;
+                        }
+                        let table = table
+                            .map_err(BoxedError::new)
+                            .context(error::ExecuteQuerySnafu)?;
+                        let info = table.table_info();
+                        if is_metrics_exemplar_table_name(&info.name) {
+                            tables.insert(info.name.clone(), table);
                         }
                     }
-                    _ => {
-                        return error::UnexpectedResultSnafu {
-                            reason: "exemplar scan did not return rows",
+                    let mut names = tables.keys().cloned().collect::<BTreeSet<_>>();
+                    if names.is_empty() {
+                        names.insert(metrics_exemplar_table_name(GREPTIME_PHYSICAL_TABLE));
+                    }
+                    (names, None)
+                };
+                let targets = names
+                    .into_iter()
+                    .map(|name| PermissionTableTarget::new(catalog, schema, name))
+                    .collect();
+                self.check_query_target_permission(
+                    PermissionTableTargets::resolved(targets),
+                    &local,
+                )
+                .await?;
+                scans.push((selectors, local, tables, source_tags));
+            }
+            // No interceptor or scan runs until all destinations have been authorized.
+            for (selectors, local, tables, source_tags) in scans {
+                for table in tables.into_values() {
+                    let info = table.table_info();
+                    operator::insert::validate_exemplar_table(&info)
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    let filter = filter(&info, selectors, query.bounds)?;
+                    let (projection, tags) = exemplar_projection(&info, source_tags.as_ref());
+                    let frame = self
+                        .query_engine
+                        .read_table(table)
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    let plan = frame
+                        .filter(filter)
+                        .context(error::DataFusionSnafu)?
+                        .select(projection)
+                        .context(error::DataFusionSnafu)?
+                        .into_unoptimized_plan();
+                    interceptor.pre_execute_exemplars(&query, info.table_ref(), local.clone())?;
+                    let output = self
+                        .statement_executor
+                        .exec_plan(plan, local.clone())
+                        .await
+                        .map_err(BoxedError::new)
+                        .context(error::ExecuteQuerySnafu)?;
+                    match output.data {
+                        OutputData::Stream(mut stream) => {
+                            while let Some(batch) = stream.next().await {
+                                skipped += collect(
+                                    batch.context(error::CollectRecordbatchSnafu)?,
+                                    &tags,
+                                    &mut observations,
+                                    &mut reservation,
+                                )?;
+                                tokio::task::yield_now().await;
+                            }
                         }
-                        .fail();
+                        OutputData::RecordBatches(batches) => {
+                            for batch in batches.take() {
+                                skipped +=
+                                    collect(batch, &tags, &mut observations, &mut reservation)?;
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        _ => {
+                            return error::UnexpectedResultSnafu {
+                                reason: "exemplar scan did not return rows",
+                            }
+                            .fail();
+                        }
                     }
                 }
             }
@@ -218,25 +268,12 @@ impl Instance {
         result
     }
 
-    async fn exemplar_source_tags(
+    async fn exemplar_destinations(
         &self,
-        selectors: &[&Selector],
+        metrics: BTreeSet<&str>,
         ctx: &QueryContextRef,
-    ) -> Result<Option<BTreeSet<String>>> {
-        let Some(metrics) = selectors
-            .iter()
-            .map(|selector| {
-                selector.matchers.iter().find_map(|matcher| {
-                    (matcher.name == METRIC_NAME
-                        && matches!(matcher.op, MatchOp::Equal)
-                        && !matcher.value.is_empty())
-                    .then_some(matcher.value.as_str())
-                })
-            })
-            .collect::<Option<BTreeSet<_>>>()
-        else {
-            return Ok(None);
-        };
+    ) -> Result<Option<(BTreeSet<String>, BTreeSet<String>)>> {
+        let mut destinations = BTreeSet::new();
         let mut tags = BTreeSet::new();
         for metric in metrics {
             let Some(table) = self
@@ -254,15 +291,10 @@ impl Instance {
                 return Ok(None);
             };
             let info = table.table_info();
-            if info.meta.engine != METRIC_ENGINE_NAME
-                || !info
-                    .meta
-                    .options
-                    .extra_options
-                    .contains_key(LOGICAL_TABLE_METADATA_KEY)
-            {
+            let Some(name) = logical_exemplar_destination(&info) else {
                 return Ok(None);
-            }
+            };
+            destinations.insert(name);
             tags.extend(
                 info.meta
                     .primary_key_indices
@@ -270,8 +302,18 @@ impl Instance {
                     .map(|&index| info.meta.schema.column_schemas()[index].name.clone()),
             );
         }
-        Ok(Some(tags))
+        Ok(Some((destinations, tags)))
     }
+}
+
+pub(super) fn logical_exemplar_destination(info: &TableInfo) -> Option<String> {
+    let phy = info
+        .meta
+        .options
+        .extra_options
+        .get(LOGICAL_TABLE_METADATA_KEY)?;
+    (info.meta.engine == METRIC_ENGINE_NAME && !phy.is_empty())
+        .then(|| metrics_exemplar_table_name(phy))
 }
 
 fn column(name: &str) -> Expr {
@@ -631,7 +673,7 @@ mod tests {
         )
         .unwrap();
         let info = TableInfoBuilder::new(
-            METRICS_EXEMPLARS_TABLE,
+            metrics_exemplar_table_name(GREPTIME_PHYSICAL_TABLE),
             TableMetaBuilder::empty()
                 .schema(schema)
                 .primary_key_indices(vec![0, 1, 2, 3, 7])

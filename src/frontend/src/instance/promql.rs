@@ -28,6 +28,7 @@ use common_telemetry::tracing;
 use datafusion::common::DFSchemaRef;
 use datafusion_expr::{Expr, LogicalPlan};
 use datatypes::arrow::array::{Array, Int64Array, UInt32Array};
+use futures::{StreamExt, TryStreamExt, stream};
 use promql_parser::label::{MatchOp, Matcher, Matchers};
 use query::promql;
 use query::promql::planner::PromPlanner;
@@ -84,6 +85,19 @@ fn metadata_label_query_context(ctx: &QueryContextRef) -> QueryContextRef {
         PROMETHEUS_METADATA_LABEL_QUERY_VALUE,
     );
     Arc::new(execution_ctx)
+}
+
+const MAX_CONCURRENT_METADATA_SCANS: usize = 8;
+
+/// Runs candidate metadata scans with bounded concurrency while preserving
+/// input order for series output and error precedence.
+fn run_metadata_scans<T, F: Future>(
+    candidates: Vec<T>,
+    scan: impl FnMut(T) -> F + Unpin,
+) -> impl futures::Stream<Item = F::Output> + Unpin {
+    stream::iter(candidates)
+        .map(scan)
+        .buffered(MAX_CONCURRENT_METADATA_SCANS)
 }
 
 impl Instance {
@@ -153,12 +167,13 @@ impl Instance {
             .start_timer();
 
         let catalog = ctx.current_catalog();
+        let physical = self.physical_metric_tables(catalog, schema, ctx).await?;
+        let mut scans = run_metadata_scans(physical, |table| {
+            self.scan_matching_table_ids(table, &matchers, start, end, ctx)
+        });
         let mut table_ids = HashSet::new();
-        for physical in self.physical_metric_tables(catalog, schema, ctx).await? {
-            table_ids.extend(
-                self.scan_matching_table_ids(physical, &matchers, start, end, ctx)
-                    .await?,
-            );
+        while let Some(ids) = scans.try_next().await? {
+            table_ids.extend(ids);
         }
 
         // Batch-resolve only the ids the scan produced. An id dropped between the
@@ -209,25 +224,28 @@ impl Instance {
                     .await?
             };
 
-            for candidate in candidates {
-                match &purpose {
+            let purpose = &purpose;
+            let matchers = &matchers;
+            let mut scans = run_metadata_scans(candidates, |candidate| async move {
+                let mut result = MetadataQueryResult::default();
+                match purpose {
                     MetadataPurpose::Labels => {
                         let names = self
-                            .scan_label_names_candidate(candidate, &matchers, start, end, ctx)
+                            .scan_label_names_candidate(candidate, matchers, start, end, ctx)
                             .await?;
-                        result.values.extend(names);
+                        result.values = names;
                     }
                     MetadataPurpose::Series => {
                         let rows = self
-                            .scan_series_candidate(candidate, &matchers, start, end, ctx)
+                            .scan_series_candidate(candidate, matchers, start, end, ctx)
                             .await?;
-                        result.series.extend(rows);
+                        result.series = rows;
                     }
                     MetadataPurpose::LabelValues(label_name) => {
                         let values = match candidate {
                             MetadataScanCandidate::Logical { table } => {
                                 self.scan_label_values(
-                                    &table, label_name, &matchers, start, end, ctx,
+                                    &table, label_name, matchers, start, end, ctx,
                                 )
                                 .await
                             }
@@ -253,9 +271,14 @@ impl Instance {
                                 })
                             }
                         };
-                        result.values.extend(map_server_query_result(values)?);
+                        result.values = map_server_query_result(values)?;
                     }
                 }
+                Ok::<_, server_error::Error>(result)
+            });
+            while let Some(scan) = scans.try_next().await? {
+                result.values.extend(scan.values);
+                result.series.extend(scan.series);
             }
         }
         Ok(result)
@@ -453,11 +476,11 @@ impl Instance {
             )
             .await?;
         let mut tables = Vec::new();
-        for candidate in candidates {
-            tables.extend(
-                self.collect_series_tables(candidate, ordinary_matchers, start, end, ctx)
-                    .await?,
-            );
+        let mut scans = run_metadata_scans(candidates, |candidate| {
+            self.collect_series_tables(candidate, ordinary_matchers, start, end, ctx)
+        });
+        while let Some(batch) = scans.try_next().await? {
+            tables.extend(batch);
         }
         Ok(tables)
     }
@@ -1471,12 +1494,35 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn metadata_scans_overlap_with_bounded_ordered_results() {
+        let gate = tokio::sync::Semaphore::new(0);
+        let started = std::cell::Cell::new(0);
+        let candidates = (0..=MAX_CONCURRENT_METADATA_SCANS).collect::<Vec<_>>();
+        let mut scans = run_metadata_scans(candidates.clone(), |index| {
+            let gate = &gate;
+            let started = &started;
+            async move {
+                started.set(started.get() + 1);
+                if index == 0 {
+                    gate.acquire().await.unwrap().forget();
+                }
+                index
+            }
+        });
+        assert!(futures::poll!(scans.next()).is_pending());
+        assert_eq!(MAX_CONCURRENT_METADATA_SCANS, started.get());
+        gate.add_permits(1);
+        assert_eq!(candidates, scans.collect::<Vec<_>>().await);
+    }
+
     #[test]
     fn narthex_physical_table_requires_narthex_format() {
         assert!(is_narthex_physical_info(
             &metric_table_with_format(true, Some("narthex")).table_info()
         ));
         for table in [
+            metric_table_with_format(true, Some("Narthex")),
             metric_table_with_format(true, Some("flat")),
             metric_table_with_format(true, None),
             metric_table_with_format(false, Some("narthex")),

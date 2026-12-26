@@ -40,6 +40,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use session::hints::EXPERIMENTAL_NARTHEX_EXTENSION_KEY;
+use session::protocol_ctx::{PromStoreCtx, ProtocolCtx};
 use snafu::IntoError;
 use snafu::prelude::*;
 use table::requests::{
@@ -234,6 +235,11 @@ pub(crate) async fn ingest_remote_write_v1(
     body: Bytes,
     body_reserved_bytes: u64,
 ) -> std::result::Result<PromWriteResult, PromWriteError> {
+    let mut query_ctx = Arc::unwrap_or_clone(query_ctx);
+    query_ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx {
+        with_metric_engine: state.prom_store_with_metric_engine,
+    }));
+    let query_ctx = Arc::new(query_ctx);
     let result = ingest_remote_write_v1_inner(
         state,
         pipeline_info,
@@ -503,6 +509,9 @@ pub(crate) async fn ingest_remote_write_v2(
     } = state;
 
     let mut query_ctx = query_ctx;
+    query_ctx.set_protocol_ctx(ProtocolCtx::PromStore(PromStoreCtx {
+        with_metric_engine: *prom_store_with_metric_engine,
+    }));
     let req = match decode_remote_write_v2(
         is_zstd,
         body,
@@ -888,7 +897,11 @@ async fn write_prometheus_v2_rows_with_progress(
     let batcher = if prom_store_with_metric_engine
         && let Some(batcher) = pending_rows_batcher.as_ref()
         && batcher
-            .accepts_bulk_destinations(batches.iter().map(|(ctx, request)| (ctx, request)))
+            .accepts_bulk_destinations(
+                batches[..sample_batch_count]
+                    .iter()
+                    .map(|(ctx, request)| (ctx, request)),
+            )
             .await
     {
         Some(batcher.as_ref() as &dyn PromWriteBatcher)
@@ -1363,6 +1376,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use axum::{Router, middleware, routing};
+    use common_catalog::consts::metrics_native_histogram_table_name;
     use common_query::Output;
     use pipeline::GreptimePipelineParams;
     use session::context::{QueryContext, QueryContextRef};
@@ -1490,6 +1504,267 @@ mod tests {
             ],
             *events.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_v2_existing_companion_keeps_scalar_bulk_dispatch() {
+        use crate::batcher::logical_table::PendingRowsSchemaAlterer;
+        use api::v1::{ColumnDataType, ColumnSchema, SemanticType, Value, value::ValueData};
+        use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
+        use common_meta::key::{TableMetadataManager, table_route::TableRouteValue};
+        use common_meta::rpc::router::{Region, RegionRoute};
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::schema::{ColumnSchema as Column, Schema};
+        use operator::test_util::{
+            create_partition_rule_manager, new_test_table_info, prepare_mocked_backend,
+        };
+        use store_api::metric_engine_consts::{
+            LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+        };
+
+        struct UnexpectedSchemaAlterer;
+
+        #[async_trait]
+        impl PendingRowsSchemaAlterer for UnexpectedSchemaAlterer {
+            fn auto_create_enabled(&self, _: &QueryContextRef) -> bool {
+                true
+            }
+
+            async fn create_tables_if_missing_batch(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(&str, &[ColumnSchema])],
+                _: QueryContextRef,
+            ) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn add_missing_prom_tag_columns_batch(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(&str, &[String])],
+                _: QueryContextRef,
+            ) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        let backend = prepare_mocked_backend().await;
+        let partitions = create_partition_rule_manager(backend.clone()).await;
+        let catalog = catalog::memory::MemoryCatalogManager::with_default_setup();
+        for (id, name, owner) in [
+            (10, "phy", None),
+            (11, "sample", Some("phy")),
+            (
+                12,
+                "histogram",
+                Some(metrics_native_histogram_table_name("phy").as_str()),
+            ),
+        ] {
+            let field = if name == "histogram" {
+                Column::new(
+                    "greptime_native_histogram",
+                    common_query::native_histogram::native_histogram_value_type().clone(),
+                    true,
+                )
+            } else {
+                Column::new("greptime_value", ConcreteDataType::float64_datatype(), true)
+            };
+            let schema = Schema::try_new(vec![
+                Column::new(
+                    "greptime_timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                field,
+            ])
+            .unwrap();
+            let mut info = table::test_util::table_info::test_table_info(
+                id,
+                name,
+                "public",
+                "greptime",
+                Arc::new(schema),
+            );
+            info.meta.column_ids = vec![0, 1];
+            info.meta.engine = METRIC_ENGINE_NAME.into();
+            let (key, value) = owner.map_or((PHYSICAL_TABLE_METADATA_KEY, "true"), |owner| {
+                (LOGICAL_TABLE_METADATA_KEY, owner)
+            });
+            info.meta
+                .options
+                .extra_options
+                .insert(key.into(), value.into());
+            catalog
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: "greptime".into(),
+                    schema: "public".into(),
+                    table_name: name.into(),
+                    table_id: id,
+                    table: table::dist_table::DistTable::table(Arc::new(info)),
+                })
+                .unwrap();
+        }
+        TableMetadataManager::new(backend.clone())
+            .create_table_metadata(
+                new_test_table_info(10, "phy", [0].into_iter()),
+                TableRouteValue::physical(vec![RegionRoute {
+                    region: Region {
+                        id: store_api::storage::RegionId::new(10, 0),
+                        ..Default::default()
+                    },
+                    leader_peer: Some(common_meta::peer::Peer::new(1, "")),
+                    ..Default::default()
+                }]),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let nodes = Arc::new(common_meta::test_util::MockDatanodeManager::new(
+            DatanodeWatcher::new(tx).with_handler(|_, _| Ok(api::region::RegionResponse::new(1))),
+        ));
+        let dispatcher = Arc::new(operator::write_dispatcher::WriteDispatcher::new(
+            nodes.clone(),
+            partitions.clone(),
+        ));
+        let cache = Arc::new(common_meta::cache::new_table_flownode_set_cache(
+            "bulk".into(),
+            moka::future::CacheBuilder::new(4).build(),
+            backend,
+        ));
+        let batcher = LogicalTablePendingRowsBatcher::try_new(
+            partitions,
+            nodes,
+            dispatcher,
+            catalog,
+            cache,
+            Arc::new(UnexpectedSchemaAlterer),
+            common_time::timestamp::TimeUnit::Millisecond,
+            std::time::Duration::from_millis(10),
+            1,
+            1,
+            1,
+            1,
+            1.try_into().unwrap(),
+        )
+        .unwrap();
+        let batch = |name| {
+            let (_, requests) = test_prom_write_batch(name);
+            let mut ctx = QueryContext::with("greptime", "public");
+            ctx.set_extension(PHYSICAL_TABLE_PARAM, "phy");
+            (Arc::new(ctx), requests)
+        };
+        let mut sample = batch("sample");
+        sample.1.inserts[0].rows = Some(Rows {
+            schema: vec![
+                ColumnSchema {
+                    column_name: "greptime_timestamp".into(),
+                    datatype: ColumnDataType::TimestampMillisecond as i32,
+                    semantic_type: SemanticType::Timestamp as i32,
+                    ..Default::default()
+                },
+                ColumnSchema {
+                    column_name: "greptime_value".into(),
+                    datatype: ColumnDataType::Float64 as i32,
+                    semantic_type: SemanticType::Field as i32,
+                    ..Default::default()
+                },
+            ],
+            rows: vec![Row {
+                values: vec![
+                    Value {
+                        value_data: Some(ValueData::TimestampMillisecondValue(3000)),
+                    },
+                    Value {
+                        value_data: Some(ValueData::F64Value(1.0)),
+                    },
+                ],
+            }],
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(RecordingPromStoreHandler {
+            events: events.clone(),
+        });
+        let result = write_prometheus_v2_rows_with_progress(
+            handler,
+            Some(batcher),
+            true,
+            vec![sample],
+            vec![batch("histogram")],
+        )
+        .await;
+        let output = result.unwrap_or_else(|e| panic!("{:?}", e.error));
+        assert_eq!((output.samples_written, output.histograms_written), (1, 1));
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["pre:sample", "pre:histogram", "direct:histogram"]
+        );
+        let (_, request) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            request.body,
+            Some(api::v1::region::region_request::Body::BulkInsert(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mixed_v2_direct_histogram_failure_preserves_samples() {
+        let handler = Arc::new(RecordingPromStoreHandler {
+            events: Arc::default(),
+        });
+        let Err(error) = write_prometheus_v2_rows_with_progress(
+            handler,
+            None,
+            true,
+            vec![test_prom_write_batch("sample")],
+            vec![test_prom_write_batch("failed")],
+        )
+        .await
+        else {
+            panic!("expected histogram failure")
+        };
+        assert_eq!(
+            (
+                error.samples_written,
+                error.histograms_written,
+                error.exemplars_written
+            ),
+            (1, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_v2_collision_writes_neither_batch() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(RecordingPromStoreHandler {
+            events: events.clone(),
+        });
+        let Err(failure) = write_prometheus_v2_rows_with_progress(
+            handler,
+            None,
+            true,
+            vec![test_prom_write_batch("sample")],
+            vec![test_prom_write_batch("collision")],
+        )
+        .await
+        else {
+            panic!("expected preflight error")
+        };
+        assert_eq!(
+            (0, 0, 0),
+            (
+                failure.samples_written,
+                failure.histograms_written,
+                failure.exemplars_written
+            )
+        );
+        assert_eq!(*events.lock().unwrap(), ["pre:sample", "pre:collision"]);
     }
 
     fn test_prom_write_batch(table_name: &str) -> PromWriteBatch {
@@ -1652,12 +1927,20 @@ mod tests {
 
     #[async_trait]
     impl PromStoreProtocolHandler for RecordingPromStoreHandler {
-        async fn pre_write(
-            &self,
-            request: &RowInsertRequests,
-            _ctx: QueryContextRef,
-        ) -> Result<()> {
+        async fn pre_write(&self, request: &RowInsertRequests, ctx: QueryContextRef) -> Result<()> {
             record_write_event(&self.events, "pre", request);
+            if request.inserts[0].table_name == "collision" {
+                return InternalSnafu {
+                    err_msg: format!(
+                        "{} is not a physical metric table",
+                        common_catalog::consts::metrics_native_histogram_table_name(
+                            ctx.extension(PHYSICAL_TABLE_PARAM)
+                                .unwrap_or(GREPTIME_PHYSICAL_TABLE)
+                        )
+                    ),
+                }
+                .fail();
+            }
             Ok(())
         }
 
@@ -1679,6 +1962,12 @@ mod tests {
             assert_eq!(ctx.write_rows_to_admit("greptime", "public", 1), 0);
             record_write_event(&self.events, "direct", &request);
             match request.inserts[0].table_name.as_str() {
+                "failed" => {
+                    return InternalSnafu {
+                        err_msg: "histogram write failed",
+                    }
+                    .fail();
+                }
                 "partial" => {
                     ctx.write_progress().unwrap().add_written(1);
                     return Err(InternalSnafu {

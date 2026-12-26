@@ -7133,13 +7133,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_exemplar_physical_target_and_missing_schema() -> TestResult<()> {
+        use servers::exemplar::query::Query as ExemplarQuery;
+
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+        let query = async |schema: &str| {
+            let query = ExemplarQuery::parse("physical_metric".into(), "0", "1", schema).unwrap();
+            instance.query_exemplars(query, QueryContext::arc()).await
+        };
+        assert_eq!(
+            query("public").await.unwrap_err().status_code(),
+            StatusCode::PermissionDenied
+        );
+        assert!(query("missing").await.unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pre_write_exemplars_empty_physical_table() -> TestResult<()> {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use operator::insert::{Exemplar, ExemplarBatch};
+        use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+
+        struct RecordingChecker {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl PermissionChecker for RecordingChecker {
+            fn check_permission(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+            ) -> auth::error::Result<PermissionResp> {
+                Ok(PermissionResp::Allow)
+            }
+
+            fn check_permission_with_table_targets(
+                &self,
+                _user_info: UserInfoRef,
+                _req: PermissionReq,
+                targets: PermissionTableTargets,
+                _current_schema: Option<&str>,
+            ) -> auth::error::Result<PermissionResp> {
+                let PermissionTableTargets::Resolved(targets) = targets else {
+                    return Ok(PermissionResp::Reject);
+                };
+                let mut seen = self.seen.lock().unwrap();
+                let mut denied = false;
+                for target in targets {
+                    if target.table == "denied" {
+                        denied = true;
+                    }
+                    seen.push(target.table);
+                }
+                Ok(if denied {
+                    PermissionResp::Reject
+                } else {
+                    PermissionResp::Allow
+                })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RecordingChecker { seen: seen.clone() }));
+        let instance = test_instance_with_plugins(
+            test_physical_table(1024, "physical_metric")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+        )
+        .await?;
+
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(PHYSICAL_TABLE_PARAM, "");
+        let ctx = Arc::new(ctx);
+
+        let batch = |metric: &str| {
+            ExemplarBatch::try_new(vec![Exemplar {
+                metric: metric.into(),
+                series_labels: Arc::new(BTreeMap::new()),
+                timestamp: 1,
+                value: 1.0,
+                labels: BTreeMap::new(),
+            }])
+            .unwrap()
+        };
+
+        // Existing logical metric routes to its physical backing's exemplar table.
+        PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("target"), ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec![
+                "target".to_string(),
+                "physical_metric_metrics_exemplar".to_string()
+            ]
+        );
+
+        // Unauthorized missing metric fails permission check without passing `_metrics_exemplar`.
+        let err =
+            PromStoreProtocolHandler::pre_write_exemplars(&instance, &batch("denied"), ctx.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PermissionDenied);
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["denied".to_string()]
+        );
+
+        // Authorized missing metric fails with InvalidTableName without passing `_metrics_exemplar`.
+        let err = PromStoreProtocolHandler::pre_write_exemplars(
+            &instance,
+            &batch("missing"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.output_msg().contains("Invalid table name"),
+            "{}",
+            err.output_msg()
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            vec!["missing".to_string()]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_exemplar_slow_query() -> TestResult<()> {
-        use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
         use servers::exemplar::query::Query as ExemplarQuery;
 
         for invalid_destination in [false, true] {
             let table_name = if invalid_destination {
-                METRICS_EXEMPLARS_TABLE
+                "greptime_physical_table_metrics_exemplar"
             } else {
                 "source"
             };

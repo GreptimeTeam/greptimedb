@@ -36,7 +36,7 @@ use auth::user_provider_from_option;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use catalog::process_manager::{ProcessManager, ProcessManagerRef};
 use client::{Client, DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
-use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, METRICS_EXEMPLARS_TABLE, MITO_ENGINE};
+use common_catalog::consts::{DEFAULT_PRIVATE_SCHEMA_NAME, MITO_ENGINE};
 use common_event_recorder::DEFAULT_EVENTS_TABLE_NAME;
 use common_frontend::slow_query_event::SLOW_QUERY_TABLE_NAME;
 use common_grpc::channel_manager::ClientTlsOption;
@@ -3229,7 +3229,12 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     assert!(
         frontend
             .catalog_manager()
-            .table("greptime", "public", METRICS_EXEMPLARS_TABLE, None)
+            .table(
+                "greptime",
+                "public",
+                "greptime_physical_table_metrics_exemplar",
+                None
+            )
             .await
             .unwrap()
             .is_none()

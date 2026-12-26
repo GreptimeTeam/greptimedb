@@ -37,8 +37,8 @@ use chrono::Utc;
 use cmd::options::GreptimeOptions;
 use common_base::Plugins;
 use common_catalog::consts::{
-    DEFAULT_PRIVATE_SCHEMA_NAME, TRACE_TABLE_NAME, trace_operations_table_name,
-    trace_services_table_name,
+    DEFAULT_PRIVATE_SCHEMA_NAME, TRACE_TABLE_NAME, metrics_native_histogram_table_name,
+    trace_operations_table_name, trace_services_table_name,
 };
 use common_config::Configurable;
 use common_error::status_code::StatusCode as ErrorCode;
@@ -223,6 +223,14 @@ macro_rules! http_tests {
                 test_remote_write_v2_histogram_native_nullable_tag_boundary,
                 test_prometheus_remote_write_batched,
                 test_prometheus_remote_write_batched_mixed_time_index_units,
+                test_narthex_histogram_companion,
+                test_narthex_histogram_companion_discovery,
+                test_narthex_histogram_companion_exemplars,
+                test_narthex_histogram_companion_otlp,
+                test_narthex_histogram_companion_concurrent,
+                test_narthex_histogram_companion_admin,
+                test_narthex_histogram_companion_manual_ddl,
+                test_narthex_companion_ignored_without_metric_engine,
                 test_prometheus_remote_write_experimental_narthex,
                 test_prometheus_narthex_checks_resolved_destinations,
                 test_prometheus_labels_series_experimental_narthex,
@@ -9937,6 +9945,1378 @@ pub async fn test_prometheus_remote_write_batched_mixed_time_index_units(store_t
     guard.remove_all().await;
 }
 
+pub async fn test_narthex_histogram_companion_manual_ddl(store_type: StorageType) {
+    use api::v1::DdlRequest;
+    use api::v1::ddl_request::Expr;
+    use api::v1::greptime_request::Request;
+    use operator::insert::{
+        MetricPhysicalSchemaKind, build_metric_physical_create_table_expr_with_kind,
+    };
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use table::table_reference::TableReference;
+    use tests_integration::test_util::execute_sql;
+    let mut instance =
+        tests_integration::standalone::GreptimeDbStandaloneBuilder::new("nx_manual_ddl")
+            .with_default_store_type(store_type)
+            .with_auto_create_table(false)
+            .build()
+            .await;
+    let frontend = instance.fe_instance();
+    let client = prom_client(&instance).await;
+    execute_sql(
+        frontend,
+        "CREATE TABLE manual_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE)
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+    ).await;
+    let request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "manual_latency")],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            ..Default::default()
+        }],
+    );
+    let send = || {
+        client
+            .post("/v1/prometheus/write?physical_table=manual_phy")
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+            .send()
+    };
+    let failed = send().await;
+    assert!(!failed.status().is_success());
+    let reason = failed.text().await;
+    assert!(reason.contains("auto-create table is disabled"), "{reason}");
+    let companion: &str = &metrics_native_histogram_table_name("manual_phy");
+    assert!(
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", companion, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for name in [companion, "manual_latency"] {
+        let mut expr = build_metric_physical_create_table_expr_with_kind(
+            &TableReference::full("greptime", "public", name),
+            common_time::timestamp::TimeUnit::Millisecond,
+            MetricPhysicalSchemaKind::NarthexHistogram,
+        )
+        .unwrap();
+        if name != companion {
+            expr.table_options.clear();
+            expr.table_options
+                .insert("on_physical_table".into(), companion.into());
+        }
+        GrpcQueryHandler::do_query(
+            frontend.as_ref(),
+            Request::Ddl(DdlRequest {
+                expr: Some(Expr::CreateTable(expr)),
+            }),
+            session::context::QueryContext::arc(),
+        )
+        .await
+        .unwrap();
+    }
+    let res = send().await;
+    assert_eq!(StatusCode::NO_CONTENT, res.status(), "{}", res.text().await);
+    validate_data(
+        "manual histogram",
+        &client,
+        "select count(*) from manual_latency",
+        "[[1]]",
+    )
+    .await;
+    instance.guard.remove_all().await;
+}
+
+async fn write_companion(
+    client: &TestClient,
+    path: &str,
+    metric: &str,
+    scalar: Option<&str>,
+    success: bool,
+) {
+    let mut request = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", metric), ("bucket", "fast"), ("job", "api")],
+        vec![Histogram {
+            count: Some(Count::CountInt(2)),
+            sum: 3.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_deltas: vec![2],
+            timestamp: 3000,
+            ..Default::default()
+        }],
+    );
+    if let Some(scalar) = scalar {
+        let index = request.symbols.len() as u32;
+        request
+            .symbols
+            .extend([scalar.into(), "pod".into(), "west".into()]);
+        request.timeseries.push(RemoteWriteV2TimeSeries {
+            labels_refs: vec![1, index, 5, 6, index + 1, index + 2],
+            samples: vec![RemoteWriteV2Sample {
+                timestamp: 3000,
+                value: 5.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let res = client
+        .post(path)
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&request.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    let status = res.status();
+    let headers = res.headers();
+    let body = res.text().await;
+    assert_eq!(
+        success,
+        status == StatusCode::NO_CONTENT,
+        "{metric}: {status} {body}"
+    );
+    assert_remote_write_v2_written_headers_with_histograms(
+        &headers,
+        if success && scalar.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+        if success { "1" } else { "0" },
+    );
+}
+
+async fn assert_companion_table_count(
+    client: &TestClient,
+    schema: &str,
+    name: &str,
+    expected: &str,
+) {
+    validate_data(
+        name,
+        client,
+        &format!("select count(*) from information_schema.tables where table_schema='{schema}' and table_name='{name}'"),
+        expected,
+    )
+    .await;
+}
+
+async fn companion_client(
+    store_type: StorageType,
+    name: &str,
+) -> (
+    tests_integration::standalone::GreptimeDbStandalone,
+    TestClient,
+) {
+    let instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(name)
+        .with_default_store_type(store_type)
+        .build()
+        .await;
+    let server = tests_integration::test_util::build_test_prom_server_with_exemplars(
+        instance.fe_instance().clone(),
+        true,
+        true,
+        None,
+    )
+    .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    (instance, client)
+}
+
+pub async fn test_narthex_companion_ignored_without_metric_engine(store_type: StorageType) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use servers::prom_remote_write::validation::PromValidationMode;
+    use tests_integration::test_util::execute_sql;
+
+    struct CountingPromInterceptor(AtomicUsize);
+
+    impl servers::interceptor::PromStoreProtocolInterceptor for CountingPromInterceptor {
+        type Error = servers::error::Error;
+
+        fn pre_write(
+            &self,
+            _write_req: &RowInsertRequests,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn pre_write_exemplars(
+            &self,
+            _exemplars: &operator::insert::ExemplarBatch,
+            _ctx: QueryContextRef,
+        ) -> servers::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DenyMetricWrite;
+
+    impl auth::PermissionChecker for DenyMetricWrite {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn uses_table_targets(&self) -> bool {
+            true
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let denied = matches!(
+                req,
+                auth::PermissionReq::Action(action) if action == auth::PROM_STORE_WRITE
+            ) && match targets {
+                auth::PermissionTableTargets::Unresolved => true,
+                auth::PermissionTableTargets::Resolved(ref targets) => targets
+                    .iter()
+                    .any(|target| target.table == "denied_histogram"),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let interceptor = Arc::new(CountingPromInterceptor(AtomicUsize::new(0)));
+    let plugins = Plugins::default();
+    plugins.insert::<servers::interceptor::PromStoreProtocolInterceptorRef<servers::error::Error>>(
+        interceptor.clone(),
+    );
+    plugins.insert::<auth::PermissionCheckerRef>(Arc::new(DenyMetricWrite));
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "nx_companion_disabled_metric_engine",
+    )
+    .with_default_store_type(store_type)
+    .with_plugin(plugins)
+    .build()
+    .await;
+    let frontend = instance.fe_instance().clone();
+    let companion: &str = &metrics_native_histogram_table_name("greptime_physical_table");
+    for sql in [
+        "CREATE TABLE greptime_physical_table \
+         (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        &format!("CREATE TABLE {companion} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE)"),
+    ] {
+        execute_sql(&frontend, sql).await;
+    }
+
+    let server = HttpServerBuilder::new(HttpOptions::default())
+        .with_sql_handler(frontend.clone())
+        .with_prom_handler(
+            frontend.clone(),
+            Some(frontend),
+            false,
+            false,
+            PromValidationMode::Strict,
+            None,
+        )
+        .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    // A mixed PRW v2 request without experimental_narthex must bypass Narthex
+    // companion validation when prom_store.with_metric_engine = false, while
+    // keeping pre_write interceptors and table permission checks active.
+    write_companion(
+        &client,
+        "/v1/prometheus/write",
+        "ordinary_histogram",
+        Some("ordinary_scalar"),
+        true,
+    )
+    .await;
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 2);
+    validate_data(
+        "ordinary mito tables created",
+        &client,
+        "SELECT table_name, engine FROM information_schema.tables \
+         WHERE table_schema = 'public' \
+           AND table_name IN ('ordinary_histogram', 'ordinary_scalar') \
+         ORDER BY table_name",
+        "[[\"ordinary_histogram\",\"mito\"],[\"ordinary_scalar\",\"mito\"]]",
+    )
+    .await;
+    validate_data(
+        "ordinary histogram row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_histogram",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "ordinary scalar row written",
+        &client,
+        "SELECT COUNT(*) FROM ordinary_scalar",
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "colliding ordinary table untouched",
+        &client,
+        &format!("SELECT COUNT(*) FROM {companion}"),
+        "[[0]]",
+    )
+    .await;
+
+    // Table permission checks still run in ordinary mode.
+    let denied = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "denied_histogram"), ("job", "api")],
+        vec![Histogram {
+            count: Some(Count::CountInt(2)),
+            sum: 3.0,
+            schema: 1,
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 1,
+            }],
+            positive_deltas: vec![2],
+            timestamp: 3000,
+            ..Default::default()
+        }],
+    );
+    let res = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&denied.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    let status = res.status();
+    let headers = res.headers();
+    let body = res.text().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_remote_write_v2_written_headers_with_histograms(&headers, "0", "0");
+    assert_eq!(interceptor.0.load(Ordering::Relaxed), 3);
+    assert_companion_table_count(&client, "public", "denied_histogram", "[[0]]").await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion(store_type: StorageType) {
+    let (mut instance, client) = companion_client(store_type, "narthex_histogram_companion").await;
+    use tests_integration::test_util::execute_sql;
+
+    let frontend = instance.fe_instance();
+    let companion: &str = &metrics_native_histogram_table_name("first");
+    let first = "/v1/prometheus/write?physical_table=first&experimental_narthex=true";
+    write_companion(&client, first, "first_latency", None, true).await;
+    assert_companion_table_count(&client, "public", "first", "[[0]]").await;
+    assert_companion_table_count(&client, "public", companion, "[[1]]").await;
+    let (status, fields) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/__field__/values?experimental_narthex=true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fields}");
+    assert!(
+        fields.contains("greptime_native_histogram") && !fields.contains("greptime_value"),
+        "{fields}"
+    );
+    for label in ["__schema__", "__database__"] {
+        let (status, body) = get(
+            &client,
+            &format!("/v1/prometheus/api/v1/label/{label}/values?experimental_narthex=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"],
+            serde_json::json!(["public"])
+        );
+    }
+    write_companion(
+        &client,
+        &format!("/v1/prometheus/write?physical_table={companion}"),
+        "explicit_latency",
+        None,
+        true,
+    )
+    .await;
+
+    prom_write(
+        &client,
+        first,
+        vec![prom_series("first_float", &[], 2.0, 3000)],
+    )
+    .await;
+    assert_companion_table_count(&client, "public", "first", "[[1]]").await;
+
+    write_companion(&client, first, companion, None, false).await;
+    write_companion(
+        &client,
+        &format!("/v1/prometheus/write?physical_table={companion}"),
+        "explicit_latency",
+        Some("invalid_float"),
+        false,
+    )
+    .await;
+    assert_companion_table_count(&client, "public", "invalid_float", "[[0]]").await;
+
+    let companion: &str = &metrics_native_histogram_table_name("auto_phy");
+    execute_sql(frontend, "CREATE DATABASE auto_db").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy&experimental_narthex=true",
+        vec![prom_series("auto_float", &[], 2.0, 3000)],
+    )
+    .await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[0]]").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy",
+        "auto_latency",
+        None,
+        true,
+    )
+    .await;
+    assert_companion_table_count(&client, "auto_db", companion, "[[1]]").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy_2&experimental_narthex=true",
+        vec![prom_series("auto_float_2", &[], 2.0, 3000)],
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy_2",
+        "auto_latency_2",
+        None,
+        true,
+    )
+    .await;
+    for (metric, phy) in [
+        ("auto_latency", "auto_phy"),
+        ("auto_latency_2", "auto_phy_2"),
+    ] {
+        let table = frontend
+            .catalog_manager()
+            .table("greptime", "auto_db", metric, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table.table_info().meta.options.extra_options["on_physical_table"],
+            metrics_native_histogram_table_name(phy)
+        );
+    }
+    let res = client
+        .post("/v1/prometheus/write?db=auto_db&physical_table=auto_phy")
+        .header("Content-Encoding", "snappy")
+        .body(
+            prom_store::snappy_compress(
+                &WriteRequest {
+                    timeseries: vec![prom_series("auto_latency", &[], 1.0, 4000)],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )
+            .unwrap(),
+        )
+        .send()
+        .await;
+    assert!(res.status().is_client_error(), "{}", res.text().await);
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=auto_db&physical_table=auto_phy",
+        "auto_float",
+        None,
+        false,
+    )
+    .await;
+
+    execute_sql(frontend, "CREATE DATABASE parquet_db").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy",
+        "parquet_latency",
+        None,
+        true,
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy",
+        "second_latency",
+        Some("parquet_cpu"),
+        true,
+    )
+    .await;
+    assert_companion_table_count(
+        &client,
+        "parquet_db",
+        &metrics_native_histogram_table_name("parquet_phy"),
+        "[[0]]",
+    )
+    .await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=parquet_db&physical_table=parquet_phy&experimental_narthex=true",
+        "conflict",
+        None,
+        false,
+    )
+    .await;
+
+    for (physical, definition) in [
+        ("occupied", "(ts TIMESTAMP TIME INDEX, v DOUBLE)"),
+        (
+            "legacy",
+            "(greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE)
+             ENGINE=metric WITH ('physical_metric_table'='true')",
+        ),
+        (
+            "scalar",
+            "(greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE)
+             ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        ),
+    ] {
+        let db = format!("{physical}_db");
+        execute_sql(frontend, &format!("CREATE DATABASE {db}")).await;
+        execute_sql(
+            frontend,
+            &format!(
+                "CREATE TABLE {db}.{} {definition}",
+                metrics_native_histogram_table_name(physical)
+            ),
+        )
+        .await;
+        write_companion(
+            &client,
+            &format!(
+                "/v1/prometheus/write?db={db}&physical_table={physical}&experimental_narthex=true"
+            ),
+            "blocked_latency",
+            Some("blocked_cpu"),
+            false,
+        )
+        .await;
+        for name in [physical, "blocked_cpu", "blocked_latency"] {
+            assert_companion_table_count(&client, &db, name, "[[0]]").await;
+        }
+    }
+
+    instance.guard.remove_all().await;
+}
+
+async fn assert_batch_flushed(before: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while servers::metrics::FLUSH_TOTAL.get() <= before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected scalar rows to flush through the logical batcher");
+}
+
+pub async fn test_narthex_histogram_companion_discovery(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_discovery").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx&experimental_narthex=true",
+        "nx_latency",
+        Some("nx_cpu"),
+        true,
+    )
+    .await;
+    let companion: &str = &metrics_native_histogram_table_name("nx");
+    let path = "/v1/prometheus/write?physical_table=nx&experimental_narthex=true";
+    let before = servers::metrics::FLUSH_TOTAL.get();
+    write_companion(&client, path, "nx_latency", Some("nx_cpu"), true).await;
+    assert_batch_flushed(before).await;
+    write_companion(&client, path, "nx_size", Some("nx_mem"), true).await;
+    // SQL SHOW CREATE cannot render a histogram-only Struct column.
+    for (table, field) in [
+        ("nx", "greptime_value"),
+        (companion, "greptime_native_histogram"),
+    ] {
+        let info = instance
+            .fe_instance()
+            .catalog_manager()
+            .table("greptime", "public", table, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info();
+        assert!(info.meta.options.is_narthex_physical_table());
+        assert_eq!(
+            info.meta
+                .field_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [field]
+        );
+        let root = std::path::Path::new(&instance.opts.storage.data_home).join("data");
+        let parts = || {
+            let mut parts = narthex_parts(&root, "series");
+            parts.extend(narthex_parts(&root, "samples"));
+            parts
+        };
+        let check_pruning = store_type == StorageType::File && table == companion;
+        let previous = check_pruning.then(parts);
+        for action in ["FLUSH_TABLE", "COMPACT_TABLE"] {
+            tests_integration::test_util::execute_sql(
+                instance.fe_instance(),
+                &format!("ADMIN {action}('{table}')"),
+            )
+            .await;
+        }
+        if let Some(previous) = previous {
+            // Make only the freshly flushed companion unavailable before the first reads.
+            let companion = parts()
+                .into_iter()
+                .filter(|path| !previous.contains(path))
+                .collect::<Vec<_>>();
+            assert!(!companion.is_empty());
+            let hidden = hide_narthex_parts(&companion);
+            let (status, cpu) = get(
+                &client,
+                "/v1/prometheus/api/v1/query?query=nx_cpu&time=3&experimental_narthex=true",
+            )
+            .await;
+            let (pod_status, pods) = get(
+                &client,
+                "/v1/prometheus/api/v1/label/pod/values?start=0&end=10&experimental_narthex=true",
+            )
+            .await;
+            restore_narthex_parts(&hidden);
+            assert_eq!(status, StatusCode::OK, "{cpu}");
+            assert!(cpu.contains("nx_cpu"), "{cpu}");
+            assert_eq!(pod_status, StatusCode::OK, "{pods}");
+            assert!(pods.contains("west"), "{pods}");
+        }
+    }
+    for (query, value) in [("nx_cpu", 5.0), ("histogram_count(nx_latency)", 2.0)] {
+        let res = client
+            .get(&format!("/v1/prometheus/api/v1/query?query={query}&time=3"))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let json: Value = res.json().await;
+        assert_eq!(
+            json["data"]["result"][0]["value"][1]
+                .as_str()
+                .and_then(|v| v.parse::<f64>().ok()),
+            Some(value),
+            "{json}"
+        );
+    }
+    for (route, expected) in [
+        ("labels", vec!["__name__", "bucket", "job", "pod"]),
+        ("label/job/values", vec!["api"]),
+        ("label/pod/values", vec!["west"]),
+        ("label/bucket/values", vec!["fast"]),
+        (
+            "label/__name__/values",
+            vec!["nx_cpu", "nx_latency", "nx_mem", "nx_size"],
+        ),
+        (
+            "label/__field__/values",
+            vec!["greptime_native_histogram", "greptime_value"],
+        ),
+        ("label/__schema__/values", vec!["public"]),
+    ] {
+        let path = format!(
+            r#"/v1/prometheus/api/v1/{route}?match[]={{__name__=~"nx_.*"}}&start=0&end=10&experimental_narthex=true"#
+        );
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["data"], serde_json::json!(expected), "{route}: {body}");
+    }
+    let floats = ["nx_cpu", "nx_mem"];
+    let histograms = ["nx_latency", "nx_size"];
+    let all = ["nx_cpu", "nx_latency", "nx_mem", "nx_size"];
+    for (selector, expected) in [
+        (r#"{__name__=~"nx_.*"}"#, all.as_slice()),
+        (r#"{__name__=~"nx_.*",pod="west"}"#, &floats),
+        (r#"{__name__=~"nx_.*",pod!="west"}"#, &histograms),
+        (r#"{__name__=~".*",job="api"}"#, &all),
+    ] {
+        let path = format!(
+            "/v1/prometheus/api/v1/series?match[]={selector}&start=0&end=10&experimental_narthex=true"
+        );
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expected = expected
+            .iter()
+            .map(|name| {
+                label_map(&[
+                    ("__name__", name),
+                    ("job", "api"),
+                    if floats.contains(name) {
+                        ("pod", "west")
+                    } else {
+                        ("bucket", "fast")
+                    },
+                ])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(series_of(&body), expected, "{body}");
+    }
+    // A negative-only selector also matches the empty string and fails PromQL validation.
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod!="west"}&start=0&end=10"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("non-empty matcher"), "{body}");
+    for (suffix, expected) in [
+        (r#"?match[]={pod="west"}&start=0&end=10"#, floats.as_slice()),
+        (
+            r#"?match[]={job="api",pod!="west"}&start=0&end=10"#,
+            &histograms,
+        ),
+        ("", &all),
+    ] {
+        let (status, body) = get(
+            &client,
+            &format!("/v1/prometheus/api/v1/label/__name__/values{suffix}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["data"],
+            serde_json::json!(expected),
+            "{body}"
+        );
+    }
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/query?query={__name__=~"nx_.*"}&time=3"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let mut names = json["data"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["metric"]["__name__"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, all, "{body}");
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_exemplars(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_exemplars").await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx&experimental_narthex=true",
+        vec![prom_series("seed", &[], 1.0, 3000)],
+    )
+    .await;
+    let mut mixed = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            ("__name__", "pinned_latency"),
+            ("__physical_table__", "nx"),
+            ("job", "demo"),
+        ],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(1)),
+            zero_count: Some(ZeroCount::ZeroCountInt(1)),
+            ..Default::default()
+        }],
+    );
+    mixed.timeseries[0]
+        .exemplars
+        .push(api::greptime_proto::io::prometheus::write::v2::Exemplar {
+            timestamp: 3000,
+            value: 0.0,
+            labels_refs: vec![],
+        });
+    let scalar = mixed.symbols.len() as u32;
+    mixed.symbols.push("unpinned_load".into());
+    mixed.timeseries.push(RemoteWriteV2TimeSeries {
+        labels_refs: vec![1, scalar, 3, 4, 5, 6],
+        exemplars: mixed.timeseries[0].exemplars.clone(),
+        samples: vec![RemoteWriteV2Sample {
+            timestamp: 3000,
+            value: 1.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let response = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(prom_store::snappy_compress(&mixed.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "{}",
+        response.text().await
+    );
+    for kind in ["samples", "histograms", "exemplars"] {
+        assert_eq!(
+            response.headers()[format!("x-prometheus-remote-write-{kind}-written")],
+            if kind == "exemplars" { "2" } else { "1" }
+        );
+    }
+    let companion: &str = &metrics_native_histogram_table_name("nx");
+    for (metric, physical) in [("unpinned_load", "nx"), ("pinned_latency", companion)] {
+        let table = instance
+            .fe_instance()
+            .catalog_manager()
+            .table("greptime", "public", metric, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table.table_info().meta.options.extra_options["on_physical_table"],
+            physical
+        );
+    }
+    validate_data(
+        "pinned histogram",
+        &client,
+        "select count(*) from nx_metrics_exemplar where greptime_metric='pinned_latency'",
+        "[[1]]",
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_otlp(store_type: StorageType) {
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "narthex_histogram_companion_otlp",
+    )
+    .with_default_store_type(store_type)
+    .with_otlp_store_exemplars(true)
+    .with_logical_batcher(frontend::service_config::BatcherOptions {
+        protocols: vec![servers::batcher::BatchingProtocol::Otlp],
+        pending_rows_flush_interval: Duration::from_millis(20),
+        ..Default::default()
+    })
+    .build()
+    .await;
+    instance
+        .fe_instance()
+        .init_logical_batcher(&instance.opts.frontend_options());
+    assert!(instance.fe_instance().logical_batcher().is_some());
+    let server = tests_integration::test_util::build_test_prom_server_with_exemplars(
+        instance.fe_instance().clone(),
+        true,
+        true,
+        None,
+    )
+    .with_logical_batching_protocols(vec![servers::batcher::BatchingProtocol::Otlp])
+    .with_otlp_handler(instance.fe_instance().clone(), true)
+    .build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+    // OTLP has no experimental flag. Bootstrap the default float table via PRW.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?experimental_narthex=true",
+        vec![prom_series("otlp_seed", &[], 1.0, 3000)],
+    )
+    .await;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, exemplar, metric,
+        number_data_point,
+    };
+    let histogram = |name: &str, pinned: bool| {
+        let mut points = vec![ExponentialHistogramDataPoint {
+            time_unix_nano: 3_000_000_000,
+            count: 2,
+            zero_count: 2,
+            sum: Some(0.0),
+            ..Default::default()
+        }];
+        if pinned {
+            points[0].exemplars.push(Exemplar {
+                time_unix_nano: 3_000_000_000,
+                value: Some(exemplar::Value::AsDouble(0.0)),
+                ..Default::default()
+            });
+        } else {
+            points.push(ExponentialHistogramDataPoint {
+                time_unix_nano: 4_000_000_000,
+                scale: -5,
+                ..Default::default()
+            });
+        }
+        Metric {
+            name: name.into(),
+            data: Some(metric::Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: points,
+                aggregation_temporality: AggregationTemporality::Cumulative as i32,
+            })),
+            ..Default::default()
+        }
+    };
+    let gauge = Metric {
+        name: "otlp_cpu".into(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                time_unix_nano: 3_000_000_000,
+                value: Some(number_data_point::Value::AsDouble(4.0)),
+                ..Default::default()
+            }],
+        })),
+        ..Default::default()
+    };
+    let mut pinned_gauge = gauge.clone();
+    pinned_gauge.name = "otlp_pinned_cpu".into();
+    if let Some(metric::Data::Gauge(gauge)) = &mut pinned_gauge.data {
+        gauge.data_points[0].exemplars.push(Exemplar {
+            time_unix_nano: 3_000_000_000,
+            value: Some(exemplar::Value::AsDouble(4.0)),
+            ..Default::default()
+        });
+    }
+    let metrics = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![
+                    gauge,
+                    pinned_gauge,
+                    histogram("otlp_seed", true),
+                    histogram("otlp_latency", false),
+                    histogram("otlp_pinned", true),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    for _ in 0..2 {
+        let before = servers::metrics::FLUSH_TOTAL.get();
+        let res = client
+            .post("/v1/otlp/v1/metrics")
+            .header("Content-Type", "application/x-protobuf")
+            .body(metrics.encode_to_vec())
+            .send()
+            .await;
+        assert_eq!(StatusCode::OK, res.status());
+        let rejected = ExportMetricsServiceResponse::decode(res.bytes().await)
+            .unwrap()
+            .partial_success
+            .unwrap();
+        assert_eq!(rejected.rejected_data_points, 2, "{rejected:?}");
+        assert!(
+            rejected.error_message.contains("otlp_seed")
+                && rejected
+                    .error_message
+                    .contains("cannot mix native histogram"),
+            "{rejected:?}"
+        );
+        assert_batch_flushed(before).await;
+    }
+    wait_for_data(&client, "select greptime_value from otlp_cpu", "[[4.0]]").await;
+    validate_data(
+        "otlp histogram",
+        &client,
+        "select count(*) from otlp_latency",
+        "[[1]]",
+    )
+    .await;
+    assert_companion_table_count(
+        &client,
+        "public",
+        &metrics_native_histogram_table_name("greptime_physical_table"),
+        "[[1]]",
+    )
+    .await;
+    validate_data(
+        "OTLP pinned histogram",
+        &client,
+        "select count(distinct greptime_metric),count(*) from greptime_physical_table_metrics_exemplar where greptime_metric in ('otlp_pinned','otlp_pinned_cpu')",
+        "[[2,4]]",
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_concurrent(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_concurrent").await;
+    let frontend = instance.fe_instance();
+    for db in [
+        "concurrent_db",
+        "fresh_db",
+        "formats_db",
+        "contest_db",
+        "kinds_db",
+    ] {
+        tests_integration::test_util::execute_sql(frontend, &format!("CREATE DATABASE {db}")).await;
+    }
+    // Start two writers together with distinct tag sets for the same missing logical table.
+    let start = tokio::sync::Barrier::new(2);
+    let concurrent = async |tag: &str| {
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![("__name__", "concurrent_latency"), (tag, "east")],
+            vec![Histogram {
+                count: Some(Count::CountInt(0)),
+                timestamp: 3000,
+                ..Default::default()
+            }],
+        );
+        let body = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+        start.wait().await;
+        let res = client
+            .post("/v1/prometheus/write?db=concurrent_db&physical_table=concurrent&experimental_narthex=true")
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(body)
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text().await);
+    };
+    tokio::join!(concurrent("rack"), concurrent("zone"));
+    validate_data(
+        "merged histogram tags",
+        &client,
+        "select count(rack), count(zone) from concurrent_db.concurrent_latency",
+        "[[1,1]]",
+    )
+    .await;
+    assert_companion_table_count(&client, "concurrent_db", "concurrent", "[[0]]").await;
+
+    assert_companion_table_count(
+        &client,
+        "concurrent_db",
+        &metrics_native_histogram_table_name("concurrent"),
+        "[[1]]",
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    let race = async |physical: &str, name: &str, histogram: bool, explicit: bool| {
+        let labels = vec![("__name__", name)];
+        let request = if histogram {
+            remote_write_v2::request_with_labels_and_histograms(
+                labels,
+                vec![Histogram {
+                    count: Some(Count::CountInt(0)),
+                    timestamp: 3000,
+                    ..Default::default()
+                }],
+            )
+        } else {
+            remote_write_v2::request_with_labels_and_samples(
+                labels,
+                vec![RemoteWriteV2Sample {
+                    value: 1.,
+                    timestamp: 3000,
+                    ..Default::default()
+                }],
+            )
+        };
+        let body = prom_store::snappy_compress(&request.encode_to_vec()).unwrap();
+        let flag = if explicit {
+            "&experimental_narthex=true"
+        } else {
+            ""
+        };
+        start.wait().await;
+        let res = client
+            .post(&format!(
+                "/v1/prometheus/write?db={physical}_db&physical_table={physical}{flag}"
+            ))
+            .header("Content-Encoding", "snappy")
+            .header(
+                "Content-Type",
+                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+            )
+            .body(body)
+            .send()
+            .await;
+        (res.status(), res.text().await)
+    };
+    let info = async |db: &str, table: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", db, table, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    let (float, hist) = tokio::join!(
+        race("fresh", "fresh_cpu", false, true),
+        race("fresh", "fresh_latency", true, true)
+    );
+    assert_eq!(
+        (float.0, hist.0),
+        (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT),
+        "{float:?} {hist:?}"
+    );
+    for (metric, owner) in [
+        ("fresh_cpu", "fresh"),
+        (
+            "fresh_latency",
+            &metrics_native_histogram_table_name("fresh"),
+        ),
+    ] {
+        assert_eq!(
+            info("fresh_db", metric).await.meta.options.extra_options["on_physical_table"],
+            owner
+        );
+    }
+    let (auto, explicit) = tokio::join!(
+        race("formats", "auto_cpu", false, false),
+        race("formats", "explicit_cpu", false, true)
+    );
+    assert_eq!(auto.0, StatusCode::NO_CONTENT, "{auto:?}");
+    if info("formats_db", "formats")
+        .await
+        .meta
+        .options
+        .is_narthex_physical_table()
+    {
+        assert_eq!(explicit.0, StatusCode::NO_CONTENT, "{explicit:?}");
+    } else {
+        assert!(explicit.0.is_client_error(), "{explicit:?}");
+        assert_companion_table_count(&client, "formats_db", "explicit_cpu", "[[0]]").await;
+    }
+    let companion: &str = &metrics_native_histogram_table_name("contest");
+    let (sql, ingest) = tokio::join!(
+        async {
+            start.wait().await;
+            tests_integration::test_util::try_execute_sql(
+                frontend,
+                &format!("CREATE TABLE contest_db.{companion}(ts TIMESTAMP TIME INDEX,v DOUBLE)"),
+            )
+            .await
+        },
+        race("contest", "contest_latency", true, true)
+    );
+    assert_eq!(
+        info("contest_db", companion)
+            .await
+            .meta
+            .options
+            .is_narthex_physical_table(),
+        sql.is_err()
+    );
+    if sql.is_ok() {
+        assert!(ingest.0.is_client_error(), "{ingest:?}");
+        assert_companion_table_count(&client, "contest_db", "contest_latency", "[[0]]").await;
+    } else {
+        assert_eq!(ingest.0, StatusCode::NO_CONTENT, "{ingest:?}");
+    }
+
+    let (float, hist) = tokio::join!(
+        race("kinds", "same_metric", false, true),
+        race("kinds", "same_metric", true, true)
+    );
+    let companion: &str = &metrics_native_histogram_table_name("kinds");
+    let (winner, loser, owner, unused) = if float.0 == StatusCode::NO_CONTENT {
+        (float, hist, "kinds", companion)
+    } else {
+        (hist, float, companion, "kinds")
+    };
+    assert_eq!(winner.0, StatusCode::NO_CONTENT, "{winner:?}");
+    assert!(loser.0.is_client_error(), "{loser:?}");
+    assert!(
+        loser
+            .1
+            .contains("cannot mix native histogram and float sample fields"),
+        "{loser:?}"
+    );
+    assert_companion_table_count(&client, "kinds_db", "same_metric", "[[1]]").await;
+    assert_eq!(
+        info("kinds_db", "same_metric")
+            .await
+            .meta
+            .options
+            .extra_options["on_physical_table"],
+        owner
+    );
+    // A leaked logical region would keep the losing physical table busy.
+    tests_integration::test_util::execute_sql(
+        frontend,
+        &format!("DROP TABLE IF EXISTS kinds_db.{unused}"),
+    )
+    .await;
+
+    instance.guard.remove_all().await;
+}
+
+pub async fn test_narthex_histogram_companion_admin(store_type: StorageType) {
+    let (mut instance, client) =
+        companion_client(store_type, "narthex_histogram_companion_admin").await;
+    // Exercise retention and administrative operations in an isolated database.
+    let frontend = instance.fe_instance();
+    use tests_integration::test_util::{execute_sql, try_execute_sql};
+    execute_sql(frontend,"CREATE TABLE retained (greptime_timestamp TIMESTAMP(6) TIME INDEX,greptime_value DOUBLE)
+        ENGINE=metric WITH ('physical_metric_table'='true','sst_format'='narthex','ttl'='7d','compaction.type'='twcs','compaction.twcs.time_window'='2h','skip_wal'='true')").await;
+    let instant = remote_write_v2::request_with_labels_and_histograms(
+        vec![("__name__", "instant_latency")],
+        vec![Histogram {
+            timestamp: 3000,
+            count: Some(Count::CountInt(0)),
+            ..Default::default()
+        }],
+    );
+    let res = client
+        .post("/v1/prometheus/write?physical_table=retained")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .header("x-greptime-hints", "ttl=instant")
+        .body(prom_store::snappy_compress(&instant.encode_to_vec()).unwrap())
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT, "{}", res.text().await);
+    let info = async |name: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", "public", name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+    };
+    assert!(info("instant_latency").await.is_ttl_instant_table());
+    let base = info("retained").await;
+    let companion = info(&metrics_native_histogram_table_name("retained")).await;
+    assert_eq!(base.meta.options.ttl, companion.meta.options.ttl);
+    assert!(companion.meta.options.skip_wal);
+    assert_eq!(
+        companion.meta.options.extra_options["compaction.twcs.time_window"],
+        "2h"
+    );
+    assert_eq!(
+        base.meta.schema.timestamp_column(),
+        companion.meta.schema.timestamp_column()
+    );
+    execute_sql(frontend, "CREATE DATABASE nx_admin").await;
+    write_companion(
+        &client,
+        "/v1/prometheus/write?db=nx_admin&physical_table=metrics&experimental_narthex=true",
+        "admin_latency",
+        Some("admin_cpu"),
+        true,
+    )
+    .await;
+    // Some build caches symlink target outside the standalone COPY sandbox.
+    let destination = if common_test_util::find_workspace_path("target").is_symlink() {
+        let parent = common_test_util::find_workspace_path("tests-integration/debug");
+        std::fs::create_dir_all(&parent).unwrap();
+        tempfile::Builder::new()
+            .prefix("nx_admin_copy")
+            .tempdir_in(parent)
+            .unwrap()
+    } else {
+        tests_integration::test_util::create_local_file_test_dir("nx_admin_copy")
+    };
+    let uri = url::Url::from_directory_path(destination.path()).unwrap();
+    execute_sql(
+        frontend,
+        &format!("COPY DATABASE nx_admin TO '{uri}' WITH (FORMAT='parquet')"),
+    )
+    .await;
+    for name in ["admin_cpu", "admin_latency"] {
+        assert!(destination.path().join(format!("{name}.parquet")).is_file());
+    }
+    execute_sql(frontend, "ALTER DATABASE nx_admin SET 'ttl' = '7d'").await;
+    let schema = frontend
+        .table_metadata_manager()
+        .schema_manager()
+        .get(common_meta::key::schema_name::SchemaNameKey::new(
+            "greptime", "nx_admin",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.ttl, Some(Duration::from_secs(7 * 86400).into()));
+    let ttl = async |name: &str| {
+        frontend
+            .catalog_manager()
+            .table("greptime", "nx_admin", name, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .table_info()
+            .meta
+            .options
+            .ttl
+    };
+    let companion: &str = &metrics_native_histogram_table_name("metrics");
+    for table in ["metrics", companion] {
+        assert_eq!(None, ttl(table).await);
+    }
+    execute_sql(frontend, "ALTER TABLE nx_admin.metrics SET 'ttl' = '2h'").await;
+    assert_eq!(None, ttl(companion).await);
+    execute_sql(
+        frontend,
+        &format!("ALTER TABLE nx_admin.{companion} SET 'ttl' = '4h'"),
+    )
+    .await;
+    for (table, expected) in [("metrics", "2h"), (companion, "4h")] {
+        assert_eq!(expected, ttl(table).await.unwrap().to_string());
+        let error = try_execute_sql(frontend, &format!("DROP TABLE nx_admin.{table}"))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("logical"), "{error:?}");
+    }
+    execute_sql(frontend, "DROP TABLE nx_admin.admin_latency").await;
+    execute_sql(frontend, &format!("DROP TABLE nx_admin.{companion}")).await;
+    assert_eq!(ttl("metrics").await.unwrap().to_string(), "2h");
+    execute_sql(frontend, "DROP DATABASE nx_admin").await;
+    assert!(
+        !frontend
+            .catalog_manager()
+            .schema_exists("greptime", "nx_admin", None)
+            .await
+            .unwrap()
+    );
+    instance.guard.remove_all().await;
+}
+
 pub async fn test_prometheus_remote_write_experimental_narthex(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     // The batched app takes the bulk path for eligible writes; the other one
@@ -11885,7 +13265,9 @@ async fn test_prometheus_name_regex_permission_filtering() {
             ) && match targets {
                 auth::PermissionTableTargets::Unresolved => true,
                 auth::PermissionTableTargets::Resolved(ref targets) => {
-                    targets.iter().any(|target| target.table == "nx_requests")
+                    targets.iter().any(|target| {
+                        target.table == "nx_requests" || target.table == "nx_denied_hist"
+                    })
                 }
             };
             Ok(if denied {
@@ -12234,6 +13616,73 @@ async fn test_prometheus_name_regex_permission_filtering() {
     flush_table(&client, "nx_requests").await;
     check_permitted_discovery(&client).await;
 
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy",
+        "nx_duration_hist",
+        None,
+        true,
+    )
+    .await;
+    let path = r#"/v1/prometheus/api/v1/label/__name__/values?match[]={__name__=~"nx_(requests|duration_hist)"}&experimental_narthex=true"#;
+    let (status, body) = get(&client, path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["data"],
+        json!(["nx_duration_hist"])
+    );
+    write_companion(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy",
+        "nx_denied_hist",
+        Some("nx_allowed_float"),
+        true,
+    )
+    .await;
+    for (pattern, name, label, value, hidden, labels) in [
+        (
+            "nx_(requests|duration_hist)",
+            "nx_duration_hist",
+            "bucket",
+            "fast",
+            "pod",
+            json!(["__name__", "bucket", "job"]),
+        ),
+        (
+            "nx_(allowed_float|denied_hist)",
+            "nx_allowed_float",
+            "pod",
+            "west",
+            "bucket",
+            json!(["__name__", "job", "pod"]),
+        ),
+    ] {
+        for (route, expected) in [
+            (
+                "series".to_string(),
+                json!([label_map(&[
+                    ("__name__", name),
+                    ("job", "api"),
+                    (label, value)
+                ])]),
+            ),
+            ("labels".to_string(), labels),
+            (format!("label/{label}/values"), json!([value])),
+            (format!("label/{hidden}/values"), json!([])),
+            ("label/__name__/values".to_string(), json!([name])),
+        ] {
+            let path = format!(
+                r#"/v1/prometheus/api/v1/{route}?match[]={{__name__=~"{pattern}"}}&start=0&end=10&experimental_narthex=true"#
+            );
+            let (status, body) = get(&client, &path).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["data"],
+                expected,
+                "{route} {body}"
+            );
+        }
+    }
     instance.guard.remove_all().await;
 }
 
@@ -17040,7 +18489,7 @@ async fn test_otlp_cumulative_histogram_validation(
             client,
             &format!(
                 "select count(*) from information_schema.tables where table_name in \
-                 ('{name}_bucket', '{name}_sum', '{name}_count', 'greptime_metrics_exemplars');"
+                 ('{name}_bucket', '{name}_sum', '{name}_count', 'greptime_physical_table_metrics_exemplar');"
             ),
             "[[0]]",
         )
@@ -17121,7 +18570,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!("{name}_exemplar_count"),
             client,
             &format!(
-                "select count(*) from greptime_metrics_exemplars where greptime_metric = '{name}_bucket';"
+                "select count(*) from greptime_physical_table_metrics_exemplar where greptime_metric = '{name}_bucket';"
             ),
             "[[1]]",
         )
@@ -17130,7 +18579,7 @@ async fn test_otlp_cumulative_histogram_validation(
             &format!("{name}_exemplar_join"),
             client,
             &format!(
-                "select count(*) from greptime_metrics_exemplars e \
+                "select count(*) from greptime_physical_table_metrics_exemplar e \
                  join greptime_physical_table m \
                  on e.__table_id = m.__table_id \
                  and e.le = m.le and e.series = m.series \
