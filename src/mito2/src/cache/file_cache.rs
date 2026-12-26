@@ -226,6 +226,16 @@ impl FileCacheInner {
                 );
                 continue;
             }
+            // Older binaries cached the bytes of version 0 under the legacy name of a later
+            // version. This binary never writes that name, so it is stale at any age.
+            if matches!(key.file_type, FileType::Puffin(version) if version > 0)
+                && key.to_string() != entry.name()
+            {
+                if let Err(error) = self.local_store.delete(entry.path()).await {
+                    warn!(error; "Failed to delete stale cached index {}", entry.path());
+                }
+                continue;
+            }
 
             let index = self.index(key.file_type);
             if index.cache.contains_key(&key) {
@@ -1339,7 +1349,9 @@ impl fmt::Display for FileType {
             FileType::Samples(part) => write!(f, "{part}.samples"),
             FileType::Series(part) => write!(f, "{part}.series"),
             FileType::Parquet => write!(f, "parquet"),
-            FileType::Puffin(version) => write!(f, "{}.puffin", version),
+            FileType::Puffin(0) => write!(f, "0.puffin"),
+            // Distinct from the legacy `{version}.puffin`, see `FileCacheInner::recover`.
+            FileType::Puffin(version) => write!(f, "v{version}.puffin"),
         }
     }
 }
@@ -1352,6 +1364,13 @@ impl FileType {
         }
         if let Some(part) = s.strip_suffix(".samples") {
             return part.parse().ok().map(Self::Samples);
+        }
+        if let Some(version) = s.strip_prefix('v').and_then(|s| s.strip_suffix(".puffin")) {
+            return version
+                .parse()
+                .ok()
+                .filter(|version| *version > 0)
+                .map(Self::Puffin);
         }
         crate::sst::location::SstObjectType::parse(s).map(Self::from)
     }
@@ -1615,6 +1634,54 @@ mod tests {
         cache.recover(true, None).await;
         assert!(cache.contains_key(&at_cutoff));
         assert!(cache.contains_key(&new));
+    }
+
+    #[tokio::test]
+    async fn test_file_cache_recover_drops_legacy_index_versions() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let region = RegionId::new(2000, 0);
+        let file_id = FileId::random();
+        let v0 = IndexKey::new(region, file_id, FileType::Puffin(0));
+        let v2 = IndexKey::new(region, file_id, FileType::Puffin(2));
+        let legacy_v2 = format!("{FILE_DIR}{}.{file_id}.2.puffin", region.as_u64());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let past = SystemTime::now() - Duration::from_secs(60);
+        for path in [cache.cache_file_path(v0), legacy_v2.clone()] {
+            store.write(&path, b"data".as_slice()).await.unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(path))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        // A legacy entry written right before the restart is still dropped by the
+        // async recovery, which skips recently modified files.
+        let fresh_legacy_v3 = format!("{FILE_DIR}{}.{file_id}.3.puffin", region.as_u64());
+        store
+            .write(&fresh_legacy_v3, b"data".as_slice())
+            .await
+            .unwrap();
+
+        cache
+            .inner
+            .recover(Some(SystemTime::now() - Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(cache.contains_key(&v0));
+        assert!(!cache.contains_key(&v2));
+        assert!(!store.exists(&legacy_v2).await.unwrap());
+        assert!(!store.exists(&fresh_legacy_v3).await.unwrap());
+
+        store
+            .write(&cache.cache_file_path(v2), b"data".as_slice())
+            .await
+            .unwrap();
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        cache.recover(true, None).await;
+        assert!(cache.contains_key(&v0));
+        assert!(cache.contains_key(&v2));
     }
 
     #[cfg(unix)]
@@ -2084,6 +2151,12 @@ mod tests {
             IndexKey::new(region_id, file_id, FileType::Puffin(42)),
             parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.42.puffin")
                 .unwrap()
+        );
+        let v42 = IndexKey::new(region_id, file_id, FileType::Puffin(42));
+        assert_eq!(v42, parse_index_key(&v42.to_string()).unwrap());
+        assert!(
+            parse_index_key("5299989643269.3368731b-a556-42b8-a5df-9c31ce155095.v0.puffin")
+                .is_none()
         );
         assert!(parse_index_key("").is_none());
         assert!(parse_index_key(".").is_none());
