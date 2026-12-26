@@ -159,7 +159,15 @@ pub(crate) async fn create_external_expr(
             .context(ExternalSnafu)?;
 
     if create.engine == RELATIONAL_ENGINE {
-        create_relational_expr(create, query_ctx, catalog_name, schema_name, table_name).await
+        create_relational_expr(
+            create,
+            query_ctx,
+            remote_storage_access,
+            catalog_name,
+            schema_name,
+            table_name,
+        )
+        .await
     } else {
         create_file_expr(
             create,
@@ -177,6 +185,7 @@ pub(crate) async fn create_external_expr(
 async fn create_relational_expr(
     create: CreateExternalTable,
     query_ctx: &QueryContextRef,
+    remote_storage_access: &RemoteStorageAccess,
     catalog_name: String,
     schema_name: String,
     table_name: String,
@@ -196,10 +205,17 @@ async fn create_relational_expr(
         })?
         .to_string();
 
-    let remote_columns = crate::relational::fetch_mysql_columns(&connection, &remote_table).await?;
+    let declaration = relational_declaration(&create, query_ctx)?;
+    let remote_columns = crate::relational::resolve_columns(
+        &connection,
+        &remote_table,
+        declaration.columns.as_deref(),
+        remote_storage_access,
+    )
+    .await?;
     build_relational_expr(
         create,
-        query_ctx,
+        declaration,
         catalog_name,
         schema_name,
         table_name,
@@ -207,139 +223,84 @@ async fn create_relational_expr(
             connection,
             remote_table,
         },
-        &remote_columns,
+        remote_columns,
     )
+}
+
+struct RelationalDeclaration {
+    columns: Option<Vec<ColumnSchema>>,
+    primary_keys: Vec<String>,
+}
+
+fn relational_declaration(
+    create: &CreateExternalTable,
+    query_ctx: &QueryContextRef,
+) -> Result<RelationalDeclaration> {
+    ensure!(
+        !create
+            .constraints
+            .iter()
+            .any(|constraint| matches!(constraint, TableConstraint::TimeIndex { .. })),
+        RelationalTimeIndexNotSupportedSnafu
+    );
+    if create.columns.is_empty() {
+        return Ok(RelationalDeclaration {
+            columns: None,
+            primary_keys: vec![],
+        });
+    }
+    let primary_keys = find_primary_keys(&create.columns, &create.constraints)?;
+    let columns = columns_to_column_schemas(&create.columns, "", Some(&query_ctx.timezone()))?;
+    let mut seen = HashSet::new();
+    for column in &columns {
+        ensure!(
+            column.name != greptime_timestamp(),
+            ReservedTimeIndexColumnSnafu {
+                name: greptime_timestamp().to_string()
+            }
+        );
+        ensure!(
+            seen.insert(&column.name),
+            InvalidSqlSnafu {
+                err_msg: format!("Duplicate column `{}`", column.name)
+            }
+        );
+    }
+    Ok(RelationalDeclaration {
+        columns: Some(columns),
+        primary_keys,
+    })
 }
 
 fn build_relational_expr(
     create: CreateExternalTable,
-    query_ctx: &QueryContextRef,
+    declaration: RelationalDeclaration,
     catalog_name: String,
     schema_name: String,
     table_name: String,
     options: RelationalOptions,
-    remote_columns: &[crate::relational::MySqlColumn],
+    remote_columns: Vec<crate::relational::RelationalColumn>,
 ) -> Result<CreateTableExpr> {
     let mut table_options = create.options.into_map();
-
-    let (time_index, primary_keys, table_column_schemas, remote_column_schemas) = if !create
-        .columns
-        .is_empty()
-    {
-        // Declared form: the user lists a subset of the remote table's
-        // columns, so only those columns are mapped and validated; the rest
-        // of the remote table is ignored.
-        //
-        // A relational external table has exactly one synthetic time index
-        // (`greptime_timestamp`), which is appended automatically below.
-        // Designating a remote column as the time index is not supported in
-        // v1, so an explicit `TIME INDEX(...)` constraint is rejected here,
-        // and the reserved `greptime_timestamp` name is rejected as a
-        // declared column.
-        ensure!(
-            !create
-                .constraints
-                .iter()
-                .any(|constraint| matches!(constraint, TableConstraint::TimeIndex { .. })),
-            RelationalTimeIndexNotSupportedSnafu
-        );
-
-        let primary_keys = find_primary_keys(&create.columns, &create.constraints)?;
-        // Build the user columns without a time index (pass an empty name so
-        // no column is tagged as the time index); the synthetic time index is
-        // appended afterwards via `file_column_schemas_to_table`.
-        let user_column_schemas =
-            columns_to_column_schemas(&create.columns, "", Some(&query_ctx.timezone()))?;
-
-        ensure!(
-            !user_column_schemas
-                .iter()
-                .any(|column| column.name == greptime_timestamp()),
-            ReservedTimeIndexColumnSnafu {
-                name: greptime_timestamp().to_string(),
-            }
-        );
-
-        let declared_names = user_column_schemas
+    let primary_keys = declaration.primary_keys;
+    let remote_column_schemas = remote_columns
+        .into_iter()
+        .map(|column| ColumnSchema::new(column.name, column.data_type, true))
+        .collect::<Vec<_>>();
+    ensure!(
+        !remote_column_schemas
             .iter()
-            .map(|column| column.name.as_str())
-            .collect::<HashSet<_>>();
-        let remote_types = remote_columns
-            .iter()
-            .filter(|column| declared_names.contains(column.name.as_str()))
-            .map(|column| {
-                crate::relational::map_mysql_column_type(&column.column_type)
-                    .map(|data_type| (column.name.as_str(), data_type))
-            })
-            .collect::<Result<HashMap<_, _>>>()?;
-        for column in &user_column_schemas {
-            let remote_type =
-                remote_types
-                    .get(column.name.as_str())
-                    .with_context(|| InvalidSqlSnafu {
-                        err_msg: format!(
-                            "column `{}` is not found in the remote table",
-                            column.name
-                        ),
-                    })?;
-            ensure!(
-                &column.data_type == remote_type,
-                InvalidSqlSnafu {
-                    err_msg: format!(
-                        "column `{}` has type {}, but the remote column has type {}; relational external tables require an exact type match",
-                        column.name, column.data_type, remote_type
-                    ),
-                }
-            );
+            .any(|column| column.name == greptime_timestamp()),
+        ReservedTimeIndexColumnSnafu {
+            name: greptime_timestamp().to_string()
         }
-        // `INFORMATION_SCHEMA.COLUMNS` nullability is not (yet) read, so
-        // treat every remote column as nullable.
-        let remote_column_schemas: Vec<ColumnSchema> =
-            crate::relational::map_mysql_columns(remote_columns, Some(&declared_names))?
-                .into_iter()
-                .map(|column| ColumnSchema::new(column.name, column.data_type, true))
-                .collect();
-        // Append the single synthetic time index. Since no user column is a
-        // time index and `greptime_timestamp` is reserved, this is the only
-        // time-index column — and therefore the only synthetic column.
-        let (table_column_schemas, time_index) = file_column_schemas_to_table(&user_column_schemas);
-        (
-            time_index,
-            primary_keys,
-            table_column_schemas,
-            remote_column_schemas,
-        )
-    } else {
-        // Inferred form: expose all remote columns + a synthetic time
-        // index. Every remote column is mapped, so an unmappable type is
-        // rejected here. The synthetic column is reserved, so a remote
-        // column with the same name must be rejected rather than silently
-        // replaced.
-        let remote_column_schemas: Vec<ColumnSchema> =
-            crate::relational::map_mysql_columns(remote_columns, None)?
-                .into_iter()
-                .map(|column| ColumnSchema::new(column.name, column.data_type, true))
-                .collect();
-        let synthetic_time_index = greptime_timestamp();
-        ensure!(
-            !remote_column_schemas
-                .iter()
-                .any(|column| column.name == synthetic_time_index),
-            ReservedTimeIndexColumnSnafu {
-                name: synthetic_time_index.to_string(),
-            }
-        );
-        let (table_column_schemas, time_index) =
-            file_column_schemas_to_table(&remote_column_schemas);
-        // No user columns → no PRIMARY KEY to derive; external tables are read-only.
-        let primary_keys = vec![];
-        (
-            time_index,
-            primary_keys,
-            table_column_schemas,
-            remote_column_schemas,
-        )
-    };
+    );
+    // Keep user nullability and key attributes. Only inference uses the remote schema directly.
+    let columns = declaration
+        .columns
+        .as_deref()
+        .unwrap_or(&remote_column_schemas);
+    let (table_column_schemas, time_index) = file_column_schemas_to_table(columns);
 
     check_file_to_table_schema_compatibility(&remote_column_schemas, &table_column_schemas)
         .context(SchemaIncompatibleSnafu)?;
@@ -1511,7 +1472,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::error::Error;
-    use crate::relational::{MySqlColumn, MySqlColumnType};
+    use crate::relational::mysql::{MySqlColumn, MySqlColumnType};
     use api::v1::{SetDatabaseOptions, UnsetDatabaseOptions};
     use datatypes::extension::json::is_json2_extension_type;
     use datatypes::json::{JsonSettings, JsonTypeHint};
@@ -2677,9 +2638,14 @@ WITH(
         let Statement::CreateExternalTable(create) = stmt else {
             unreachable!()
         };
+        let declaration = relational_declaration(&create, &QueryContext::arc())?;
+        let selected = crate::relational::select_columns(
+            remote_columns.iter().cloned().map(Into::into).collect(),
+            declaration.columns.as_deref(),
+        )?;
         build_relational_expr(
             create,
-            &QueryContext::arc(),
+            declaration,
             "greptime".to_string(),
             "public".to_string(),
             "external_t".to_string(),
@@ -2687,8 +2653,47 @@ WITH(
                 connection: "mysql://root:secret@127.0.0.1:3306/testdb".to_string(),
                 remote_table: "testdb.sample".to_string(),
             },
-            remote_columns,
+            selected,
         )
+    }
+
+    #[test]
+    fn relational_declared_attributes_and_single_options_payload() {
+        let sql = "CREATE EXTERNAL TABLE external_t (`name` STRING NOT NULL, `id` INT, PRIMARY KEY(`name`)) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let raw = [
+            MySqlColumn {
+                name: "id".into(),
+                column_type: MySqlColumnType::new("int"),
+            },
+            MySqlColumn {
+                name: "greptime_timestamp".into(),
+                column_type: MySqlColumnType::new("geometry"),
+            },
+            MySqlColumn {
+                name: "name".into(),
+                column_type: MySqlColumnType::new("varchar"),
+            },
+        ];
+        let expr = build_relational_expr_from_sql(sql, &raw).unwrap();
+        assert_eq!(expr.primary_keys, ["name"]);
+        assert_eq!(expr.column_defs.len(), 3);
+        assert_eq!(expr.column_defs[0].name, "name");
+        assert!(!expr.column_defs[0].is_nullable);
+        assert_eq!(expr.column_defs[1].name, "id");
+        assert!(expr.column_defs[1].is_nullable);
+        assert_eq!(expr.column_defs[2].name, "greptime_timestamp");
+        assert!(!expr.table_options.contains_key(RELATIONAL_CONNECTION_KEY));
+        assert!(!expr.table_options.contains_key(RELATIONAL_REMOTE_TABLE_KEY));
+        let options: RelationalOptions =
+            serde_json::from_str(&expr.table_options[RELATIONAL_META_KEY]).unwrap();
+        assert_eq!(options.remote_table, "testdb.sample");
+        assert_eq!(
+            options.connection,
+            "mysql://root:secret@127.0.0.1:3306/testdb"
+        );
+        let redacted = options.redacted();
+        assert!(!redacted.connection.contains("secret"));
+        assert_eq!(redacted.remote_table, options.remote_table);
     }
 
     #[test]
@@ -2740,7 +2745,7 @@ WITH(
         // A relational external table has exactly one synthetic time index
         // (`greptime_timestamp`), which is appended automatically; the declared
         // column list must not carry a `TIME INDEX`.
-        let sql = "CREATE EXTERNAL TABLE external_t (host INT, ts TIMESTAMP) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
+        let sql = "CREATE EXTERNAL TABLE external_t (ts TIMESTAMP, host INT) ENGINE=relational WITH (connection='mysql://root:secret@127.0.0.1:3306/testdb', remote_table='testdb.sample')";
         let remote_columns = vec![
             MySqlColumn {
                 name: "host".into(),
@@ -2752,7 +2757,7 @@ WITH(
             },
             MySqlColumn {
                 name: "name".into(),
-                column_type: MySqlColumnType::new("varchar"),
+                column_type: MySqlColumnType::new("geometry"),
             },
         ];
         let expr = build_relational_expr_from_sql(sql, &remote_columns).unwrap();
@@ -2761,7 +2766,7 @@ WITH(
             .iter()
             .map(|column| column.name.as_str())
             .collect();
-        assert_eq!(names, ["host", "ts", "greptime_timestamp"]);
+        assert_eq!(names, ["ts", "host", "greptime_timestamp"]);
         assert_eq!(expr.time_index, "greptime_timestamp");
         assert!(expr.primary_keys.is_empty());
     }

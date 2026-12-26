@@ -16,5 +16,7 @@
 //! column types and GreptimeDB [`datatypes::prelude::ConcreteDataType`]s.
 
 pub mod convert;
+mod target;
 
 pub use convert::{MySqlType, from_mysql_type_name};
+pub use target::{RemoteTable, TargetError};

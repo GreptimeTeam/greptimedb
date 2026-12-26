@@ -658,4 +658,102 @@ mod tests {
             Error::RegionExists { reason, .. } if reason.contains("primary key")
         );
     }
+
+    #[tokio::test]
+    async fn relational_close_rebuild_and_drop_without_source_connections() {
+        use store_api::region_request::{RegionCloseRequest, RegionOpenRequest};
+        use table::requests::{RELATIONAL_META_KEY, RelationalOptions};
+        use tokio::net::TcpListener;
+
+        for (scheme, remote_table) in [("mysql", "legacy.orders"), ("postgresql", "sales.orders")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connection = format!(
+                "{scheme}://reader@{}/business",
+                listener.local_addr().unwrap()
+            );
+            let (_dir, store) = new_test_object_store("relational_offline_rebuild");
+            let id = RegionId::new(1, 0);
+            let path = "offline/1_0000000000/manifest/_relational_manifest";
+            let options = RelationalOptions {
+                connection: connection.clone(),
+                remote_table: remote_table.into(),
+            };
+            let mut columns = new_test_column_metadata();
+            columns[0].column_schema.name = "greptime_timestamp".into();
+            columns.rotate_left(1);
+            let create = RegionCreateRequest {
+                engine: "relational".into(),
+                column_metadatas: columns.clone(),
+                primary_key: vec![1],
+                options: std::collections::HashMap::from([(
+                    RELATIONAL_META_KEY.to_string(),
+                    serde_json::to_string(&options).unwrap(),
+                )]),
+                table_dir: "offline/".into(),
+                path_type: PathType::Bare,
+                partition_expr_json: None,
+                requirements: Default::default(),
+            };
+            let open = RegionOpenRequest {
+                engine: "relational".into(),
+                table_dir: "offline/".into(),
+                path_type: PathType::Bare,
+                options: Default::default(),
+                skip_wal_replay: false,
+                checkpoint: None,
+                requirements: Default::default(),
+            };
+            let lifecycle = async {
+                let inner = EngineInner::new(store.clone());
+                inner.handle_create(id, create).await.unwrap();
+                assert!(inner.exists(id).await);
+                inner
+                    .handle_close(
+                        id,
+                        RegionCloseRequest {
+                            flush_on_close: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(!inner.exists(id).await);
+                assert!(store.exists(path).await.unwrap());
+                drop(inner);
+
+                let rebuilt = EngineInner::new(store.clone());
+                rebuilt.handle_open(id, open.clone()).await.unwrap();
+                let region = rebuilt.get_region(id).await.unwrap();
+                assert_eq!(region.metadata.primary_key, vec![1]);
+                assert!(region.metadata.column_metadatas == columns);
+                let restored = region.relational_options().unwrap();
+                assert_eq!(restored.connection, connection);
+                assert_eq!(restored.remote_table, remote_table);
+                if scheme == "postgresql" {
+                    let err = region.prepare_scan(Default::default()).await.unwrap_err();
+                    assert_matches!(err, Error::Unsupported { .. });
+                }
+                drop(region);
+                rebuilt
+                    .handle_drop(
+                        id,
+                        RegionDropRequest {
+                            fast_path: false,
+                            force: false,
+                            partial_drop: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(!rebuilt.exists(id).await);
+                assert!(!store.exists(path).await.unwrap());
+                assert!(rebuilt.handle_open(id, open).await.is_err());
+                assert!(!rebuilt.exists(id).await);
+            };
+            tokio::select! {
+                biased;
+                _=listener.accept()=>panic!("unexpected {scheme} dial during local lifecycle"),
+                _=lifecycle=>{}
+            }
+        }
+    }
 }

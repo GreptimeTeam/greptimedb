@@ -2703,6 +2703,8 @@ name = "common-relational"
 version = "1.4.0-beta.1"
 dependencies = [
  "datatypes",
+ "mysql_async",
+ "tokio-postgres",
 ]
 
 [[package]]
@@ -10145,6 +10147,7 @@ dependencies = [
  "substrait 1.4.0-beta.1",
  "table",
  "tokio",
+ "tokio-postgres",
  "tokio-stream",
  "tokio-util",
  "tonic 0.14.2",
