@@ -3823,6 +3823,9 @@ async fn test_metadata_aggr_counts_term_postings() {
             ..Default::default()
         })
         .unwrap();
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(true);
     let schema = rows_schema(&request);
     engine
         .handle_request(region_id, RegionRequest::Create(request))
@@ -4082,6 +4085,39 @@ async fn test_metadata_aggr_counts_term_postings() {
         vec![TimeRangeRows::Unknown]
     );
 
+    // The tag index still prunes the proven rows by the other filters: "1a"
+    // sorts inside the keys of the first file but matches none of its rows.
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        ScanRequest {
+            filters: vec![term("error"), col("tag_0").eq(lit("1a"))],
+            ..select_request.clone()
+        },
+        CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let file = selection
+        .proven
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
+    let mut metrics = ReaderMetrics::default();
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut metrics)
+        .await
+        .unwrap();
+    assert!(metrics.filter_metrics.rows_inverted_filtered > 0);
+
     // An older sst-replace can leave manifest bounds the footer contradicts
     // next to correct rebuilt postings. The Top-K reads such a file in full
     // rather than trust its bounds.
@@ -4094,7 +4130,13 @@ async fn test_metadata_aggr_counts_term_postings() {
         ..select_request.clone()
     };
     let mut input = scan_input().await;
-    let file = input.files[0].clone();
+    // The first flush holds more than `fetch` proven rows.
+    let file = input
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
     let topk_select = async |input: &ScanInput, file: &FileHandle| {
         let topk = TimeTopKRows::new(input, &topk_request).unwrap();
         FileRows::TimeTopK(Arc::new(topk)).select(file).await

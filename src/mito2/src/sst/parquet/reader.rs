@@ -213,11 +213,7 @@ fn has_uniform_row_groups(parquet_meta: &ParquetMetaData) -> bool {
 
 /// Selects `rows`, offsets in the file, in the row groups `kept` holds, or in
 /// all of them. Row groups are split by the row count each actually has.
-fn exact_row_selection(
-    rows: &RoaringBitmap,
-    parquet_meta: &ParquetMetaData,
-    kept: Option<&RowGroupSelection>,
-) -> RowGroupSelection {
+fn exact_row_selection(rows: &RoaringBitmap, parquet_meta: &ParquetMetaData) -> RowGroupSelection {
     let mut start = 0u64;
     let mut max_len = 0;
     let mut ranges = Vec::new();
@@ -235,9 +231,7 @@ fn exact_row_selection(
                 }
             }
         }
-        if !row_group_ranges.is_empty()
-            && kept.is_none_or(|kept| kept.contains_non_empty_row_group(row_group))
-        {
+        if !row_group_ranges.is_empty() {
             ranges.push((row_group, row_group_ranges));
         }
         max_len = max_len.max(len as usize);
@@ -961,13 +955,13 @@ impl ParquetReaderBuilder {
 
     /// Reads the file's Parquet metadata for callers that only need file and
     /// row group statistics. Uses the same metadata caches as scans and skips
-    /// the page index.
+    /// the page index unless `page_index_policy` asks for it.
     pub(crate) async fn read_statistics(&self) -> Result<Arc<CachedSstMeta>> {
         let file_path = self.file_handle.file_path(&self.table_dir, self.path_type);
         let file_size = self.file_handle.meta_ref().file_size;
         let mut metrics = MetadataCacheMetrics::default();
         let (metadata, _) = self
-            .read_parquet_metadata(&file_path, file_size, &mut metrics, PageIndexPolicy::Skip)
+            .read_parquet_metadata(&file_path, file_size, &mut metrics, self.page_index_policy)
             .await?;
         Ok(metadata)
     }
@@ -1153,7 +1147,7 @@ impl ParquetReaderBuilder {
         if let Some(rows) = self.exact_rows()
             && !has_uniform_row_groups(parquet_meta)
         {
-            return exact_row_selection(rows, parquet_meta, None);
+            return exact_row_selection(rows, parquet_meta);
         }
 
         let mut output = self
@@ -1168,11 +1162,6 @@ impl ParquetReaderBuilder {
             .await;
         if output.is_empty() {
             return output;
-        }
-        // The proven rows already answer the term filters; other filters are
-        // applied to the rows read.
-        if let Some(rows) = self.exact_rows() {
-            return exact_row_selection(rows, parquet_meta, Some(&output));
         }
 
         self.prune_row_groups_by_inverted_index(
@@ -1210,7 +1199,14 @@ impl ParquetReaderBuilder {
             skip_fields,
         )
         .await;
-        output
+        // The proven rows answer the term filters the predicate no longer
+        // carries; the indexes have pruned by the others.
+        match self.exact_rows() {
+            Some(rows) if !output.is_empty() => {
+                exact_row_selection(rows, parquet_meta).intersect(&output)
+            }
+            _ => output,
+        }
     }
 
     /// Applies index to prune row groups.
@@ -5332,10 +5328,8 @@ mod tests {
         let parquet_meta = parquet_meta_with_row_groups(&[3, 5, 2]);
         assert!(!has_uniform_row_groups(&parquet_meta));
         let rows = RoaringBitmap::from_iter([1, 2, 3, 7, 8, 9]);
-        // Sized by the first row group, so row group 1 seems to end at its
-        // third row, before row 7.
-        let mut kept = RowGroupSelection::new(3, 10);
-        let selection = exact_row_selection(&rows, &parquet_meta, Some(&kept));
+        // Sizing by the first row group would end row group 1 before row 7.
+        let selection = exact_row_selection(&rows, &parquet_meta);
         let selected: Vec<_> = selection
             .iter()
             .map(|(row_group, selection)| (*row_group, selection.clone()))
@@ -5359,16 +5353,11 @@ mod tests {
             ]
         );
 
-        kept.remove_row_group(1);
-        let selection = exact_row_selection(&rows, &parquet_meta, Some(&kept));
-        let row_groups: Vec<_> = selection.iter().map(|(row_group, _)| *row_group).collect();
-        assert_eq!(row_groups, vec![0, 2]);
-
         // Sized by a larger first row group, min-max pruning sees two row
         // groups, so the reader selects without it.
         let parquet_meta = parquet_meta_with_row_groups(&[5, 3, 2]);
         assert!(!has_uniform_row_groups(&parquet_meta));
-        let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta, None);
+        let selection = exact_row_selection(&RoaringBitmap::from_iter([9]), &parquet_meta);
         let selected: Vec<_> = selection
             .iter()
             .map(|(row_group, selection)| (*row_group, selection.clone()))

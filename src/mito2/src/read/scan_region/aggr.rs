@@ -324,10 +324,13 @@ impl TermDecision {
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
         let cell = self.rows.get(&file.file_id().file_id())?;
         cell.get_or_init(|| async {
+            // A proven or narrowed file is read with a row selection, which
+            // loads the page index, so the footer read here brings it along.
             let sst = self
                 .access_layer
                 .read_sst(file.clone())
                 .cache(self.cache_strategy.clone())
+                .page_index_policy(PageIndexPolicy::Optional)
                 .read_statistics()
                 .await
                 .inspect_err(|err| {
