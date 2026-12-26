@@ -117,10 +117,7 @@ impl RemainderBuilder {
     fn build(self) -> (ArrayRef, Option<ArrayRef>) {
         match self {
             Self::Standard(builder) => (ArrayRef::from(builder.build()), None),
-            Self::Shaped(builder) => {
-                let (remainder, shape) = builder.build();
-                (remainder, Some(shape))
-            }
+            Self::Shaped(builder) => builder.build(),
         }
     }
 
@@ -1174,6 +1171,136 @@ mod tests {
                 struct_array.nulls().cloned(),
             );
             assert_eq!(&without_shape, original.as_struct());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_remainder_shape_all_empty_and_mixed_after_split() -> Result<()> {
+        let hint = || JsonTypeHint {
+            path: vec!["hint".to_string()],
+            data_type: ConcreteDataType::int64_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: None,
+        };
+        for (budget, hinted) in [(0, true), (1, true), (1, false)] {
+            let hints = if hinted { vec![hint()] } else { vec![] };
+            let settings = JsonSettings::try_new(hints, Some(budget))?;
+            let rows = [
+                Value::Null,
+                settings.encode(json!({"hint": 0}))?,
+                settings.encode(json!({"hint": 1}))?,
+                Value::Json(Box::new(crate::json::value::JsonValue::null())),
+                settings.encode(json!({"hint": 3}))?,
+                settings.encode(json!({"hint": null}))?,
+                settings.encode(json!({"hint": 4}))?,
+                settings.encode(json!({"hint": 5, "extra": {}}))?,
+                settings.encode(json!({"hint": 6, "extra": []}))?,
+                Value::Null,
+                settings.encode(json!({"hint": 2}))?,
+            ];
+            let expected_empty = vec![
+                None,
+                Some(json!({})),
+                Some(json!({})),
+                None,
+                Some(json!({})),
+            ];
+            let expected_mixed = vec![
+                None,
+                Some(json!({})),
+                Some(json!({})),
+                None,
+                Some(json!({})),
+                Some(json!({"hint": null})),
+                Some(json!({})),
+                Some(json!({"extra": {}})),
+                Some(json!({"extra": []})),
+                None,
+                Some(json!({})),
+            ];
+            let mut baseline = JsonVectorBuilder::with_settings(
+                &settings,
+                rows.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            let mut captured = JsonVectorBuilder::with_settings(
+                &settings,
+                rows.len(),
+                JsonStringEncoding::Utf8View,
+            );
+            enable_json2_remainder_shape_capture(&mut captured, rows.len());
+
+            for mixed in [false, true, false] {
+                let input = if mixed { &rows[..] } else { &rows[..5] };
+                for value in input {
+                    baseline.try_push_value_ref(&value.as_value_ref())?;
+                    captured.try_push_value_ref(&value.as_value_ref())?;
+                }
+                if budget == 1 {
+                    let snapshot = captured.to_vector_cloned().to_arrow_array();
+                    assert_eq!(
+                        super::super::remainder_shape(snapshot.as_struct()).is_some(),
+                        mixed
+                    );
+                    assert_eq!(captured.len(), input.len());
+                }
+                let original = baseline.to_vector().to_arrow_array();
+                let actual = captured.to_vector().to_arrow_array();
+                assert_eq!(baseline.len(), 0);
+                assert_eq!(captured.len(), 0);
+                assert!(super::super::remainder_shape(original.as_struct()).is_none());
+                let root = actual.as_struct();
+                let shape = super::super::remainder_shape(root);
+                let remainder = root.column_by_name(JSON2_REMAINDER_FIELD_NAME).unwrap();
+                let baseline_remainder = original
+                    .as_struct()
+                    .column_by_name(JSON2_REMAINDER_FIELD_NAME)
+                    .unwrap();
+                let baseline_values = variant_to_json_values(baseline_remainder)?;
+                let captured_values = variant_to_json_values(remainder)?;
+                assert_eq!(baseline_values, captured_values);
+                assert_eq!(shape.is_some(), mixed);
+                assert_eq!(
+                    captured_values,
+                    if mixed {
+                        &expected_mixed
+                    } else {
+                        &expected_empty
+                    }
+                    .clone()
+                );
+                if let Some(shape) = shape {
+                    let expected = [
+                        None,
+                        Some(&[0][..]),
+                        Some(&[0][..]),
+                        None,
+                        Some(&[0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        Some(&[0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        Some(&[2, 1, 0, 0][..]),
+                        None,
+                        Some(&[0][..]),
+                    ];
+                    let values = shape.values().as_binary::<i32>();
+                    assert_eq!(shape.len(), input.len());
+                    for (row, expected) in expected.into_iter().enumerate() {
+                        assert_eq!(shape.key(row).map(|key| values.value(key)), expected);
+                    }
+                }
+                let field = Field::new("data", actual.data_type().clone(), true)
+                    .with_extension_type(Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                        settings.clone(),
+                    ))));
+                let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![actual])
+                    .context(ArrowComputeSnafu)?;
+                let stripped =
+                    super::super::strip_remainder_shapes(batch).context(ArrowComputeSnafu)?;
+                assert_eq!(stripped.column(0).as_ref(), original.as_ref());
+            }
         }
         Ok(())
     }
