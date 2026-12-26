@@ -471,10 +471,23 @@ overwrite_entry_start_id = false
 #+ prefix = "wal"
 
 ## The interval of flushing buffered entries to the object store, at least `10ms`, defaults to `100ms`.
-## Each non-empty timer-triggered flush creates one object, and a batch that reaches `max_batch_bytes` is flushed immediately, so the batch seals on size only when the admitted bytes reach `max_batch_bytes` before the next timer tick; otherwise it seals on the timer, whatever the load.
+## Each non-empty timer-triggered flush creates one object, and a batch that reaches `max_batch_bytes` is flushed immediately, so the batch seals on size only when the admitted bytes reach `max_batch_bytes` before the next timer tick; otherwise it seals on the timer, or in `durable` mode earlier, see `durable_batch_wait`.
 ## When writes are sparse, a shorter interval lowers the acknowledgement latency of `durable` appends and raises the number of object requests: timer-triggered sealing creates at most one object per interval per node, and in `enqueued` mode the backlog thresholds can seal earlier. An `enqueued` append does not wait for its batch to seal once it is admitted, but the backlog thresholds can delay admission.
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ flush_interval = "100ms"
+
+## How long after its first append a batch may seal in `durable` mode, ahead of `flush_interval`, defaults to `6250us`.
+## It must be greater than 0 and at most `flush_interval`. At `flush_interval` no batch seals early, whatever `durable_batch_wait_adaptive` says.
+## A batch seals early only while fewer than four creates are in flight and fewer than four sealed batches are not indexed yet, and only if neither its size nor the timer seals it first. Sealing early can raise the throughput of writers that wait for each acknowledgement, and it can create more objects, so more object requests.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+#+ durable_batch_wait = "6250us"
+
+## Whether tests at run time decide if batches may seal after `durable_batch_wait`, defaults to `true`.
+## - `true`: the WAL compares the rate of appended bytes with and without early sealing in short tests. Batches may seal early during about half of each test. Each comparison uses two rates: both leave out the 100 ms with the most bytes on each side, and one also caps other large bursts, so they can differ from the total bytes per second. Early sealing switches on only after a test in which the same rate was more than 1.15 times as high with it in three comparisons, and then stays on for 8 to 64 seconds until the next test.
+## - `false`: batches may seal after `durable_batch_wait` at any time, within the limits described there, whether or not that raises the throughput.
+## The gauge `greptime_logstore_object_store_wal_early_seal` shows whether batches may seal early.
+## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `durable`**.
+#+ durable_batch_wait_adaptive = true
 
 ## When an append to the object store WAL returns.
 ## - `durable`: an append returns after the object holding its entries is durable (the default).
