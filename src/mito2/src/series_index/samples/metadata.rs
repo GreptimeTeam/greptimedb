@@ -17,8 +17,9 @@
 use crate::error::Result;
 use crate::series_index::samples::codec::{self, Cursor, put_u32, put_u64};
 use crate::series_index::samples::{
-    FLOAT64_ENCODING, Manifest, MetricSeriesId, SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram,
-    invalid, require, unsupported, valid_rows,
+    DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, Manifest, MetricSeriesId,
+    SHUFFLED_FLOAT64_ENCODING, ValueColumn, histogram, invalid, is_seekable_float, require,
+    unsupported, valid_rows,
 };
 
 pub(super) const HEADER_SIZE: u64 = 16;
@@ -133,7 +134,8 @@ pub(super) fn pack_chunk_tail(
         "sample encoded payload exceeds limit",
     )?;
     let mut compression = 0;
-    if decoded > SMALL_CHUNK_BYTES {
+    // Packed deltas have nothing left for zstd to find.
+    if decoded > SMALL_CHUNK_BYTES && encoding != DECIMAL_FLOAT64_ENCODING {
         compressed.clear();
         compressed.reserve(zstd::zstd_safe::compress_bound(decoded));
         compressor
@@ -563,8 +565,8 @@ impl Block {
             let column_id = c.u32()?;
             let payload = PayloadReference::decode(c)?;
             let nulls = c.u32()?;
-            let known_encoding = payload.encoding <= histogram::ENCODING
-                || payload.encoding == SHUFFLED_FLOAT64_ENCODING;
+            let known_encoding =
+                payload.encoding <= histogram::ENCODING || is_seekable_float(payload.encoding);
             if index < 3 {
                 require(
                     role == index as u32 + 1
@@ -594,10 +596,11 @@ impl Block {
                     let field_encoding = manifest.schema.fields[position].encoding()?;
                     require(
                         payload.encoding == field_encoding
-                            || (payload.encoding == SHUFFLED_FLOAT64_ENCODING
+                            || (is_seekable_float(payload.encoding)
                                 && field_encoding == FLOAT64_ENCODING
                                 && nulls == 0
-                                && payload.decoded == rows * 8),
+                                && (payload.encoding != SHUFFLED_FLOAT64_ENCODING
+                                    || payload.decoded == rows * 8)),
                         "sample field codec does not match its field type, null count, or length",
                     )?;
                 }
@@ -607,10 +610,10 @@ impl Block {
                     1 => matches!(payload.encoding, 1 | 2),
                     2 => matches!(payload.encoding, 3 | 4),
                     3 => matches!(payload.encoding, 6 | 7),
-                    4 => matches!(
-                        payload.encoding,
-                        FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-                    ),
+                    4 => {
+                        matches!(payload.encoding, FLOAT64_ENCODING | histogram::ENCODING)
+                            || is_seekable_float(payload.encoding)
+                    }
                     _ => false,
                 };
                 require(valid, "sample codec role mismatch")?;

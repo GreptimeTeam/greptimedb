@@ -54,9 +54,9 @@ use crate::series_index::samples::metadata::{
     self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
 };
 use crate::series_index::samples::{
-    CachedPage, FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor,
-    SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec, histogram,
-    invalid, require, unsupported,
+    CachedPage, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, Manifest, MetricSeriesId,
+    PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesSchema, TimestampUnit, ValueColumn, codec,
+    histogram, invalid, is_seekable_float, require, unsupported,
 };
 use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -91,8 +91,8 @@ fn decode_float_column(
         )));
     }
     require(
-        encoding != SHUFFLED_FLOAT64_ENCODING,
-        "shuffled samples float chunk has nulls",
+        !is_seekable_float(encoding),
+        "null-free samples float chunk has nulls",
     )?;
     if encoding != FLOAT64_ENCODING {
         return Err(unsupported("samples Float64 encoding"));
@@ -113,6 +113,7 @@ fn decode_nonnull_float_column(
         SHUFFLED_FLOAT64_ENCODING => {
             Ok(codec::decode_shuffled_float(bytes, rows, selected)?.into())
         }
+        DECIMAL_FLOAT64_ENCODING => Ok(codec::decode_decimal_float(bytes, rows, selected)?.into()),
         FLOAT64_ENCODING => Ok(
             ScalarBuffer::from(codec::decode_nonnull_float(bytes, rows)?)
                 .slice(selected.start, selected.len()),
@@ -1283,9 +1284,7 @@ fn tail_probe_candidate(block: &Block, payload_projection: &PayloadProjection<'_
             .is_some_and(|column| column.payload.encoding == 6)
         && block
             .field_column(*index, payload_projection.manifest_fields)
-            .is_some_and(|column| {
-                column.nulls == 0 && column.payload.encoding == SHUFFLED_FLOAT64_ENCODING
-            })
+            .is_some_and(|column| column.nulls == 0 && is_seekable_float(column.payload.encoding))
 }
 
 fn leaf_tail_runs(
@@ -1492,10 +1491,12 @@ fn load_column_chunk<'a>(
         1 => matches!(column.payload.encoding, 1 | 2),
         2 => matches!(column.payload.encoding, 3 | 4),
         3 => matches!(column.payload.encoding, 6 | 7),
-        4 => matches!(
-            column.payload.encoding,
-            FLOAT64_ENCODING | histogram::ENCODING | SHUFFLED_FLOAT64_ENCODING
-        ),
+        4 => {
+            matches!(
+                column.payload.encoding,
+                FLOAT64_ENCODING | histogram::ENCODING
+            ) || is_seekable_float(column.payload.encoding)
+        }
         _ => false,
     };
     if !allowed {
@@ -1841,16 +1842,14 @@ async fn read_block(
     let float_put_request = allow_float_put
         && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
         && float_value.is_some_and(|column| {
-            matches!(
-                column.payload.encoding,
-                FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-            )
+            column.payload.encoding == FLOAT64_ENCODING
+                || is_seekable_float(column.payload.encoding)
         });
     let last_row_tail_request = request.last_row_block_tail
         && manifest.schema.layout.by_id()
         && request.selection.by_id()
         && selected.len() > 2
-        && float_value.is_some_and(|column| column.payload.encoding == SHUFFLED_FLOAT64_ENCODING);
+        && float_value.is_some_and(|column| is_seekable_float(column.payload.encoding));
     let put_block = (float_put_request || last_row_tail_request)
         && times
             .as_ref()

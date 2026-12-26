@@ -207,6 +207,16 @@ const NATIVE_HISTOGRAM_TYPE: &str = "native_histogram";
 const FLOAT64_ENCODING: u16 = 5;
 /// Sample column encoding ID for Float64 bits stored in eight byte planes.
 const SHUFFLED_FLOAT64_ENCODING: u16 = 9;
+/// Sample column encoding ID for Float64 values stored as bit-packed decimal deltas.
+const DECIMAL_FLOAT64_ENCODING: u16 = 10;
+
+/// Whether a payload of `encoding` holds a null-free Float64 block that decodes from any row.
+fn is_seekable_float(encoding: u16) -> bool {
+    matches!(
+        encoding,
+        SHUFFLED_FLOAT64_ENCODING | DECIMAL_FLOAT64_ENCODING
+    )
+}
 impl ValueColumn {
     fn new(column: &store_api::metadata::ColumnMetadata) -> Result<Self> {
         let data_type = &column.column_schema.data_type;

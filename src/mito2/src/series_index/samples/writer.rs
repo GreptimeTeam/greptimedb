@@ -49,10 +49,10 @@ use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
-    ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MemorySamplePart, MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
-    SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
-    invalid, require, valid_rows, validate_narthex_metadata,
+    ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS,
+    Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part, PartDescriptor,
+    SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit,
+    ValueColumn, codec, histogram, invalid, require, valid_rows, validate_narthex_metadata,
 };
 use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
@@ -223,6 +223,7 @@ impl SampleBuffer {
 #[derive(Default)]
 struct BlockScratch {
     nullable: Vec<Option<u64>>,
+    decimals: Vec<i64>,
     encoded: Vec<u8>,
     compressed: Vec<u8>,
 }
@@ -1335,8 +1336,16 @@ fn encode_block(
                 if nulls.len() != rows.len() {
                     let start = scratch.encoded.len();
                     let encoding = if nulls.is_empty() && rows.len() >= MIN_SHUFFLED_FLOAT_ROWS {
-                        codec::append_shuffled_float(values, &mut scratch.encoded);
-                        SHUFFLED_FLOAT64_ENCODING
+                        if codec::append_decimal_float(
+                            values,
+                            &mut scratch.decimals,
+                            &mut scratch.encoded,
+                        ) {
+                            DECIMAL_FLOAT64_ENCODING
+                        } else {
+                            codec::append_shuffled_float(values, &mut scratch.encoded);
+                            SHUFFLED_FLOAT64_ENCODING
+                        }
                     } else {
                         scratch.nullable.clear();
                         scratch

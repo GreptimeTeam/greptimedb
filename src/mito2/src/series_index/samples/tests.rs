@@ -1008,6 +1008,85 @@ fn frozen_shuffled_float_byte_planes() {
 }
 
 #[test]
+fn decimal_float_restores_every_range() {
+    let counter = |i: i64| (300_000 + i * 50 + (i * i) % 97) as f64;
+    let cases: [(&str, Vec<f64>); 6] = [
+        ("counter", (0..700).map(counter).collect()),
+        (
+            "falling gauge",
+            (0..700).map(|i| (i % 13 - i) as f64 / 100.0).collect(),
+        ),
+        ("reset", (0..700).map(|i| counter(i % 300)).collect()),
+        ("constant", vec![0.25; 700]),
+        ("last run holds one row", (0..513).map(counter).collect()),
+        (
+            "widest deltas",
+            (0..700).map(|i| [8e15, -8e15, 0.0][i % 3]).collect(),
+        ),
+    ];
+    for (name, values) in cases {
+        let mut bytes = vec![42];
+        let appended = codec::append_decimal_float(&values, &mut Vec::new(), &mut bytes);
+        // 55-bit deltas would not save half of the raw size.
+        assert_eq!(name != "widest deltas", appended, "{name}");
+        if !appended {
+            assert_eq!([42], bytes[..]);
+            continue;
+        }
+        let bytes = &bytes[1..];
+        let rows = values.len();
+        for selected in [0..rows, 0..1, 255..257, 200..rows - 1, rows - 1..rows, 5..5] {
+            let decoded = codec::decode_decimal_float(bytes, rows, selected.clone()).unwrap();
+            assert_eq!(
+                values[selected]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                decoded.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{name}"
+            );
+        }
+        // Damage is refused whichever rows are selected.
+        for damaged in [&bytes[..bytes.len() - 1], &[bytes, &[0]].concat()] {
+            assert!(
+                codec::decode_decimal_float(damaged, rows, 0..1).is_err(),
+                "{name}"
+            );
+        }
+        let mut exponent = bytes.to_vec();
+        exponent[0] |= 0x7f;
+        assert!(codec::decode_decimal_float(&exponent, rows, 0..1).is_err());
+        let mut width = bytes.to_vec();
+        width[17] = 57;
+        assert!(codec::decode_decimal_float(&width, rows, 0..1).is_err());
+    }
+}
+
+#[test]
+fn values_without_a_short_decimal_keep_their_bits_elsewhere() {
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    for value in [
+        -0.0,
+        f64::NAN,
+        stale,
+        f64::INFINITY,
+        1.0 / 3.0,
+        1e16,
+        5e-324,
+    ] {
+        let mut values = vec![1.0; 64];
+        values[40] = value;
+        let mut bytes = Vec::new();
+        assert!(!codec::append_decimal_float(
+            &values,
+            &mut Vec::new(),
+            &mut bytes
+        ));
+        assert!(bytes.is_empty());
+    }
+}
+
+#[test]
 fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
     let bits: Vec<_> = (1..=267u64)
         .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
@@ -4247,8 +4326,10 @@ async fn stream_reuses_one_decoder_and_scratch_across_compressed_blocks() {
         block_rows: 1024,
         ..Default::default()
     };
+    // Not a short decimal, which would be bit-packed instead of compressed.
+    let value = (1.0f64 / 3.0).to_bits();
     let rows: Vec<_> = (0..4096)
-        .map(|index| (1, 7, index as i64, 1, 1, Some(0)))
+        .map(|index| (1, 7, index as i64, 1, 1, Some(value)))
         .collect();
     let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, false)]).await;
     let manifest = manifest(&store, &handle).await;

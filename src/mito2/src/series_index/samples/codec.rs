@@ -251,6 +251,169 @@ fn interleave_bytes<const SHIFT: u32, const MASK: u64>(left: u64, right: u64) ->
     (left ^ (exchanged << SHIFT), right ^ exchanged)
 }
 
+/// Rows of one independently decodable run of a decimal block.
+const DECIMAL_RUN: usize = 256;
+/// First value, smallest delta and bit width.
+const DECIMAL_RUN_HEADER: usize = 17;
+/// Widest delta that one unaligned eight-byte read covers at any bit offset.
+const MAX_DELTA_BITS: usize = 56;
+/// Set beside the exponent when one run with a constant delta covers the whole block.
+const LINEAR_BLOCK: u8 = 0x80;
+const POWERS_OF_TEN: [f64; 7] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6];
+/// Scaled values below 2^53 are exact.
+const MAX_DECIMAL: f64 = 9e15;
+
+/// Scales `values` to integers by the smallest power of ten that restores each of them bit for
+/// bit. NaNs, infinities and negative zeros have none.
+fn scale_decimals(values: &[f64], out: &mut Vec<i64>) -> Option<u8> {
+    'exponent: for (exponent, scale) in POWERS_OF_TEN.into_iter().enumerate() {
+        out.clear();
+        for &value in values {
+            let scaled = (value * scale).round();
+            if scaled.is_nan() || scaled.abs() >= MAX_DECIMAL {
+                return None;
+            }
+            let decimal = scaled as i64;
+            if (decimal as f64 / scale).to_bits() != value.to_bits() {
+                continue 'exponent;
+            }
+            out.push(decimal);
+        }
+        return Some(exponent as u8);
+    }
+    None
+}
+
+/// Appends a null-free block as bit-packed deltas of integers scaled by a power of ten: the
+/// exponent, then the header of every [`DECIMAL_RUN`] rows, then their deltas above the smallest
+/// one. Appends nothing and returns `false` when a value is no short decimal or the deltas do not
+/// save at least half of the raw size.
+pub(crate) fn append_decimal_float(
+    values: &[f64],
+    decimals: &mut Vec<i64>,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Some(exponent) = scale_decimals(values, decimals) else {
+        return false;
+    };
+    let start = out.len();
+    let put_header = |out: &mut Vec<u8>, first: i64, min: i64, bits: usize| {
+        out.extend(first.to_le_bytes());
+        out.extend(min.to_le_bytes());
+        out.push(bits as u8);
+    };
+    let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
+    if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
+        out.push(exponent | LINEAR_BLOCK);
+        put_header(out, decimals[0], step, 0);
+        return true;
+    }
+    out.push(exponent);
+    let headers = out.len();
+    out.resize(
+        headers + decimals.len().div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER,
+        0,
+    );
+    let mut header = Vec::with_capacity(DECIMAL_RUN_HEADER);
+    for (index, run) in decimals.chunks(DECIMAL_RUN).enumerate() {
+        // Scaled values stay below 2^53, so their differences cannot overflow.
+        let deltas = run.windows(2).map(|pair| pair[1] - pair[0]);
+        let min = deltas.clone().min().unwrap_or(0);
+        let max = deltas.clone().max().unwrap_or(0);
+        let bits = (64 - ((max - min) as u64).leading_zeros()) as usize;
+        header.clear();
+        put_header(&mut header, run[0], min, bits);
+        out[headers + index * DECIMAL_RUN_HEADER..][..DECIMAL_RUN_HEADER].copy_from_slice(&header);
+        let mut pending = 0u128;
+        let mut filled = 0;
+        for delta in deltas {
+            pending |= u128::from((delta - min) as u64) << filled;
+            filled += bits;
+            while filled >= 8 {
+                out.push(pending as u8);
+                pending >>= 8;
+                filled -= 8;
+            }
+        }
+        if filled > 0 {
+            out.push(pending as u8);
+        }
+    }
+    if out.len() - start > values.len() * 4 {
+        out.truncate(start);
+        return false;
+    }
+    true
+}
+
+/// Decodes a contiguous range of a decimal block, reading only the runs it touches.
+pub(crate) fn decode_decimal_float(
+    bytes: &[u8],
+    rows: usize,
+    selected: Range<usize>,
+) -> Result<Vec<f64>> {
+    require(
+        (1..=MAX_ROWS).contains(&rows),
+        "invalid decimal samples float count",
+    )?;
+    require(
+        selected.start <= selected.end && selected.end <= rows,
+        "invalid decimal samples float range",
+    )?;
+    let mut cursor = Cursor::new(bytes);
+    let tag = cursor.u8()?;
+    let scale = *POWERS_OF_TEN
+        .get(usize::from(tag & !LINEAR_BLOCK))
+        .ok_or_else(|| invalid("invalid decimal samples float exponent"))?;
+    let mut values = Vec::with_capacity(selected.len());
+    if tag & LINEAR_BLOCK != 0 {
+        let first = cursor.u64()? as i64;
+        let step = cursor.u64()? as i64;
+        require(cursor.u8()? == 0, "invalid linear samples float width")?;
+        cursor.end()?;
+        values.extend(
+            selected.map(|row| first.wrapping_add(step.wrapping_mul(row as i64)) as f64 / scale),
+        );
+        return Ok(values);
+    }
+    let mut headers = Cursor::new(cursor.take(rows.div_ceil(DECIMAL_RUN) * DECIMAL_RUN_HEADER)?);
+    // Zero bytes behind the longest run keep the eight-byte reads of its last deltas in bounds.
+    let mut packed = [0u8; DECIMAL_RUN * MAX_DELTA_BITS / 8 + 8];
+    let mut run = [0i64; DECIMAL_RUN];
+    for start in (0..rows).step_by(DECIMAL_RUN) {
+        let end = rows.min(start + DECIMAL_RUN);
+        let mut value = headers.u64()? as i64;
+        let min = headers.u64()? as i64;
+        let bits = usize::from(headers.u8()?);
+        require(
+            bits <= MAX_DELTA_BITS,
+            "invalid decimal samples float width",
+        )?;
+        let deltas = cursor.take(((end - start - 1) * bits).div_ceil(8))?;
+        if end <= selected.start || start >= selected.end {
+            continue;
+        }
+        packed[..deltas.len()].copy_from_slice(deltas);
+        let mask = (1u64 << bits) - 1;
+        run[0] = value;
+        for (index, slot) in run[1..end - start].iter_mut().enumerate() {
+            let bit = index * bits;
+            let word = packed[bit / 8..].first_chunk().copied().unwrap_or_default();
+            let delta = (u64::from_le_bytes(word) >> (bit % 8)) & mask;
+            value = value.wrapping_add(min).wrapping_add(delta as i64);
+            *slot = value;
+        }
+        let run = &run[selected.start.max(start) - start..selected.end.min(end) - start];
+        if scale == 1.0 {
+            values.extend(run.iter().map(|&value| value as f64));
+        } else {
+            values.extend(run.iter().map(|&value| value as f64 / scale));
+        }
+    }
+    cursor.end()?;
+    Ok(values)
+}
+
 pub(super) fn encode_float(values: &[Option<u64>]) -> Vec<u8> {
     let mut out = Vec::new();
     append_float(values, &mut out);
