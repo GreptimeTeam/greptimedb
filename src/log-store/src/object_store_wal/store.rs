@@ -825,17 +825,26 @@ impl ObjectStoreLogStore {
             Err(TryAcquireError::NoPermits) => {
                 // Read before the permission, so no later expiry is missed.
                 let expirations = self.lease_expirations.load(Ordering::Acquire);
-                ensure!(io_allowed(&self.io_permit), ObjectStoreWalLeaseExpiredSnafu);
-                METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.inc();
-                debug!(
-                    "Append of {requested} estimated bytes waits for the WAL append budget, {} of {MAX_PENDING_APPEND_BYTES} bytes available",
-                    self.append_budget.available_permits()
-                );
-                let stalled_at = Instant::now();
-                let permit = self.wait_for_append_budget(charged, expirations).await;
-                METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS
-                    .observe(stalled_at.elapsed().as_secs_f64());
-                permit?
+                let permit = if io_allowed(&self.io_permit) {
+                    METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL.inc();
+                    debug!(
+                        "Append of {requested} estimated bytes waits for the WAL append budget, {} of {MAX_PENDING_APPEND_BYTES} bytes available",
+                        self.append_budget.available_permits()
+                    );
+                    let stalled_at = Instant::now();
+                    let permit = self.wait_for_append_budget(charged, expirations).await;
+                    METRIC_OBJECT_STORE_WAL_STALLED_APPEND_SECONDS
+                        .observe(stalled_at.elapsed().as_secs_f64());
+                    permit
+                } else {
+                    ObjectStoreWalLeaseExpiredSnafu.fail()
+                };
+                permit.inspect_err(|_| {
+                    debug!(
+                        "Append of {requested} estimated bytes that needs the WAL append budget refused over the I/O permission, actor acted on an expiry during the wait: {}",
+                        self.lease_expirations.load(Ordering::Acquire) != expirations
+                    );
+                })?
             }
             permit => permit.ok(),
         };
