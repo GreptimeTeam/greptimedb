@@ -104,7 +104,7 @@ pub enum Error {
     RegionServer {
         addr: String,
         code: Code,
-        /// Evidence for this RPC attempt, captured before status normalization.
+        /// Submission disposition for this RPC attempt, determined before status normalization.
         submission_disposition: SubmissionDisposition,
         source: BoxedError,
         #[snafu(implicit)]
