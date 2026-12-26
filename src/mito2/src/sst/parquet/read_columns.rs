@@ -245,6 +245,32 @@ pub(crate) fn build_projection_plan(
     })
 }
 
+/// Resolves the unique non-repeated parquet leaf at the exact segmented `path`
+/// (root column name first).
+///
+/// Returns `None` unless exactly one leaf has that path and no ancestor is repeated, so
+/// the leaf's encoded rows are row-group rows. The caller proves the Arrow leaf type.
+pub(crate) fn find_json_leaf_index(schema: &SchemaDescriptor, path: &[String]) -> Option<usize> {
+    if path.len() < 2 {
+        return None;
+    }
+    let mut leaves = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.path().parts() == path);
+    let (leaf, column) = leaves.next()?;
+    // A duplicate path is ambiguous, so it cannot be resolved to one leaf.
+    if leaves.next().is_some() {
+        return None;
+    }
+    // A repeated ancestor would make the leaf array a list whose entries are not rows.
+    if column.max_rep_level() != 0 {
+        return None;
+    }
+    Some(leaf)
+}
+
 /// Builds parquet leaf-column indices for reading a parquet file.
 ///
 /// Returns `(matched_leaves, matched_roots)`:
@@ -698,6 +724,50 @@ mod tests {
         col.merge_nested_paths(vec![]);
 
         assert!(col.nested_paths().is_empty());
+    }
+
+    #[test]
+    fn test_find_json_leaf_index_rejects_duplicate_and_repeated_paths() {
+        use parquet::schema::parser::parse_message_type;
+
+        let schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                r#"
+                message schema {
+                  required group j {
+                    required int64 a;
+                    required int64 a;
+                    required int64 k;
+                    repeated int64 r;
+                    repeated group l {
+                      required int64 v;
+                    }
+                  }
+                }
+                "#,
+            )
+            .unwrap(),
+        ));
+
+        assert_eq!(
+            None,
+            find_json_leaf_index(&schema, &["j".to_string(), "a".to_string()])
+        );
+        assert_eq!(
+            Some(2),
+            find_json_leaf_index(&schema, &["j".to_string(), "k".to_string()])
+        );
+        assert_eq!(
+            None,
+            find_json_leaf_index(&schema, &["j".to_string(), "r".to_string()])
+        );
+        assert_eq!(
+            None,
+            find_json_leaf_index(
+                &schema,
+                &["j".to_string(), "l".to_string(), "v".to_string()]
+            )
+        );
     }
 
     // Test schema:
