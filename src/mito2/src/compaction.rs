@@ -49,7 +49,10 @@ pub(crate) use scheduler::{
 pub use scheduler::{CompactionGuard, CompactionRequest};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
-use store_api::mito_engine_options::{TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM};
+use store_api::mito_engine_options::{
+    COMPACTION_TWCS_PREFIX, COMPACTION_TYPE, COMPACTION_TYPE_TWCS,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM,
+};
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{GetSchemaMetadataSnafu, Result, TimeoutSnafu};
@@ -108,6 +111,14 @@ pub(crate) async fn find_dynamic_options(
             // Historical metadata may contain both aliases; prefer the canonical key.
             if map.contains_key(TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM) {
                 map.remove(TWCS_TRIGGER_FILE_NUM);
+            }
+            // Database metadata can contain TWCS settings without an explicit type.
+            if map
+                .keys()
+                .any(|key| key.starts_with(COMPACTION_TWCS_PREFIX))
+            {
+                map.entry(COMPACTION_TYPE.to_string())
+                    .or_insert_with(|| COMPACTION_TYPE_TWCS.to_string());
             }
             if map.is_empty() {
                 region_options.compaction.clone()
