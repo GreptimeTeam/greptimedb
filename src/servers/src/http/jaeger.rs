@@ -28,7 +28,6 @@ use common_catalog::consts::{PARENT_SPAN_ID_COLUMN, TRACE_TABLE_NAME};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_query::{Output, OutputData};
-use common_recordbatch::util;
 use common_telemetry::{debug, error, tracing, warn};
 use headers::UserAgent;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -39,8 +38,8 @@ use servers_api::error::{
 use session::context::{Channel, QueryContext};
 use snafu::{OptionExt, ResultExt};
 
-use crate::http::HttpRecordsOutput;
 use crate::http::extractor::TraceTableName;
+use crate::http::{HttpRecordsOutput, response_memory};
 use crate::metrics::METRIC_JAEGER_QUERY_ELAPSED;
 use crate::otlp::trace::{
     DURATION_NANO_COLUMN, KEY_OTEL_SCOPE_NAME, KEY_OTEL_SCOPE_VERSION, KEY_OTEL_STATUS_CODE,
@@ -677,7 +676,7 @@ async fn covert_to_records(output: Output) -> Result<Option<HttpRecordsOutput>> 
         OutputData::Stream(stream) => {
             let records = HttpRecordsOutput::try_new(
                 stream.schema().clone(),
-                util::collect(stream)
+                response_memory::collect(stream)
                     .await
                     .context(CollectRecordbatchSnafu)?,
             )?;

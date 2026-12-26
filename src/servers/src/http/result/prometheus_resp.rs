@@ -59,6 +59,7 @@ use crate::http::prometheus::{
     PromData, PromNativeHistogram, PromQueryResult, PromSeriesMatrix, PromSeriesVector,
     PrometheusResponse,
 };
+use crate::http::response_memory;
 
 #[derive(Default)]
 struct PromSeriesSamples {
@@ -346,11 +347,13 @@ impl PrometheusJsonResponse {
         // Tag order matters, e.g., after sorc and sort_desc, the output order must be kept.
         let mut buffer = IndexMap::<Vec<(String, String)>, PromSeriesSamples>::new();
 
+        response_memory::charge_rows(&first_batch).context(CollectRecordbatchSnafu)?;
         merge_batch(&mut buffer, &layout, &first_batch, metric_name.as_deref())?;
         // Release the batch before polling the next one.
         drop(first_batch);
 
         while let Some(batch) = stream.try_next().await.context(CollectRecordbatchSnafu)? {
+            response_memory::charge_rows(&batch).context(CollectRecordbatchSnafu)?;
             merge_batch(&mut buffer, &layout, &batch, metric_name.as_deref())?;
         }
 

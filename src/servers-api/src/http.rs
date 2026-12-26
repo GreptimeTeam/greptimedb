@@ -50,6 +50,10 @@ pub struct HttpOptions {
 
     pub body_limit: ReadableSize,
 
+    /// Limit of the estimated memory of all the query responses being built at the same time.
+    /// A query whose response does not fit fails. Set to 0 to disable the limit.
+    pub response_memory_limit: ReadableSize,
+
     pub cors_allowed_origins: Vec<String>,
 
     pub enable_cors: bool,
@@ -72,6 +76,7 @@ impl Default for HttpOptions {
             timeout: Duration::from_secs(0),
             disable_dashboard: false,
             body_limit: DEFAULT_BODY_LIMIT,
+            response_memory_limit: ReadableSize(0),
             cors_allowed_origins: Vec::new(),
             enable_cors: true,
             enable_api_server: false,

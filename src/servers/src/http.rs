@@ -35,6 +35,7 @@ pub mod pprof;
 pub mod prom_store;
 pub mod prometheus;
 mod read_preference;
+mod response_memory;
 pub mod result;
 mod skip_wal;
 pub mod splunk;
@@ -102,6 +103,7 @@ use crate::http::prometheus::{
     build_info_query, format_query, instant_query, label_values_query, labels_query,
     metadata_query, parse_query, query_exemplars, range_query, series_query,
 };
+use crate::http::response_memory::ResponseMemoryLimiter;
 use crate::http::result::arrow_result::ArrowResponse;
 use crate::http::result::csv_result::CsvResponse;
 use crate::http::result::error_result::ErrorResponse;
@@ -196,6 +198,7 @@ pub struct HttpServer {
     user_provider: Option<UserProviderRef>,
     admin_checker: Option<PermissionCheckerRef>,
     memory_limiter: ServerMemoryLimiter,
+    response_memory_limiter: ResponseMemoryLimiter,
 
     // server configs
     options: HttpOptions,
@@ -558,11 +561,13 @@ pub struct HttpServerBuilder {
     admin_checker: Option<PermissionCheckerRef>,
     router: Router,
     memory_limiter: ServerMemoryLimiter,
+    response_memory_limiter: ResponseMemoryLimiter,
 }
 
 impl HttpServerBuilder {
     pub fn new(options: HttpOptions) -> Self {
         Self {
+            response_memory_limiter: ResponseMemoryLimiter::new(options.response_memory_limit),
             options,
             batching_protocols: Vec::new(),
             logical_batching_protocols: Vec::new(),
@@ -836,6 +841,7 @@ impl HttpServerBuilder {
             router: StdMutex::new(self.router),
             bind_addr: None,
             memory_limiter: self.memory_limiter,
+            response_memory_limiter: self.response_memory_limiter,
             kind: HttpServerKind::Full,
         }
     }
@@ -873,6 +879,7 @@ impl HttpServerBuilder {
             router: StdMutex::new(self.router.clone()),
             bind_addr: None,
             memory_limiter: self.memory_limiter.clone(),
+            response_memory_limiter: self.response_memory_limiter.clone(),
             kind: HttpServerKind::Full,
         };
 
@@ -894,6 +901,7 @@ impl HttpServerBuilder {
                 router: StdMutex::new(self.router),
                 bind_addr: None,
                 memory_limiter: self.memory_limiter,
+                response_memory_limiter: self.response_memory_limiter,
                 kind: HttpServerKind::Api,
             })
         } else {
@@ -1033,6 +1041,10 @@ impl HttpServer {
                     .layer(middleware::from_fn_with_state(
                         self.memory_limiter.clone(),
                         memory_limit_middleware,
+                    ))
+                    .layer(middleware::from_fn_with_state(
+                        self.response_memory_limiter.clone(),
+                        response_memory::response_memory_middleware,
                     ))
                     // auth layer
                     .layer(middleware::from_fn_with_state(
