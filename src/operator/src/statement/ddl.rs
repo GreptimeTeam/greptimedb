@@ -78,7 +78,7 @@ use query::parser::QueryStatement;
 use query::plan::extract_and_rewrite_full_table_names;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use query::query_engine::DefaultSerializer;
-use query::sql::create_table_stmt;
+use query::sql::{create_sql_options, primary_key_columns_for_show_create};
 use session::context::QueryContextRef;
 use session::table_name::table_idents_to_full_name;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -102,7 +102,8 @@ use sqlparser::ast::{
 };
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine,
+    is_metric_engine_internal_column,
 };
 use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
@@ -557,13 +558,8 @@ impl StatementExecutor {
             validate_create_like(&table_info, partitions)?;
             partitions.set_quote(quote_style);
         }
-        let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
-            .context(error::ParseQuerySnafu)?;
-        create_stmt.name = stmt.table_name;
-        create_stmt.if_not_exists = stmt.if_not_exists;
-
-        let create_expr = &mut expr_helper::create_to_expr(&create_stmt, &ctx)?;
-        self.create_table_inner(create_expr, partitions, ctx, TriggerReason::Manual)
+        let mut create_expr = create_table_like_expr(&table_info, schema_options, &stmt, &ctx)?;
+        self.create_table_inner(&mut create_expr, partitions, ctx, TriggerReason::Manual)
             .await
     }
 
@@ -2933,6 +2929,56 @@ pub(crate) fn is_retention_ttl(ttl: &str) -> bool {
     TimeToLive::from_humantime_or_str(ttl).is_ok_and(|ttl| !ttl.is_instant())
 }
 
+fn create_table_like_expr(
+    table_info: &TableInfo,
+    schema_options: Option<common_meta::SchemaOptions>,
+    stmt: &CreateTableLike,
+    ctx: &QueryContextRef,
+) -> Result<CreateTableExpr> {
+    // SHOW CREATE TABLE can omit fields without a SQL type, including native histograms.
+    let meta = &table_info.meta;
+    let (catalog_name, schema_name, table_name) = table_idents_to_full_name(&stmt.table_name, ctx)
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?;
+    let primary_keys = primary_key_columns_for_show_create(meta, &meta.engine)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let metric = is_metric_engine(&meta.engine);
+    let columns = meta
+        .schema
+        .column_schemas()
+        .iter()
+        .filter(|column| !metric || !is_metric_engine_internal_column(&column.name))
+        .cloned()
+        .collect();
+    let create_expr = CreateTableExpr {
+        catalog_name,
+        schema_name,
+        table_name,
+        column_defs: expr_helper::column_schemas_to_defs(columns, &primary_keys)?,
+        time_index: meta
+            .schema
+            .timestamp_column()
+            .context(InvalidSqlSnafu {
+                err_msg: "missing time index",
+            })?
+            .name
+            .clone(),
+        primary_keys,
+        create_if_not_exists: stmt.if_not_exists,
+        table_options: expr_helper::create_table_options(&create_sql_options(
+            meta,
+            schema_options,
+        ))?,
+        desc: table_info.desc.clone().unwrap_or_default(),
+        engine: meta.engine.clone(),
+        ..Default::default()
+    };
+    expr_helper::validate_create_expr(&create_expr)?;
+    Ok(create_expr)
+}
+
 pub fn create_table_info(
     create_table: &CreateTableExpr,
     partition_columns: Vec<String>,
@@ -4474,6 +4520,34 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_create_table_like_preserves_metadata() {
+        let original = create_expr_from_sql(
+            "CREATE TABLE src (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v INT DEFAULT 7 COMMENT 'reading', msg STRING FULLTEXT INDEX) WITH ('comment'='measurements')",
+        );
+        let info = create_table_info(&original, vec!["host".into()]).unwrap();
+        let stmt = CreateTableLike {
+            table_name: sql::ast::ObjectName::from(vec![Ident::new("dst")]),
+            source_name: sql::ast::ObjectName::from(vec![Ident::new("src")]),
+            if_not_exists: true,
+        };
+        let options = common_meta::SchemaOptions {
+            ttl: Some(Duration::from_secs(3600).into()),
+            ..Default::default()
+        };
+        let cloned =
+            create_table_like_expr(&info, Some(options), &stmt, &QueryContext::arc()).unwrap();
+        assert_eq!(cloned.table_name, "dst");
+        assert!(cloned.create_if_not_exists);
+        assert_eq!(cloned.time_index, original.time_index);
+        assert_eq!(cloned.primary_keys, original.primary_keys);
+        assert_eq!(cloned.column_defs, original.column_defs);
+        assert_eq!(cloned.engine, original.engine);
+        assert_eq!(cloned.table_options[COMMENT_KEY], "measurements");
+        assert_eq!(cloned.desc, "measurements");
+        assert_eq!(cloned.table_options[TTL_KEY], "1h");
     }
 
     fn alter_expr_from_sql(sql: &str) -> AlterTableExpr {

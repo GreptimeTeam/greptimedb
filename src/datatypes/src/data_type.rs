@@ -413,7 +413,7 @@ impl ConcreteDataType {
             &ConcreteDataType::Time(_) => "TIME",
             &ConcreteDataType::Interval(_) => "INTERVAL",
             &ConcreteDataType::Decimal128(_) => "NUMERIC",
-            &ConcreteDataType::Json(_) => "JSON",
+            &ConcreteDataType::Json(_) | &ConcreteDataType::Struct(_) => "JSON",
             ConcreteDataType::List(list) => match list.item_type() {
                 &ConcreteDataType::Null(_) => "UNKNOWN",
                 &ConcreteDataType::Boolean(_) => "_BOOL",
@@ -431,15 +431,13 @@ impl ConcreteDataType {
                 &ConcreteDataType::Interval(_) => "_INTERVAL",
                 &ConcreteDataType::Decimal128(_) => "_NUMERIC",
                 &ConcreteDataType::Json(_) => "_JSON",
+                &ConcreteDataType::Struct(_) => "JSON",
                 &ConcreteDataType::Duration(_)
                 | &ConcreteDataType::Dictionary(_)
                 | &ConcreteDataType::Vector(_)
-                | &ConcreteDataType::List(_)
-                | &ConcreteDataType::Struct(_) => "UNKNOWN",
+                | &ConcreteDataType::List(_) => "UNKNOWN",
             },
-            &ConcreteDataType::Duration(_)
-            | &ConcreteDataType::Dictionary(_)
-            | &ConcreteDataType::Struct(_) => "UNKNOWN",
+            &ConcreteDataType::Duration(_) | &ConcreteDataType::Dictionary(_) => "UNKNOWN",
         }
     }
 }
@@ -742,6 +740,16 @@ mod tests {
     use arrow::datatypes::Field;
 
     use super::*;
+
+    #[test]
+    fn test_postgres_datatype_name() {
+        let ty = ConcreteDataType::struct_datatype(StructType::default());
+        assert_eq!(ty.postgres_datatype_name(), "JSON");
+        assert_eq!(
+            ConcreteDataType::list_datatype(Arc::new(ty)).postgres_datatype_name(),
+            "JSON"
+        );
+    }
 
     #[test]
     fn test_is_timestamp_unit_widening_to() {

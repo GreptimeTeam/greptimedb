@@ -59,7 +59,9 @@ use object_store::ObjectStore;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use session::context::{Channel, QueryContextRef};
-pub use show_create_table::create_table_stmt;
+pub use show_create_table::{
+    create_sql_options, create_table_stmt, primary_key_columns_for_show_create,
+};
 use snafu::{OptionExt, ResultExt, ensure};
 use sql::ast::visit_expressions_mut;
 use sql::parser::ParserContext;
@@ -1731,6 +1733,7 @@ mod test {
     use std::sync::Arc;
 
     use common_meta::key::flow::flow_info::{FlowInfoValue, FlowStatus};
+    use common_query::native_histogram::{NATIVE_HISTOGRAM_FIELD, native_histogram_value_type};
     use common_query::{Output, OutputData};
     use common_recordbatch::{RecordBatch, RecordBatches};
     use common_time::Timezone;
@@ -1747,8 +1750,14 @@ mod test {
     use sql::statements::OptionMap;
     use sql::statements::show::ShowVariables;
     use sql::statements::statement::Statement;
+    use store_api::metric_engine_consts::{
+        LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    };
     use table::TableRef;
+    use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::table_name::TableName;
+    use table::test_util::EmptyTable;
+
     use table::test_util::MemTable;
 
     use super::{describe_column_type_name, show_query_option, show_variable};
@@ -2149,6 +2158,58 @@ mod test {
             }
             Ok(_) => unreachable!(),
             Err(e) => Err(e),
+        }
+    }
+
+    #[test]
+    fn show_create_foreign_table_for_pg_native_histogram() {
+        for key in [PHYSICAL_TABLE_METADATA_KEY, LOGICAL_TABLE_METADATA_KEY] {
+            let mut columns = vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new(
+                    NATIVE_HISTOGRAM_FIELD,
+                    native_histogram_value_type().clone(),
+                    true,
+                ),
+            ];
+            if key == PHYSICAL_TABLE_METADATA_KEY {
+                columns.push(ColumnSchema::new(
+                    "greptime_value",
+                    ConcreteDataType::float64_datatype(),
+                    true,
+                ));
+            }
+            let mut meta = TableMetaBuilder::empty()
+                .schema(Arc::new(Schema::new(columns)))
+                .primary_key_indices(vec![])
+                .next_column_id(3)
+                .engine(METRIC_ENGINE_NAME.to_string())
+                .build()
+                .unwrap();
+            meta.options
+                .extra_options
+                .insert(key.into(), "physical".into());
+            let info = TableInfoBuilder::default()
+                .name("metric")
+                .meta(meta)
+                .build()
+                .unwrap();
+            let output = super::show_create_foreign_table_for_pg(
+                EmptyTable::from_table_info(&info),
+                session::context::QueryContext::arc(),
+            )
+            .unwrap();
+            let common_query::OutputData::RecordBatches(rows) = output.data else {
+                panic!("expected DDL")
+            };
+            let ddl = rows.pretty_print().unwrap();
+            assert!(ddl.contains(r#""greptime_native_histogram" JSON"#), "{ddl}");
+            assert!(!ddl.contains("UNKNOWN"));
         }
     }
 }

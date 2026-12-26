@@ -20,6 +20,7 @@
 //! integer and floating-point payloads to absolute `f64` counts.
 
 mod encoding;
+mod json;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -43,6 +44,10 @@ use datatypes::types::{StructField, StructType};
 pub use encoding::{
     NativeHistogramError, decode_native_histogram_for_remote_read, encode_native_histogram,
     native_histogram_column_schema,
+};
+pub use json::{
+    decode_native_histogram_columns, decode_native_histogram_json_array,
+    encode_native_histogram_array_to_json, encode_native_histogram_columns,
 };
 use once_cell::sync::Lazy;
 
@@ -141,6 +146,93 @@ pub fn is_native_histogram_value_type(data_type: &ConcreteDataType) -> bool {
 /// Returns whether a named column matches the configured native histogram contract.
 pub fn is_native_histogram_value_schema(name: &str, data_type: &ConcreteDataType) -> bool {
     name == greptime_native_histogram() && is_native_histogram_value_type(data_type)
+}
+
+// Keep integer counts out of the normalized PromQL representation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHistogram {
+    schema: i32,
+    #[serde(with = "json::float")]
+    zero_threshold: f64,
+    #[serde(with = "json::float")]
+    sum: f64,
+    reset_hint: i32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    start_timestamp: Option<i64>,
+    #[serde(with = "json::floats")]
+    custom_values: Vec<f64>,
+    positive_span_offsets: Vec<i32>,
+    positive_span_lengths: Vec<i32>,
+    negative_span_offsets: Vec<i32>,
+    negative_span_lengths: Vec<i32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    count_i64: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    zero_count_i64: Option<i64>,
+    positive_buckets_i64: Vec<i64>,
+    negative_buckets_i64: Vec<i64>,
+    #[serde(with = "json::optional_float")]
+    count_f64: Option<f64>,
+    #[serde(with = "json::optional_float")]
+    zero_count_f64: Option<f64>,
+    #[serde(with = "json::floats")]
+    positive_buckets_f64: Vec<f64>,
+    #[serde(with = "json::floats")]
+    negative_buckets_f64: Vec<f64>,
+}
+
+impl StoredHistogram {
+    fn read(array: &StructArray, row: usize) -> DfResult<Self> {
+        Ok(Self {
+            schema: required_primitive::<Int32Type>(array, SCHEMA_FIELD, row)?,
+            zero_threshold: required_primitive::<Float64Type>(array, ZERO_THRESHOLD_FIELD, row)?,
+            sum: required_primitive::<Float64Type>(array, SUM_FIELD, row)?,
+            reset_hint: required_primitive::<Int32Type>(array, RESET_HINT_FIELD, row)?,
+            start_timestamp: optional_primitive::<TimestampMillisecondType>(
+                array,
+                START_TIMESTAMP_FIELD,
+                row,
+            )?,
+            custom_values: list_values::<Float64Type>(array, CUSTOM_VALUES_FIELD, row)?,
+            positive_span_offsets: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            positive_span_lengths: list_values::<Int32Type>(
+                array,
+                POSITIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            negative_span_offsets: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_OFFSETS_FIELD,
+                row,
+            )?,
+            negative_span_lengths: list_values::<Int32Type>(
+                array,
+                NEGATIVE_SPAN_LENGTHS_FIELD,
+                row,
+            )?,
+            count_i64: optional_primitive::<Int64Type>(array, COUNT_I64_FIELD, row)?,
+            zero_count_i64: optional_primitive::<Int64Type>(array, ZERO_COUNT_I64_FIELD, row)?,
+            positive_buckets_i64: list_values::<Int64Type>(array, POSITIVE_BUCKETS_I64_FIELD, row)?,
+            negative_buckets_i64: list_values::<Int64Type>(array, NEGATIVE_BUCKETS_I64_FIELD, row)?,
+            count_f64: optional_primitive::<Float64Type>(array, COUNT_F64_FIELD, row)?,
+            zero_count_f64: optional_primitive::<Float64Type>(array, ZERO_COUNT_F64_FIELD, row)?,
+            positive_buckets_f64: list_values::<Float64Type>(
+                array,
+                POSITIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+            negative_buckets_f64: list_values::<Float64Type>(
+                array,
+                NEGATIVE_BUCKETS_F64_FIELD,
+                row,
+            )?,
+        })
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -1167,7 +1259,9 @@ fn get_bound(idx: i32, schema: i32, custom_values: &[f64]) -> Option<f64> {
 
 /// Returns the Arrow type for a complete native histogram value.
 pub fn native_histogram_arrow_type() -> ArrowDataType {
-    native_histogram_value_type().as_arrow_type()
+    static ARROW_TYPE: Lazy<ArrowDataType> =
+        Lazy::new(|| native_histogram_value_type().as_arrow_type());
+    ARROW_TYPE.clone()
 }
 
 fn struct_child<'a>(array: &'a StructArray, name: &str) -> DfResult<&'a ArrayRef> {
@@ -1284,25 +1378,13 @@ where
 }
 
 fn read_spans(offsets: Vec<i32>, lengths: Vec<i32>, name: &str) -> DfResult<Vec<Span>> {
-    if offsets.len() != lengths.len() {
-        return Err(DataFusionError::Execution(format!(
-            "native histogram {name} span offsets and lengths mismatch: {} vs {}",
-            offsets.len(),
-            lengths.len()
-        )));
-    }
-    offsets
+    encoding::validate_span_columns(name, &offsets, &lengths)
+        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+    Ok(offsets
         .into_iter()
         .zip(lengths)
-        .map(|(offset, length)| {
-            if length < 0 {
-                return Err(DataFusionError::Execution(format!(
-                    "native histogram {name} span has negative length {length}"
-                )));
-            }
-            Ok(Span { offset, length })
-        })
-        .collect()
+        .map(|(offset, length)| Span { offset, length })
+        .collect())
 }
 
 fn check_span_bucket_count(spans: &[Span], buckets: usize, name: &str) -> DfResult<()> {

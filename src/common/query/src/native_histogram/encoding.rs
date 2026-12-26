@@ -19,13 +19,10 @@ use api::prom_store::remote;
 use api::v1::value::ValueData;
 use api::v1::{ColumnSchema, ListValue, SemanticType, Value};
 use datafusion_common::arrow::array::{Array, StructArray};
-use datafusion_common::arrow::datatypes::{
-    Float64Type, Int32Type, Int64Type, TimestampMillisecondType,
-};
 use snafu::{Snafu, ensure};
 
 use crate::native_histogram::{
-    self, CUSTOM_BUCKETS_SCHEMA, MAX_EXPONENTIAL_SCHEMA, NATIVE_HISTOGRAM_FIELD_NAMES,
+    CUSTOM_BUCKETS_SCHEMA, MAX_EXPONENTIAL_SCHEMA, NATIVE_HISTOGRAM_FIELD_NAMES, StoredHistogram,
     exponential_overflow_bucket_index, native_histogram_value_type,
 };
 use crate::prelude::greptime_native_histogram;
@@ -155,14 +152,6 @@ pub fn decode_native_histogram_for_remote_read(
     row: usize,
     timestamp: i64,
 ) -> Result<Option<remote::Histogram>> {
-    use crate::native_histogram::{
-        COUNT_F64_FIELD, COUNT_I64_FIELD, CUSTOM_VALUES_FIELD, NEGATIVE_BUCKETS_F64_FIELD,
-        NEGATIVE_BUCKETS_I64_FIELD, NEGATIVE_SPAN_LENGTHS_FIELD, NEGATIVE_SPAN_OFFSETS_FIELD,
-        POSITIVE_BUCKETS_F64_FIELD, POSITIVE_BUCKETS_I64_FIELD, POSITIVE_SPAN_LENGTHS_FIELD,
-        POSITIVE_SPAN_OFFSETS_FIELD, RESET_HINT_FIELD, SCHEMA_FIELD, START_TIMESTAMP_FIELD,
-        SUM_FIELD, ZERO_COUNT_F64_FIELD, ZERO_COUNT_I64_FIELD, ZERO_THRESHOLD_FIELD,
-    };
-
     ensure!(
         row < array.len(),
         NativeHistogramSnafu {
@@ -172,170 +161,168 @@ pub fn decode_native_histogram_for_remote_read(
     if array.is_null(row) {
         return Ok(None);
     }
-    let invalid_field = |error| NativeHistogramError {
+    let stored = StoredHistogram::read(array, row).map_err(|error| NativeHistogramError {
         message: format!("invalid stored native histogram: {error}"),
-    };
-    let read_spans = |name, offsets, lengths| -> Result<Vec<remote::BucketSpan>> {
-        let offsets = native_histogram::list_values::<Int32Type>(array, offsets, row)
-            .map_err(invalid_field)?;
-        let lengths = native_histogram::list_values::<Int32Type>(array, lengths, row)
-            .map_err(invalid_field)?;
-        native_histogram::read_spans(offsets, lengths, name)
-            .map_err(invalid_field)?
+    })?;
+    stored.validate()?;
+    let spans = |offsets: Vec<i32>, lengths: Vec<i32>| {
+        offsets
             .into_iter()
-            .map(|span| {
-                Ok(remote::BucketSpan {
-                    offset: span.offset,
-                    length: u32::try_from(span.length).map_err(|_| NativeHistogramError {
-                        message: format!("native histogram {name} span length is negative"),
-                    })?,
-                })
+            .zip(lengths)
+            .map(|(offset, length)| remote::BucketSpan {
+                offset,
+                // Nonnegative lengths were checked by validate().
+                length: length as u32,
             })
             .collect()
     };
     let mut histogram = remote::Histogram {
-        schema: native_histogram::required_primitive::<Int32Type>(array, SCHEMA_FIELD, row)
-            .map_err(invalid_field)?,
-        zero_threshold: native_histogram::required_primitive::<Float64Type>(
-            array,
-            ZERO_THRESHOLD_FIELD,
-            row,
-        )
-        .map_err(invalid_field)?,
-        sum: native_histogram::required_primitive::<Float64Type>(array, SUM_FIELD, row)
-            .map_err(invalid_field)?,
-        reset_hint: native_histogram::required_primitive::<Int32Type>(array, RESET_HINT_FIELD, row)
-            .map_err(invalid_field)?,
-        custom_values: native_histogram::list_values::<Float64Type>(
-            array,
-            CUSTOM_VALUES_FIELD,
-            row,
-        )
-        .map_err(invalid_field)?,
-        positive_spans: read_spans(
-            "positive",
-            POSITIVE_SPAN_OFFSETS_FIELD,
-            POSITIVE_SPAN_LENGTHS_FIELD,
-        )?,
-        negative_spans: read_spans(
-            "negative",
-            NEGATIVE_SPAN_OFFSETS_FIELD,
-            NEGATIVE_SPAN_LENGTHS_FIELD,
-        )?,
+        schema: stored.schema,
+        zero_threshold: stored.zero_threshold,
+        sum: stored.sum,
+        reset_hint: stored.reset_hint,
+        custom_values: stored.custom_values,
+        positive_spans: spans(stored.positive_span_offsets, stored.positive_span_lengths),
+        negative_spans: spans(stored.negative_span_offsets, stored.negative_span_lengths),
         timestamp,
         ..Default::default()
     };
-    // Validate the stored child even though the sampled wire format cannot carry it.
-    native_histogram::optional_primitive::<TimestampMillisecondType>(
-        array,
-        START_TIMESTAMP_FIELD,
-        row,
-    )
-    .map_err(invalid_field)?;
-    let count_i64 = native_histogram::optional_primitive::<Int64Type>(array, COUNT_I64_FIELD, row)
-        .map_err(invalid_field)?;
-    let count_f64 =
-        native_histogram::optional_primitive::<Float64Type>(array, COUNT_F64_FIELD, row)
-            .map_err(invalid_field)?;
-    let zero_i64 =
-        native_histogram::optional_primitive::<Int64Type>(array, ZERO_COUNT_I64_FIELD, row)
-            .map_err(invalid_field)?;
-    let zero_f64 =
-        native_histogram::optional_primitive::<Float64Type>(array, ZERO_COUNT_F64_FIELD, row)
-            .map_err(invalid_field)?;
-    let positive_i64 =
-        native_histogram::list_values::<Int64Type>(array, POSITIVE_BUCKETS_I64_FIELD, row)
-            .map_err(invalid_field)?;
-    let negative_i64 =
-        native_histogram::list_values::<Int64Type>(array, NEGATIVE_BUCKETS_I64_FIELD, row)
-            .map_err(invalid_field)?;
-    let positive_f64 =
-        native_histogram::list_values::<Float64Type>(array, POSITIVE_BUCKETS_F64_FIELD, row)
-            .map_err(invalid_field)?;
-    let negative_f64 =
-        native_histogram::list_values::<Float64Type>(array, NEGATIVE_BUCKETS_F64_FIELD, row)
-            .map_err(invalid_field)?;
+    if let Some(count) = stored.count_i64 {
+        histogram.count = Some(remote::histogram::Count::CountInt(count as u64));
+        histogram.zero_count = Some(remote::histogram::ZeroCount::ZeroCountInt(
+            stored.zero_count_i64.unwrap_or_default() as u64,
+        ));
+        histogram.positive_deltas = bucket_deltas_from_counts(&stored.positive_buckets_i64)?;
+        histogram.negative_deltas = bucket_deltas_from_counts(&stored.negative_buckets_i64)?;
+    } else {
+        histogram.count = stored.count_f64.map(remote::histogram::Count::CountFloat);
+        histogram.zero_count = Some(remote::histogram::ZeroCount::ZeroCountFloat(
+            stored.zero_count_f64.unwrap_or_default(),
+        ));
+        histogram.positive_counts = stored.positive_buckets_f64;
+        histogram.negative_counts = stored.negative_buckets_f64;
+    }
+    Ok(Some(histogram))
+}
 
-    let (zero_count_is_zero, positive_len, negative_len) = match (count_i64, count_f64) {
-        (Some(count), None) => {
-            ensure!(
-                zero_f64.is_none() && positive_f64.is_empty() && negative_f64.is_empty(),
-                NativeHistogramSnafu {
-                    message: "integer native histogram has populated float fields"
-                }
-            );
-            let count = u64::try_from(count).map_err(|_| NativeHistogramError {
-                message: "native histogram integer count is negative".to_string(),
-            })?;
-            let zero_count =
-                u64::try_from(zero_i64.unwrap_or_default()).map_err(|_| NativeHistogramError {
-                    message: "native histogram integer zero_count is negative".to_string(),
-                })?;
-            validate_integer_native_histogram_counts(
-                count,
-                zero_count,
-                histogram.sum,
-                &positive_i64,
-                &negative_i64,
-            )?;
-            histogram.count = Some(remote::histogram::Count::CountInt(count));
-            histogram.zero_count = Some(remote::histogram::ZeroCount::ZeroCountInt(zero_count));
-            histogram.positive_deltas = bucket_deltas_from_counts(&positive_i64)?;
-            histogram.negative_deltas = bucket_deltas_from_counts(&negative_i64)?;
-            (zero_count == 0, positive_i64.len(), negative_i64.len())
-        }
-        (None, Some(count)) => {
-            ensure!(
-                zero_i64.is_none() && positive_i64.is_empty() && negative_i64.is_empty(),
-                NativeHistogramSnafu {
-                    message: "float native histogram has populated integer fields"
-                }
-            );
-            let zero_count = zero_f64.unwrap_or_default();
-            validate_float_native_histogram_counts(
-                count,
-                zero_count,
-                &positive_f64,
-                &negative_f64,
-            )?;
-            histogram.count = Some(remote::histogram::Count::CountFloat(count));
-            histogram.zero_count = Some(remote::histogram::ZeroCount::ZeroCountFloat(zero_count));
-            histogram.positive_counts = positive_f64;
-            histogram.negative_counts = negative_f64;
-            (
-                zero_count == 0.0,
-                histogram.positive_counts.len(),
-                histogram.negative_counts.len(),
+fn checked_spans<'a>(
+    name: &str,
+    offsets: &'a [i32],
+    lengths: &'a [i32],
+) -> Result<impl ExactSizeIterator<Item = (i32, u32)> + Clone + 'a> {
+    validate_span_columns(name, offsets, lengths)?;
+    Ok(offsets
+        .iter()
+        .copied()
+        .zip(lengths.iter().map(|&length| length as u32)))
+}
+
+pub(crate) fn validate_span_columns(name: &str, offsets: &[i32], lengths: &[i32]) -> Result<()> {
+    ensure!(
+        offsets.len() == lengths.len(),
+        NativeHistogramSnafu {
+            message: format!(
+                "native histogram {name} span offsets and lengths mismatch: {} vs {}",
+                offsets.len(),
+                lengths.len()
             )
         }
-        _ => {
-            return NativeHistogramSnafu {
-                message: "stored native histogram must have exactly one populated count family",
-            }
-            .fail();
+    );
+    ensure!(
+        lengths.iter().all(|&length| length >= 0),
+        NativeHistogramSnafu {
+            message: format!("native histogram {name} span has negative length")
         }
-    };
-    validate_native_histogram_layout(
-        histogram.schema,
-        histogram.zero_threshold,
-        zero_count_is_zero,
-        &histogram.custom_values,
-        (
-            histogram
-                .positive_spans
-                .iter()
-                .map(|s| (s.offset, s.length)),
-            positive_len,
-        ),
-        (
-            histogram
-                .negative_spans
-                .iter()
-                .map(|s| (s.offset, s.length)),
-            negative_len,
-        ),
-    )?;
-    Ok(Some(histogram))
+    );
+    Ok(())
+}
+
+impl StoredHistogram {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let counts = (self.count_i64, self.count_f64);
+        let (zero_count_is_zero, positive_len, negative_len) =
+            match counts {
+                (Some(count), None) => {
+                    ensure!(
+                        self.zero_count_f64.is_none()
+                            && self.positive_buckets_f64.is_empty()
+                            && self.negative_buckets_f64.is_empty(),
+                        NativeHistogramSnafu {
+                            message: "integer native histogram has populated float fields"
+                        }
+                    );
+                    let count = u64::try_from(count).map_err(|_| NativeHistogramError {
+                        message: "native histogram integer count is negative".to_string(),
+                    })?;
+                    let zero_count = u64::try_from(self.zero_count_i64.unwrap_or_default())
+                        .map_err(|_| NativeHistogramError {
+                            message: "native histogram integer zero_count is negative".to_string(),
+                        })?;
+                    validate_integer_native_histogram_counts(
+                        count,
+                        zero_count,
+                        self.sum,
+                        &self.positive_buckets_i64,
+                        &self.negative_buckets_i64,
+                    )?;
+                    (
+                        zero_count == 0,
+                        self.positive_buckets_i64.len(),
+                        self.negative_buckets_i64.len(),
+                    )
+                }
+                (None, Some(count)) => {
+                    ensure!(
+                        self.zero_count_i64.is_none()
+                            && self.positive_buckets_i64.is_empty()
+                            && self.negative_buckets_i64.is_empty(),
+                        NativeHistogramSnafu {
+                            message: "float native histogram has populated integer fields"
+                        }
+                    );
+                    let zero_count = self.zero_count_f64.unwrap_or_default();
+                    validate_float_native_histogram_counts(
+                        count,
+                        zero_count,
+                        &self.positive_buckets_f64,
+                        &self.negative_buckets_f64,
+                    )?;
+                    (
+                        zero_count == 0.0,
+                        self.positive_buckets_f64.len(),
+                        self.negative_buckets_f64.len(),
+                    )
+                }
+                _ => {
+                    return NativeHistogramSnafu {
+                    message: "stored native histogram must have exactly one populated count family",
+                }
+                .fail();
+                }
+            };
+        validate_native_histogram_layout(
+            self.schema,
+            self.zero_threshold,
+            zero_count_is_zero,
+            &self.custom_values,
+            (
+                checked_spans(
+                    "positive",
+                    &self.positive_span_offsets,
+                    &self.positive_span_lengths,
+                )?,
+                positive_len,
+            ),
+            (
+                checked_spans(
+                    "negative",
+                    &self.negative_span_offsets,
+                    &self.negative_span_lengths,
+                )?,
+                negative_len,
+            ),
+        )
+    }
 }
 
 fn bucket_deltas_from_counts(counts: &[i64]) -> Result<Vec<i64>> {
@@ -852,13 +839,11 @@ mod tests {
             };
             let array = stored(&histogram);
             assert_eq!(
-                native_histogram::list_values::<Int64Type>(&array, POSITIVE_BUCKETS_I64_FIELD, 0)
-                    .unwrap(),
+                list_values::<Int64Type>(&array, POSITIVE_BUCKETS_I64_FIELD, 0).unwrap(),
                 vec![1, 3, 2]
             );
             assert_eq!(
-                native_histogram::list_values::<Int64Type>(&array, NEGATIVE_BUCKETS_I64_FIELD, 0)
-                    .unwrap(),
+                list_values::<Int64Type>(&array, NEGATIVE_BUCKETS_I64_FIELD, 0).unwrap(),
                 vec![1, 3, 2]
             );
             let decoded = decode_native_histogram_for_remote_read(&array, 0, -2)
