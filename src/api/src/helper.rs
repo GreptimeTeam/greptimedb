@@ -981,11 +981,6 @@ pub fn encode_json_value(value: JsonValue) -> v1::JsonValue {
     helper(value.into_variant())
 }
 
-fn decode_json_value(value: &v1::JsonValue) -> JsonValueRef<'_> {
-    let (variant, json_type) = decode_json_value_parts(value);
-    JsonValueRef::new_with_type(variant, json_type)
-}
-
 /// Decodes a JSON value without the native type that [pb_value_to_value_ref] attaches to it.
 pub fn decode_json_variant(value: &v1::JsonValue) -> JsonVariantRef<'_> {
     let Some(value) = &value.value else {
@@ -1012,6 +1007,11 @@ pub fn decode_json_variant(value: &v1::JsonValue) -> JsonVariantRef<'_> {
         ),
         json_value::Value::Variant(x) => x.as_slice().into(),
     }
+}
+
+fn decode_json_value(value: &v1::JsonValue) -> JsonValueRef<'_> {
+    let (variant, json_type) = decode_json_value_parts(value);
+    JsonValueRef::new_with_type(variant, json_type)
 }
 
 fn decode_json_value_parts(value: &v1::JsonValue) -> (JsonVariantRef<'_>, JsonNativeType) {
