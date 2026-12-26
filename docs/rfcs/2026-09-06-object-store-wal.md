@@ -202,10 +202,12 @@ renewal. Release records remain available for a later batch, while their current
 waiters fail. An admission that would wait for upload capacity fails immediately
 while expired; ordinary admissions continue to rely on the region write lease.
 The same holds for a `durable` append that would wait for the bytes of pending
-appends, and one that already waits when the lease expires fails within one
-flush interval, although issued uploads keep their bytes until they finish. An
-expiry the store observed fails it even if the permission is back before the
-append gets its bytes.
+appends. One that already waits fails when the store fails its batches for the
+expiry, as the append held back for upload capacity does, even if the permission
+is back before it gets its bytes. Otherwise it fails within one flush interval
+while the lease stays expired, although issued uploads keep their bytes until
+they finish. A lease that is back before either happens fails no waiting append,
+as it fails no batch.
 
 The datanode keeps the heartbeat running until the object-store WAL stops, then
 closes the heartbeat and regions. If the lease expires during shutdown, the WAL

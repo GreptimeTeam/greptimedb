@@ -177,8 +177,9 @@ pub struct ObjectStoreLogStore {
     /// Bytes the `durable` appends may hold, see [`MAX_PENDING_APPEND_BYTES`].
     /// Closed once the store is stopped or records a terminal error.
     append_budget: Arc<Semaphore>,
-    /// How often the actor found the I/O permission unavailable. A change
-    /// fails the appends that wait for the budget.
+    /// How often the actor failed its unindexed work for lack of the I/O
+    /// permission. A change fails the appends that wait for the budget, as
+    /// the expiry fails the append the actor holds back.
     lease_expirations: Arc<AtomicU64>,
     append_tx: mpsc::Sender<QueuedAppend>,
     #[cfg(any(test, feature = "testing"))]
@@ -805,8 +806,9 @@ impl ObjectStoreLogStore {
     /// Takes the bytes of `entries` from the append budget, or the whole budget
     /// when they exceed it, and waits while the pending appends leave too
     /// little of it. A wait fails once the store is stopped or records a
-    /// terminal error, and at once or within a flush interval while the store
-    /// lacks the I/O permission or once the actor observed that it did.
+    /// terminal error, at once or within a flush interval while the store
+    /// lacks the I/O permission, and once the actor failed its unindexed work
+    /// for lack of it.
     async fn charge_append(&self, entries: &[Entry]) -> Result<Arc<AppendCharge>> {
         let requested = entries.iter().map(Entry::estimated_size).sum::<usize>();
         let charged = requested.min(MAX_PENDING_APPEND_BYTES) as u32;
