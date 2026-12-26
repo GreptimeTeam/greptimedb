@@ -1922,6 +1922,8 @@ impl Actor {
                             self.start_deletes();
                         }
                     }
+                    // A history can stall after the last object was indexed.
+                    self.warn_long_history();
                 }
                 Some((object_seq, result)) = self.creates.next(), if !self.creates.is_empty() => {
                     self.on_create_completed(object_seq, result);
@@ -10854,6 +10856,52 @@ mod tests {
             assert_eq!(None, actor.long_history_warned_at);
         })
         .await;
+        store.stop().await.unwrap();
+    }
+
+    /// Waits for a warning about a long history other than the one at
+    /// `previous` and returns its time.
+    async fn next_long_history_warning(
+        store: &ObjectStoreLogStore,
+        previous: Option<Instant>,
+    ) -> Instant {
+        timeout(WAIT, async {
+            loop {
+                let warned_at = inspect_actor(store, |actor| actor.long_history_warned_at).await;
+                if warned_at != previous
+                    && let Some(warned_at) = warned_at
+                {
+                    return warned_at;
+                }
+                tokio::time::sleep(MIN_FLUSH_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_store_warns_about_a_long_history_after_writes_stop() {
+        let _serialized = SERIALIZED.lock().await;
+        // The actor ticks every 10 ms, and no object follows the first.
+        let store = open(memory_store(), &config(MIN_FLUSH_INTERVAL, 1)).await;
+        append_regions(&store, 8).await;
+        inspect_actor(&store, |actor| {
+            assert_eq!(None, actor.long_history_warned_at);
+            actor.long_history_clock_offset = LONG_HISTORY_STALL;
+        })
+        .await;
+        let warned_at = next_long_history_warning(&store, None).await;
+
+        // Within the minute no check warns again.
+        inspect_actor(&store, move |actor| {
+            actor.warn_long_history();
+            assert_eq!(Some(warned_at), actor.long_history_warned_at);
+            actor.long_history_clock_offset += FAILING_LOG_INTERVAL;
+        })
+        .await;
+        let again = next_long_history_warning(&store, Some(warned_at)).await;
+        assert!(again >= warned_at + FAILING_LOG_INTERVAL);
         store.stop().await.unwrap();
     }
 
