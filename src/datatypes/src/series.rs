@@ -147,10 +147,11 @@ impl SeriesLabelBatch {
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
         let arc_header = 2 * std::mem::size_of::<usize>();
-        let row_views = self
-            .batch
-            .num_rows()
-            .saturating_mul(std::mem::size_of::<BatchLabels>() + arc_header);
+        let rows = self.batch.num_rows();
+        let row_views = rows.saturating_mul(std::mem::size_of::<BatchLabels>() + arc_header);
+        // Vec-to-Arc conversion may temporarily retain both label arrays.
+        let per_value =
+            2 * std::mem::size_of::<Label>() + arc_header + std::mem::align_of::<usize>();
         let mut bytes = self
             .batch
             .get_array_memory_size()
@@ -163,17 +164,20 @@ impl SeriesLabelBatch {
             .saturating_add(row_views);
         for (name, column) in &self.columns {
             bytes = bytes.saturating_add(name.len() + arc_header);
-            for row in 0..self.batch.num_rows() {
+            let array = self.batch.column(*column).as_any();
+            if let Some(dict) = array.downcast_ref::<DictionaryArray<UInt32Type>>()
+                && let Some(values) = dict.values().as_any().downcast_ref::<StringArray>()
+            {
+                bytes = bytes.saturating_add(sum_dictionary_label_bytes(dict, values, per_value));
+                continue;
+            }
+            for row in 0..rows {
                 if let Some(value) = self.value(*column, row) {
-                    // Vec-to-Arc conversion may temporarily retain both label arrays.
-                    bytes = bytes
-                        .saturating_add(2 * std::mem::size_of::<Label>())
-                        .saturating_add(value.len())
-                        .saturating_add(arc_header + std::mem::align_of::<usize>());
+                    bytes = bytes.saturating_add(per_value).saturating_add(value.len());
                 }
             }
         }
-        bytes.saturating_add(self.batch.num_rows().saturating_mul(arc_header))
+        bytes.saturating_add(rows.saturating_mul(arc_header))
     }
 
     fn value(&self, column: usize, row: usize) -> Option<&str> {
@@ -187,6 +191,34 @@ impl SeriesLabelBatch {
         };
         (!strings.is_null(row)).then(|| strings.value(row))
     }
+}
+
+/// Sums [`SeriesLabelBatch::estimated_size`]'s label reservation for a dictionary column over
+/// the rows that resolve to a value, charging `per_value` once per such row plus its byte length.
+fn sum_dictionary_label_bytes(
+    dict: &DictionaryArray<UInt32Type>,
+    values: &StringArray,
+    per_value: usize,
+) -> usize {
+    let keys = dict.keys();
+    let key_nulls = keys.nulls();
+    let value_nulls = values.nulls();
+    let offsets = values.value_offsets();
+    let mut count = 0usize;
+    let mut total = 0usize;
+    for (row, &key) in keys.values().iter().enumerate() {
+        // A null key's physical slot need not be a valid dictionary index.
+        if key_nulls.is_some_and(|nulls| nulls.is_null(row)) {
+            continue;
+        }
+        let key = key as usize;
+        if value_nulls.is_some_and(|nulls| nulls.is_null(key)) {
+            continue;
+        }
+        count += 1;
+        total = total.saturating_add((offsets[key + 1] - offsets[key]) as usize);
+    }
+    count.saturating_mul(per_value).saturating_add(total)
 }
 
 #[derive(Clone, Debug)]
