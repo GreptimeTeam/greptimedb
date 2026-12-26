@@ -183,10 +183,6 @@ impl ExecutionPlan for MergeSortExec {
         vec![Some(OrderingRequirements::from(self.inner.expr().clone()))]
     }
 
-    fn maintains_input_order(&self) -> Vec<bool> {
-        self.inner.maintains_input_order()
-    }
-
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         self.inner.children()
     }
@@ -536,7 +532,8 @@ mod tests {
         );
         assert_eq!(
             merge_sort.maintains_input_order(),
-            bare_spm.maintains_input_order()
+            vec![false],
+            "merging on one key cannot preserve a refined child ordering"
         );
     }
 

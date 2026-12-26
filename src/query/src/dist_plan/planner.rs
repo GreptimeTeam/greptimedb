@@ -125,11 +125,16 @@ impl ExtensionPlanner for MergeSortExtensionPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(merge_sort) = node.as_any().downcast_ref::<MergeSortLogicalPlan>() {
             if let LogicalPlan::Extension(ext) = &merge_sort.input.as_ref()
-                && ext
+                && (ext
                     .node
                     .as_any()
                     .downcast_ref::<MergeScanLogicalPlan>()
                     .is_some()
+                    || ext
+                        .node
+                        .as_any()
+                        .downcast_ref::<MaterializeBroadcastJoin>()
+                        .is_some())
             {
                 let input = physical_inputs.first().cloned().ok_or_else(|| {
                     DataFusionError::Internal(

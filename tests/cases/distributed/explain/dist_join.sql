@@ -211,6 +211,20 @@ WHERE p.p_id < 200
 GROUP BY b.b_id
 ORDER BY b.b_id;
 
+-- A nested TopK: the two probe regions hold the tied `p_key = 10` rows `p_id` 2 and 101, the
+-- inner `LIMIT 2` returns one from each, and the outer sort breaks the tie on `p_id` descending.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p_key, p_id
+FROM (
+    SELECT p.p_key, p.p_id
+    FROM dist_join_probe p INNER JOIN dist_join_build b
+    ON p.p_key = b.b_key
+    WHERE p.p_id IN (2, 101) AND b.b_id = 1
+    ORDER BY p.p_key ASC
+    LIMIT 2
+) t
+ORDER BY p_key ASC, p_id DESC;
+
 
 
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
@@ -264,6 +278,36 @@ FROM dist_join_build b RIGHT JOIN dist_join_probe p
 ON b.b_key = p.p_key AND p.p_val + b.b_val > 105
 WHERE p.p_id < 200
 ORDER BY p.p_val, p.p_id, b.b_val, b.b_id;
+
+-- A bounded sort above the broadcast join keeps an independent local TopK in every probe
+-- region: each region returns its first `offset + limit` rows and the frontend sort, limit and
+-- offset merge them. The NULLS FIRST order puts the unmatched probe rows first, and the offset
+-- window spans the probe region of `p_id = 101` and the region of `p_id < 100`.
+-- This EXPLAIN uses a wider bound than the result query below: a fetch of 12 exceeds the ten
+-- joined rows, so both streams drain and their terminal metrics are reported.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (-+) -
+-- SQLNESS REPLACE (\s\s+) _
+-- SQLNESS REPLACE (RoundRobinBatch.*) REDACTED
+-- SQLNESS REPLACE (peers.*) REDACTED
+-- SQLNESS REPLACE (SeqScan:.*) SeqScan
+-- SQLNESS REPLACE (metrics=.*) REDACTED
+EXPLAIN ANALYZE VERBOSE SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.b_id ASC NULLS FIRST, p.p_val ASC, p.p_id ASC
+LIMIT 10 OFFSET 2;
+
+-- The merged local TopKs return the global rows of the offset window: the unmatched probe row
+-- `p_id = 3`, followed by the `b_id = 1` rows of the probe rows `p_id` 2, 101 and 6.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p.p_id, p.p_key, p.p_val, b.b_id, b.b_key, b.b_val
+FROM dist_join_probe p LEFT JOIN dist_join_build b
+ON p.p_key = b.b_key AND p.p_val + b.b_val > 105
+WHERE p.p_id < 200
+ORDER BY b.b_id ASC NULLS FIRST, p.p_val ASC, p.p_id ASC
+LIMIT 4 OFFSET 2;
 
 DROP TABLE dist_join_probe;
 

@@ -729,7 +729,129 @@ impl DatafusionQueryEngine {
             // columns of both tables, so a region cannot tell which side a pushed filter names
             // when both sides share a column name, and resolving it by name would silently drop
             // valid rows.
-            let outer = MaterializeBroadcastJoin::new(
+            /// Copies the bounded local sort of `sort` above the remote join of `broadcast`, so
+            /// each probe region keeps only its local TopK while the frontend sort, projection
+            /// and limit still apply the global result.
+            fn local_topk_over_broadcast(
+                sort: &datafusion_expr::Sort,
+                broadcast: &MaterializeBroadcastJoin,
+            ) -> Option<LogicalPlan> {
+                let fetch = sort.fetch?;
+                if fetch == 0 || i64::try_from(fetch).is_err() || sort.expr.is_empty() {
+                    return None;
+                }
+
+                let (alias, input) = match sort.input.as_ref() {
+                    LogicalPlan::SubqueryAlias(alias) => (Some(alias), alias.input.as_ref()),
+                    input => (None, input),
+                };
+                let (projection, node) = match input {
+                    LogicalPlan::Extension(extension) => (
+                        None,
+                        extension
+                            .node
+                            .as_any()
+                            .downcast_ref::<MaterializeBroadcastJoin>()?,
+                    ),
+                    LogicalPlan::Projection(projection) => {
+                        let LogicalPlan::Extension(extension) = projection.input.as_ref() else {
+                            return None;
+                        };
+                        (
+                            Some(projection),
+                            extension
+                                .node
+                                .as_any()
+                                .downcast_ref::<MaterializeBroadcastJoin>()?,
+                        )
+                    }
+                    _ => return None,
+                };
+                if node != broadcast {
+                    return None;
+                }
+
+                let remote_schema = node.remote_input().schema();
+                if node.schema().as_ref() != remote_schema.as_ref() {
+                    return None;
+                }
+                let projection_sources = match projection {
+                    Some(projection) => {
+                        let mut sources = Vec::with_capacity(projection.expr.len());
+                        for expr in &projection.expr {
+                            let mut expr = expr;
+                            while let datafusion_expr::Expr::Alias(alias) = expr {
+                                expr = alias.expr.as_ref();
+                            }
+                            let datafusion_expr::Expr::Column(column) = expr else {
+                                return None;
+                            };
+                            sources.push(projection.input.schema().maybe_index_of_column(column)?);
+                        }
+                        Some(sources)
+                    }
+                    None => None,
+                };
+
+                let sort_schema = sort.input.schema();
+                let remote_columns = remote_schema.columns();
+                let mut exprs = Vec::with_capacity(sort.expr.len());
+                for sort_expr in &sort.expr {
+                    let datafusion_expr::Expr::Column(column) = &sort_expr.expr else {
+                        return None;
+                    };
+                    let index = sort_schema.maybe_index_of_column(column)?;
+                    let index = match &projection_sources {
+                        Some(sources) => *sources.get(index)?,
+                        None => index,
+                    };
+                    let remote_column = remote_columns.get(index)?.clone();
+                    exprs.push(
+                        sort_expr
+                            .clone()
+                            .with_expr(datafusion_expr::Expr::Column(remote_column)),
+                    );
+                }
+
+                // The Substrait producer emits `Sort.fetch` as a fetch over the sort and the
+                // region decodes it as a limit over the sort.
+                let remote_input = node.remote_input();
+                let sorted_remote = LogicalPlan::Sort(datafusion_expr::Sort {
+                    expr: exprs.clone(),
+                    input: Arc::new(remote_input.clone()),
+                    fetch: Some(fetch),
+                });
+                let updated = MaterializeBroadcastJoin::new(
+                    sorted_remote,
+                    node.build_input().clone(),
+                    node.probe_routing().clone(),
+                );
+                let merge = crate::dist_plan::MergeSortLogicalPlan::new(
+                    Arc::new(updated.into_logical_plan()),
+                    exprs,
+                    Some(fetch),
+                )
+                .into_logical_plan();
+                let input = match projection {
+                    Some(projection) => {
+                        let mut projection = projection.clone();
+                        projection.input = Arc::new(merge);
+                        LogicalPlan::Projection(projection)
+                    }
+                    None => merge,
+                };
+                let input = match alias {
+                    Some(alias) => {
+                        let mut alias = alias.clone();
+                        alias.input = Arc::new(input);
+                        LogicalPlan::SubqueryAlias(alias)
+                    }
+                    None => input,
+                };
+                Some(input)
+            }
+
+            let broadcast = MaterializeBroadcastJoin::new(
                 remote_input,
                 build_plan,
                 probe.merge_scan.input().clone(),
@@ -737,7 +859,7 @@ impl DatafusionQueryEngine {
 
             struct Replace {
                 original: Join,
-                replacement: LogicalPlan,
+                broadcast: MaterializeBroadcastJoin,
             }
             impl TreeNodeRewriter for Replace {
                 type Node = LogicalPlan;
@@ -748,7 +870,12 @@ impl DatafusionQueryEngine {
                     if let LogicalPlan::Join(join) = &plan
                         && *join == self.original
                     {
-                        return Ok(Transformed::yes(self.replacement.clone()));
+                        return Ok(Transformed::yes(self.broadcast.clone().into_logical_plan()));
+                    }
+                    if let LogicalPlan::Sort(sort) = &plan
+                        && let Some(updated) = local_topk_over_broadcast(sort, &self.broadcast)
+                    {
+                        return Ok(Transformed::yes(updated));
                     }
                     Ok(Transformed::no(plan))
                 }
@@ -756,7 +883,7 @@ impl DatafusionQueryEngine {
             return Ok(optimized_plan
                 .rewrite(&mut Replace {
                     original: original_join,
-                    replacement: outer.into_logical_plan(),
+                    broadcast,
                 })?
                 .data);
         }
@@ -6291,6 +6418,313 @@ mod tests {
                     materialized.display_indent()
                 );
             }
+        }
+    }
+
+    /// The bounded local sort of a query is copied above the remote join of the broadcast stage,
+    /// so each probe region keeps its own TopK while the frontend sort, projection and limit keep
+    /// applying the global result.
+    #[tokio::test]
+    async fn test_materialize_broadcast_pushes_local_topk_into_remote_join() {
+        common_telemetry::init_default_ut_logging();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let join = merge_scan_join_plan(None);
+        let build_boundary = merge_scan_boundary("build", BUILD_TABLE_ID, "build");
+        let probe_routing = dist_join_test_scan("probe", PROBE_TABLE_ID, "probe");
+
+        let direct_keys = vec![
+            col("probe.number").sort(true, false),
+            col("build.host").sort(false, true),
+        ];
+        let direct_sort = LogicalPlanBuilder::from(join.clone())
+            .sort_with_limit(direct_keys.clone(), Some(5))
+            .unwrap()
+            .build()
+            .unwrap();
+        let (ctx, stats) = broadcast_ctx(query_engine);
+        let materialized = query_engine
+            .maybe_materialize_broadcast(direct_sort.clone(), &ctx, Some(&stats))
+            .await
+            .unwrap();
+        let broadcast = assert_materialized_broadcast(&materialized);
+        assert_eq!(&build_boundary, broadcast.build_input());
+        assert_eq!(&probe_routing, broadcast.probe_routing());
+        assert_eq!(
+            direct_sort.schema().as_ref(),
+            materialized.schema().as_ref(),
+            "the rewrite keeps the output schema of the sorted join"
+        );
+
+        let LogicalPlan::Extension(merge) = &materialized else {
+            panic!(
+                "the frontend sort is the merge sort of the broadcast stage, got:\n{}",
+                materialized.display_indent()
+            )
+        };
+        let merge_sort = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeSortLogicalPlan>()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the frontend sort is the merge sort of the broadcast stage, got:\n{}",
+                    materialized.display_indent()
+                )
+            });
+        assert_eq!(Some(5), merge_sort.fetch);
+        assert_eq!(direct_keys, merge_sort.expr);
+
+        let LogicalPlan::Sort(remote_sort) = broadcast.remote_input() else {
+            panic!(
+                "the remote join carries the local TopK, got:\n{}",
+                broadcast.remote_input().display_indent()
+            )
+        };
+        assert_eq!(Some(5), remote_sort.fetch);
+        assert_eq!(2, remote_sort.expr.len());
+        assert!(remote_sort.expr[0].asc && !remote_sort.expr[0].nulls_first);
+        assert!(!remote_sort.expr[1].asc && remote_sort.expr[1].nulls_first);
+        let remote_columns = remote_sort.input.schema().columns();
+        assert_eq!(
+            datafusion_expr::Expr::Column(remote_columns[0].clone()),
+            remote_sort.expr[0].expr
+        );
+        assert_eq!(
+            datafusion_expr::Expr::Column(remote_columns[3].clone()),
+            remote_sort.expr[1].expr
+        );
+        assert_eq!(
+            "number",
+            remote_sort.input.schema().field(0).name().as_str()
+        );
+        assert_eq!("host", remote_sort.input.schema().field(3).name().as_str());
+
+        let projected = LogicalPlanBuilder::from(join)
+            .project(vec![
+                col("probe.host").alias("h"),
+                col("probe.number").alias("n"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        let projected_keys = vec![col("h").sort(true, true), col("n").sort(false, false)];
+        let projected_sort = LogicalPlanBuilder::from(projected.clone())
+            .sort_with_limit(projected_keys, Some(5))
+            .unwrap()
+            .build()
+            .unwrap();
+        let materialized = query_engine
+            .maybe_materialize_broadcast(projected_sort, &ctx, Some(&stats))
+            .await
+            .unwrap();
+        let broadcast = assert_materialized_broadcast(&materialized);
+        let LogicalPlan::Projection(original_projection) = &projected else {
+            panic!("the fixture projects the join")
+        };
+        let LogicalPlan::Projection(front_projection) = &materialized else {
+            panic!(
+                "the frontend projection stays above the broadcast stage, got:\n{}",
+                materialized.display_indent()
+            )
+        };
+        assert_eq!(original_projection.expr, front_projection.expr);
+        assert_eq!(original_projection.schema, front_projection.schema);
+        let LogicalPlan::Extension(merge) = front_projection.input.as_ref() else {
+            panic!(
+                "the frontend projection sits above the merge sort, got:\n{}",
+                materialized.display_indent()
+            )
+        };
+        let merge_sort = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeSortLogicalPlan>()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the frontend projection sits above the merge sort, got:\n{}",
+                    materialized.display_indent()
+                )
+            });
+        assert_eq!(Some(5), merge_sort.fetch);
+
+        let LogicalPlan::Sort(remote_sort) = broadcast.remote_input() else {
+            panic!(
+                "the projected remote join carries the local TopK, got:\n{}",
+                broadcast.remote_input().display_indent()
+            )
+        };
+        assert_eq!(Some(5), remote_sort.fetch);
+        assert_eq!(merge_sort.expr, remote_sort.expr);
+        assert!(remote_sort.expr[0].asc && remote_sort.expr[0].nulls_first);
+        assert!(!remote_sort.expr[1].asc && !remote_sort.expr[1].nulls_first);
+        let remote_columns = remote_sort.input.schema().columns();
+        assert_eq!(
+            datafusion_expr::Expr::Column(remote_columns[1].clone()),
+            remote_sort.expr[0].expr
+        );
+        assert_eq!(
+            datafusion_expr::Expr::Column(remote_columns[0].clone()),
+            remote_sort.expr[1].expr
+        );
+    }
+
+    /// An unsafe bounded sort keeps the original broadcast stage, without a local TopK in the
+    /// remote join: an aggregate, filter or computed projection between the sort and the join, an
+    /// order key that is not a column, and a fetch that is unbounded or non-positive or above
+    /// `i64::MAX` all stay on the frontend.
+    #[tokio::test]
+    async fn test_materialize_broadcast_rejects_unsafe_local_topk() {
+        common_telemetry::init_default_ut_logging();
+
+        fn bounded_sort(
+            input: LogicalPlan,
+            expr: datafusion_expr::SortExpr,
+            fetch: Option<usize>,
+        ) -> LogicalPlan {
+            match fetch {
+                Some(fetch) => LogicalPlanBuilder::from(input)
+                    .sort_with_limit(vec![expr], Some(fetch))
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                None => LogicalPlanBuilder::from(input)
+                    .sort(vec![expr])
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = dist_join_engine(dist_join_reports(), calls, true).await;
+        let query_engine = engine
+            .as_any()
+            .downcast_ref::<DatafusionQueryEngine>()
+            .unwrap();
+        let join = merge_scan_join_plan(None);
+        let (ctx, stats) = broadcast_ctx(query_engine);
+        let baseline = query_engine
+            .maybe_materialize_broadcast(join.clone(), &ctx, Some(&stats))
+            .await
+            .unwrap();
+        let baseline = find_broadcast_join(&baseline)
+            .expect("the join of the fixture is broadcast")
+            .clone();
+        let baseline_remote = baseline.remote_input().display_indent().to_string();
+
+        let aggregate = LogicalPlanBuilder::from(join.clone())
+            .aggregate(
+                vec![col("probe.number")],
+                Vec::<datafusion_expr::Expr>::new(),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let aggregate_key = datafusion_expr::Expr::Column(aggregate.schema().columns()[0].clone());
+        let filtered = LogicalPlanBuilder::from(join.clone())
+            .filter(col("probe.number").gt(lit(1u32)))
+            .unwrap()
+            .build()
+            .unwrap();
+        let computed_projection = LogicalPlanBuilder::from(join.clone())
+            .project(vec![(col("probe.number") + lit(1u32)).alias("n")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let mut cases = vec![
+            (
+                "aggregate",
+                bounded_sort(aggregate, aggregate_key.sort(true, false), Some(5)),
+            ),
+            (
+                "filter",
+                bounded_sort(filtered, col("probe.number").sort(true, false), Some(5)),
+            ),
+            (
+                "computed projection",
+                bounded_sort(computed_projection, col("n").sort(true, false), Some(5)),
+            ),
+            (
+                "unbounded sort",
+                bounded_sort(join.clone(), col("probe.number").sort(true, false), None),
+            ),
+            (
+                "zero fetch",
+                bounded_sort(join.clone(), col("probe.number").sort(true, false), Some(0)),
+            ),
+            (
+                "non-column key",
+                bounded_sort(
+                    join.clone(),
+                    col("probe.number")
+                        .sort(true, false)
+                        .with_expr(col("probe.number") + lit(1u32)),
+                    Some(5),
+                ),
+            ),
+        ];
+        if let Ok(fetch) = usize::try_from(1u64 << 63) {
+            cases.push((
+                "fetch above i64",
+                bounded_sort(
+                    join.clone(),
+                    col("probe.number").sort(true, false),
+                    Some(fetch),
+                ),
+            ));
+        }
+
+        for (name, plan) in cases {
+            let materialized = query_engine
+                .maybe_materialize_broadcast(plan, &ctx, Some(&stats))
+                .await
+                .unwrap();
+            let broadcast = find_broadcast_join(&materialized).unwrap_or_else(|| {
+                panic!(
+                    "{name}: the original broadcast stage must stay, got:\n{}",
+                    materialized.display_indent()
+                )
+            });
+            // Each rewrite allocates its own schema-only data slot, and a slot is identified by
+            // its allocation (`MaterializedInput::eq` uses `Arc::ptr_eq`), so stages from separate
+            // calls are never equal as a whole even when they rewrite the same join. Compare the
+            // parts the unsafe sort must leave untouched instead.
+            assert_eq!(
+                baseline.build_input(),
+                broadcast.build_input(),
+                "{name}: the unsafe local TopK must keep the build input, got:\n{}",
+                broadcast.build_input().display_indent()
+            );
+            assert_eq!(
+                baseline.probe_routing(),
+                broadcast.probe_routing(),
+                "{name}: the unsafe local TopK must keep the probe routing, got:\n{}",
+                broadcast.probe_routing().display_indent()
+            );
+            assert_eq!(
+                baseline.schema(),
+                broadcast.schema(),
+                "{name}: the unsafe local TopK must keep the output schema, got:\n{}",
+                materialized.display_indent()
+            );
+            assert_eq!(
+                baseline_remote,
+                broadcast.remote_input().display_indent().to_string(),
+                "{name}: the unsafe local TopK must keep the remote template, got:\n{}",
+                broadcast.remote_input().display_indent()
+            );
+            assert!(
+                !matches!(broadcast.remote_input(), LogicalPlan::Sort(_)),
+                "{name}: no local TopK may move to the remote join, got:\n{}",
+                broadcast.remote_input().display_indent()
+            );
         }
     }
 
