@@ -22,7 +22,6 @@ use api::v1::region::{
 use api::v1::{ColumnDef, SemanticType};
 use async_trait::async_trait;
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::info;
 use common_telemetry::tracing_context::TracingContext;
 use futures::future;
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,6 @@ use store_api::storage::{ColumnId, RegionId};
 
 use crate::ddl::utils::{add_peer_context_if_needed, extract_column_metadatas};
 use crate::error::{ConvertColumnDefSnafu, Result, UnexpectedSnafu};
-use crate::reconciliation::reconcile_table::reconciliation_end::ReconciliationEnd;
 use crate::reconciliation::reconcile_table::update_table_info::UpdateTableInfo;
 use crate::reconciliation::reconcile_table::{ReconcileTableContext, State};
 use crate::rpc::router::{find_leaders, region_distribution};
@@ -147,22 +145,15 @@ impl State for ReconcileRegions {
             .result_summary
             .mark_region_phase_completed();
 
-        // Checks all column metadatas are consistent, and updates the table info if needed.
-        if column_metadatas != self.column_metadatas {
-            info!(
-                "Datanode column metadatas are not consistent with metasrv, updating metasrv's column metadatas, table: {}, table_id: {}",
-                ctx.table_name(),
-                table_id
-            );
-            // Safety: fetched in the above.
-            let table_info_value = ctx.persistent_ctx.table_info_value.clone().unwrap();
-            return Ok((
-                Box::new(UpdateTableInfo::new(table_info_value, column_metadatas)),
-                Status::executing(true),
-            ));
-        }
-
-        Ok((Box::new(ReconciliationEnd), Status::executing(false)))
+        // The synced columns may come from the regions rather than the table info
+        // (`UseLatest`), so the table info has to follow them. `UpdateTableInfo`
+        // skips the write when nothing changed.
+        // Safety: fetched in the above.
+        let table_info_value = ctx.persistent_ctx.table_info_value.clone().unwrap();
+        Ok((
+            Box::new(UpdateTableInfo::new(table_info_value, column_metadatas)),
+            Status::executing(true),
+        ))
     }
 }
 

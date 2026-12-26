@@ -51,6 +51,27 @@ impl State for ReconcileLogicalTables {
         // Waits for inflight subprocedures first.
         ctx.wait_for_inflight_subprocedures(procedure_ctx).await?;
 
+        let result = Self::scan_logical_tables(ctx).await;
+        if result.is_err() {
+            // The table stream ends at its first error, and tables already taken from it
+            // or from the pending map are not scheduled, so the retry scans again from
+            // the start.
+            ctx.volatile_ctx.tables = None;
+            ctx.volatile_ctx.pending_logical_tables.clear();
+            ctx.volatile_ctx.metrics = ctx.volatile_ctx.scan_start_metrics.clone();
+        }
+        result
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl ReconcileLogicalTables {
+    async fn scan_logical_tables(
+        ctx: &mut ReconcileDatabaseContext,
+    ) -> Result<(Box<dyn State>, Status)> {
         let catalog = &ctx.persistent_ctx.catalog;
         let schema = &ctx.persistent_ctx.schema;
         let parallelism = ctx.persistent_ctx.parallelism;
@@ -60,6 +81,7 @@ impl State for ReconcileLogicalTables {
                 .table_name_manager()
                 .tables(catalog, schema);
             ctx.volatile_ctx.tables = Some(tables);
+            ctx.volatile_ctx.scan_start_metrics = ctx.volatile_ctx.metrics.clone();
         }
 
         let pending_logical_tables = &mut ctx.volatile_ctx.pending_logical_tables;
@@ -120,12 +142,6 @@ impl State for ReconcileLogicalTables {
         Ok((Box::new(ReconcileDatabaseEnd), Status::executing(true)))
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl ReconcileLogicalTables {
     fn schedule_reconcile_logical_tables(
         ctx: &mut ReconcileDatabaseContext,
         buffer: &mut Vec<(ProcedureWithId, SubprocedureMeta)>,

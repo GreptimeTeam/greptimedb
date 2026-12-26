@@ -32,7 +32,9 @@ use table::table_name::TableName;
 use crate::cache_invalidator::Context;
 use crate::ddl::DdlContext;
 use crate::ddl::utils::map_to_procedure_error;
-use crate::error::{ColumnNotFoundSnafu, FlowNotFoundSnafu, Result, TableNotFoundSnafu};
+use crate::error::{
+    ColumnNotFoundSnafu, FlowNotFoundSnafu, InvalidProtoMsgSnafu, Result, TableNotFoundSnafu,
+};
 use crate::instruction::CacheIdent;
 use crate::key::flow::flow_info::{FlowInfoKey, FlowInfoValue};
 use crate::key::table_info::{TableInfoKey, TableInfoValue};
@@ -130,23 +132,17 @@ impl CommentOnProcedure {
                 .table_id()
         };
 
-        let table_info = self
-            .context
-            .table_metadata_manager
-            .table_info_manager()
-            .get(table_id)
-            .await?
-            .with_context(|| TableNotFoundSnafu {
-                table_name: format_full_table_name(
-                    &self.data.catalog_name,
-                    &self.data.schema_name,
-                    &self.data.object_name,
-                ),
-            })?;
+        let table_info = self.load_table_info(table_id).await?;
 
         // For column comments, validate the column exists
         if self.data.object_type == CommentObjectType::Column {
-            let column_name = self.data.column_name.as_ref().unwrap();
+            let column_name = self
+                .data
+                .column_name
+                .as_ref()
+                .context(InvalidProtoMsgSnafu {
+                    err_msg: "missing column name for column comment",
+                })?;
             let column_exists = table_info
                 .table_info
                 .meta
@@ -195,9 +191,39 @@ impl CommentOnProcedure {
             }
         }
 
-        self.data.table_info = Some(table_info);
-
         Ok(())
+    }
+
+    async fn load_table_info(
+        &self,
+        table_id: TableId,
+    ) -> Result<DeserializedValueWithBytes<TableInfoValue>> {
+        self.context
+            .table_metadata_manager
+            .table_info_manager()
+            .get(table_id)
+            .await?
+            .with_context(|| TableNotFoundSnafu {
+                table_name: format_full_table_name(
+                    &self.data.catalog_name,
+                    &self.data.schema_name,
+                    &self.data.object_name,
+                ),
+            })
+    }
+
+    async fn load_flow_info(
+        &self,
+        flow_id: FlowId,
+    ) -> Result<DeserializedValueWithBytes<FlowInfoValue>> {
+        self.context
+            .flow_metadata_manager
+            .flow_info_manager()
+            .get_raw(flow_id)
+            .await?
+            .with_context(|| FlowNotFoundSnafu {
+                flow_name: format_full_flow_name(&self.data.catalog_name, &self.data.object_name),
+            })
     }
 
     async fn prepare_flow(&mut self) -> Result<()> {
@@ -217,15 +243,7 @@ impl CommentOnProcedure {
                 })?
                 .flow_id()
         };
-        let flow_info = self
-            .context
-            .flow_metadata_manager
-            .flow_info_manager()
-            .get_raw(flow_id)
-            .await?
-            .with_context(|| FlowNotFoundSnafu {
-                flow_name: format_full_flow_name(&self.data.catalog_name, &self.data.object_name),
-            })?;
+        let flow_info = self.load_flow_info(flow_id).await?;
 
         self.data.flow_id = Some(flow_id);
 
@@ -235,8 +253,6 @@ impl CommentOnProcedure {
         if new_comment == current_comment.as_str() {
             self.data.is_unchanged = true;
         }
-
-        self.data.flow_info = Some(flow_info);
 
         Ok(())
     }
@@ -259,7 +275,7 @@ impl CommentOnProcedure {
     }
 
     async fn update_table_comment(&mut self) -> Result<()> {
-        let table_info_value = self.data.table_info.as_ref().unwrap();
+        let table_info_value = self.load_table_info(self.data.table_id.unwrap()).await?;
         let mut new_table_info = table_info_value.table_info.clone();
 
         new_table_info.desc = self.data.comment.clone();
@@ -270,7 +286,7 @@ impl CommentOnProcedure {
             new_table_info.desc.as_deref(),
         );
 
-        self.update_table_info(table_info_value, new_table_info)
+        self.update_table_info(&table_info_value, new_table_info)
             .await?;
 
         info!(
@@ -282,7 +298,7 @@ impl CommentOnProcedure {
     }
 
     async fn update_column_comment(&mut self) -> Result<()> {
-        let table_info_value = self.data.table_info.as_ref().unwrap();
+        let table_info_value = self.load_table_info(self.data.table_id.unwrap()).await?;
         let mut new_table_info = table_info_value.table_info.clone();
 
         let column_name = self.data.column_name.as_ref().unwrap();
@@ -290,7 +306,10 @@ impl CommentOnProcedure {
         let column_schema = column_schemas
             .iter_mut()
             .find(|col| &col.name == column_name)
-            .unwrap(); // Safe: validated in prepare
+            .with_context(|| ColumnNotFoundSnafu {
+                column_name,
+                column_id: 0u32,
+            })?;
 
         update_column_comment_metadata(column_schema, self.data.comment.clone());
 
@@ -298,7 +317,7 @@ impl CommentOnProcedure {
             column_schemas,
             new_table_info.meta.schema.version(),
         ));
-        self.update_table_info(table_info_value, new_table_info)
+        self.update_table_info(&table_info_value, new_table_info)
             .await?;
 
         info!(
@@ -311,10 +330,15 @@ impl CommentOnProcedure {
 
     async fn update_flow_comment(&mut self) -> Result<()> {
         let flow_id = self.data.flow_id.unwrap();
-        let flow_info_value = self.data.flow_info.as_ref().unwrap();
+        let flow_info_value = self.load_flow_info(flow_id).await?;
 
         let mut new_flow_info = flow_info_value.get_inner_ref().clone();
-        new_flow_info.comment = self.data.comment.clone().unwrap_or_default();
+        let comment = self.data.comment.clone().unwrap_or_default();
+        // A replay after the put committed must not stamp a new `updated_time`.
+        if new_flow_info.comment == comment {
+            return Ok(());
+        }
+        new_flow_info.comment = comment;
         new_flow_info.updated_time = Utc::now();
 
         let raw_value = new_flow_info.try_as_raw_value()?;
@@ -342,6 +366,10 @@ impl CommentOnProcedure {
         current_table_info: &DeserializedValueWithBytes<TableInfoValue>,
         new_table_info: TableInfo,
     ) -> Result<()> {
+        // A replay after the put committed must not bump the version again.
+        if current_table_info.table_info == new_table_info {
+            return Ok(());
+        }
         let table_id = current_table_info.table_info.ident.table_id;
         let new_table_info_value = current_table_info.update(new_table_info);
         let raw_value = new_table_info_value.try_as_raw_value()?;
@@ -464,15 +492,9 @@ pub struct CommentOnData {
     /// Cached table ID (for Table/Column)
     #[serde(skip_serializing_if = "Option::is_none")]
     table_id: Option<TableId>,
-    /// Cached table info (for Table/Column)
-    #[serde(skip)]
-    table_info: Option<DeserializedValueWithBytes<TableInfoValue>>,
     /// Cached flow ID (for Flow)
     #[serde(skip_serializing_if = "Option::is_none")]
     flow_id: Option<FlowId>,
-    /// Cached flow info (for Flow)
-    #[serde(skip)]
-    flow_info: Option<DeserializedValueWithBytes<FlowInfoValue>>,
     /// Whether the comment is unchanged (optimization for early exit)
     #[serde(skip)]
     is_unchanged: bool,
@@ -495,9 +517,7 @@ impl CommentOnData {
             column_name: task.column_name,
             comment: task.comment,
             table_id,
-            table_info: None,
             flow_id,
-            flow_info: None,
             is_unchanged: false,
         }
     }

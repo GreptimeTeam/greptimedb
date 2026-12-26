@@ -113,6 +113,9 @@ pub(crate) struct VolatileContext {
     inflight_subprocedure: Option<SubprocedureMeta>,
     /// Stores the metrics of reconciling catalog.
     metrics: ReconcileCatalogMetrics,
+    /// The metrics when the current schema stream was opened. A rescan restores them, as it
+    /// schedules the databases counted since then again.
+    scan_start_metrics: ReconcileCatalogMetrics,
     /// The start time of the reconciliation.
     start_time: Instant,
 }
@@ -123,6 +126,7 @@ impl Default for VolatileContext {
             schemas: None,
             inflight_subprocedure: None,
             metrics: Default::default(),
+            scan_start_metrics: Default::default(),
             start_time: Instant::now(),
         }
     }
@@ -280,17 +284,29 @@ pub(crate) trait State: Sync + Send + Debug {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use common_event_recorder::{EventTypeFilter, EventTypeFilterRef};
     use common_procedure::{
         ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState,
         RetryPhase,
     };
+    use common_procedure_test::MockContextProvider;
+    use futures::future::BoxFuture;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::error;
+    use crate::key::TableMetadataManager;
+    use crate::key::schema_name::SchemaNameKey;
+    use crate::kv_backend::KvBackend;
+    use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::kv_backend::test_util::MockKvBackendBuilder;
     use crate::reconciliation::event::RECONCILE_DATABASE_EVENT_TYPE;
-    use crate::test_util::{MockDatanodeManager, new_ddl_context};
+    use crate::reconciliation::reconcile_catalog::reconcile_databases::ReconcileDatabases;
+    use crate::reconciliation::utils::SubprocedureMeta;
+    use crate::rpc::store::{RangeRequest, RangeResponse};
+    use crate::test_util::{MockDatanodeManager, new_ddl_context, new_ddl_context_with_kv_backend};
 
     struct CatalogEventHarness {
         procedure_id: ProcedureId,
@@ -329,6 +345,82 @@ mod tests {
                 event_context: None,
             })
         }
+    }
+
+    /// A failed schema scan is retried on the same procedure instance; every
+    /// database must still be reconciled.
+    #[tokio::test]
+    async fn reconcile_databases_rescans_after_scan_error() {
+        let memory = Arc::new(MemoryKvBackend::new());
+        let table_metadata_manager = TableMetadataManager::new(memory.clone());
+        for schema in ["a", "b", "c"] {
+            table_metadata_manager
+                .schema_manager()
+                .create(SchemaNameKey::new("greptime", schema), None, false)
+                .await
+                .unwrap();
+        }
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let kv_backend = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(
+                move |req: RangeRequest| -> BoxFuture<'static, error::Result<RangeResponse>> {
+                    let memory = memory.clone();
+                    let fail = !failed.swap(true, Ordering::Relaxed);
+                    Box::pin(async move {
+                        if fail {
+                            return error::ElectionNoLeaderSnafu.fail();
+                        }
+                        memory.range(req).await
+                    })
+                },
+            ))
+            .build()
+            .unwrap();
+        let ddl_context = new_ddl_context_with_kv_backend(
+            Arc::new(MockDatanodeManager::new(())),
+            Arc::new(kv_backend),
+        );
+        let mut procedure = ReconcileCatalogProcedure::new(
+            Context {
+                node_manager: ddl_context.node_manager,
+                table_metadata_manager: ddl_context.table_metadata_manager,
+                cache_invalidator: ddl_context.cache_invalidator,
+            },
+            "greptime".to_string(),
+            false,
+            ResolveStrategy::UseLatest,
+            1,
+        );
+        procedure.state = Box::new(ReconcileDatabases);
+        let procedure_ctx = ProcedureContext {
+            procedure_id: ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+
+        let mut errors = 0;
+        let mut scheduled = vec![];
+        for _ in 0..10 {
+            match procedure.execute(&procedure_ctx).await {
+                Ok(Status::Suspended { .. }) => {
+                    // Stands in for the child finishing.
+                    let Some(SubprocedureMeta::Database(meta)) =
+                        procedure.context.volatile_ctx.inflight_subprocedure.take()
+                    else {
+                        unreachable!()
+                    };
+                    scheduled.push(meta.schema);
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(e.is_retry_later(), "{e:?}");
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!(errors, 1);
+        assert_eq!(scheduled, ["a", "b", "c"]);
     }
 
     #[test]
