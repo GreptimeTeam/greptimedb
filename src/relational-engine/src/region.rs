@@ -230,6 +230,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_open_region() {
+        for (connection, remote_table) in [
+            ("mysql://user:***@127.0.0.1:3306/db", "remote_table"),
+            ("postgres://reader@offline.invalid/db", "sales.orders"),
+        ] {
+            reopen_and_drop(connection, remote_table).await;
+        }
+    }
+
+    async fn reopen_and_drop(connection: &str, remote_table: &str) {
+        let options = RelationalOptions {
+            connection: connection.into(),
+            remote_table: remote_table.into(),
+        };
         let (_dir, object_store) = new_test_object_store("test_open_region");
 
         let region_dir = "open_region_dir/".to_string();
@@ -237,7 +250,10 @@ mod tests {
             engine: "relational".to_string(),
             column_metadatas: new_test_column_metadata(),
             primary_key: vec![1],
-            options: new_test_options(),
+            options: HashMap::from([(
+                RELATIONAL_META_KEY.to_string(),
+                serde_json::to_string(&options).unwrap(),
+            )]),
             table_dir: region_dir.clone(),
             path_type: PathType::Bare,
             partition_expr_json: Some("".to_string()),
@@ -259,7 +275,7 @@ mod tests {
             requirements: Default::default(),
         };
 
-        let region = RelationalRegion::open(region_id, request, &object_store)
+        let region = RelationalRegion::open(region_id, request.clone(), &object_store)
             .await
             .unwrap();
 
@@ -267,6 +283,22 @@ mod tests {
         assert_eq!(region.metadata.region_id, region_id);
         assert_eq!(region.metadata.primary_key, vec![1]);
         assert_eq!(region.metadata.column_metadatas.len(), 3);
+        let restored = region.relational_options().unwrap();
+        assert_eq!(restored.connection, connection);
+        assert_eq!(restored.remote_table, remote_table);
+        if connection.starts_with("postgres:") {
+            let err = region.prepare_scan(Default::default()).await.unwrap_err();
+            assert_matches!(err, Error::Unsupported { .. });
+            assert!(err.to_string().contains("PostgreSQL"));
+        }
+        RelationalRegion::drop(&region, &object_store)
+            .await
+            .unwrap();
+        assert!(
+            RelationalRegion::open(region_id, request, &object_store)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

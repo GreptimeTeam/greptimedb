@@ -47,6 +47,7 @@ mod mysql;
 mod native_prefix;
 mod object_store_authority;
 mod object_store_wal;
+mod postgres_external_table;
 mod reconciliation_event;
 mod relational_external_table;
 mod ssts_manifest;
