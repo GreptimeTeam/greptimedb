@@ -88,7 +88,7 @@ use table::metadata::TableInfo;
 use crate::dist_plan::requires_single_region_route;
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    DataFusionPlanningSnafu, Error, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
@@ -294,6 +294,23 @@ fn declined<T>(reason: &'static str) -> Option<T> {
 /// Takes the cause the last refusal recorded, if it recorded one.
 fn take_native_decline() -> Option<&'static str> {
     NATIVE_DECLINE.with(|record| record.replace(None))
+}
+
+/// The planner's error for a failure of the native compiler.
+///
+/// A statement's own arguments - an invalid `label_replace` expression, an empty `label_join`
+/// source - are its error rather than a planning failure, so the compiler carries them as
+/// [`Error`] and they are reported unchanged.
+fn native_compile_failure(error: DataFusionError) -> Error {
+    use snafu::IntoError;
+
+    match error {
+        DataFusionError::External(source) => match source.downcast::<Error>() {
+            Ok(error) => *error,
+            Err(source) => DataFusionPlanningSnafu.into_error(DataFusionError::External(source)),
+        },
+        error => DataFusionPlanningSnafu.into_error(error),
+    }
 }
 
 /// The refusal of a statement the route was offered and cannot plan, reported with `reason`.
@@ -1604,7 +1621,7 @@ impl PromPlanner {
             Err(DataFusionError::NotImplemented(_)) => {
                 return Ok(declined("scalar_operand_has_no_kernel"));
             }
-            Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+            Err(error) => return Err(native_compile_failure(error)),
         };
         if !compiled.inputs.is_empty() {
             return Ok(declined("scalar_operand_is_not_data_free"));
@@ -1795,7 +1812,7 @@ impl PromPlanner {
                 Err(DataFusionError::NotImplemented(_)) => {
                     return Ok(declined("no_kernel_for_the_statement_shape"));
                 }
-                Err(error) => return Err(error).context(DataFusionPlanningSnafu),
+                Err(error) => return Err(native_compile_failure(error)),
             };
             let tree = compiled.tree;
             let mut children = Vec::with_capacity(compiled.inputs.len());
@@ -2255,7 +2272,7 @@ impl PromPlanner {
             Err(DataFusionError::NotImplemented(_)) => {
                 return Ok(declined("no_kernel_for_the_statement_shape"));
             }
-            Err(e) => return Err(e).context(DataFusionPlanningSnafu),
+            Err(error) => return Err(native_compile_failure(error)),
         };
         // Every prepared selector is bound once; a typed empty subquery body binds its selectors
         // into one input, so `compiled.inputs` is not the binding count.
