@@ -74,7 +74,7 @@ use crate::region::{
     RegionStats, StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
-use crate::request::OptionOutputTx;
+use crate::request::{OptionOutputTx, check_sparse_key_column, check_sparse_rows};
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileHandle};
@@ -1089,16 +1089,27 @@ pub(crate) async fn replay_entry(
         WriteSource::WalReplay,
     );
     let region_metadata = region_write_ctx.version().metadata.clone();
+    // Writes check their sparse keys before the WAL append, so an entry written before that check
+    // existed may hold a malformed key. Such a write is not applied.
     for mut mutation in entry.mutations {
+        let mut sparse_keys = Ok(());
         if let Some(rows) = &mut mutation.rows {
             let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
             normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
+            if encoding == PrimaryKeyEncoding::Sparse {
+                sparse_keys = check_sparse_rows(rows);
+            }
         }
-        rows_replayed += mutation
+        let num_rows = mutation
             .rows
             .as_ref()
             .map(|rows| rows.rows.len())
             .unwrap_or(0);
+        rows_replayed += num_rows;
+        if let Err(err) = sparse_keys {
+            region_write_ctx.push_rejected(mutation.sequence, num_rows, err);
+            continue;
+        }
         region_write_ctx.push_mutation(
             mutation.op_type,
             mutation.rows,
@@ -1122,6 +1133,13 @@ pub(crate) async fn replay_entry(
         rows_replayed += part.num_rows();
         // During replay, we should adopt the sequence from WAL.
         let bulk_sequence_from_wal = part.sequence;
+        match check_sparse_key_column(part.batch.clone()) {
+            Ok(batch) => part.batch = batch,
+            Err(err) => {
+                region_write_ctx.push_rejected(bulk_sequence_from_wal, part.num_rows(), err);
+                continue;
+            }
+        }
         ensure!(
             region_write_ctx.push_bulk(
                 OptionOutputTx::none(),

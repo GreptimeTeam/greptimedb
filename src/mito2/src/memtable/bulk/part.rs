@@ -45,7 +45,6 @@ use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
 use mito_codec::key_values::{KeyValue, KeyValues};
-use mito_codec::row_converter::sparse::SparsePrimaryKeyValidator;
 use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_codec_with_fields};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -146,12 +145,12 @@ impl TryFrom<&BulkPart> for BulkWalEntry {
                 body: Some(Body::ArrowIpc(ipc.clone())),
             })
         } else {
+            // Admission hands sparse keys on as a dictionary, which the encoder can't write.
+            let batch = decode_sparse_key_dictionary(&value.batch)?;
             let mut encoder = FlightEncoder::default();
-            let schema_bytes = encoder
-                .encode_schema(value.batch.schema().as_ref())
-                .data_header;
+            let schema_bytes = encoder.encode_schema(batch.schema().as_ref()).data_header;
             let [rb_data] = encoder
-                .encode(FlightMessage::RecordBatch(value.batch.clone()))
+                .encode(FlightMessage::RecordBatch(batch))
                 .try_into()
                 .map_err(|_| {
                     error::UnsupportedOperationSnafu {
@@ -172,6 +171,28 @@ impl TryFrom<&BulkPart> for BulkWalEntry {
             })
         }
     }
+}
+
+/// Returns `batch` with a dictionary encoded sparse primary key column cast to binary.
+fn decode_sparse_key_dictionary(batch: &RecordBatch) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let Ok(index) = schema.index_of(PRIMARY_KEY_COLUMN_NAME) else {
+        return Ok(batch.clone());
+    };
+    let ArrowDataType::Dictionary(_, value) = schema.field(index).data_type() else {
+        return Ok(batch.clone());
+    };
+    let mut columns = batch.columns().to_vec();
+    columns[index] = arrow::compute::cast(&columns[index], value).context(ComputeArrowSnafu)?;
+    let mut fields = schema.fields().to_vec();
+    fields[index] = Arc::new(
+        fields[index]
+            .as_ref()
+            .clone()
+            .with_data_type(value.as_ref().clone()),
+    );
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)
 }
 
 impl BulkPart {
@@ -887,8 +908,6 @@ pub struct BulkPartConverter {
     key_buf: Vec<u8>,
     /// Primary key array builder.
     key_array_builder: PrimaryKeyArrayBuilder,
-    /// Whether any input key was supplied pre-encoded and still needs validation.
-    has_pre_encoded_keys: bool,
     /// Builders for non-primary key columns.
     value_builder: ValueBuilder,
     /// Builders for individual primary key columns.
@@ -935,7 +954,6 @@ impl BulkPartConverter {
             primary_key_codec,
             key_buf: Vec::new(),
             key_array_builder: PrimaryKeyArrayBuilder::new(),
-            has_pre_encoded_keys: false,
             value_builder: ValueBuilder::new(region_metadata, capacity),
             primary_key_column_builders,
             min_ts: i64::MAX,
@@ -966,7 +984,8 @@ impl BulkPartConverter {
                     reason: "pre-encoded primary keys require a sparse destination layout",
                 }
             );
-            // For sparse encoding, the primary key is already encoded in the KeyValue
+            // For sparse encoding, the primary key is already encoded in the KeyValue, and was
+            // validated before the WAL append or when the WAL was replayed.
             // Gets the first (and only) primary key value which contains the encoded key
             let mut primary_keys = kv.primary_keys();
             if let Some(encoded) = primary_keys
@@ -980,7 +999,6 @@ impl BulkPartConverter {
                 self.key_array_builder
                     .append(encoded)
                     .context(ComputeArrowSnafu)?;
-                self.has_pre_encoded_keys = true;
             } else {
                 return error::InvalidRecordBatchSnafu {
                     reason: "encoded metric primary key must not be null",
@@ -1051,11 +1069,7 @@ impl BulkPartConverter {
         let timestamp_index = columns.len();
         columns.push(values.timestamp.to_arrow_array());
         // Primary key.
-        let pk_array = self.key_array_builder.finish();
-        if self.has_pre_encoded_keys {
-            validate_sparse_dictionary(&pk_array)?;
-        }
-        columns.push(Arc::new(pk_array));
+        columns.push(Arc::new(self.key_array_builder.finish()));
         // Sequence and op type.
         columns.push(values.sequence.to_arrow_array());
         columns.push(values.op_type.to_arrow_array());
@@ -1077,35 +1091,6 @@ impl BulkPartConverter {
             raw_data: None,
         })
     }
-}
-
-/// Validates each referenced key once; sliced dictionaries may retain unused invalid values.
-fn validate_sparse_dictionary(keys: &PrimaryKeyArray) -> Result<()> {
-    let values = keys
-        .values()
-        .as_any()
-        .downcast_ref::<BinaryArray>()
-        .context(error::InvalidRecordBatchSnafu {
-            reason: "encoded primary keys must be binary",
-        })?;
-    ensure!(
-        keys.logical_null_count() == 0,
-        error::InvalidRecordBatchSnafu {
-            reason: "encoded primary key must not be null",
-        }
-    );
-    let mut validated = vec![false; values.len()];
-    let mut validator = SparsePrimaryKeyValidator::default();
-    for &index in keys.keys().values() {
-        let index = index as usize;
-        if !validated[index] {
-            validator
-                .validate(values.value(index))
-                .context(EncodeSnafu)?;
-            validated[index] = true;
-        }
-    }
-    Ok(())
 }
 
 fn new_primary_key_column_builders(
@@ -1375,14 +1360,9 @@ pub fn convert_bulk_part(
             Box::new(ArrowDataType::UInt32),
             Box::new(ArrowDataType::Binary),
         );
-        let column = arrow::compute::cast(column, &target_type).context(ComputeArrowSnafu)?;
-        let keys = column.as_any().downcast_ref::<PrimaryKeyArray>().context(
-            error::InvalidRecordBatchSnafu {
-                reason: "encoded primary keys must be a UInt32 binary dictionary",
-            },
-        )?;
-        validate_sparse_dictionary(keys)?;
-        column
+        // The key bytes are validated before the WAL append and when the WAL is replayed, so a
+        // write that reaches the WAL never fails here.
+        arrow::compute::cast(column, &target_type).context(ComputeArrowSnafu)?
     } else {
         // Extract and encode primary key columns by name.
         let pk_vectors: Result<Vec<_>> = region_metadata
@@ -3663,29 +3643,6 @@ mod tests {
             assert_eq!(Some(&Value::from("")), decoded.get(&1));
         }
 
-        for op_type in [OpType::Put, OpType::Delete] {
-            let mut mutation = key_values1.mutation.clone();
-            mutation.op_type = op_type as i32;
-            mutation.rows.as_mut().unwrap().rows[1].values[0].value_data = Some(
-                api::v1::value::ValueData::BinaryValue(b"truncated".to_vec()),
-            );
-            let invalid = KeyValues::new(&metadata, mutation).unwrap();
-            // Raw rows before or after encoded input must not disable its validation.
-            for batches in [vec![&invalid], vec![&raw, &invalid], vec![&invalid, &raw]] {
-                let mut invalid_converter = BulkPartConverter::new(
-                    &metadata,
-                    schema.clone(),
-                    capacity,
-                    primary_key_codec.clone(),
-                    true,
-                );
-                for batch in batches {
-                    invalid_converter.append_key_values(batch).unwrap();
-                }
-                assert!(invalid_converter.convert().is_err());
-            }
-        }
-
         converter.append_key_values(&key_values1).unwrap();
         converter.append_key_values(&key_values2).unwrap();
 
@@ -4118,52 +4075,17 @@ mod tests {
             .num_rows(),
             2
         );
-        for indices in [
-            vec![Some(0), Some(2)],
-            vec![Some(0), Some(3)],
-            vec![Some(0), None],
-        ] {
-            let dictionary =
-                DictionaryArray::try_new(UInt32Array::from(indices), dictionary_values.clone())
-                    .unwrap();
-            assert!(
-                convert_bulk_part(
-                    with_keys(Arc::new(dictionary)),
-                    &metadata,
-                    primary_key_codec.clone(),
-                    output_schema.clone(),
-                    true
-                )
-                .is_err()
-            );
-        }
-
-        for invalid_keys in [
-            Arc::new(arrow::array::StringArray::from(vec!["invalid"; 2])) as ArrayRef,
-            Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
-            Arc::new(BinaryArray::from_iter_values([b"truncated"; 2])),
-        ] {
-            let mut invalid = part.clone();
-            let mut fields = invalid.batch.schema().fields().to_vec();
-            fields[0] = Arc::new(Field::new(
-                PRIMARY_KEY_COLUMN_NAME,
-                invalid_keys.data_type().clone(),
+        let string_keys = Arc::new(arrow::array::StringArray::from(vec!["invalid"; 2]));
+        assert!(
+            convert_bulk_part(
+                with_keys(string_keys),
+                &metadata,
+                primary_key_codec.clone(),
+                output_schema.clone(),
                 true,
-            ));
-            let mut columns = invalid.batch.columns().to_vec();
-            columns[0] = invalid_keys;
-            invalid.batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
-            assert!(
-                convert_bulk_part(
-                    invalid,
-                    &metadata,
-                    primary_key_codec.clone(),
-                    output_schema.clone(),
-                    true,
-                )
-                .is_err()
-            );
-        }
+            )
+            .is_err()
+        );
 
         let result = convert_bulk_part(
             part,
@@ -4501,6 +4423,43 @@ mod tests {
         assert_eq!(part.sequence, replayed.min_sequence);
         assert_eq!(2, replayed.num_rows());
         assert!(replayed.batch.column_by_name("v1").is_some());
+    }
+
+    /// Admission hands sparse keys on as a dictionary. A part whose raw data was cleared, as by
+    /// [BulkPart::fill_missing_columns], still makes a WAL entry, with the keys as binary.
+    #[test]
+    fn test_bulk_wal_entry_from_dictionary_keys() {
+        let keys: ArrayRef = Arc::new(BinaryArray::from_iter_values([b"a", b"b", b"a"]));
+        let dictionary = arrow::compute::cast(
+            &keys,
+            &ArrowDataType::Dictionary(
+                Box::new(ArrowDataType::UInt32),
+                Box::new(ArrowDataType::Binary),
+            ),
+        )
+        .unwrap();
+        let ts: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![1000, 2000, 3000]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                PRIMARY_KEY_COLUMN_NAME,
+                dictionary.data_type().clone(),
+                false,
+            ),
+            Field::new("ts", ts.data_type().clone(), false),
+        ]));
+        let part = BulkPart {
+            batch: RecordBatch::try_new(schema, vec![dictionary, ts.clone()]).unwrap(),
+            max_timestamp: 3000,
+            min_timestamp: 1000,
+            sequence: 5,
+            min_sequence: 5,
+            timestamp_index: 1,
+            raw_data: None,
+        };
+
+        let replayed = BulkPart::try_from(BulkWalEntry::try_from(&part).unwrap()).unwrap();
+        assert_eq!(keys.as_ref(), replayed.batch.column(0).as_ref());
+        assert_eq!(ts.as_ref(), replayed.batch.column(1).as_ref());
     }
 
     #[test]

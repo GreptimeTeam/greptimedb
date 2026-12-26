@@ -147,6 +147,8 @@ pub(crate) struct RegionWriteCtx {
     converted_notifiers: Vec<WriteNotify>,
     /// Notifiers for bulk requests.
     bulk_notifiers: Vec<WriteNotify>,
+    /// Notifiers of replayed writes that are not applied, see [Self::push_rejected].
+    rejected_notifiers: Vec<WriteNotify>,
     /// Pending bulk write requests
     pub(crate) bulk_parts: Vec<BulkPart>,
     /// The write operation is failed and we should not write to the mutable memtable.
@@ -196,6 +198,7 @@ impl RegionWriteCtx {
             converted_parts: Vec::new(),
             converted_notifiers: Vec::new(),
             bulk_notifiers: vec![],
+            rejected_notifiers: Vec::new(),
             failed: false,
             put_num: 0,
             delete_num: 0,
@@ -246,6 +249,17 @@ impl RegionWriteCtx {
             Ok(OpType::Put) => self.put_num += num_rows,
             Err(_) => (),
         }
+    }
+
+    /// Records a replayed write that fails its checks and is not applied. Its sequences are still
+    /// published with the entry, like those of a write that the memtable refuses.
+    pub(crate) fn push_rejected(&mut self, sequence: SequenceNumber, num_rows: usize, err: Error) {
+        debug_assert_eq!(self.source, WriteSource::WalReplay);
+        self.next_sequence = sequence;
+        let mut notify = WriteNotify::new(OptionOutputTx::none(), num_rows);
+        notify.err = Some(Arc::new(err));
+        self.rejected_notifiers.push(notify);
+        self.advance_sequence(num_rows);
     }
 
     /// Encode and add WAL entry to the writer.
@@ -455,7 +469,11 @@ impl RegionWriteCtx {
         }
         if self.source == WriteSource::WalReplay {
             // A replay has no waiter to answer.
-            let notifiers = self.wal_notifiers.iter().chain(&self.bulk_notifiers);
+            let notifiers = self
+                .wal_notifiers
+                .iter()
+                .chain(&self.bulk_notifiers)
+                .chain(&self.rejected_notifiers);
             for err in notifiers.filter_map(|notify| notify.err.as_ref()) {
                 error!(
                     err; "Failed to replay a write to the memtable, region: {}, entry id: {}",

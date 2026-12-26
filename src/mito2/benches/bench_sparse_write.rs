@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Measures the sparse row and bulk conversion paths used by ingestion and WAL replay.
+//! Measures the sparse row and bulk conversion paths used by ingestion and WAL replay, with the
+//! check of encoded keys that writes run before the WAL append.
 //! Input preparation, TSID calculation, protocol decoding, and I/O are excluded.
 
 use std::hint::black_box;
@@ -33,6 +34,7 @@ use datatypes::schema::ColumnSchema;
 use mito_codec::key_values::KeyValues;
 use mito_codec::row_converter::{self, CompositeValues, PrimaryKeyCodec, SparsePrimaryKeyCodec};
 use mito2::memtable::bulk::part::{self, BulkPart, BulkPartConverter};
+use mito2::request::{check_sparse_key_column, check_sparse_rows};
 use mito2::sst::{self, FlatSchemaOptions};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
@@ -343,7 +345,9 @@ fn bench_sparse_write(c: &mut Criterion) {
                 b.iter_batched(
                     new_converter,
                     |mut converter| {
-                        converter.append_key_values(black_box(&rows)).unwrap();
+                        let rows = black_box(&rows);
+                        check_sparse_rows(rows.mutation.rows.as_ref().unwrap()).unwrap();
+                        converter.append_key_values(rows).unwrap();
                         black_box(converter.convert().unwrap())
                     },
                     // A wide-label batch can own tens of MiB; do not retain many outputs.
@@ -353,7 +357,9 @@ fn bench_sparse_write(c: &mut Criterion) {
 
             for (input, dictionary) in [("bulk_binary", false), ("bulk_dictionary", true)] {
                 let part = build_bulk(&keys, dictionary);
-                let convert = |part| {
+                let convert = |part: BulkPart| {
+                    let batch = check_sparse_key_column(part.batch.clone()).unwrap();
+                    let part = BulkPart { batch, ..part };
                     part::convert_bulk_part(part, &metadata, codec.clone(), schema.clone(), true)
                         .unwrap()
                         .unwrap()

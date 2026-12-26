@@ -98,9 +98,14 @@ async fn scan_num_rows(engine: &MitoEngine, region_id: RegionId) -> usize {
 
 #[tokio::test]
 async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
+    use api::v1::bulk_wal_entry::Body;
     use api::v1::value::ValueData;
-    use api::v1::{ColumnDataType, WriteHint};
+    use api::v1::{BulkWalEntry, ColumnDataType, Mutation, OpType, WalEntry, WriteHint};
     use mito_codec::row_converter::SparsePrimaryKeyCodec;
+    use store_api::logstore::provider::Provider;
+
+    use crate::test_util::LogStoreImpl;
+    use crate::wal::Wal;
 
     for bulk in [false, true] {
         let mut env = TestEnv::new().await;
@@ -182,8 +187,63 @@ async fn test_encoded_sparse_keys_reject_whole_batch_and_replay() {
             last_entry_id(&engine, region_id),
             "bulk: {bulk}, the malformed batch reached the WAL"
         );
+
+        // A release that checked the keys after the WAL append left such writes in the WAL. The
+        // replay doesn't apply them, but publishes their sequences.
+        let version = engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current();
+        let sequence = version.committed_sequence + 1;
+        let entry = match request(&malformed) {
+            RegionRequest::BulkInserts(bulk) => WalEntry {
+                mutations: vec![],
+                bulk_entries: vec![BulkWalEntry {
+                    sequence,
+                    max_ts: 1000,
+                    min_ts: 0,
+                    timestamp_index: 2,
+                    body: Some(Body::ArrowIpc(bulk.raw_data)),
+                }],
+            },
+            RegionRequest::Put(put) => WalEntry {
+                mutations: vec![Mutation {
+                    op_type: OpType::Put as i32,
+                    sequence,
+                    rows: Some(put.rows),
+                    write_hint: put.hint,
+                }],
+                bulk_entries: vec![],
+            },
+            _ => unreachable!(),
+        };
+        let LogStoreImpl::RaftEngine(log_store) = env.get_log_store().unwrap() else {
+            unreachable!()
+        };
+        let wal = Wal::new(log_store);
+        let mut writer = wal.writer();
+        writer
+            .add_entry(
+                region_id,
+                version.last_entry_id + 1,
+                &entry,
+                &Provider::raft_engine_provider(region_id.as_u64()),
+            )
+            .unwrap();
+        writer.write_to_wal().await.unwrap();
         reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
         assert_eq!(0, scan_num_rows(&engine, region_id).await);
+        let replayed = engine
+            .find_region(region_id)
+            .unwrap()
+            .version_control
+            .current();
+        assert_eq!(
+            (sequence + 1, version.last_entry_id + 1),
+            (replayed.committed_sequence, replayed.last_entry_id),
+            "bulk: {bulk}"
+        );
         engine
             .handle_request(region_id, request(&key))
             .await
