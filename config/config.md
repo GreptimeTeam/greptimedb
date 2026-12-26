@@ -147,6 +147,9 @@
 | `procedure.max_retry_times` | Integer | `3` | Procedure max retry time. |
 | `procedure.retry_delay` | String | `500ms` | Initial retry delay of procedures, increases exponentially |
 | `procedure.max_running_procedures` | Integer | `128` | Max running procedures.<br/>The maximum number of procedures that can be running at the same time.<br/>If the number of running procedures exceeds this limit, the procedure will be rejected. |
+| `flow` | -- | -- | The flow engine options. |
+| `flow.batching_mode` | -- | -- | -- |
+| `flow.batching_mode.max_concurrent_queries` | Integer | `0` | The maximum number of batching flows executed concurrently on this node.<br/>Zero means unlimited; flows beyond the limit wait in the queue.<br/>This is not the datanode region-read concurrency limit. |
 | `query` | -- | -- | The query engine options. |
 | `query.experimental_native_promql` | Bool | `false` | Enable experimental native PromQL execution for compatible queries.<br/>This is the engine-wide default: a session<br/>SET query.experimental_native_promql = true or a per-request<br/>query.experimental_native_promql option overrides it, in that order.<br/>Default: false |
 | `query.parallelism` | Integer | `0` | Parallelism of the query engine.<br/>Default to 0, which means the number of CPU cores. |
@@ -821,6 +824,7 @@
 | `flow.batching_mode.grpc_conn_timeout` | String | `5s` | The gRPC connection timeout |
 | `flow.batching_mode.experimental_enable_incremental_read` | Bool | `false` | Whether to enable experimental flow incremental source reads.<br/>When disabled, batching flows always execute full-snapshot queries.<br/>Can be overridden per flow with WITH (experimental_enable_incremental_read = 'true'). |
 | `flow.batching_mode.read_preference` | String | `Leader` | Read preference of the Frontend client. |
+| `flow.batching_mode.max_concurrent_queries` | Integer | `0` | The maximum number of batching flows executed concurrently on this node.<br/>Zero means unlimited; flows beyond the limit wait in the queue.<br/>This is not the datanode region-read concurrency limit. |
 | `flow.batching_mode.frontend_tls` | -- | -- | -- |
 | `flow.batching_mode.frontend_tls.enabled` | Bool | `false` | Whether to enable TLS for client. |
 | `flow.batching_mode.frontend_tls.server_ca_cert_path` | String | Unset | Server Certificate file path. |

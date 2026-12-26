@@ -542,6 +542,14 @@ retry_delay = "500ms"
 ## If the number of running procedures exceeds this limit, the procedure will be rejected.
 max_running_procedures = 128
 
+## The flow engine options.
+[flow]
+[flow.batching_mode]
+## The maximum number of batching flows executed concurrently on this node.
+## Zero means unlimited; flows beyond the limit wait in the queue.
+## This is not the datanode region-read concurrency limit.
+#+ max_concurrent_queries = 0
+
 # Example of using S3 as the storage.
 # [storage]
 # type = "S3"
