@@ -225,8 +225,8 @@ impl SampleBuffer {
 #[derive(Default)]
 struct BlockScratch {
     nullable: Vec<Option<u64>>,
-    decimals: Vec<i64>,
-    packed: Vec<u8>,
+    decimals: codec::DecimalPacker,
+    probe: Vec<u8>,
     encoded: Vec<u8>,
     compressed: Vec<u8>,
 }
@@ -1266,6 +1266,38 @@ impl FormatWriter for SamplesWriter {
 }
 const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 
+/// Returns whether the two byte planes that change most take at least `limit` bytes compressed.
+fn planes_exceed(
+    planes: &[u8],
+    limit: usize,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    probe: &mut Vec<u8>,
+    compressed: &mut Vec<u8>,
+) -> Result<bool> {
+    let rows = planes.len() / 8;
+    let mut busiest = [(0u32, 0usize); 8];
+    for (plane, (bytes, entry)) in planes.chunks_exact(rows).zip(&mut busiest).enumerate() {
+        let changes = bytes.windows(2).map(|v| u32::from(v[0] != v[1])).sum();
+        *entry = (changes, plane);
+    }
+    busiest.sort_unstable_by(|a, b| b.cmp(a));
+    let [(first_changes, first), (second_changes, second), ..] = busiest;
+    // Planes that rarely change compress below the limit.
+    if ((first_changes + second_changes) as usize) < limit {
+        return Ok(false);
+    }
+    probe.clear();
+    for plane in [first, second] {
+        probe.extend_from_slice(&planes[plane * rows..(plane + 1) * rows]);
+    }
+    compressed.clear();
+    compressed.reserve(zstd::zstd_safe::compress_bound(probe.len()));
+    compressor
+        .compress_to_buffer(probe, compressed)
+        .map_err(|e| invalid(format!("sample compression: {e}")))?;
+    Ok(compressed.len() >= limit)
+}
+
 /// Appends a null-free Float64 column as packed decimals or shuffled planes, whichever is
 /// smaller.
 fn pack_dense_float(
@@ -1274,23 +1306,36 @@ fn pack_dense_float(
     scratch: &mut BlockScratch,
 ) -> Result<PayloadReference> {
     let start = scratch.encoded.len();
-    let decimal = codec::pack_decimal_float(values, &mut scratch.decimals, &mut scratch.packed);
+    let decimal = scratch.decimals.prepare(values);
     // A block with a constant delta skips Zstd.
-    if !decimal || scratch.packed.len() > codec::LINEAR_DECIMAL_SIZE {
+    if decimal != Some(codec::LINEAR_DECIMAL_SIZE) {
         codec::append_shuffled_float(values, &mut scratch.encoded);
-        let payload = metadata::pack_chunk_tail(
-            compressor,
-            &mut scratch.encoded,
-            &mut scratch.compressed,
-            start,
-            SHUFFLED_FLOAT64_ENCODING,
-        )?;
-        if !decimal || (payload.stored as usize) < scratch.packed.len() {
-            return Ok(payload);
+        // Two planes tell cheaply that the whole frame would be larger.
+        let decimal_wins = match decimal {
+            Some(size) => planes_exceed(
+                &scratch.encoded[start..],
+                size,
+                compressor,
+                &mut scratch.probe,
+                &mut scratch.compressed,
+            )?,
+            None => false,
+        };
+        if !decimal_wins {
+            let payload = metadata::pack_chunk_tail(
+                compressor,
+                &mut scratch.encoded,
+                &mut scratch.compressed,
+                start,
+                SHUFFLED_FLOAT64_ENCODING,
+            )?;
+            if decimal.is_none_or(|size| (payload.stored as usize) < size) {
+                return Ok(payload);
+            }
         }
         scratch.encoded.truncate(start);
     }
-    scratch.encoded.extend_from_slice(&scratch.packed);
+    scratch.decimals.append(&mut scratch.encoded);
     metadata::pack_chunk_tail(
         compressor,
         &mut scratch.encoded,

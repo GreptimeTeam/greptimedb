@@ -45,14 +45,36 @@ const TIME_RUN: usize = 256;
 /// Marks a run whose rows are all on the grid, in place of a bit width.
 const ON_GRID: u8 = 0xff;
 
+/// Returns the value that makes up more than half of `values`.
+fn majority(values: impl ExactSizeIterator<Item = i64> + Clone) -> Option<i64> {
+    let (mut candidate, mut lead) = (0, 0usize);
+    for value in values.clone() {
+        if lead == 0 {
+            candidate = value;
+        }
+        if value == candidate {
+            lead += 1;
+        } else {
+            lead -= 1;
+        }
+    }
+    let half = values.len() / 2;
+    (values.filter(|&value| value == candidate).count() > half).then_some(candidate)
+}
+
 /// Appends increasing timestamps as a step and runs of [`TIME_RUN`] rows. A run stores its base,
 /// a bitmap of the rows off `base + row * step`, and their bit-packed distances. Appends nothing
 /// and returns `false` when this takes more than a byte per row.
 fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
     let distance = |to: i64, from: i64| to.wrapping_sub(from);
-    let mut scratch: Vec<_> = values.windows(2).map(|v| distance(v[1], v[0])).collect();
-    let middle = scratch.len() / 2;
-    let step = *scratch.select_nth_unstable(middle).1;
+    let deltas = values.windows(2).map(|v| distance(v[1], v[0]));
+    let mut scratch = Vec::new();
+    // The value of most deltas is also their median.
+    let step = majority(deltas.clone()).unwrap_or_else(|| {
+        scratch.extend(deltas);
+        let middle = scratch.len() / 2;
+        *scratch.select_nth_unstable(middle).1
+    });
     if step <= 0 {
         return false;
     }
@@ -64,13 +86,15 @@ fn append_grid_time(values: &[i64], out: &mut Vec<u8>) -> bool {
             *offset = distance(value, run[0]).wrapping_sub(step.wrapping_mul(row as i64));
         }
         let offsets = &mut offsets[..run.len()];
-        scratch.clear();
-        scratch.extend_from_slice(offsets);
-        scratch.sort_unstable();
-        let common = scratch
-            .chunk_by(|a, b| a == b)
-            .max_by_key(|equal| equal.len())
-            .map_or(0, |equal| equal[0]);
+        let common = majority(offsets.iter().copied()).unwrap_or_else(|| {
+            scratch.clear();
+            scratch.extend_from_slice(offsets);
+            scratch.sort_unstable();
+            scratch
+                .chunk_by(|a, b| a == b)
+                .max_by_key(|equal| equal.len())
+                .map_or(0, |equal| equal[0])
+        });
         out.extend(run[0].wrapping_add(common).to_le_bytes());
         let mut bitmap = [0u8; TIME_RUN / 8];
         let (mut min, mut max) = (i64::MAX, i64::MIN);
@@ -157,22 +181,20 @@ fn decode_grid_time(bytes: &[u8], rows: usize) -> Result<Vec<u64>> {
     Ok(values)
 }
 
-/// Appends the low `bits` of each value, lowest bit first, padded to a byte.
+/// Appends values of up to [`MAX_DELTA_BITS`] bits, lowest bit first, padded to a byte.
 fn pack_bits(values: impl Iterator<Item = u64>, bits: usize, out: &mut Vec<u8>) {
-    let mut pending = 0u128;
+    let mut pending = 0u64;
     let mut filled = 0;
     for value in values {
-        pending |= u128::from(value) << filled;
+        pending |= value << filled;
         filled += bits;
-        while filled >= 8 {
-            out.push(pending as u8);
-            pending >>= 8;
-            filled -= 8;
+        if filled >= 64 {
+            out.extend_from_slice(&pending.to_le_bytes());
+            filled -= 64;
+            pending = value >> (bits - filled);
         }
     }
-    if filled > 0 {
-        out.push(pending as u8);
-    }
+    out.extend_from_slice(&pending.to_le_bytes()[..filled.div_ceil(8)]);
 }
 
 /// Reads value `index` of up to [`MAX_DELTA_BITS`] bits. `packed` must extend eight bytes past it.
@@ -426,25 +448,41 @@ const POWERS_OF_TEN: [f64; 13] = [
 /// Scaled values below 2^53 are exact.
 const MAX_DECIMAL: u64 = 9_000_000_000_000_000;
 
+/// Scales a value to an integer. The flag tells whether dividing restores it bit for bit.
+fn scale_decimal(value: f64, scale: f64) -> (i64, bool) {
+    let scaled = (value * scale).round();
+    let decimal = scaled as i64;
+    let restored = (decimal as f64 / scale).to_bits() == value.to_bits();
+    (decimal, (scaled.abs() < MAX_DECIMAL as f64) & restored)
+}
+
 /// Scales `values` to integers by the smallest power of ten that restores each of them bit for
 /// bit. NaNs, infinities and negative zeros have none.
 fn scale_decimals(values: &[f64], out: &mut Vec<i64>) -> Option<u8> {
-    'exponent: for (exponent, scale) in POWERS_OF_TEN.into_iter().enumerate() {
+    let mut exponent = 0;
+    'exponent: loop {
+        let scale = POWERS_OF_TEN[exponent];
         out.clear();
-        for &value in values {
-            let scaled = (value * scale).round();
-            if scaled.is_nan() || scaled.abs() >= MAX_DECIMAL as f64 {
-                return None;
-            }
-            let decimal = scaled as i64;
-            if (decimal as f64 / scale).to_bits() != value.to_bits() {
+        for group in values.chunks(64) {
+            // Without an early exit the group vectorizes.
+            let mut restored = true;
+            out.extend(group.iter().map(|&value| {
+                let (decimal, exact) = scale_decimal(value, scale);
+                restored &= exact;
+                decimal
+            }));
+            if !restored {
+                let failed = group
+                    .iter()
+                    .find(|&&value| !scale_decimal(value, scale).1)?;
+                // The other exponents that fail for this value need no pass over the block.
+                exponent = (exponent + 1..POWERS_OF_TEN.len())
+                    .find(|&next| scale_decimal(*failed, POWERS_OF_TEN[next]).1)?;
                 continue 'exponent;
             }
-            out.push(decimal);
         }
         return Some(exponent as u8);
     }
-    None
 }
 
 fn put_decimal_header(out: &mut Vec<u8>, first: i64, min: i64, bits: usize) {
@@ -453,52 +491,62 @@ fn put_decimal_header(out: &mut Vec<u8>, first: i64, min: i64, bits: usize) {
     out.push(bits as u8);
 }
 
-/// Replaces `out` with a null-free block as bit-packed deltas of integers scaled by a power of
-/// ten: the exponent, then the header of every [`DECIMAL_RUN`] rows, then their deltas above the
-/// smallest one. Returns false if some value is no short decimal.
-pub(crate) fn pack_decimal_float(
-    values: &[f64],
-    decimals: &mut Vec<i64>,
-    out: &mut Vec<u8>,
-) -> bool {
-    out.clear();
-    let Some(exponent) = scale_decimals(values, decimals) else {
-        return false;
-    };
-    let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
-    if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
-        out.push(exponent | LINEAR_BLOCK);
-        put_decimal_header(out, decimals[0], step, 0);
-        return true;
-    }
-    out.push(exponent);
-    let mut packed = 0;
-    let mut widths = Vec::with_capacity(decimals.len().div_ceil(DECIMAL_RUN));
-    for run in decimals.chunks(DECIMAL_RUN) {
-        // Scaled values stay below 2^53, so their differences cannot overflow.
-        let (mut min, mut max) = (i64::MAX, i64::MIN);
-        for pair in run.windows(2) {
-            let delta = pair[1] - pair[0];
-            min = min.min(delta);
-            max = max.max(delta);
+/// A null-free block as bit-packed deltas of integers scaled by a power of ten: the exponent, then
+/// the header of every [`DECIMAL_RUN`] rows, then their deltas above the smallest one.
+#[derive(Default)]
+pub(crate) struct DecimalPacker {
+    decimals: Vec<i64>,
+    headers: Vec<u8>,
+    /// Smallest delta and bit width of each run.
+    runs: Vec<(i64, usize)>,
+}
+
+impl DecimalPacker {
+    /// Prepares a block and returns its packed size, or `None` if some value is no short decimal.
+    pub(crate) fn prepare(&mut self, values: &[f64]) -> Option<usize> {
+        let exponent = scale_decimals(values, &mut self.decimals)?;
+        let decimals = &self.decimals;
+        let headers = &mut self.headers;
+        headers.clear();
+        self.runs.clear();
+        let step = decimals.get(1).map_or(0, |second| second - decimals[0]);
+        if decimals.windows(2).all(|pair| pair[1] - pair[0] == step) {
+            headers.push(exponent | LINEAR_BLOCK);
+            put_decimal_header(headers, decimals[0], step, 0);
+            return Some(headers.len());
         }
-        if run.len() == 1 {
-            (min, max) = (0, 0);
+        headers.push(exponent);
+        let mut packed = 0;
+        for run in decimals.chunks(DECIMAL_RUN) {
+            // Scaled values stay below 2^53, so their differences cannot overflow.
+            let (mut min, mut max) = (i64::MAX, i64::MIN);
+            for pair in run.windows(2) {
+                let delta = pair[1] - pair[0];
+                min = min.min(delta);
+                max = max.max(delta);
+            }
+            if run.len() == 1 {
+                (min, max) = (0, 0);
+            }
+            let bits = (64 - ((max - min) as u64).leading_zeros()) as usize;
+            put_decimal_header(headers, run[0], min, bits);
+            packed += ((run.len() - 1) * bits).div_ceil(8);
+            self.runs.push((min, bits));
         }
-        let bits = (64 - ((max - min) as u64).leading_zeros()) as usize;
-        put_decimal_header(out, run[0], min, bits);
-        packed += ((run.len() - 1) * bits).div_ceil(8);
-        widths.push((min, bits));
+        Some(headers.len() + packed)
     }
-    out.reserve(packed);
-    for (run, (min, bits)) in decimals.chunks(DECIMAL_RUN).zip(widths) {
-        pack_bits(
-            run.windows(2).map(|pair| (pair[1] - pair[0] - min) as u64),
-            bits,
-            out,
-        );
+
+    /// Appends the prepared block.
+    pub(crate) fn append(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.headers);
+        for (run, &(min, bits)) in self.decimals.chunks(DECIMAL_RUN).zip(&self.runs) {
+            pack_bits(
+                run.windows(2).map(|pair| (pair[1] - pair[0] - min) as u64),
+                bits,
+                out,
+            );
+        }
     }
-    true
 }
 
 /// Reads a run header and refuses values that no encoder writes.

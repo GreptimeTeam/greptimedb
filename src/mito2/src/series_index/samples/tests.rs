@@ -1082,6 +1082,15 @@ fn grid_times_round_trip_and_refuse_damage() {
     assert_eq!(2, codec::encode_time(&bursts).0);
 }
 
+fn pack_decimal(values: &[f64]) -> Option<Vec<u8>> {
+    let mut packer = codec::DecimalPacker::default();
+    let size = packer.prepare(values)?;
+    let mut bytes = Vec::new();
+    packer.append(&mut bytes);
+    assert_eq!(size, bytes.len());
+    Some(bytes)
+}
+
 #[test]
 fn frozen_decimal_float_bytes() {
     let header = |first: i64, min: i64, bits: u8| {
@@ -1098,13 +1107,7 @@ fn frozen_decimal_float_bytes() {
         ),
     ];
     for (values, bytes) in cases {
-        let mut encoded = Vec::new();
-        assert!(codec::pack_decimal_float(
-            &values,
-            &mut Vec::new(),
-            &mut encoded
-        ));
-        assert_eq!(bytes, encoded);
+        assert_eq!(Some(&bytes), pack_decimal(&values).as_ref());
         assert_eq!(
             values,
             codec::decode_decimal_float(&bytes, values.len(), 0..values.len()).unwrap()
@@ -1142,11 +1145,7 @@ fn decimal_float_restores_every_range() {
         ),
     ];
     for (name, values) in cases {
-        let mut bytes = Vec::new();
-        assert!(
-            codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes),
-            "{name}"
-        );
+        let bytes = pack_decimal(&values).expect(name);
         let rows = values.len();
         if name.starts_with("widest") {
             assert_eq!(55, bytes[17]);
@@ -1181,13 +1180,11 @@ fn decimal_float_restores_every_range() {
     }
     // The smallest delta is in range, the values it leads to are not.
     let values: Vec<_> = (0..32).map(|i| f64::from(i + i / 2)).collect();
-    let mut bytes = Vec::new();
-    codec::pack_decimal_float(&values, &mut Vec::new(), &mut bytes);
+    let mut bytes = pack_decimal(&values).unwrap();
     bytes[15] ^= 0x10;
     assert!(codec::decode_decimal_float(&bytes, 32, 2..3).is_err());
     // Each field is in range, the last value is not.
-    let mut linear = Vec::new();
-    codec::pack_decimal_float(&[0.0, 1e15], &mut Vec::new(), &mut linear);
+    let linear = pack_decimal(&[0.0, 1e15]).unwrap();
     assert!(codec::decode_decimal_float(&linear, 10, 0..1).is_err());
 }
 
@@ -1205,11 +1202,7 @@ fn values_without_a_short_decimal_are_rejected() {
     ] {
         let mut values = vec![1.0; 64];
         values[40] = value;
-        assert!(!codec::pack_decimal_float(
-            &values,
-            &mut Vec::new(),
-            &mut Vec::new()
-        ));
+        assert_eq!(None, pack_decimal(&values));
     }
 }
 
