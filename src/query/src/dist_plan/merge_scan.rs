@@ -53,7 +53,6 @@ use datafusion_expr::{Expr, FetchType, LogicalPlan};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
 use datatypes::series::frame::SeriesFrameDeclaration;
-use futures_util::StreamExt;
 use greptime_proto::v1::region::RegionRequestHeader;
 use meter_core::data::ReadItem;
 use meter_macros::read_meter;
@@ -656,9 +655,9 @@ pub struct MergeScanExec {
     scan_metric: MergeScanMetric,
     properties: Arc<PlanProperties>,
     /// Metrics from sub stages
-    sub_stage_metrics: Arc<Mutex<HashMap<RegionId, RecordBatchMetrics>>>,
+    sub_stage_metrics: Arc<Mutex<HashMap<RegionId, Arc<RecordBatchMetrics>>>>,
     /// Metrics for each partition
-    partition_metrics: Arc<Mutex<HashMap<usize, PartitionMetrics>>>,
+    partition_metrics: Arc<Mutex<ScanProgress>>,
     query_ctx: QueryContextRef,
     /// Optional because RDF must fail open: missing ids skip RDF but keep normal query execution.
     remote_dyn_filter_producer_id: Option<RemoteDynFilterProducerId>,
@@ -1144,29 +1143,59 @@ impl MergeScanExec {
                 }
 
                 timer.mark_ready();
+                if explain_verbose {
+                    partition_metrics_moved.lock().unwrap().open_region(
+                        partition,
+                        region_id,
+                        do_get_cost,
+                        &timer,
+                    );
+                }
 
                 let mut poll_duration = Duration::ZERO;
                 let mut poll_timer = Instant::now();
-                loop {
-                    let batch = if live_analyze_metrics {
-                        match time::timeout(
-                            FLIGHT_METRICS_HEARTBEAT_INTERVAL,
-                            stream.next().instrument(region_span.clone()),
-                        )
-                        .await
+                let terminal_metrics = loop {
+                    // A Flight poll can consume Metrics and then return Pending while
+                    // waiting for data. Preserve that snapshot before cancellation
+                    // without looking ahead or publishing it to accounting.
+                    let next = std::future::poll_fn(|cx| {
+                        let result = stream.as_mut().poll_next(cx);
+                        if explain_verbose
+                            && result.is_pending()
+                            && let Some(metrics) = stream.metrics()
                         {
+                            partition_metrics_moved.lock().unwrap().observe(
+                                partition,
+                                None,
+                                Some(Arc::new(metrics)),
+                                &timer,
+                            );
+                        }
+                        result
+                    })
+                    .instrument(region_span.clone());
+                    let batch = if live_analyze_metrics {
+                        match time::timeout(FLIGHT_METRICS_HEARTBEAT_INTERVAL, next).await {
                             Ok(batch) => batch,
                             Err(_) => {
                                 if let Some(metrics) = stream.metrics() {
-                                    let mut sub_stage_metrics =
-                                        sub_stage_metrics_moved.lock().unwrap();
-                                    sub_stage_metrics.insert(region_id, metrics);
+                                    let metrics = Arc::new(metrics);
+                                    sub_stage_metrics_moved
+                                        .lock()
+                                        .unwrap()
+                                        .insert(region_id, metrics.clone());
+                                    partition_metrics_moved.lock().unwrap().observe(
+                                        partition,
+                                        None,
+                                        Some(metrics),
+                                        &timer,
+                                    );
                                 }
                                 continue;
                             }
                         }
                     } else {
-                        stream.next().instrument(region_span.clone()).await
+                        next.await
                     };
                     let Some(batch) = batch else {
                         if let Some(progress) = &table_progress {
@@ -1175,17 +1204,18 @@ impl MergeScanExec {
                         // The remote Flight stream publishes its terminal metrics
                         // immediately after EOF. Capture them before leaving the
                         // loop so the final verbose snapshot is not lost.
-                        if let Some(metrics) = stream.metrics() {
-                            let load = region_scan_load(&metrics);
+                        let terminal = stream.metrics().map(Arc::new);
+                        if let Some(metrics) = &terminal {
+                            let load = region_scan_load(metrics);
                             let (c, s) = parse_catalog_and_schema_from_db_string(&dbname);
                             let value = read_meter!(c, s, load, current_channel as u8);
                             metric.record_greptime_exec_cost(value as usize);
                             sub_stage_metrics_moved
                                 .lock()
                                 .unwrap()
-                                .insert(region_id, metrics);
+                                .insert(region_id, metrics.clone());
                         }
-                        break;
+                        break terminal;
                     };
                     let poll_elapsed = poll_timer.elapsed();
                     poll_duration += poll_elapsed;
@@ -1228,39 +1258,50 @@ impl MergeScanExec {
                     metric.record_output_batch_rows(batch.num_rows());
                     timer.mark_first_consume();
 
-                    if let Some(metrics) = stream.metrics() {
+                    let snapshot = stream.metrics().map(Arc::new);
+                    if let Some(metrics) = &snapshot {
                         if let Some(progress) = &table_progress
                             && let Some(watermark) = metrics.table_watermark
                         {
                             progress.advance(region_index, watermark);
                         }
-                        let mut sub_stage_metrics = sub_stage_metrics_moved.lock().unwrap();
-                        sub_stage_metrics.insert(region_id, metrics);
+                        sub_stage_metrics_moved
+                            .lock()
+                            .unwrap()
+                            .insert(region_id, metrics.clone());
+                    }
+                    if explain_verbose {
+                        // A bounded parent may never poll us again after this yield.
+                        partition_metrics_moved.lock().unwrap().observe(
+                            partition,
+                            Some(poll_duration),
+                            snapshot,
+                            &timer,
+                        );
                     }
 
                     yield Ok(batch);
                     // reset poll timer
                     poll_timer = Instant::now();
-                }
+                };
                 // Also record on an exhausted stream that yielded no batch.
                 timer.mark_first_consume();
                 let total_cost = region_start.elapsed();
 
-                // Record region metrics and push to global partition_metrics
-                let region_metrics = RegionMetrics {
-                    region_id,
-                    poll_duration,
-                    do_get_cost,
-                    total_cost,
-                };
-
-                // Push RegionMetrics to global partition_metrics immediately after scanning this region
                 {
-                    let mut partition_metrics_guard = partition_metrics_moved.lock().unwrap();
-                    let partition_metrics = partition_metrics_guard
+                    let mut progress = partition_metrics_moved.lock().unwrap();
+                    let metrics = progress
+                        .partitions
                         .entry(partition)
                         .or_insert_with(|| PartitionMetrics::new(partition, explain_verbose));
-                    partition_metrics.add_region_metrics(region_metrics);
+                    metrics.first_consume_time = timer.first_consume.unwrap_or_default();
+                    metrics.finish_region(
+                        region_id,
+                        poll_duration,
+                        do_get_cost,
+                        total_cost,
+                        terminal_metrics,
+                    );
                 }
 
                 if explain_verbose {
@@ -1283,7 +1324,9 @@ impl MergeScanExec {
             let partition_finish_time = timer.mark_finish();
             {
                 let mut partition_metrics_guard = partition_metrics_moved.lock().unwrap();
-                if let Some(partition_metrics) = partition_metrics_guard.get_mut(&partition) {
+                if let Some(partition_metrics) =
+                    partition_metrics_guard.partitions.get_mut(&partition)
+                {
                     partition_metrics.set_timings(
                         timer.ready.unwrap_or_default(),
                         timer.first_consume.unwrap_or_default(),
@@ -1305,6 +1348,13 @@ impl MergeScanExec {
     }
 
     pub fn sub_stage_metrics(&self) -> Vec<RecordBatchMetrics> {
+        self.sorted_sub_stage_metrics()
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect()
+    }
+
+    fn sorted_sub_stage_metrics(&self) -> Vec<Arc<RecordBatchMetrics>> {
         let sub_stage_metrics = self.sub_stage_metrics.lock().unwrap();
         let mut metrics: Vec<_> = sub_stage_metrics.iter().collect();
         metrics.sort_unstable_by_key(|(region_id, _)| **region_id);
@@ -1343,24 +1393,154 @@ impl MergeScanExec {
         self.regions.len()
     }
 
-    fn partition_metrics(&self) -> Vec<PartitionMetrics> {
-        self.partition_metrics
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
+    /// The bounded parent may finish while buffered readers are still being
+    /// cancelled. Both stages and the successful HTTP terminal event must see
+    /// the same region snapshot without waiting for those readers.
+    pub(crate) fn finish_analyze(&self) {
+        let mut progress = self.partition_metrics.lock().unwrap();
+        progress.terminal = Some(progress.snapshot());
+    }
+
+    fn partition_metrics(&self) -> Arc<[PartitionMetrics]> {
+        let progress = self.partition_metrics.lock().unwrap();
+        progress
+            .terminal
+            .clone()
+            .unwrap_or_else(|| progress.snapshot())
+    }
+
+    /// Returns the plans in region order. Compact reports keep their existing
+    /// metrics-only semantics, including periodic HTTP snapshots.
+    pub(crate) fn analyze_regions(&self, verbose: bool) -> Vec<RemotePlan> {
+        if !verbose || !self.query_ctx.explain_verbose() {
+            return self
+                .sorted_sub_stage_metrics()
+                .into_iter()
+                .map(RemotePlan::Available)
+                .collect();
+        }
+        let partitions = self.partition_metrics();
+        let mut regions = partitions
+            .iter()
+            .flat_map(|p| &p.region_metrics)
+            .collect::<Vec<_>>();
+        regions.sort_unstable_by_key(|r| r.region_id);
+        regions
+            .into_iter()
+            .map(|region| region.plan.clone())
             .collect()
     }
 }
 
-/// Metrics for a region of a partition.
+/// Only verbose scans publish a region before EOF. The ordinary counters and
+/// watermarks continue to use the actual remote metrics, never this view.
+#[derive(Default)]
+struct ScanProgress {
+    partitions: HashMap<usize, PartitionMetrics>,
+    terminal: Option<Arc<[PartitionMetrics]>>,
+}
+
+impl ScanProgress {
+    fn open_region(
+        &mut self,
+        partition: usize,
+        region_id: RegionId,
+        do_get_cost: Duration,
+        timer: &PartitionTimer,
+    ) {
+        let pm = self
+            .partitions
+            .entry(partition)
+            .or_insert_with(|| PartitionMetrics::new(partition, true));
+        pm.ready_time = timer.ready.unwrap_or_default();
+        pm.current = Some(RegionMetrics {
+            region_id,
+            poll_duration: None,
+            do_get_cost,
+            total_cost: None,
+            plan: RemotePlan::Unavailable(region_id),
+        });
+    }
+
+    fn observe(
+        &mut self,
+        partition: usize,
+        poll_duration: Option<Duration>,
+        metrics: Option<Arc<RecordBatchMetrics>>,
+        timer: &PartitionTimer,
+    ) {
+        if let Some(pm) = self.partitions.get_mut(&partition)
+            && let Some(current) = &mut pm.current
+        {
+            if let Some(elapsed) = poll_duration {
+                current.poll_duration = Some(elapsed);
+                pm.first_consume_time = timer.first_consume.unwrap_or_default();
+            }
+            if let Some(plan) = metrics.filter(|m| has_plan(m)) {
+                current.plan = RemotePlan::Partial(current.region_id, plan);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Arc<[PartitionMetrics]> {
+        let mut partitions = self.partitions.values().cloned().collect::<Vec<_>>();
+        for pm in &mut partitions {
+            // An open stream alone doesn't establish participation. A batch
+            // (including a zero-row batch), a real plan or EOF does.
+            if let Some(current) = pm
+                .current
+                .take_if(|r| r.poll_duration.is_some() || matches!(r.plan, RemotePlan::Partial(..)))
+            {
+                pm.add_region_metrics(current);
+            }
+        }
+        partitions.sort_unstable_by_key(|pm| pm.partition);
+        partitions.into()
+    }
+}
+
+impl Drop for ScanProgress {
+    fn drop(&mut self) {
+        for pm in self.partitions.values().filter(|pm| !pm.finished) {
+            pm.log_metrics();
+        }
+    }
+}
+
+fn has_plan(metrics: &RecordBatchMetrics) -> bool {
+    metrics
+        .plan_metrics
+        .iter()
+        .any(|p| p.level == 0 && !p.plan.is_empty())
+}
+
+/// A region observed by this scan. Only EOF provides a total cost.
 #[derive(Debug, Clone)]
 struct RegionMetrics {
     region_id: RegionId,
-    poll_duration: Duration,
+    poll_duration: Option<Duration>,
     do_get_cost: Duration,
-    /// Total cost to scan the region.
-    total_cost: Duration,
+    total_cost: Option<Duration>,
+    plan: RemotePlan,
+}
+
+/// A display-only classification. Missing plans never enter the map used
+/// by query load reporting and Flow watermark collection.
+#[derive(Debug, Clone)]
+pub(crate) enum RemotePlan {
+    Available(Arc<RecordBatchMetrics>),
+    Partial(RegionId, Arc<RecordBatchMetrics>),
+    Unavailable(RegionId),
+}
+
+impl RemotePlan {
+    fn status(&self) -> Option<&'static str> {
+        match self {
+            Self::Available(_) => None,
+            Self::Partial(..) => Some("partial"),
+            Self::Unavailable(_) => Some("unavailable"),
+        }
+    }
 }
 
 /// Metrics for a partition of a MergeScanExec.
@@ -1368,6 +1548,7 @@ struct RegionMetrics {
 struct PartitionMetrics {
     partition: usize,
     region_metrics: Vec<RegionMetrics>,
+    current: Option<RegionMetrics>,
     total_poll_duration: Duration,
     total_do_get_cost: Duration,
     total_regions: usize,
@@ -1386,6 +1567,7 @@ impl PartitionMetrics {
         Self {
             partition,
             region_metrics: Vec::new(),
+            current: None,
             total_poll_duration: Duration::ZERO,
             total_do_get_cost: Duration::ZERO,
             total_regions: 0,
@@ -1397,8 +1579,30 @@ impl PartitionMetrics {
         }
     }
 
+    fn finish_region(
+        &mut self,
+        region_id: RegionId,
+        poll_duration: Duration,
+        do_get_cost: Duration,
+        total_cost: Duration,
+        metrics: Option<Arc<RecordBatchMetrics>>,
+    ) {
+        let current = self.current.take();
+        let plan = match metrics {
+            Some(m) if self.explain_verbose && has_plan(&m) => RemotePlan::Available(m),
+            _ => current.map_or(RemotePlan::Unavailable(region_id), |region| region.plan),
+        };
+        self.add_region_metrics(RegionMetrics {
+            region_id,
+            poll_duration: Some(poll_duration),
+            do_get_cost,
+            total_cost: Some(total_cost),
+            plan,
+        });
+    }
+
     fn add_region_metrics(&mut self, region_metrics: RegionMetrics) {
-        self.total_poll_duration += region_metrics.poll_duration;
+        self.total_poll_duration += region_metrics.poll_duration.unwrap_or_default();
         self.total_do_get_cost += region_metrics.do_get_cost;
         self.total_regions += 1;
         self.region_metrics.push(region_metrics);
@@ -1449,14 +1653,6 @@ impl PartitionMetrics {
                 self.first_consume_time,
                 self.finish_time
             );
-        }
-    }
-}
-
-impl Drop for PartitionMetrics {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.log_metrics();
         }
     }
 }
@@ -1663,24 +1859,41 @@ impl DisplayAs for MergeScanExec {
                     }
                     write!(
                         f,
-                        "\"partition_{}\":{{\"regions\":{},\"total_poll_duration\":\"{:?}\",\"total_do_get_cost\":\"{:?}\",\"ready_time\":\"{:?}\",\"first_consume_time\":\"{:?}\",\"finish_time\":\"{:?}\",\"region_metrics\":[",
+                        "\"partition_{}\":{{\"regions\":{},\"total_poll_duration\":\"{:?}\",\"total_do_get_cost\":\"{:?}\",\"ready_time\":\"{:?}\"",
                         pm.partition,
                         pm.total_regions,
                         pm.total_poll_duration,
                         pm.total_do_get_cost,
-                        pm.ready_time,
-                        pm.first_consume_time,
-                        pm.finish_time
+                        pm.ready_time
                     )?;
+                    if let Some(opened) = &pm.current {
+                        write!(f, ",\"opened_region\":\"{}\"", opened.region_id)?;
+                    }
+                    if pm.finished || pm.region_metrics.iter().any(|r| r.poll_duration.is_some()) {
+                        write!(f, ",\"first_consume_time\":\"{:?}\"", pm.first_consume_time)?;
+                    }
+                    if pm.finished {
+                        write!(f, ",\"finish_time\":\"{:?}\"", pm.finish_time)?;
+                    }
+                    write!(f, ",\"region_metrics\":[")?;
                     for (j, rm) in pm.region_metrics.iter().enumerate() {
                         if j > 0 {
                             write!(f, ",")?;
                         }
-                        write!(
-                            f,
-                            "{{\"region_id\":\"{}\",\"poll_duration\":\"{:?}\",\"do_get_cost\":\"{:?}\",\"total_cost\":\"{:?}\"}}",
-                            rm.region_id, rm.poll_duration, rm.do_get_cost, rm.total_cost
-                        )?;
+                        write!(f, "{{\"region_id\":\"{}\"", rm.region_id)?;
+                        if let Some(duration) = rm.poll_duration {
+                            write!(f, ",\"poll_duration\":\"{duration:?}\"")?;
+                        }
+                        write!(f, ",\"do_get_cost\":\"{:?}\"", rm.do_get_cost)?;
+                        if let Some(duration) = rm.total_cost {
+                            write!(f, ",\"total_cost\":\"{duration:?}\"")?;
+                        }
+                        if pm.explain_verbose
+                            && let Some(status) = rm.plan.status()
+                        {
+                            write!(f, ",\"metrics_status\":\"{status}\"")?;
+                        }
+                        write!(f, "}}")?;
                     }
                     write!(f, "]}}")?;
                 }
@@ -1912,7 +2125,7 @@ mod tests {
     };
     use datatypes::value::Value;
     use datatypes::vectors::{Int64Vector, StringVector, TimestampMillisecondVector};
-    use futures_util::{Stream, TryStreamExt};
+    use futures_util::{Stream, StreamExt, TryStreamExt};
     use moka::future::CacheBuilder;
     use partition::cache::new_partition_info_cache;
     use partition::expr::col as partition_col;
@@ -2901,6 +3114,7 @@ mod tests {
             Ok(Box::pin(TestRecordBatchStream {
                 schema,
                 batches: vec![Ok(batch)],
+                progress: Default::default(),
             }))
         }
 
@@ -3046,8 +3260,8 @@ mod tests {
         };
 
         let mut sub_stage_metrics = exec.sub_stage_metrics.lock().unwrap();
-        sub_stage_metrics.insert(higher_region, higher_metrics);
-        sub_stage_metrics.insert(lower_region, lower_metrics);
+        sub_stage_metrics.insert(higher_region, Arc::new(higher_metrics));
+        sub_stage_metrics.insert(lower_region, Arc::new(lower_metrics));
         drop(sub_stage_metrics);
 
         let metrics = exec.sub_stage_metrics();
@@ -3634,6 +3848,7 @@ mod tests {
     struct TestRegionResponse {
         advertised_schema: Arc<Schema>,
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
+        progress: TestProgress,
     }
 
     struct TestRouting {
@@ -3660,6 +3875,7 @@ mod tests {
                         TestRegionResponse {
                             advertised_schema: batch.schema.clone(),
                             batches: vec![Ok(batch)],
+                            progress: Default::default(),
                         },
                     )
                 })
@@ -3687,6 +3903,7 @@ mod tests {
                         TestRegionResponse {
                             advertised_schema,
                             batches,
+                            progress: Default::default(),
                         },
                     )
                 })
@@ -3698,20 +3915,42 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct TestProgress {
+        metrics: Option<RecordBatchMetrics>,
+        tail: Option<RecordBatchMetrics>,
+        pending: bool,
+        dropped: Option<Arc<Notify>>,
+    }
+
     struct TestRecordBatchStream {
         schema: Arc<Schema>,
         batches: Vec<common_recordbatch::error::Result<RecordBatch>>,
+        progress: TestProgress,
+    }
+
+    impl Drop for TestRecordBatchStream {
+        fn drop(&mut self) {
+            if let Some(notify) = &self.progress.dropped {
+                notify.notify_one();
+            }
+        }
     }
 
     impl Stream for TestRecordBatchStream {
         type Item = common_recordbatch::error::Result<RecordBatch>;
 
         fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if self.batches.is_empty() {
-                Poll::Ready(None)
-            } else {
-                Poll::Ready(Some(self.batches.remove(0)))
+            if !self.batches.is_empty() {
+                return Poll::Ready(Some(self.batches.remove(0)));
             }
+            if let Some(metrics) = self.progress.tail.take() {
+                self.progress.metrics = Some(metrics);
+            }
+            if self.progress.pending {
+                return Poll::Pending;
+            }
+            Poll::Ready(None)
         }
     }
 
@@ -3725,7 +3964,7 @@ mod tests {
         }
 
         fn metrics(&self) -> Option<RecordBatchMetrics> {
-            None
+            self.progress.metrics.clone()
         }
     }
 
@@ -4140,6 +4379,7 @@ mod tests {
                 .expect("test handler needs a response for every requested region");
             Ok(Box::pin(TestRecordBatchStream {
                 schema: response.advertised_schema.clone(),
+                progress: response.progress.clone(),
                 batches: response
                     .batches
                     .iter()
@@ -4249,6 +4489,336 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!((a.value(0), b.value(0)), values);
+    }
+
+    fn remote_metrics(name: &str, rows: usize) -> RecordBatchMetrics {
+        RecordBatchMetrics {
+            plan_metrics: vec![PlanMetrics {
+                plan: name.to_string(),
+                plan_name: name.to_string(),
+                metrics: vec![("output_rows".to_string(), rows)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn analyze_scan(
+        progress: TestProgress,
+        partitions: usize,
+    ) -> (Arc<MergeScanExec>, Arc<TestRegionQueryHandler>) {
+        let schema = int64_schema(&["v"]);
+        let batch = |values: &[i64]| {
+            record_batch(
+                schema.clone(),
+                vec![Arc::new(Int64Vector::from_slice(values))],
+            )
+        };
+        let regions = [RegionId::new(1024, 0), RegionId::new(1024, 1)];
+        let mut handler = TestRegionQueryHandler::new([
+            (regions[0], batch(&[1, 2, 3, 4, 6, 10])),
+            (regions[1], batch(&[5, 20])),
+        ]);
+        handler
+            .responses
+            .get_mut(&regions[0])
+            .unwrap()
+            .progress
+            .metrics = Some(remote_metrics("LeftExec", 6));
+        handler.responses.get_mut(&regions[1]).unwrap().progress = progress;
+        let handler = Arc::new(handler);
+        let scan = merge_scan_exec_with_handler(
+            regions.to_vec(),
+            schema.arrow_schema().as_ref().clone(),
+            handler.clone(),
+            partitions,
+        );
+        scan.query_ctx.set_explain_verbose(true);
+        (Arc::new(scan), handler)
+    }
+
+    fn bounded_plan(scan: Arc<MergeScanExec>, limit: usize) -> Arc<dyn ExecutionPlan> {
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion_physical_expr::LexOrdering;
+
+        use crate::dist_plan::MergeSortExec;
+
+        let order =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("v", 0)))])
+                .unwrap();
+        let merge = MergeSortExec::new(order, scan, Some(limit + 2));
+        Arc::new(GlobalLimitExec::new(Arc::new(merge), 2, Some(limit)))
+    }
+
+    #[tokio::test]
+    async fn bounded_merge_verbose_accounts_for_both_regions() {
+        use arrow::array::StringArray;
+        use datafusion::physical_plan::collect;
+        use sqlparser::ast::AnalyzeFormat;
+
+        use crate::analyze::DistAnalyzeExec;
+
+        for (limit, snapshot, status) in [
+            (4, None, "unavailable"),
+            (4, Some(remote_metrics("SnapshotExec", 2)), "partial"),
+            (10, Some(remote_metrics("SnapshotExec", 1)), ""),
+        ] {
+            let early = limit == 4;
+            let dropped = Arc::new(Notify::new());
+            let progress = TestProgress {
+                metrics: snapshot,
+                tail: (!early).then(|| remote_metrics("FinalExec", 2)),
+                pending: early,
+                dropped: Some(dropped.clone()),
+            };
+            let (scan, _) = analyze_scan(progress.clone(), 2);
+            let ctx = Arc::new(TaskContext::default());
+            let batches = time::timeout(
+                Duration::from_secs(3),
+                collect(bounded_plan(scan, limit), ctx.clone()),
+            )
+            .await
+            .expect("bounded merge must not drain the pending input")
+            .unwrap();
+            let expected = if early {
+                vec![3, 4, 5, 6]
+            } else {
+                vec![3, 4, 5, 6, 10, 20]
+            };
+            assert_eq!(int64_column_values(&batches), expected);
+            time::timeout(Duration::from_secs(3), dropped.notified())
+                .await
+                .unwrap();
+
+            let (scan, _) = analyze_scan(progress, 2);
+            let analyze = Arc::new(DistAnalyzeExec::new(
+                bounded_plan(scan.clone(), limit),
+                true,
+                AnalyzeFormat::TEXT,
+            ));
+            let batches = time::timeout(Duration::from_secs(3), collect(analyze, ctx))
+                .await
+                .unwrap()
+                .unwrap();
+            let plans = batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let local = plans.value(0);
+            for region in scan.regions() {
+                assert_eq!(
+                    local.matches(&format!(r#""region_id":"{region}""#)).count(),
+                    1,
+                    "{local}"
+                );
+            }
+            assert_eq!(plans.len(), 4, "{plans:?}");
+            let right = plans.value(2);
+            if early {
+                assert!(
+                    local.contains(&format!(r#""metrics_status":"{status}""#)),
+                    "{local}"
+                );
+                assert!(right.contains(&scan.regions()[1].to_string()), "{right}");
+                assert!(
+                    right.contains(&format!("metrics_status={status}")),
+                    "{right}"
+                );
+                if status == "unavailable" {
+                    assert!(!right.contains("output_rows"));
+                    assert!(
+                        scan.sub_stage_metrics()
+                            .iter()
+                            .all(|m| !m.plan_metrics.is_empty())
+                    );
+                } else {
+                    assert!(right.contains("SnapshotExec") && right.contains("output_rows: 2"));
+                }
+            } else {
+                assert!(right.contains("FinalExec") && right.contains("output_rows: 2"));
+                assert!(!local.contains("metrics_status"));
+                assert!(!right.contains("SnapshotExec"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_preserves_metrics_received_while_pending() {
+        let (scan, _) = analyze_scan(
+            TestProgress {
+                tail: Some(remote_metrics("PendingExec", 2)),
+                pending: true,
+                ..Default::default()
+            },
+            2,
+        );
+        let mut stream = scan.execute(1, Arc::new(TaskContext::default())).unwrap();
+        stream.next().await.unwrap().unwrap();
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(stream);
+
+        let plan: Arc<dyn ExecutionPlan> = scan.clone();
+        let stages = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+        assert_eq!(stages[1]["plan"]["name"], "PendingExec");
+        assert_eq!(stages[1]["plan"]["metrics_status"], "partial");
+        assert_eq!(
+            stages[1]["plan"]["region_id"],
+            scan.regions()[1].to_string()
+        );
+        assert!(scan.sub_stage_metrics().is_empty());
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_skips_unopened_region() {
+        let (scan, handler) = analyze_scan(TestProgress::default(), 1);
+        let mut stream = scan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        stream.next().await.unwrap().unwrap();
+        drop(stream);
+        assert_eq!(handler.requests.lock().unwrap().len(), 1);
+        let plan: Arc<dyn ExecutionPlan> = scan.clone();
+        let stages = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+        let local = stages[0]["plan"]["param"].as_str().unwrap();
+        assert_eq!(local.matches("\"region_id\"").count(), 1, "{local}");
+        assert_eq!(stages.as_array().unwrap().len(), 2);
+        assert_eq!(
+            stages[1]["plan"]["region_id"],
+            scan.regions()[0].to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_terminal_snapshot_survives_late_eof() {
+        let (scan, _) = analyze_scan(
+            TestProgress {
+                metrics: Some(remote_metrics("BeforeEof", 1)),
+                tail: Some(remote_metrics("AfterEof", 2)),
+                ..Default::default()
+            },
+            2,
+        );
+        let mut stream = scan.execute(1, Arc::new(TaskContext::default())).unwrap();
+        stream.next().await.unwrap().unwrap();
+        let plan: Arc<dyn ExecutionPlan> = scan.clone();
+        // Model a buffered reader completing a poll between Stage 0 and Stage 1.
+        scan.finish_analyze();
+        let before = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+        assert!(stream.next().await.is_none());
+        let after = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+        assert_eq!(before[0]["plan"]["param"], after[0]["plan"]["param"]);
+        assert_eq!(before[1], after[1]);
+        assert_eq!(after[1]["plan"]["name"], "BeforeEof");
+        assert_eq!(after[1]["plan"]["metrics_status"], "partial");
+        // Taking a report must not freeze operational metrics.
+        assert_eq!(scan.sub_stage_metrics()[0].plan_metrics[0].plan, "AfterEof");
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_json_only_emits_real_plans() {
+        use arrow::array::{StringArray, UInt32Array};
+        use datafusion::physical_plan::collect;
+        use sqlparser::ast::AnalyzeFormat;
+
+        use crate::analyze::DistAnalyzeExec;
+
+        for (metrics, status) in [
+            (None, "unavailable"),
+            (Some(remote_metrics("RightExec", 2)), "partial"),
+        ] {
+            let (scan, _) = analyze_scan(
+                TestProgress {
+                    metrics,
+                    pending: true,
+                    ..Default::default()
+                },
+                2,
+            );
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(DistAnalyzeExec::new(
+                bounded_plan(scan.clone(), 4),
+                true,
+                AnalyzeFormat::JSON,
+            ));
+            let batches = time::timeout(
+                Duration::from_secs(3),
+                collect(plan.clone(), Arc::new(TaskContext::default())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let output = &batches[0];
+            let plans = output
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let nodes = output
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap();
+            let terminal = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+            let stages = terminal.as_array().unwrap();
+            assert_eq!(stages.len(), if status == "partial" { 3 } else { 2 });
+            assert_eq!(stages.len() + 1, output.num_rows());
+            for (i, stage) in stages.iter().enumerate() {
+                let tree: serde_json::Value = serde_json::from_str(plans.value(i)).unwrap();
+                assert_eq!(stage["node"], nodes.value(i));
+                assert!(tree["name"].is_string() && tree["children"].is_array());
+                assert!(tree["output_rows"].is_u64() && tree["elapsed_compute"].is_u64());
+                if i == 0 {
+                    let merge = &tree["children"][0]["children"][0];
+                    let param = merge["param"].as_str().unwrap();
+                    assert_eq!(stage["plan"]["children"][0]["children"][0]["param"], param);
+                    let (_, details) = param.split_once(", metrics=").unwrap();
+                    let details: serde_json::Value = serde_json::from_str(details).unwrap();
+                    let region = &details["partition_1"]["region_metrics"][0];
+                    assert_eq!(region["region_id"], scan.regions()[1].to_string());
+                    assert_eq!(region["metrics_status"], status);
+                    assert!(region.get("total_cost").is_none());
+                } else {
+                    assert_eq!(stage["plan"], tree);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_merge_scan_distinguishes_opened_from_empty() {
+        let schema = int64_schema(&["v"]);
+        let region = RegionId::new(1024, 0);
+        for pending in [false, true] {
+            let mut handler =
+                TestRegionQueryHandler::with_responses([(region, schema.clone(), vec![])]);
+            let progress = &mut handler.responses.get_mut(&region).unwrap().progress;
+            progress.pending = pending;
+            progress.tail = (!pending).then(|| remote_metrics("EmptyExec", 0));
+            let scan = Arc::new(merge_scan_exec_with_handler(
+                vec![region],
+                schema.arrow_schema().as_ref().clone(),
+                Arc::new(handler),
+                1,
+            ));
+            scan.query_ctx.set_explain_verbose(true);
+            let mut stream = scan.execute(0, Arc::new(TaskContext::default())).unwrap();
+            assert_eq!(futures::poll!(stream.next()).is_pending(), pending);
+            drop(stream);
+            let plan: Arc<dyn ExecutionPlan> = scan;
+            let stages = crate::analyze_plan_metrics_to_json_value(&plan, true).unwrap();
+            let param = stages[0]["plan"]["param"].as_str().unwrap();
+            let (_, details) = param.split_once(", metrics=").unwrap();
+            let details: serde_json::Value = serde_json::from_str(details).unwrap();
+            let partition = &details["partition_0"];
+            if pending {
+                assert_eq!(partition["opened_region"], region.to_string());
+                assert_eq!(partition["regions"], 0);
+                assert_eq!(stages.as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(partition["regions"], 1);
+                assert_eq!(stages[1]["plan"]["name"], "EmptyExec");
+                assert_eq!(stages[1]["plan"]["output_rows"], 0);
+                assert!(stages[1]["plan"].get("metrics_status").is_none());
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6036,7 +6606,7 @@ mod tests {
         exec.sub_stage_metrics
             .lock()
             .unwrap()
-            .insert(region_id, metrics);
+            .insert(region_id, Arc::new(metrics));
 
         assert_eq!(REGION_QUERY_CPU_TIME.with_label_values(&labels).get(), 0);
         assert_eq!(
@@ -6106,7 +6676,7 @@ mod tests {
         exec.sub_stage_metrics
             .lock()
             .unwrap()
-            .insert(logical_region_id, metrics);
+            .insert(logical_region_id, Arc::new(metrics));
 
         drop(exec);
 
