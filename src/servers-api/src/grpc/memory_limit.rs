@@ -35,10 +35,12 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use api::v1::GreptimeRequest;
 use axum::response::IntoResponse;
 use common_memory_manager::MemoryGuard;
 use futures::future::BoxFuture;
 use http::Request;
+use prost::Message;
 use tonic::Status;
 use tonic::codegen::Service;
 use tonic::server::NamedService;
@@ -66,6 +68,37 @@ pub(crate) struct PreDecodeMemoryReservation {
 impl PreDecodeMemoryReservation {
     pub(crate) fn reserved_bytes(&self) -> u64 {
         self._guard.granted_bytes()
+    }
+}
+
+/// The memory quota that one executing database request holds: the pre-decode
+/// reservation of a compressed request, which the messages of a stream share,
+/// or the charge for one decoded message.
+pub(crate) enum RequestCharge {
+    PreDecode {
+        _reservation: PreDecodeMemoryReservation,
+    },
+    Message {
+        _guard: MemoryGuard<RequestMemoryMetrics>,
+    },
+}
+
+impl RequestCharge {
+    pub(crate) async fn admit(
+        limiter: Option<&ServerMemoryLimiter>,
+        reservation: Option<&PreDecodeMemoryReservation>,
+        request: &GreptimeRequest,
+    ) -> crate::error::Result<Option<Self>> {
+        if let Some(reservation) = reservation {
+            return Ok(Some(Self::PreDecode {
+                _reservation: reservation.clone(),
+            }));
+        }
+        let Some(limiter) = limiter else {
+            return Ok(None);
+        };
+        let guard = limiter.admit_stream(request.encoded_len() as u64).await?;
+        Ok(Some(Self::Message { _guard: guard }))
     }
 }
 
@@ -167,6 +200,7 @@ where
 mod tests {
     use std::convert::Infallible;
 
+    use api::v1::greptime_request;
     use axum::body::Body;
     use axum::response::IntoResponse;
     use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
@@ -208,6 +242,16 @@ mod tests {
 
     impl NamedService for EchoService {
         const NAME: &'static str = "test.Echo";
+    }
+
+    #[tokio::test]
+    async fn test_admits_request_without_limiter() {
+        let request = GreptimeRequest {
+            header: None,
+            request: Some(greptime_request::Request::RowInserts(Default::default())),
+        };
+        let charge = RequestCharge::admit(None, None, &request).await.unwrap();
+        assert!(charge.is_none());
     }
 
     #[tokio::test]
