@@ -4595,6 +4595,7 @@ mod tests {
             json_path,
             created_indexes: smallvec![IndexType::FulltextIndex],
             fulltext_bloom_version: version,
+            fulltext_positions: false,
         };
         let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
         let mut indexer = Indexer {
