@@ -6802,6 +6802,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json2_remainder_directory_rejects_stale_trusted_learner()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let trusted = json2_stats_file_handle();
+        let mut current_meta = trusted.meta_ref().clone();
+        current_meta.json2_path_stats_trusted = false;
+        let current = trusted.with_updated_index(current_meta);
+        let metadata = write_json2_stats_file(
+            &store,
+            &trusted,
+            &[r#"{"a":{"x":1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let directory = Arc::new(JsonPathDirectory::for_handles([current]));
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "missing"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        let selection = ParquetReaderBuilder::new("json2".into(), PathType::Bare, trusted, store)
+            .predicate(Some(predicate))
+            .expected_metadata(Some(metadata.clone()))
+            .json_path_directory(Some(directory.clone()))
+            .build_reader_input(&mut ReaderMetrics::default())
+            .await?
+            .expect("stale trust must not prune row groups")
+            .1;
+        assert_eq!(1, selection.row_group_count());
+        assert_eq!(
+            0,
+            directory.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        assert_eq!(
+            RoaringBitmap::from_iter([0]),
+            directory
+                .candidate_ordinals(
+                    &metadata,
+                    &[(
+                        "j".to_string(),
+                        vec![JsonPathSegment::Key("missing".to_string())]
+                    )],
+                )
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_json2_remainder_directory_over_retains_cross_path_file_and_rg_prunes()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;

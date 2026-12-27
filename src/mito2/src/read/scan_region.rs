@@ -50,6 +50,7 @@ use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
 use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
+use parquet::file::metadata::PageIndexPolicy;
 use partition::expr::PartitionExpr;
 use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
@@ -580,13 +581,51 @@ impl ScanRegion {
             return None;
         }
         let directory = self.version.ssts.json_path_directory();
-        let candidates = directory.candidate_ordinals(metadata.as_ref(), &targets)?;
+        let initial = directory.candidate_ordinals(metadata.as_ref(), &targets)?;
         let time_index = metadata.time_index_column();
         let unit = time_index.column_schema.data_type.as_timestamp()?.unit();
         let time_range =
             build_time_range_predicate(&time_index.column_schema.name, unit, &self.request.filters);
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let levels = self.version.ssts.levels();
+        let mut learned = false;
+        if self.cache_strategy.sst_meta_cache_enabled() {
+            let uncovered = directory.uncovered_candidates(metadata, &targets, &initial)?;
+            for ordinal in uncovered {
+                let slot = directory.file_slot(ordinal)?;
+                let handle = levels
+                    .get(slot.level as usize)?
+                    .files
+                    .get(&slot.region_file_id.file_id())?;
+                if handle.file_id() != slot.region_file_id || handle.level() != slot.level {
+                    return None;
+                }
+                if !file_matches_sst_filter(handle, &time_range, sst_min_sequence) {
+                    continue;
+                }
+                if let Some(cached) = self
+                    .cache_strategy
+                    .get_sst_meta_data_from_mem_cache(handle.file_id(), PageIndexPolicy::Skip)
+                    .now_or_never()
+                    .flatten()
+                    && let Some(stats) = cached.path_stats()
+                {
+                    let parquet = cached.parquet_metadata();
+                    learned = true;
+                    directory.learn(
+                        handle,
+                        cached.region_metadata().as_ref(),
+                        parquet.file_metadata().schema_descr(),
+                        stats,
+                    );
+                }
+            }
+        }
+        let candidates = if learned {
+            directory.candidate_ordinals(metadata.as_ref(), &targets)?
+        } else {
+            initial
+        };
         let mut files = Vec::with_capacity(candidates.len() as usize);
         for ordinal in candidates.iter() {
             let slot = directory.file_slot(ordinal)?;
@@ -5142,6 +5181,284 @@ mod tests {
                 .add_files(new_noop_file_purger(), files.into_iter())
                 .build(),
         )
+    }
+
+    fn json2_cached_metadata(
+        metadata: &RegionMetadataRef,
+        value: &str,
+    ) -> Arc<crate::cache::CachedSstMeta> {
+        use crate::sst::parquet::PARQUET_METADATA_KEY;
+        use crate::sst::parquet::json_path_stats::PathStatsBuilder;
+        use datatypes::arrow::array::{ArrayRef, StringArray, StructArray};
+        use datatypes::arrow::datatypes::Fields;
+        use datatypes::arrow::record_batch::RecordBatch;
+        use datatypes::extension::json::{JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::KeyValue;
+        use parquet::file::properties::WriterProperties;
+        use parquet::variant::json_to_variant;
+
+        let json: ArrayRef = Arc::new(StringArray::from(vec![Some(value)]));
+        let remainder = json_to_variant(&json).unwrap();
+        let children = Fields::from(vec![Arc::new(remainder.field(JSON2_REMAINDER_FIELD_NAME))]);
+        let array: ArrayRef = Arc::new(StructArray::new(
+            children.clone(),
+            vec![ArrayRef::from(remainder)],
+            None,
+        ));
+        let field = Field::new("j", ArrowDataType::Struct(children), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let mut stats = PathStatsBuilder::new(1);
+        stats.update(&batch);
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new(
+                    PARQUET_METADATA_KEY.to_string(),
+                    metadata.to_json().unwrap(),
+                ),
+                stats.finish().unwrap(),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let parquet = writer.close().unwrap();
+        Arc::new(crate::cache::CachedSstMeta::try_new("json2-cache-test", parquet).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_read_scan_region_json2_cache_hydration_snapshots_and_late_misses() {
+        use crate::region::version::VersionBuilder;
+        use crate::test_util::new_noop_file_purger;
+        use std::collections::HashSet;
+        use store_api::storage::FileId;
+
+        let metadata = json2_scan_metadata();
+        let make_file = |sequence| FileMeta {
+            region_id: metadata.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            time_range: (
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(100),
+            ),
+            sequence: std::num::NonZeroU64::new(sequence),
+            json2_path_stats_trusted: true,
+            ..Default::default()
+        };
+        let a = make_file(15);
+        let b = make_file(5);
+        let c = make_file(20);
+        let version_a = json2_scan_version(&metadata, vec![a.clone()], true, false).await;
+        let manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(16 * 1024 * 1024)
+                .build(),
+        );
+        let missing = json2_cached_metadata(&metadata, r#"{"other":1}"#);
+        let matching = json2_cached_metadata(&metadata, r#"{"wanted":1}"#);
+        let file_id =
+            |file: &FileMeta| crate::sst::file::RegionFileId::new(file.region_id, file.file_id);
+        manager
+            .put_sst_meta_data(file_id(&a), missing.clone())
+            .await;
+        let env = SchedulerEnv::new().await;
+        let scan = |version: VersionRef, sequence: Option<u64>| {
+            ScanRegion::new(
+                version,
+                env.access_layer.clone(),
+                ScanRequest {
+                    filters: vec![json_get_eq("wanted", 1)],
+                    sst_min_sequence: sequence,
+                    ..Default::default()
+                },
+                CacheStrategy::EnableAll(manager.clone()),
+            )
+        };
+        let ids = |files: &[FileHandle]| {
+            files
+                .iter()
+                .map(FileHandle::file_id)
+                .collect::<HashSet<_>>()
+        };
+        let selected_a = scan(version_a.clone(), None).scan_input().await.unwrap();
+        assert!(selected_a.files.is_empty());
+        let directory_a = version_a.ssts.json_path_directory();
+        let a_handle = version_a.ssts.levels()[0]
+            .files
+            .get(&a.file_id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            1,
+            directory_a.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        let fresh = JsonPathDirectory::for_handles([a_handle.clone()]);
+        let mut changed = a.clone();
+        changed.sequence = std::num::NonZeroU64::new(99);
+        let stale = a_handle.with_updated_index(changed);
+        assert!(!fresh.allows_handle(&stale));
+        fresh.learn(
+            &stale,
+            &metadata,
+            missing.parquet_metadata().file_metadata().schema_descr(),
+            missing.path_stats().unwrap(),
+        );
+        assert_eq!(
+            0,
+            fresh.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        fresh.learn(
+            &a_handle,
+            &metadata,
+            missing.parquet_metadata().file_metadata().schema_descr(),
+            missing.path_stats().unwrap(),
+        );
+        assert_eq!(
+            1,
+            fresh.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+
+        let version_ab = Arc::new(
+            VersionBuilder::from_version(version_a.clone())
+                .add_files(new_noop_file_purger(), [b.clone()].into_iter())
+                .build(),
+        );
+        let directory_ab = version_ab.ssts.json_path_directory();
+        assert!(!Arc::ptr_eq(&directory_a, &directory_ab));
+        assert_eq!(
+            0,
+            directory_ab.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        let first = scan(version_ab.clone(), None).scan_input().await.unwrap();
+        assert_eq!(HashSet::from([file_id(&b)]), ids(&first.files));
+        assert_eq!(
+            1,
+            directory_ab.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        manager
+            .put_sst_meta_data(file_id(&b), matching.clone())
+            .await;
+        let second = scan(version_ab.clone(), None).scan_input().await.unwrap();
+        assert_eq!(HashSet::from([file_id(&b)]), ids(&second.files));
+        assert_eq!(
+            2,
+            directory_ab.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        assert!(
+            scan(version_ab.clone(), Some(10))
+                .scan_input()
+                .await
+                .unwrap()
+                .files
+                .is_empty()
+        );
+
+        manager.remove_parquet_meta_data(file_id(&a)).await;
+        manager
+            .put_sst_meta_data(file_id(&a), matching.clone())
+            .await;
+        assert_eq!(
+            HashSet::from([file_id(&b)]),
+            ids(&scan(version_ab.clone(), None)
+                .scan_input()
+                .await
+                .unwrap()
+                .files),
+        );
+        manager.remove_parquet_meta_data(file_id(&a)).await;
+        manager
+            .put_sst_meta_data(file_id(&a), missing.clone())
+            .await;
+
+        let version_bc = Arc::new(
+            VersionBuilder::from_version(version_ab.clone())
+                .remove_files([a.clone()].into_iter())
+                .add_files(new_noop_file_purger(), [c.clone()].into_iter())
+                .build(),
+        );
+        let directory_bc = version_bc.ssts.json_path_directory();
+        assert!(!Arc::ptr_eq(&directory_ab, &directory_bc));
+        assert_eq!(
+            0,
+            directory_bc.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        directory_bc.learn(
+            &a_handle,
+            &metadata,
+            missing.parquet_metadata().file_metadata().schema_descr(),
+            missing.path_stats().unwrap(),
+        );
+        let first = scan(version_bc.clone(), None).scan_input().await.unwrap();
+        assert_eq!(HashSet::from([file_id(&b), file_id(&c)]), ids(&first.files));
+        assert_eq!(
+            1,
+            directory_bc.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        manager
+            .put_sst_meta_data(file_id(&c), missing.clone())
+            .await;
+        let second = scan(version_bc.clone(), None).scan_input().await.unwrap();
+        assert_eq!(HashSet::from([file_id(&b)]), ids(&second.files));
+        assert_eq!(
+            2,
+            directory_bc.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        assert_eq!(
+            HashSet::from([file_id(&b)]),
+            ids(&scan(version_ab.clone(), None)
+                .scan_input()
+                .await
+                .unwrap()
+                .files)
+        );
+
+        let mut untrusted_b = b.clone();
+        untrusted_b.json2_path_stats_trusted = false;
+        let version_untrusted = Arc::new(
+            VersionBuilder::from_version(version_ab.clone())
+                .add_files(new_noop_file_purger(), [untrusted_b].into_iter())
+                .build(),
+        );
+        let untrusted_dir = version_untrusted.ssts.json_path_directory();
+        let trusted_handle = version_ab.ssts.levels()[0].files.get(&b.file_id).unwrap();
+        assert!(!untrusted_dir.allows_handle(trusted_handle));
+        untrusted_dir.learn(
+            trusted_handle,
+            &metadata,
+            missing.parquet_metadata().file_metadata().schema_descr(),
+            missing.path_stats().unwrap(),
+        );
+        let input = ScanRegion::new(
+            version_untrusted.clone(),
+            env.access_layer.clone(),
+            ScanRequest {
+                filters: vec![json_get_eq("absent", 1)],
+                ..Default::default()
+            },
+            CacheStrategy::EnableAll(manager.clone()),
+        )
+        .scan_input()
+        .await
+        .unwrap();
+        assert_eq!(HashSet::from([file_id(&b)]), ids(&input.files));
+        assert_eq!(
+            1,
+            untrusted_dir.covered_count_for_test(metadata.column_by_name("j").unwrap())
+        );
+        assert_eq!(
+            HashSet::from([file_id(&b)]),
+            ids(&scan(version_ab, None).scan_input().await.unwrap().files)
+        );
+        assert!(
+            scan(version_a, None)
+                .scan_input()
+                .await
+                .unwrap()
+                .files
+                .is_empty()
+        );
     }
 
     #[tokio::test]

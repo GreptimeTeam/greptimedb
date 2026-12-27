@@ -137,7 +137,7 @@ struct PostingNode {
 struct ColumnPostings {
     /// Prefix nodes; the column root is [`ROOT_PREFIX`] and a child always has a larger index.
     nodes: Vec<PostingNode>,
-    /// Files whose learned paths of this column are completely published.
+    /// Covered ordinals are always eligible in the pinned file set.
     covered: RoaringBitmap,
 }
 
@@ -264,6 +264,41 @@ impl JsonPathDirectory {
         };
         files.eligible.contains(ordinal)
             && std::ptr::eq(files.slots[ordinal as usize].meta_ref(), handle.meta_ref())
+    }
+
+    pub(crate) fn uncovered_candidates(
+        &self,
+        metadata: &RegionMetadata,
+        targets: &[(String, Vec<JsonPathSegment>)],
+        candidates: &RoaringBitmap,
+    ) -> Option<RoaringBitmap> {
+        let files = self.initialized_files()?;
+        let eligible_candidates = candidates & &files.eligible;
+        if eligible_candidates.is_empty() {
+            return Some(eligible_candidates);
+        }
+        let columns = self.column_postings();
+        let mut uncovered = RoaringBitmap::new();
+        for (name, path) in targets {
+            if path.is_empty() {
+                continue;
+            }
+            let Some(identity) = metadata
+                .column_by_name(name)
+                .and_then(Json2ColumnIdentity::new)
+            else {
+                continue;
+            };
+            if let Some(postings) = columns.get(&identity) {
+                uncovered |= &(&eligible_candidates - &postings.covered);
+            } else {
+                return Some(eligible_candidates);
+            }
+            if uncovered.len() == eligible_candidates.len() {
+                break;
+            }
+        }
+        Some(uncovered)
     }
 
     /// Returns the ordinals of files that may hold every query path.
@@ -1083,6 +1118,84 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn test_json_path_directory_uncovered_candidates_respect_trust_and_coverage() {
+        let metadata = json2_pair_metadata();
+        let ids = file_ids(3);
+        let purger = crate::test_util::new_noop_file_purger();
+        let handles = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                FileHandle::new(
+                    crate::sst::file::FileMeta {
+                        region_id: id.region_id(),
+                        file_id: id.file_id(),
+                        json2_path_stats_trusted: index != 1,
+                        ..Default::default()
+                    },
+                    purger.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let directory = JsonPathDirectory::for_handles(handles);
+        let column1 = metadata.column_by_name("j1").unwrap();
+        let column2 = metadata.column_by_name("j2").unwrap();
+        directory.seed_covered_for_test(0, column1);
+        directory.seed_covered_for_test(1, column1);
+        directory.seed_covered_for_test(2, column2);
+        assert_eq!(1, directory.covered_count_for_test(column1));
+        assert_eq!(1, directory.covered_count_for_test(column2));
+
+        let all = RoaringBitmap::from_iter(0..3);
+        let target1 = ("j1".to_string(), key_path(&["a"]));
+        let target2 = ("j2".to_string(), key_path(&["b"]));
+        let uncovered = |targets: &[(String, Vec<JsonPathSegment>)], candidates: &RoaringBitmap| {
+            directory
+                .uncovered_candidates(&metadata, targets, candidates)
+                .unwrap()
+        };
+        assert_eq!(
+            RoaringBitmap::from_iter([2]),
+            uncovered(std::slice::from_ref(&target1), &all)
+        );
+        assert_eq!(
+            RoaringBitmap::from_iter([0]),
+            uncovered(std::slice::from_ref(&target2), &all)
+        );
+        assert_eq!(
+            RoaringBitmap::from_iter([0, 2]),
+            uncovered(&[target1.clone(), target2], &all)
+        );
+        assert_eq!(
+            RoaringBitmap::from_iter([2]),
+            uncovered(&[target1], &RoaringBitmap::from_iter([1, 2]))
+        );
+        assert!(uncovered(&[("unknown".to_string(), key_path(&["a"]))], &all).is_empty());
+
+        let fresh = JsonPathDirectory::for_test([(ids[0], 0), (ids[2], 0)]);
+        assert_eq!(
+            RoaringBitmap::from_iter([0, 1]),
+            fresh
+                .uncovered_candidates(&metadata, &[("j1".to_string(), key_path(&["a"]))], &all)
+                .unwrap()
+        );
+        fresh.seed_covered_for_test(0, column1);
+        assert_eq!(
+            RoaringBitmap::from_iter([0, 1]),
+            fresh
+                .uncovered_candidates(
+                    &metadata,
+                    &[
+                        ("j1".to_string(), key_path(&["a"])),
+                        ("j2".to_string(), key_path(&["b"])),
+                    ],
+                    &all,
+                )
+                .unwrap()
+        );
     }
 
     #[test]
