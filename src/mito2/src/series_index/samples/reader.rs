@@ -1571,6 +1571,8 @@ struct ReadScratch {
 struct GroupTimes {
     values: HashMap<PayloadReference, SharedTime>,
     decoded: usize,
+    /// Whether a lookup found any of `values`.
+    reused: bool,
     pool: Option<(Arc<dyn MemoryPool>, MemoryReservation)>,
 }
 
@@ -1583,6 +1585,9 @@ enum SharedTime {
 impl GroupTimes {
     /// At most 64 KiB each. Other timestamps are decoded for every block.
     const MAX_DECODED: usize = 64;
+    /// Timestamps kept before the first reuse. Compaction reads many files at once, and timestamps
+    /// that no other series has would fill memory.
+    const MAX_UNUSED: usize = 128;
     /// Charged per entry. A map that has just grown has more than two buckets for each.
     const ENTRY_BYTES: usize = 3 * std::mem::size_of::<(PayloadReference, SharedTime)>();
 
@@ -1599,10 +1604,19 @@ impl GroupTimes {
         reservation.try_grow(bytes).is_ok()
     }
 
+    fn get(&mut self, payload: &PayloadReference) -> Option<SharedTime> {
+        let time = self.values.get(payload).cloned();
+        self.reused |= time.is_some();
+        time
+    }
+
     /// Keeps `values`, or a copy of the `stored` bytes when enough others are decoded.
     fn insert(&mut self, payload: PayloadReference, stored: &[u8], values: &SampleTimestamps) {
         if self.values.contains_key(&payload) {
             return;
+        }
+        if !self.reused && self.values.len() >= Self::MAX_UNUSED {
+            self.drop_stored();
         }
         let bytes = match values {
             SampleTimestamps::Explicit(values) => values.inner().len(),
@@ -1620,10 +1634,28 @@ impl GroupTimes {
         self.values.insert(payload, time);
     }
 
+    /// Makes room for later timestamps. The decoded ones stay, as every scrape target of a large
+    /// cluster may come before the first one repeats.
+    fn drop_stored(&mut self) {
+        let mut freed = 0;
+        self.values.retain(|_, time| match time {
+            SharedTime::Decoded(_) => true,
+            SharedTime::Stored(bytes) => {
+                freed += Self::ENTRY_BYTES + bytes.len();
+                false
+            }
+        });
+        self.values.shrink_to_fit();
+        if let Some((_, reservation)) = &self.pool {
+            reservation.shrink(freed);
+        }
+    }
+
     fn clear(&mut self) {
         // Frees the buckets too, as they are no longer charged.
         self.values = HashMap::new();
         self.decoded = 0;
+        self.reused = false;
         if let Some((_, reservation)) = &self.pool {
             reservation.free();
         }
@@ -1773,7 +1805,7 @@ async fn read_block(
     let own_time = needs_time && !shared_time;
     let time_payload = block.columns[0].payload;
     let group_time = shared_time
-        .then(|| scratch.times.values.get(&time_payload).cloned())
+        .then(|| scratch.times.get(&time_payload))
         .flatten();
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
@@ -2807,33 +2839,38 @@ mod tests {
             ..Default::default()
         };
         let regular = SampleTimestamps::Regular(codec::decode_regular_time(&[0; 16], 1).unwrap());
-        for offset in 0..1000 {
-            let payload = PayloadReference {
-                offset,
-                stored: 16,
-                decoded: 16,
-                encoding: 1,
-                compression: 0,
-            };
-            times.insert(payload, &[0; 16], &regular);
-        }
-        assert_eq!(1000, times.values.len());
-        let entry = std::mem::size_of::<(PayloadReference, SharedTime)>();
-        assert!(pool.reserved() > times.values.capacity() * entry);
-        times.clear();
-        assert_eq!((0, 0), (pool.reserved(), times.values.capacity()));
-
-        // Nothing is kept once other reservations take half of the pool.
-        let other = MemoryConsumer::new("other").register(&pool);
-        other.try_grow(512 * 1024).unwrap();
-        let payload = PayloadReference {
-            offset: 0,
+        let payload = |offset| PayloadReference {
+            offset,
             stored: 16,
             decoded: 16,
             encoding: 1,
             compression: 0,
         };
-        times.insert(payload, &[0; 16], &regular);
+        let insert = |times: &mut GroupTimes| {
+            for offset in 0..1000 {
+                times.insert(payload(offset), &[0; 16], &regular);
+            }
+        };
+        insert(&mut times);
+        assert!(times.values.len() <= GroupTimes::MAX_UNUSED);
+        // The first and the latest ones are kept.
+        assert!(times.values.contains_key(&payload(0)));
+        assert!(times.get(&payload(999)).is_some());
+        insert(&mut times);
+        assert_eq!(1000, times.values.len());
+        let entry = std::mem::size_of::<(PayloadReference, SharedTime)>();
+        assert!(pool.reserved() > times.values.capacity() * entry);
+        times.clear();
+        assert_eq!((0, 0), (pool.reserved(), times.values.capacity()));
+        insert(&mut times);
+        assert!(times.values.len() <= GroupTimes::MAX_UNUSED);
+        assert!(pool.reserved() > times.values.capacity() * entry);
+        times.clear();
+
+        // Nothing is kept once other reservations take half of the pool.
+        let other = MemoryConsumer::new("other").register(&pool);
+        other.try_grow(512 * 1024).unwrap();
+        insert(&mut times);
         assert!(times.values.is_empty());
     }
 
