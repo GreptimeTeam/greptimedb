@@ -883,7 +883,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// One encoded row group.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct EncodedGroup {
     /// Rows of the row group.
