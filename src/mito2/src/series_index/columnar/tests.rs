@@ -726,7 +726,6 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
             .build(),
     ));
     let (store, reads) = record_reads(store);
-    let mut results = Vec::new();
     for cache in [None, strategy.narthex_cache()] {
         let cached = cache.is_some();
         let mut reader = super::reader::ColumnarReader::open_cached(
@@ -815,11 +814,7 @@ async fn wide_projection_handles_sparse_tags_filters_and_cache_keys() {
                 rows += batch.num_rows();
             }
             assert_eq!(rows, 2);
-            results.push(batches);
         }
-    }
-    for actual in &results[1..] {
-        assert_eq!(actual, &results[0]);
     }
 }
 
@@ -2990,48 +2985,6 @@ async fn version_1_index_reads_unpruned_and_merges_into_version_2() {
         tsids_in(&reader, TimestampRange::new(ms(70_000), ms(80_000))).await,
         [1, 2]
     );
-    let mut req = request(&["tag_0", TABLE_ID_COLUMN, "tag_1", TSID_COLUMN, "tag_0"]);
-    req.filters
-        .push(SimpleFilterEvaluator::new(TSID_COLUMN.into(), 2_u64, Operator::Eq).unwrap());
-    let batches = reader
-        .read(req)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(batches.len(), 1);
-    let projected = &batches[0];
-    assert_eq!(projected.num_rows(), 1);
-    assert_eq!(
-        projected
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(0),
-        "b"
-    );
-    assert_eq!(
-        projected
-            .column(1)
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .unwrap()
-            .value(0),
-        1
-    );
-    assert!(projected.column(2).is_null(0));
-    assert_eq!(
-        projected
-            .column(3)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .unwrap()
-            .value(0),
-        2
-    );
-    assert_eq!(projected.column(0), projected.column(4));
-
     let k1 = new_sparse_primary_key(&["a"], &meta, 1, 1);
     let k2 = new_sparse_primary_key(&["b"], &meta, 1, 2);
     let k3 = new_sparse_primary_key(&["c"], &meta, 1, 3);

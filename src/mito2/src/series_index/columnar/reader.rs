@@ -1661,7 +1661,9 @@ async fn read_block(
         let name = name.as_str();
         if !decoded.contains_key(name) {
             metrics.series_projection_columns += 1;
-            let column = if index >= 3 {
+            let column = if name == TABLE_ID_COLUMN {
+                None
+            } else if index >= 3 {
                 block.tag_column(index - 3)
             } else {
                 block.column(name)
