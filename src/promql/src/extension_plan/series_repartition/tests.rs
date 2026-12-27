@@ -7199,6 +7199,158 @@ async fn evaluated_frame_output_reads_a_chunk_child_without_packing_frames() {
     );
 }
 
+#[tokio::test]
+async fn evaluated_frame_router_merges_handed_segmented_chunk_with_nulls() {
+    use datatypes::series::samples::SampleRef;
+
+    use crate::extension_plan::{FusedOutputFormat, FusedSeries, FusedSeriesBinding};
+    use crate::native::plan::{
+        BoundInput, BoundVectorOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    };
+    use crate::select::SortOrder;
+
+    let metric = labels("segmented-handover");
+    let series_schema = Arc::new(SeriesSchema {
+        fields: Arc::from([
+            FieldSpec {
+                name: Arc::from("left"),
+            },
+            FieldSpec {
+                name: Arc::from("right"),
+            },
+        ]),
+        eval_grid: Some(grid()),
+    });
+    let fields = SeriesFields::try_from_vec(vec![
+        Samples::try_from_chunks(vec![
+            Samples::from_float(Float64Array::from(vec![Some(10.0), None, Some(12.0)])),
+            Samples::from_float(Float64Array::from(vec![Some(14.0), Some(15.0), None])),
+        ])
+        .unwrap(),
+        Samples::try_from_chunks(vec![
+            Samples::from_float(Float64Array::from(vec![None, None, Some(102.0)])),
+            Samples::from_float(Float64Array::from(vec![Some(104.0), None, Some(106.0)])),
+        ])
+        .unwrap(),
+    ])
+    .unwrap();
+    for field in fields.iter() {
+        assert_eq!(
+            vec![3, 3],
+            field
+                .segments()
+                .iter()
+                .map(Samples::len)
+                .collect::<Vec<_>>()
+        );
+        assert!(field.dense().is_none());
+    }
+    let time = TimeAxis::from_grid_spans(
+        series_schema.eval_grid.clone().unwrap(),
+        vec![GridSpan::new(0, 3), GridSpan::new(4, 3)],
+    )
+    .unwrap();
+    let series = Series::try_new(&series_schema, metric.clone(), time, fields).unwrap();
+    let child = scripted_with_schema(
+        vec![vec![Step::Chunk(series, true)]],
+        Arc::clone(&series_schema),
+    );
+    let output_type = NativeType::Samples(Arc::clone(&series_schema));
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    source_index: 0,
+                    output: output_type.clone(),
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: output_type.clone(),
+            }),
+            op: BoundVectorOp::Sort(SortOrder::ByLabel(vec![Arc::from("host")])),
+        },
+        output: output_type,
+    })
+    .unwrap();
+    let frame_schema = FusedSeries::series_frame_schema(&tree).unwrap();
+    let fused = FusedSeries::try_new_with_format(
+        Arc::from("sort_by_label(segmented, host)"),
+        tree,
+        FusedSeriesBinding {
+            grid: series_schema.eval_grid.clone().unwrap(),
+            metric_name: Some(Arc::from("cpu")),
+            time_index: "time".into(),
+            tags: vec!["host".into()],
+        },
+        vec![datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(datafusion::common::DFSchema::try_from(child.schema()).unwrap()),
+            },
+        )],
+        Arc::new(datafusion::common::DFSchema::try_from(frame_schema).unwrap()),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .unwrap()
+    .to_execution_plan(vec![(
+        child,
+        RawLabelSource::Explicit,
+        SeriesOrdering::Contiguous,
+    )])
+    .unwrap();
+    let context = SessionContext::default().task_ctx();
+    assert!(series_execution_plan(fused.as_ref()).is_some());
+    let router = node(fused, 1);
+    let chunks = tokio::time::timeout(
+        Duration::from_secs(10),
+        output(&router, 0, &context).try_collect::<Vec<_>>(),
+    )
+    .await
+    .expect("router frame output ends")
+    .expect("router frames decode");
+    assert_eq!(InputRead::Frames, execution(&router).read);
+    assert_output_contract(&chunks, &[(metric, vec![0, 1, 2, 4, 5, 6])]);
+    assert_eq!(
+        vec![(vec![0, 1, 2], false), (vec![4, 5, 6], true)],
+        chunks
+            .iter()
+            .map(|(series, is_last)| (
+                series
+                    .time
+                    .positions()
+                    .map(|(position, _)| position)
+                    .collect::<Vec<_>>(),
+                *is_last,
+            ))
+            .collect::<Vec<_>>()
+    );
+    let actual = chunks
+        .iter()
+        .flat_map(|(series, _)| {
+            let fields = series.fields.as_slice();
+            series.time.positions().map(move |(position, row)| {
+                let value = |field: &Samples| match field.sample(row) {
+                    SampleRef::Float(value) => Some(value),
+                    SampleRef::Missing => None,
+                    SampleRef::Histogram(_) => panic!("expected float or null"),
+                };
+                (position, value(&fields[0]), value(&fields[1]))
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        vec![
+            (0, Some(10.0), None),
+            (1, None, None),
+            (2, Some(12.0), Some(102.0)),
+            (4, Some(14.0), Some(104.0)),
+            (5, Some(15.0), None),
+            (6, None, Some(106.0)),
+        ],
+        actual
+    );
+}
+
 /// A merged field is charged for every segment it is made of. An inner router folds two pieces of one
 /// identity into a field of two dense segments, which has no single dense view. The charge is read
 /// after the inner publication is dropped and before the outer queue is consumed, so the pool counts
