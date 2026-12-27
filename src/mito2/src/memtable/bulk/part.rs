@@ -74,11 +74,10 @@ use crate::sst::SeriesEstimator;
 use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
-use crate::sst::parquet::float_nan::FloatNanTracker;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::{
-    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo,
+    COLUMN_INDEX_TRUNCATE_LENGTH, FooterTracker, PARQUET_METADATA_KEY, SstInfo,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
     skip_statistics, var_len_value_bytes,
@@ -1735,9 +1734,7 @@ impl BulkPartEncoder {
         let mut buf = Vec::with_capacity(4096);
         let props = self.writer_props_for(&first);
         let row_group_rows = Self::max_row_group_rows(&props);
-        let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
-        let mut float_nan_tracker =
-            FloatNanTracker::new(&self.metadata, &arrow_schema, row_group_rows);
+        let mut footer_tracker = FooterTracker::new(&self.metadata, &arrow_schema, row_group_rows);
         let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
             .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
@@ -1753,11 +1750,10 @@ impl BulkPartEncoder {
 
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
-            row_group_value_bytes.update(&batch);
             metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
-            float_nan_tracker.update(&batch);
+            footer_tracker.update(&batch);
             metrics.write_cost += write_start.elapsed();
             total_rows += batch.num_rows();
             iter_start = Instant::now();
@@ -1765,11 +1761,8 @@ impl BulkPartEncoder {
         metrics.iter_cost += iter_start.elapsed();
 
         let close_start = Instant::now();
-        for kv in row_group_value_bytes.into_key_values() {
-            writer.append_key_value_metadata(kv);
-        }
-        let tracked_row_groups = float_nan_tracker.row_group_count();
-        if let Some(kv) = float_nan_tracker.into_key_value() {
+        let tracked_row_groups = footer_tracker.row_group_count();
+        for kv in footer_tracker.into_key_values() {
             writer.append_key_value_metadata(kv);
         }
         if self.dedup_mode == Some(MergeMode::LastNonNull) {
@@ -1830,19 +1823,14 @@ impl BulkPartEncoder {
         let file_metadata = {
             let props = self.writer_props_for(&part.batch);
             let row_group_rows = Self::max_row_group_rows(&props);
-            let mut row_group_value_bytes = RowGroupValueBytes::new(row_group_rows);
-            let mut float_nan_tracker =
-                FloatNanTracker::new(&self.metadata, &arrow_schema, row_group_rows);
+            let mut footer_tracker =
+                FooterTracker::new(&self.metadata, &arrow_schema, row_group_rows);
             let mut writer = ArrowWriter::try_new(&mut buf, arrow_schema.clone(), props)
                 .context(EncodeMemtableSnafu)?;
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
-            row_group_value_bytes.update(&part.batch);
-            float_nan_tracker.update(&part.batch);
-            for kv in row_group_value_bytes.into_key_values() {
-                writer.append_key_value_metadata(kv);
-            }
-            let tracked_row_groups = float_nan_tracker.row_group_count();
-            if let Some(kv) = float_nan_tracker.into_key_value() {
+            footer_tracker.update(&part.batch);
+            let tracked_row_groups = footer_tracker.row_group_count();
+            for kv in footer_tracker.into_key_values() {
                 writer.append_key_value_metadata(kv);
             }
             let file_metadata = writer.finish().context(EncodeMemtableSnafu)?;
@@ -2409,7 +2397,6 @@ mod tests {
 
     use super::*;
     use crate::memtable::bulk::context::BulkIterContext;
-    use crate::sst::parquet::float_nan::FloatNans;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
 
@@ -2930,32 +2917,6 @@ mod tests {
                     .sum();
                 assert_eq!(expected_rows, rows, "{name}: {filter}");
             }
-        }
-    }
-
-    /// A part without NaN has no footer key and can be pruned as a whole.
-    #[test]
-    fn test_float_nan_absent_row_groups_to_read() {
-        let part = encode(&[MutationInput {
-            k0: "a",
-            k1: 0,
-            timestamps: &[0, 1, 2],
-            v1: &[Some(-0.0), None, Some(2.0)],
-            sequence: 1,
-        }]);
-        let parquet_meta = part.parquet_metadata().unwrap();
-        assert_eq!(None, FloatNans::from_metadata(parquet_meta));
-        for (literal, expected) in [(1.0, vec![0]), (2.0, vec![])] {
-            let filter = datafusion_expr::col("v1").gt(datafusion_expr::lit(literal));
-            let context = BulkIterContext::new(
-                part.metadata.region_metadata.clone(),
-                None,
-                Some(Predicate::new(vec![filter])),
-                false,
-                crate::sst::parquet::DEFAULT_READ_BATCH_SIZE,
-            )
-            .unwrap();
-            assert_eq!(context.row_groups_to_read(parquet_meta, false), expected);
         }
     }
 

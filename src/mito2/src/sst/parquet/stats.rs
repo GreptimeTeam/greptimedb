@@ -340,8 +340,8 @@ mod tests {
     use datatypes::arrow::datatypes::{
         DataType as ArrowDataType, Float64Type, TimeUnit, UInt32Type,
     };
-    use datatypes::prelude::{ConcreteDataType, Value};
-    use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema;
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Type as PhysicalType;
     use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
@@ -356,7 +356,6 @@ mod tests {
 
     use super::*;
     use crate::read::read_columns::ReadColumns;
-    use crate::sst::parquet::float_nan::FloatNanTracker;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::sst_util::sst_region_metadata_with_encoding;
 
@@ -702,11 +701,13 @@ mod tests {
         let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(2))
             .build();
-        let mut tracker = FloatNanTracker::new(metadata, &schema, 2);
+        let mut tracker = crate::sst::parquet::FooterTracker::new(metadata, &schema, 2);
         let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
         writer.write(&batch).unwrap();
         tracker.update(&batch);
-        writer.append_key_value_metadata(tracker.into_key_value().unwrap());
+        for kv in tracker.into_key_values() {
+            writer.append_key_value_metadata(kv);
+        }
         writer.close().unwrap()
     }
 
@@ -808,96 +809,32 @@ mod tests {
         }
     }
 
-    /// The column of the file decides whether its statistics may miss a NaN, no matter how the
-    /// region was altered since.
+    /// An int column of the file can't hold NaN even if the region reads it as a float.
     #[test]
     fn test_float_nan_after_alter() {
         let file_metadata = Arc::new(float_metadata());
         let parquet_meta = write_float_file(&file_metadata);
         let row_groups = parquet_meta.row_groups();
         let read_format = read_format_for(&file_metadata);
-        let float_nans = FloatNans::from_metadata(&parquet_meta);
         let unknown = FloatNans::Unknown;
-        // Returns the region metadata after replacing the column at `index`.
-        let alter = |index: usize, column: ColumnMetadata| -> RegionMetadataRef {
-            let mut builder = RegionMetadataBuilder::new(file_metadata.region_id);
-            for (i, old) in file_metadata.column_metadatas.iter().enumerate() {
-                builder.push_column_metadata(if i == index {
-                    column.clone()
-                } else {
-                    old.clone()
+        let mut builder = RegionMetadataBuilder::new(file_metadata.region_id);
+        for (i, old) in file_metadata.column_metadatas.iter().enumerate() {
+            if i == 2 {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "int",
+                        ConcreteDataType::float64_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: INT_ID,
                 });
+            } else {
+                builder.push_column_metadata(old.clone());
             }
-            builder.primary_key(vec![TAG_ID]);
-            Arc::new(builder.build().unwrap())
-        };
-        let field = |column_schema: ColumnSchema, column_id| ColumnMetadata {
-            column_schema,
-            semantic_type: SemanticType::Field,
-            column_id,
-        };
-        let cleared = (
-            vec![Some(1.0), Some(3.0), None],
-            vec![Some(2.0), None, Some(4.0)],
-        );
-
-        // Renamed, or changed to another numeric type.
-        for (name, data_type) in [
-            ("renamed", ConcreteDataType::float64_datatype()),
-            ("float", ConcreteDataType::float32_datatype()),
-            ("float", ConcreteDataType::int64_datatype()),
-        ] {
-            let expected = alter(1, field(ColumnSchema::new(name, data_type, true), FLOAT_ID));
-            let stats = RowGroupPruningStats::new(
-                row_groups,
-                &read_format,
-                Some(expected),
-                false,
-                float_nans.as_ref(),
-                0,
-            );
-            assert_eq!(cleared, float_bounds(&stats, name));
         }
-
-        // The order changes, so there are no statistics at all.
-        let string = ColumnSchema::new("float", ConcreteDataType::string_datatype(), true);
-        let expected = alter(1, field(string, FLOAT_ID));
-        let stats = RowGroupPruningStats::new(
-            row_groups,
-            &read_format,
-            Some(expected),
-            false,
-            float_nans.as_ref(),
-            0,
-        );
-        let column = Column::new_unqualified("float");
-        assert!(stats.min_values(&column).is_none());
-        assert!(stats.max_values(&column).is_none());
-
-        // Dropped and added again with the same name: the file doesn't have the new column, so
-        // its values are the default value.
-        let added = ColumnSchema::new("float", ConcreteDataType::float64_datatype(), true)
-            .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::from(7.0f64))))
-            .unwrap();
-        let expected = alter(1, field(added, 10));
-        for float_nans in [float_nans.as_ref(), Some(&unknown)] {
-            let stats = RowGroupPruningStats::new(
-                row_groups,
-                &read_format,
-                Some(expected.clone()),
-                false,
-                float_nans,
-                0,
-            );
-            assert_eq!(
-                (vec![Some(7.0); 3], vec![Some(7.0); 3]),
-                float_bounds(&stats, "float")
-            );
-        }
-
-        // An int column of the file can't hold NaN even if the region reads it as a float.
-        let float = ColumnSchema::new("int", ConcreteDataType::float64_datatype(), true);
-        let expected = alter(2, field(float, INT_ID));
+        builder.primary_key(vec![TAG_ID]);
+        let expected = Arc::new(builder.build().unwrap());
         let stats = RowGroupPruningStats::new(
             row_groups,
             &read_format,

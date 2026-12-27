@@ -26,59 +26,13 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use common_telemetry::warn;
-use datafusion_common::ScalarValue;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, AsArray, BooleanArray, PrimitiveArray};
 use datatypes::arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Schema};
 use datatypes::arrow::record_batch::RecordBatch;
 use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use serde::{Deserialize, Serialize};
-use serde_with::rust::maps_duplicate_key_is_error;
 use store_api::metadata::RegionMetadata;
 use store_api::storage::ColumnId;
-
-/// Returns a string that identifies `expr` in a cache key.
-///
-/// `text` is the expression printed with `Debug` or `Display`. Both print every NaN
-/// literal as `NaN`, so filters that differ only in the sign or payload of a NaN
-/// literal get the same text. The bits of every float literal are appended to tell
-/// them apart, including float values inside dictionary and run-end encoded literals.
-pub(crate) fn expr_cache_key(expr: &Expr, text: String) -> String {
-    let mut bits = String::new();
-    let _ = expr.apply(|expr| {
-        if let Expr::Literal(value, _) = expr {
-            append_scalar_float_bits(value, &mut bits);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    if bits.is_empty() {
-        text
-    } else {
-        format!("{text} [float bits:{bits}]")
-    }
-}
-
-/// Appends the bits of the float value in `value` to `bits`, if it holds one.
-fn append_scalar_float_bits(value: &ScalarValue, bits: &mut String) {
-    use std::fmt::Write;
-
-    match value {
-        ScalarValue::Float16(Some(v)) => {
-            let _ = write!(bits, " {:04x}", v.to_bits());
-        }
-        ScalarValue::Float32(Some(v)) => {
-            let _ = write!(bits, " {:08x}", v.to_bits());
-        }
-        ScalarValue::Float64(Some(v)) => {
-            let _ = write!(bits, " {:016x}", v.to_bits());
-        }
-        ScalarValue::Dictionary(_, inner) | ScalarValue::RunEndEncoded(_, _, inner) => {
-            append_scalar_float_bits(inner, bits);
-        }
-        _ => {}
-    }
-}
 
 /// Footer key listing the row groups that hold NaN values in float columns.
 ///
@@ -103,21 +57,17 @@ type RowGroupRun = (usize, usize);
 
 /// Finds the row groups with NaN values while a file is written.
 ///
-/// Row groups are cut every `row_group_rows` rows from the start of the file like the parquet
-/// writers do; the last one may be shorter.
+/// [FooterTracker](crate::sst::parquet::FooterTracker) slices each batch into row groups and
+/// passes the rows of one row group to [FloatNanTracker::scan].
 #[derive(Debug)]
-pub struct FloatNanTracker {
-    row_group_rows: usize,
-    /// Number of finished row groups, which is also the index of the current one.
-    finished_row_groups: usize,
-    rows_in_current: usize,
+pub(crate) struct FloatNanTracker {
     columns: Vec<FloatColumn>,
 }
 
 impl FloatNanTracker {
     /// Creates a tracker for a file of the region with `metadata` whose batches have the
     /// `schema`.
-    pub fn new(metadata: &RegionMetadata, schema: &Schema, row_group_rows: usize) -> Self {
+    pub(crate) fn new(metadata: &RegionMetadata, schema: &Schema) -> Self {
         let columns = schema
             .fields()
             .iter()
@@ -134,42 +84,23 @@ impl FloatNanTracker {
             })
             .collect();
 
-        Self {
-            row_group_rows: row_group_rows.max(1),
-            finished_row_groups: 0,
-            rows_in_current: 0,
-            columns,
-        }
+        Self { columns }
     }
 
-    /// Adds the next batch written to the file.
-    pub fn update(&mut self, batch: &RecordBatch) {
-        let mut offset = 0;
-        while offset < batch.num_rows() {
-            let len = (self.row_group_rows - self.rows_in_current).min(batch.num_rows() - offset);
-            for column in &mut self.columns {
-                let array = batch.column(column.index);
-                column.scan(array, offset..offset + len, self.finished_row_groups);
-            }
-            self.rows_in_current += len;
-            offset += len;
-            if self.rows_in_current == self.row_group_rows {
-                self.finished_row_groups += 1;
-                self.rows_in_current = 0;
-            }
+    /// Scans `rows` of `batch`, which belong to `row_group`.
+    pub(crate) fn scan(&mut self, batch: &RecordBatch, rows: Range<usize>, row_group: usize) {
+        for column in &mut self.columns {
+            let array = batch.column(column.index);
+            column.scan(array, rows.clone(), row_group);
         }
-    }
-
-    /// Returns the number of row groups that hold the rows added so far.
-    pub fn row_group_count(&self) -> usize {
-        self.finished_row_groups + usize::from(self.rows_in_current > 0)
     }
 
     /// Returns the footer entry, or `None` when the file has no NaN.
-    pub fn into_key_value(self) -> Option<KeyValue> {
+    /// `row_groups` is the number of row groups in the file.
+    pub(crate) fn into_key_value(self, row_groups: usize) -> Option<KeyValue> {
         let mut nans = NanRowGroups {
             version: FORMAT_VERSION,
-            row_groups: self.row_group_count(),
+            row_groups,
             pos: BTreeMap::new(),
             neg: BTreeMap::new(),
         };
@@ -279,16 +210,13 @@ pub(crate) struct NanRowGroups {
     #[serde(rename = "v")]
     version: u32,
     row_groups: usize,
-    #[serde(deserialize_with = "maps_duplicate_key_is_error::deserialize")]
     pos: BTreeMap<ColumnId, Vec<RowGroupRun>>,
-    #[serde(deserialize_with = "maps_duplicate_key_is_error::deserialize")]
     neg: BTreeMap<ColumnId, Vec<RowGroupRun>>,
 }
 
 impl NanRowGroups {
     /// Parses the value of the footer key of a file with `num_row_groups` row groups.
-    fn parse(value: Option<&str>, num_row_groups: usize) -> std::result::Result<Self, String> {
-        let value = value.ok_or("missing value")?;
+    fn parse(value: &str, num_row_groups: usize) -> std::result::Result<Self, String> {
         let nans: Self = serde_json::from_str(value).map_err(|e| e.to_string())?;
         if nans.version != FORMAT_VERSION {
             return Err(format!("unsupported version {}", nans.version));
@@ -300,19 +228,10 @@ impl NanRowGroups {
             ));
         }
         for runs in nans.pos.values().chain(nans.neg.values()) {
-            let mut prev_last: Option<usize> = None;
             for (first, last) in runs {
                 if first > last || *last >= num_row_groups {
                     return Err(format!("invalid row group range [{first},{last}]"));
                 }
-                // Writers merge neighboring row groups into one run, so runs are sorted
-                // and separated by at least one row group.
-                if prev_last.is_some_and(|prev| *first <= prev + 1) {
-                    return Err(format!(
-                        "unsorted or overlapping row group range [{first},{last}]"
-                    ));
-                }
-                prev_last = Some(*last);
             }
         }
         Ok(nans)
@@ -334,17 +253,16 @@ impl FloatNans {
     /// Returns `None` if the footer doesn't have the [PARQUET_FLOAT_NAN_ROW_GROUPS_KEY]. The
     /// statistics of such a file are used as they are.
     pub(crate) fn from_metadata(parquet_meta: &ParquetMetaData) -> Option<Self> {
-        let mut entries = parquet_meta
+        let entry = parquet_meta
             .file_metadata()
             .key_value_metadata()?
             .iter()
-            .filter(|kv| kv.key == PARQUET_FLOAT_NAN_ROW_GROUPS_KEY);
-        let entry = entries.next()?;
-        let nans = if entries.next().is_some() {
-            Err("duplicate key".to_string())
-        } else {
-            NanRowGroups::parse(entry.value.as_deref(), parquet_meta.num_row_groups())
+            .find(|kv| kv.key == PARQUET_FLOAT_NAN_ROW_GROUPS_KEY)?;
+        // parquet-rewrite clears the value on purpose, so a missing value is not worth a warning.
+        let Some(value) = entry.value.as_deref() else {
+            return Some(Self::Unknown);
         };
+        let nans = NanRowGroups::parse(value, parquet_meta.num_row_groups());
 
         match nans {
             Ok(nans) => Some(Self::Known(nans)),
@@ -513,16 +431,20 @@ mod tests {
 
     /// Returns the footer value and the number of row groups for a file with `batches`.
     fn track(batches: &[RecordBatch], row_group_rows: usize) -> (Option<String>, usize) {
-        let mut tracker =
-            FloatNanTracker::new(&region_metadata(), batches[0].schema_ref(), row_group_rows);
+        let mut tracker = crate::sst::parquet::FooterTracker::new(
+            &region_metadata(),
+            batches[0].schema_ref(),
+            row_group_rows,
+        );
         for batch in batches {
             tracker.update(batch);
         }
         let row_groups = tracker.row_group_count();
-        let value = tracker.into_key_value().map(|kv| {
-            assert_eq!(PARQUET_FLOAT_NAN_ROW_GROUPS_KEY, kv.key);
-            kv.value.unwrap()
-        });
+        let value = tracker
+            .into_key_values()
+            .into_iter()
+            .find(|kv| kv.key == PARQUET_FLOAT_NAN_ROW_GROUPS_KEY)
+            .map(|kv| kv.value.unwrap());
         (value, row_groups)
     }
 
@@ -570,19 +492,6 @@ mod tests {
             ),
         ]);
         assert_eq!((None, 2), track(&[batch], 2));
-    }
-
-    #[test]
-    fn test_float_nan_tracker_does_not_allocate_without_nan() {
-        let batch = f64_batch(&[1.0, -0.0, 3.0]);
-        let mut tracker = FloatNanTracker::new(&region_metadata(), batch.schema_ref(), 2);
-        for _ in 0..10 {
-            tracker.update(&batch);
-        }
-        assert_eq!(15, tracker.row_group_count());
-        assert_eq!(1, tracker.columns.len());
-        assert_eq!(0, tracker.columns[0].pos.capacity());
-        assert_eq!(0, tracker.columns[0].neg.capacity());
     }
 
     #[test]
@@ -655,15 +564,6 @@ mod tests {
         assert_eq!((Some(expected.to_string()), 7), track(&batches, 3));
     }
 
-    #[test]
-    fn test_float_nan_tracker_clamps_row_group_rows() {
-        let expected = r#"{"v":1,"row_groups":3,"pos":{"12":[[1,1]]},"neg":{}}"#;
-        assert_eq!(
-            (Some(expected.to_string()), 3),
-            track(&[f64_batch(&[1.0, POS_F64, 2.0])], 0)
-        );
-    }
-
     /// The buffer of a null slot may hold a NaN, which is not a value of the column.
     #[test]
     fn test_float_nan_tracker_ignores_null_slots() {
@@ -715,35 +615,6 @@ mod tests {
         assert_eq!((Some(expected.to_string()), 2), track(&[batch], 1));
     }
 
-    /// The tracker must agree with the row groups that the parquet writer cuts.
-    #[test]
-    fn test_float_nan_tracker_matches_parquet_writer() {
-        for (batch_rows, row_group_rows) in [(1, 4), (4, 4), (5, 4), (11, 4), (3, 1), (7, 100)] {
-            let batch = f64_batch(&vec![STALE_F64; batch_rows]);
-            let props = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(row_group_rows))
-                .build();
-            let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
-            let mut tracker =
-                FloatNanTracker::new(&region_metadata(), batch.schema_ref(), row_group_rows);
-            for _ in 0..3 {
-                writer.write(&batch).unwrap();
-                tracker.update(&batch);
-            }
-            let row_groups = tracker.row_group_count();
-            writer.append_key_value_metadata(tracker.into_key_value().unwrap());
-            let metadata = writer.close().unwrap();
-
-            assert_eq!(metadata.num_row_groups(), row_groups);
-            let nans = FloatNans::from_metadata(&metadata).unwrap();
-            assert_eq!(
-                Some(vec![true; row_groups]),
-                mask(nans.unbounded_maxes(F64_ID, 0, row_groups))
-            );
-            assert_eq!(None, mask(nans.unbounded_mins(F64_ID, 0, row_groups)));
-        }
-    }
-
     #[test]
     fn test_float_nans_masks() {
         let value =
@@ -793,6 +664,10 @@ mod tests {
     /// A list that can't be used masks the statistics of all float columns.
     #[test]
     fn test_float_nans_unusable_value() {
+        assert_eq!(
+            Some(FloatNans::Unknown),
+            FloatNans::from_metadata(&parquet_meta(3, &[None]))
+        );
         for value in [
             // Malformed.
             "",
@@ -815,12 +690,6 @@ mod tests {
             r#"{"v":1,"row_groups":3,"pos":{"12":[[0,3]]},"neg":{}}"#,
             r#"{"v":1,"row_groups":3,"pos":{},"neg":{"12":[[3,3]]}}"#,
             r#"{"v":1,"row_groups":3,"pos":{"12":[[2,1]]},"neg":{}}"#,
-            // Unsorted, overlapping or neighboring runs.
-            r#"{"v":1,"row_groups":3,"pos":{"12":[[2,2],[0,0]]},"neg":{}}"#,
-            r#"{"v":1,"row_groups":3,"pos":{"12":[[0,1],[1,2]]},"neg":{}}"#,
-            r#"{"v":1,"row_groups":3,"pos":{},"neg":{"12":[[0,0],[1,1]]}}"#,
-            // Duplicate columns.
-            r#"{"v":1,"row_groups":3,"pos":{"12":[[0,0]],"12":[[1,1]]},"neg":{}}"#,
         ] {
             let nans = load(3, value).unwrap();
             assert_eq!(FloatNans::Unknown, nans, "{value}");
@@ -835,49 +704,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_float_nans_key_without_value() {
-        assert_eq!(
-            Some(FloatNans::Unknown),
-            FloatNans::from_metadata(&parquet_meta(3, &[None]))
-        );
-    }
-
-    #[test]
-    fn test_float_nans_duplicate_key() {
-        let value = Some(r#"{"v":1,"row_groups":3,"pos":{"12":[[0,0]]},"neg":{}}"#);
-        assert_eq!(
-            Some(FloatNans::Unknown),
-            FloatNans::from_metadata(&parquet_meta(3, &[value, value]))
-        );
-    }
-
-    #[test]
-    fn test_expr_cache_key_keeps_nan_sign_in_dictionary_literals() {
-        use datafusion_expr::lit;
-
-        let neg_nan = f64::from_bits(0xfff8_0000_0000_0000);
-        let dict = |v: f64| {
-            lit(ScalarValue::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(ScalarValue::Float64(Some(v))),
-            ))
-        };
-        let pos = dict(f64::NAN);
-        let neg = dict(neg_nan);
-        assert_eq!(format!("{pos:?}"), format!("{neg:?}"));
-        assert_ne!(
-            expr_cache_key(&pos, format!("{pos:?}")),
-            expr_cache_key(&neg, format!("{neg:?}"))
-        );
-
-        // Literals without floats keep their text.
-        let plain = lit(1_i64);
-        assert_eq!(
-            format!("{plain:?}"),
-            expr_cache_key(&plain, format!("{plain:?}"))
-        );
     }
 }

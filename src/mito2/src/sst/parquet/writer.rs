@@ -65,12 +65,11 @@ use crate::sst::index::{Indexer, IndexerBuilder};
 use crate::sst::parquet::flat_format::{
     FlatWriteFormat, primary_key_column_index, time_index_column_index,
 };
-use crate::sst::parquet::float_nan::FloatNanTracker;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
 use crate::sst::parquet::metadata::deduped_sst_marker;
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
 use crate::sst::parquet::{
-    COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, RowGroupValueBytes, SstInfo, WriteOptions,
+    COLUMN_INDEX_TRUNCATE_LENGTH, FooterTracker, PARQUET_METADATA_KEY, SstInfo, WriteOptions,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
     large_value_fields, max_row_group_decoded_size, max_row_group_uncompressed_size,
     skip_statistics,
@@ -244,10 +243,8 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     cancellation: Option<CancellationToken>,
     /// Field columns of the current file that skip min/max statistics, picked from its first batch.
     large_value_columns: Vec<String>,
-    /// Decoded value bytes per row group of the current file.
-    row_group_value_bytes: Option<RowGroupValueBytes>,
-    /// Row groups of the current file with NaN values in float columns.
-    float_nan_tracker: Option<FloatNanTracker>,
+    /// Footer entries of the current file that depend on its row groups.
+    footer_tracker: Option<FooterTracker>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
     #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
@@ -462,8 +459,7 @@ where
             write_guard: None,
             cancellation: None,
             large_value_columns: Vec::new(),
-            row_group_value_bytes: None,
-            float_nan_tracker: None,
+            footer_tracker: None,
             #[cfg(feature = "enterprise")]
             remote_write: None,
             #[cfg(feature = "enterprise")]
@@ -544,17 +540,9 @@ where
             let writer = self.writer.as_mut().context(UnexpectedSnafu {
                 reason: "Missing SST writer during finalization",
             })?;
-            for kv in self
-                .row_group_value_bytes
-                .take()
-                .map(RowGroupValueBytes::into_key_values)
-                .unwrap_or_default()
-            {
-                writer.append_key_value_metadata(kv);
-            }
-            if let Some(tracker) = self.float_nan_tracker.take() {
+            if let Some(tracker) = self.footer_tracker.take() {
                 debug_assert_eq!(writer.flushed_row_groups().len(), tracker.row_group_count());
-                if let Some(kv) = tracker.into_key_value() {
+                for kv in tracker.into_key_values() {
                     writer.append_key_value_metadata(kv);
                 }
             }
@@ -784,10 +772,7 @@ where
                 .write(&arrow_batch)
                 .await
                 .map_err(map_write_error)?;
-            if let Some(value_bytes) = &mut self.row_group_value_bytes {
-                value_bytes.update(&arrow_batch);
-            }
-            if let Some(tracker) = &mut self.float_nan_tracker {
+            if let Some(tracker) = &mut self.footer_tracker {
                 tracker.update(&arrow_batch);
             }
             self.metrics.write_batch += start.elapsed();
@@ -868,8 +853,7 @@ where
             let props_builder = apply_internal_column_encoding(props_builder, &self.metadata);
             let props_builder =
                 skip_statistics(props_builder, &mem::take(&mut self.large_value_columns));
-            self.row_group_value_bytes = Some(RowGroupValueBytes::new(opts.row_group_size));
-            self.float_nan_tracker = Some(FloatNanTracker::new(
+            self.footer_tracker = Some(FooterTracker::new(
                 &self.metadata,
                 schema,
                 opts.row_group_size,

@@ -203,6 +203,8 @@ pub const MAX_ROW_VALUE_WIDTH_KEY: &str = "greptime:max_row_value_width";
 pub struct RowGroupValueBytes {
     row_group_rows: usize,
     rows_in_current: usize,
+    /// Number of row groups finished so far, which is also the index of the current one.
+    finished_row_groups: usize,
     current: u64,
     max_bytes: u64,
     max_width: u64,
@@ -213,6 +215,7 @@ impl RowGroupValueBytes {
         Self {
             row_group_rows: row_group_rows.max(1),
             rows_in_current: 0,
+            finished_row_groups: 0,
             current: 0,
             max_bytes: 0,
             max_width: 0,
@@ -221,16 +224,33 @@ impl RowGroupValueBytes {
 
     /// Adds the next batch written to the file.
     pub fn update(&mut self, batch: &RecordBatch) {
+        self.update_with(batch, |_, _| {});
+    }
+
+    /// Adds the next batch written to the file and calls `visit` with the rows of `batch` in
+    /// each row group and that row group's index.
+    fn update_with(
+        &mut self,
+        batch: &RecordBatch,
+        mut visit: impl FnMut(std::ops::Range<usize>, usize),
+    ) {
         let mut offset = 0;
         while offset < batch.num_rows() {
             let len = (self.row_group_rows - self.rows_in_current).min(batch.num_rows() - offset);
             self.current += var_len_value_bytes(&batch.slice(offset, len));
+            visit(offset..offset + len, self.finished_row_groups);
             self.rows_in_current += len;
             offset += len;
             if self.rows_in_current == self.row_group_rows {
+                self.finished_row_groups += 1;
                 self.finish_row_group();
             }
         }
+    }
+
+    /// Returns the number of row groups that hold the rows added so far.
+    fn row_group_count(&self) -> usize {
+        self.finished_row_groups + usize::from(self.rows_in_current > 0)
     }
 
     fn finish_row_group(&mut self) {
@@ -260,6 +280,54 @@ impl RowGroupValueBytes {
                 self.max_width.to_string(),
             ),
         ]
+    }
+}
+
+/// Tracks the footer entries that depend on how a file is cut into row groups: the decoded
+/// value sizes of [RowGroupValueBytes] and the row groups with NaN of [FloatNanTracker].
+///
+/// Writers keep one tracker, so the row groups are sliced once and both kinds of entries are
+/// written together.
+#[derive(Debug)]
+pub(crate) struct FooterTracker {
+    value_bytes: RowGroupValueBytes,
+    float_nans: float_nan::FloatNanTracker,
+}
+
+impl FooterTracker {
+    /// Creates a tracker for a file of the region with `metadata` whose batches have the
+    /// `schema`.
+    pub(crate) fn new(
+        metadata: &store_api::metadata::RegionMetadata,
+        schema: &datatypes::arrow::datatypes::Schema,
+        row_group_rows: usize,
+    ) -> Self {
+        Self {
+            value_bytes: RowGroupValueBytes::new(row_group_rows),
+            float_nans: float_nan::FloatNanTracker::new(metadata, schema),
+        }
+    }
+
+    /// Adds the next batch written to the file.
+    pub(crate) fn update(&mut self, batch: &RecordBatch) {
+        let float_nans = &mut self.float_nans;
+        self.value_bytes.update_with(batch, |rows, row_group| {
+            float_nans.scan(batch, rows, row_group);
+        });
+    }
+
+    /// Returns the number of row groups that hold the rows added so far.
+    pub(crate) fn row_group_count(&self) -> usize {
+        self.value_bytes.row_group_count()
+    }
+
+    /// Returns the footer entries: the decoded value sizes, if the file has any, and the row
+    /// groups with NaN, if the file has any.
+    pub(crate) fn into_key_values(self) -> Vec<KeyValue> {
+        let row_groups = self.row_group_count();
+        let mut key_values = self.value_bytes.into_key_values();
+        key_values.extend(self.float_nans.into_key_value(row_groups));
+        key_values
     }
 }
 
