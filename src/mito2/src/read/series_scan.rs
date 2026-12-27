@@ -49,8 +49,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
-    ScannerProperties, SendableRawSeriesStream,
+    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner, ScanSplit,
+    ScanSplitKind, ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
@@ -67,7 +67,7 @@ use crate::error::{
 use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
 use crate::read::pruner::{PartitionPruner, Pruner};
-use crate::read::scan_region::{ScanInput, StreamContext};
+use crate::read::scan_region::{ScanInput, ScanSplitPlan, StreamContext, take_split};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, SeriesDistributorMetrics, compute_average_batch_size,
     compute_parallel_channel_size,
@@ -116,6 +116,8 @@ impl SeriesScanMode {
 pub struct SeriesScan {
     /// Implementation used by this scan.
     mode: SeriesScanMode,
+    /// Sources split off for an optimizer rule, if any.
+    split: Option<ScanSplitPlan>,
     prepared: Arc<prepared::Preparation>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
@@ -148,7 +150,8 @@ pub struct SeriesScan {
 
 impl SeriesScan {
     /// Creates a new [SeriesScan].
-    pub(crate) fn new(input: ScanInput) -> Self {
+    pub(crate) fn new(mut input: ScanInput) -> Self {
+        let split = input.split.take();
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
@@ -164,6 +167,7 @@ impl SeriesScan {
 
         Self {
             mode,
+            split,
             prepared: Arc::new(prepared::Preparation::default()),
             ranges_narrowed: false,
             properties,
@@ -832,6 +836,22 @@ impl RegionScanner for SeriesScan {
         &self.properties
     }
 
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        // A series scan reports no statistics split.
+        if kind != ScanSplitKind::TermRows {
+            return None;
+        }
+        // Neither part keeps the series distribution, so each is a sequential
+        // scan with its own ranges.
+        take_split(
+            &mut self.split,
+            kind,
+            &self.properties,
+            &self.stream_ctx.input,
+            |input| SeqScan::part(StreamContext::seq_scan_ctx(input), &self.properties),
+        )
+    }
+
     fn schema(&self) -> SchemaRef {
         self.stream_ctx.input.mapper.output_schema()
     }
@@ -974,7 +994,10 @@ impl RegionScanner for SeriesScan {
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        self.ranges_narrowed |= !self.properties.prepare(request);
+        if !self.properties.prepare(request) {
+            self.ranges_narrowed = true;
+            self.split = None;
+        }
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 
@@ -1010,6 +1033,7 @@ impl RegionScanner for SeriesScan {
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
+            self.split = None;
             // The added filters change the predicate group the preflight inspects.
             self.clear_preflight_cache();
         }
