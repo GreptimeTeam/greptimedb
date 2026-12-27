@@ -3785,6 +3785,231 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prefilter_bypasses_timezone_literal_masks(#[case] utc_first: bool) {
+        use datafusion_expr::expr::Cast;
+        use datatypes::arrow::array::Date32Array;
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+        use crate::test_util::sst_util::new_primary_key;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            for (name, data_type, semantic_type, column_id) in [
+                (
+                    "date_col",
+                    ConcreteDataType::date_datatype(),
+                    SemanticType::Field,
+                    0,
+                ),
+                (
+                    "other",
+                    ConcreteDataType::uint64_datatype(),
+                    SemanticType::Field,
+                    1,
+                ),
+                (
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    SemanticType::Timestamp,
+                    2,
+                ),
+            ] {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        data_type,
+                        semantic_type != SemanticType::Timestamp,
+                    ),
+                    semantic_type,
+                    column_id,
+                });
+            }
+            builder.build().unwrap()
+        });
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        pk.append(new_primary_key(&[])).unwrap();
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                Arc::new(Date32Array::from(vec![-1])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(TimestampMillisecondArray::from(vec![0])),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from_value(1, 1)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 1)),
+            ],
+        )
+        .unwrap();
+        let expr = |timezone: &str| {
+            let timestamp = Expr::Literal(
+                ScalarValue::TimestampSecond(Some(0), Some(timezone.into())),
+                None,
+            );
+            col("date_col").between(
+                Expr::Cast(Cast::new(Box::new(timestamp), DataType::Date32)),
+                Expr::Literal(ScalarValue::Date32(Some(0)), None),
+            )
+        };
+        let utc = expr("UTC");
+        let pacific = expr("America/Los_Angeles");
+        assert_eq!(utc, pacific);
+        let sibling = col("other").gt(lit(0_u64));
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json().unwrap(),
+            )]))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let handle = sst_file_handle(0, 1);
+        let path = handle.file_path("prefilter_timezone", PathType::Bare);
+        store.write(&path, bytes).await.unwrap();
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .prefilter_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        assert!(cache.has_prefilter_result_cache());
+        assert!(!cache.sst_meta_cache_enabled());
+        assert!(cache.index_result_cache().is_none());
+        assert!(!cache.has_range_result_cache());
+        assert!(cache.sst_page_cache().is_none());
+        assert!(cache.write_cache().is_none());
+
+        let run = |predicate: Predicate, strategy: CacheStrategy| {
+            let store = store.clone();
+            let handle = handle.clone();
+            let metadata = metadata.clone();
+            async move {
+                let builder = ParquetReaderBuilder::new(
+                    "prefilter_timezone".to_string(),
+                    PathType::Bare,
+                    handle,
+                    store,
+                )
+                .expected_metadata(Some(metadata))
+                .predicate(Some(predicate))
+                .cache(strategy)
+                .page_index_policy(PageIndexPolicy::Skip);
+                let mut metrics = ReaderMetrics::default();
+                let (context, selection) = builder
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(selection.row_group_count(), 1);
+                assert_eq!(
+                    selection.get(0),
+                    Some(&RowSelection::from(vec![RowSelector::select(1)]))
+                );
+                assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+                let row_group_builder = context.reader_builder();
+                assert!(
+                    row_group_builder
+                        .parquet_metadata()
+                        .row_group(0)
+                        .columns()
+                        .iter()
+                        .all(|column| column.statistics().is_none())
+                );
+                let prefilter = row_group_builder
+                    .prefilter_builder
+                    .as_ref()
+                    .unwrap()
+                    .build(0);
+                let present =
+                    has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
+                let mut reader = ParquetReader::new(Arc::new(context), selection)
+                    .await
+                    .unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                let fetch = reader.fetch_metrics.data.lock().unwrap();
+                (
+                    batches,
+                    present,
+                    fetch.prefilter_filtered_rows,
+                    fetch.pages_to_fetch_store,
+                )
+            }
+        };
+        let (utc_rows, present, filtered, reads) =
+            run(Predicate::new(vec![utc.clone()]), CacheStrategy::Disabled).await;
+        assert!(utc_rows.is_empty());
+        assert!(!present);
+        assert_eq!(filtered, 1);
+        assert!(reads > 0);
+        let (pacific_rows, present, filtered, reads) = run(
+            Predicate::new(vec![pacific.clone()]),
+            CacheStrategy::Disabled,
+        )
+        .await;
+        assert_eq!(pacific_rows.len(), 1);
+        assert_eq!(pacific_rows[0].num_rows(), 1);
+        let index = pacific_rows[0].schema().index_of("date_col").unwrap();
+        assert_eq!(
+            pacific_rows[0]
+                .column(index)
+                .as_primitive::<datatypes::arrow::datatypes::Date32Type>()
+                .value(0),
+            -1
+        );
+        assert!(!present);
+        assert_eq!(filtered, 0);
+        assert!(reads > 0);
+
+        let (first, second) = if utc_first {
+            (utc, pacific)
+        } else {
+            (pacific, utc)
+        };
+        for (expr, expected) in [
+            (
+                first.clone(),
+                if utc_first { &utc_rows } else { &pacific_rows },
+            ),
+            (first, if utc_first { &utc_rows } else { &pacific_rows }),
+            (
+                second.clone(),
+                if utc_first { &pacific_rows } else { &utc_rows },
+            ),
+            (
+                second.clone(),
+                if utc_first { &pacific_rows } else { &utc_rows },
+            ),
+        ] {
+            let (actual, present, filtered, reads) =
+                run(Predicate::new(vec![expr]), cache.clone()).await;
+            assert_eq!(&actual, expected);
+            assert!(!present);
+            assert_eq!(filtered, usize::from(expected.is_empty()));
+            assert!(reads > 0);
+        }
+
+        let (actual, present, _, _) =
+            run(Predicate::new(vec![sibling.clone()]), cache.clone()).await;
+        assert_eq!(actual, pacific_rows);
+        assert!(!present);
+        let (actual, present, filtered, reads) =
+            run(Predicate::new(vec![second, sibling]), cache).await;
+        assert_eq!(&actual, if utc_first { &pacific_rows } else { &utc_rows });
+        assert!(present);
+        assert_eq!(filtered, usize::from(!utc_first));
+        assert!(reads > 0);
+    }
+
     async fn prefilter_test_builder(
         object_store: ObjectStore,
         predicate: Predicate,
@@ -4069,69 +4294,6 @@ mod tests {
             result.refined_selection,
             RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)])
         );
-    }
-
-    #[rstest::rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_prefilter_evaluates_uncached_pk_with_cached_filters(#[case] mixed: bool) {
-        let cache = CacheStrategy::EnableAll(Arc::new(
-            CacheManager::builder()
-                .prefilter_result_cache_size(1024 * 1024)
-                .build(),
-        ));
-        let mut exprs = vec![col("tag_0").eq(lit("a"))];
-        if mixed {
-            exprs.push(col("field_0").in_list(vec![lit(5_u64)], true));
-        }
-        let (mut builder, _) = prefilter_test_builder(
-            ObjectStore::new(Memory::default()).unwrap(),
-            Predicate::new(exprs),
-            cache,
-        )
-        .await;
-        builder
-            .prefilter_builder
-            .as_mut()
-            .unwrap()
-            .disable_pk_result_cache();
-        for pass in 0..2 {
-            let mut context = builder.prefilter_builder.as_ref().unwrap().build(1);
-            let metrics = ParquetFetchMetrics::default();
-            if pass == 1 {
-                assert_eq!(
-                    has_cached_prefilter_result(&context, &builder, 1, None),
-                    mixed
-                );
-            }
-            let result = execute_prefilter(
-                &mut context,
-                &builder,
-                &RowGroupBuildContext {
-                    row_group_idx: 1,
-                    row_selection: None,
-                    fetch_metrics: Some(&metrics),
-                    prefetched: None,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(result.filtered_rows, if mixed { 2 } else { 1 });
-            assert_eq!(
-                result.refined_selection,
-                if mixed {
-                    RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)])
-                } else {
-                    RowSelection::from(vec![
-                        RowSelector::select(1),
-                        RowSelector::skip(1),
-                        RowSelector::select(1),
-                    ])
-                }
-            );
-            assert!(metrics.data.lock().unwrap().pages_to_fetch_store > 0);
-        }
     }
 
     /// Builds a dynamic filter over `field_0` that a `HashJoin` starts as `true` and

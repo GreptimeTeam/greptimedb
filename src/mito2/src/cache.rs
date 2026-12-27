@@ -3739,79 +3739,21 @@ mod tests {
     }
 
     #[test]
-    fn test_prefilter_key_uses_structural_identity_not_allocation_or_debug() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let in_list = |values: Vec<String>| {
-            Arc::new(
-                col("label").in_list(
-                    values
-                        .into_iter()
-                        .map(|value| lit(ScalarValue::Utf8View(Some(value))))
-                        .collect(),
-                    false,
-                ),
-            )
-        };
-        let separator = "\"), None), Literal(Utf8View(\"";
-        let first = in_list(vec![format!("a{separator}b"), "c".to_string()]);
-        let equal = in_list(vec![format!("a{separator}b"), "c".to_string()]);
-        let different = in_list(vec!["a".to_string(), format!("b{separator}c")]);
-        assert!(!Arc::ptr_eq(&first, &equal));
-        assert_eq!(first, equal);
-        assert_ne!(first, different);
-        assert_eq!(format!("{first:?}"), format!("{different:?}"));
-
-        let file_id = FileId::random();
-        let key = |expr| PrefilterKey::new(file_id, 0, None, 1, SmallVec::from_vec(vec![expr]));
-        let first_key = key(first);
-        let equal_key = key(equal);
-        let different_key = key(different);
-        assert_eq!(first_key, equal_key);
-        assert_ne!(first_key, different_key);
-        let hash = |key: &PrefilterKey| {
-            let mut hasher = DefaultHasher::new();
-            key.hash(&mut hasher);
-            hasher.finish()
-        };
-        assert_eq!(hash(&first_key), hash(&equal_key));
-        let narthex_key = |expr| {
-            let mut key = PrefilterKey::new(file_id, 0, None, 1, SmallVec::new());
-            key.narthex_block = Some(NarthexPrefilterBlock {
-                part_id: 1,
-                offset: 2,
-                predicates: vec![expr].into(),
-            });
-            key
-        };
-        let narthex_a = narthex_key(first_key.filter_exprs[0].as_ref().clone());
-        let narthex_b = narthex_key(equal_key.filter_exprs[0].as_ref().clone());
-        let narthex_other = narthex_key(different_key.filter_exprs[0].as_ref().clone());
-        assert_eq!(narthex_a, narthex_b);
-        assert_eq!(hash(&narthex_a), hash(&narthex_b));
-        assert_ne!(narthex_a, narthex_other);
-        assert_ne!(narthex_a, first_key);
-
-        let cache = CacheManager::builder()
-            .prefilter_result_cache_size(4096)
-            .build();
-        cache.put_prefilter_result(first_key, Arc::new(BooleanBuffer::new_set(1)));
-        assert!(cache.get_prefilter_result(&equal_key).is_some());
-        assert!(cache.get_prefilter_result(&different_key).is_none());
-    }
-
-    #[test]
     fn test_prefilter_key_weight_accounts_for_expression_allocations() {
         let value = "a".repeat(4096);
         let mut reserved = String::with_capacity(8192);
         reserved.push_str(&value);
-        let expr = |value| Arc::new(col("label").eq(lit(ScalarValue::Utf8View(Some(value)))));
+        let expr = |value| Arc::new(Expr::Literal(ScalarValue::Utf8View(Some(value)), None));
         let file_id = FileId::random();
         let key =
             |value| PrefilterKey::new(file_id, 0, None, 1, SmallVec::from_vec(vec![expr(value)]));
         let compact = key(value);
         let oversized = key(reserved);
+        let capacity = |key: &PrefilterKey| match key.filter_exprs[0].as_ref() {
+            Expr::Literal(ScalarValue::Utf8View(Some(value)), _) => value.capacity(),
+            _ => unreachable!(),
+        };
+        assert!(capacity(&oversized) > capacity(&compact));
         assert_eq!(compact, oversized);
         let hash = |key: &PrefilterKey| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();

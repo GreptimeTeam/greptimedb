@@ -30,6 +30,7 @@ use common_telemetry::debug;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, BooleanBufferBuilder};
 use datatypes::arrow::buffer::BooleanBuffer;
@@ -387,6 +388,8 @@ pub(crate) fn build_reader_filter_plan(
     let mut prefilter_physical_filters = Vec::new();
     let mut primary_key_filters = Vec::new();
     let mut pk_filter_contexts = Vec::new();
+    let mut pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>> =
+        cache_prefilter_results.then(SmallVec::new);
 
     // `SkipFields` keeps field predicates in the normal read path to avoid a
     // second read of projected field columns, while tags/timestamp can still
@@ -444,7 +447,7 @@ pub(crate) fn build_reader_filter_plan(
                     filter.column_name(),
                     read_format.arrow_schema(),
                 );
-                if cache_prefilter_results {
+                if cache_prefilter_results && cacheable_prefilter_expr(expr) {
                     filter_ctx.set_cache_expr(expr);
                 }
                 prefilter_simple_filters.push(filter_ctx);
@@ -454,8 +457,12 @@ pub(crate) fn build_reader_filter_plan(
             // Otherwise try to filter through encoded-PK matching.
             if need_pk_prefilter && filter_ctx.semantic_type() == SemanticType::Tag {
                 primary_key_filters.push(filter.clone());
-                if cache_prefilter_results {
-                    filter_ctx.set_cache_expr(expr);
+                if let Some(exprs) = &mut pk_cache_exprs {
+                    if cacheable_prefilter_expr(expr) {
+                        exprs.push(Arc::new(expr.clone()));
+                    } else {
+                        pk_cache_exprs = None;
+                    }
                 }
                 pk_filter_contexts.push(filter_ctx);
             } else {
@@ -476,7 +483,7 @@ pub(crate) fn build_reader_filter_plan(
             PhysicalFilterContext::new_opt(metadata, expected_metadata, read_format, expr)
             && can_direct_prefilter(filter.semantic_type())
         {
-            if cache_prefilter_results && filter.is_immutable() {
+            if cache_prefilter_results && filter.is_immutable() && cacheable_prefilter_expr(expr) {
                 filter.set_cache_expr(expr);
             }
             prefilter_physical_filters.push(filter);
@@ -504,19 +511,17 @@ pub(crate) fn build_reader_filter_plan(
         }
     }
 
-    let pk_cache_exprs = (cache_prefilter_results && !pk_filter_contexts.is_empty()).then(|| {
-        let mut exprs: SmallVec<[Arc<Expr>; 1]> = pk_filter_contexts
-            .iter()
-            .map(|filter_ctx| Arc::clone(filter_ctx.cache_expr().unwrap()))
-            .collect();
-        // A hash tie may miss after reordering; equality still compares the full expressions.
-        exprs.sort_by_key(|expr| {
-            let mut hasher = DefaultHasher::new();
-            expr.hash(&mut hasher);
-            hasher.finish()
+    let pk_cache_exprs = pk_cache_exprs
+        .filter(|exprs| !exprs.is_empty())
+        .map(|mut exprs| {
+            // A hash tie may miss after reordering; equality still compares the full expressions.
+            exprs.sort_by_key(|expr| {
+                let mut hasher = DefaultHasher::new();
+                expr.hash(&mut hasher);
+                hasher.finish()
+            });
+            exprs
         });
-        exprs
-    });
     let pk_filter_exprs =
         (!primary_key_filters.is_empty()).then_some(Arc::new(primary_key_filters));
     let schema_version = expected_metadata
@@ -548,6 +553,51 @@ pub(crate) fn build_reader_filter_plan(
             prefilter_builder: None,
         }
     }
+}
+
+fn cacheable_prefilter_expr(expr: &Expr) -> bool {
+    // DataFusion's scalar equality ignores timestamp timezones, which can affect casts.
+    fn datatype_has_timezone(data_type: &datatypes::arrow::datatypes::DataType) -> bool {
+        use datatypes::arrow::datatypes::DataType;
+
+        match data_type {
+            DataType::Timestamp(_, Some(_)) => true,
+            DataType::List(field)
+            | DataType::ListView(field)
+            | DataType::LargeList(field)
+            | DataType::LargeListView(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::Map(field, _) => datatype_has_timezone(field.data_type()),
+            DataType::Struct(fields) => fields
+                .iter()
+                .any(|field| datatype_has_timezone(field.data_type())),
+            DataType::Union(fields, _) => fields
+                .iter()
+                .any(|(_, field)| datatype_has_timezone(field.data_type())),
+            DataType::Dictionary(key, value) => {
+                datatype_has_timezone(key) || datatype_has_timezone(value)
+            }
+            DataType::RunEndEncoded(ends, values) => {
+                datatype_has_timezone(ends.data_type()) || datatype_has_timezone(values.data_type())
+            }
+            _ => false,
+        }
+    }
+
+    fn has_timezone(value: &ScalarValue) -> bool {
+        let nested_has_timezone = match value {
+            ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => {
+                has_timezone(value)
+            }
+            ScalarValue::Union(Some((_, value)), _, _) => has_timezone(value),
+            _ => false,
+        };
+        nested_has_timezone || datatype_has_timezone(&value.data_type())
+    }
+
+    !expr
+        .exists(|node| Ok(matches!(node, Expr::Literal(value, _) if has_timezone(value))))
+        .unwrap_or(true)
 }
 
 /// Context for prefiltering a row group.
@@ -743,11 +793,6 @@ impl PrefilterContextBuilder {
                 .cloned()
                 .unwrap_or_else(|| vec![false; self.filters.len()]),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn disable_pk_result_cache(&mut self) {
-        self.pk_cache_exprs = None;
     }
 
     /// Builds a fresh encoded-primary-key filter selected by this plan.
@@ -2726,6 +2771,90 @@ mod tests {
     }
 
     #[test]
+    fn test_timezone_literals_are_not_cacheable() {
+        let timestamps = [
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMillisecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampSecond(None, Some("UTC".into())),
+        ];
+        for timestamp in timestamps {
+            let literal = Expr::Literal(timestamp.clone(), None);
+            assert!(!cacheable_prefilter_expr(&literal));
+            let cast = Expr::Cast(datafusion_expr::expr::Cast::new(
+                Box::new(literal.clone()),
+                DataType::Date32,
+            ));
+            assert!(!cacheable_prefilter_expr(
+                &col("field_0").between(cast, lit(0))
+            ));
+            let dictionary =
+                ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(timestamp));
+            assert!(!cacheable_prefilter_expr(&Expr::Literal(dictionary, None)));
+        }
+        let run_end_encoded = ScalarValue::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new(
+                "values",
+                DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Second, None),
+                true,
+            )),
+            Box::new(ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))),
+        );
+        assert!(!cacheable_prefilter_expr(&Expr::Literal(
+            run_end_encoded,
+            None
+        )));
+        let union = ScalarValue::Union(
+            Some((
+                0,
+                Box::new(ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))),
+            )),
+            datatypes::arrow::datatypes::UnionFields::try_new(
+                [0],
+                [Field::new(
+                    "timestamp",
+                    DataType::Timestamp(
+                        datatypes::arrow::datatypes::TimeUnit::Second,
+                        Some("UTC".into()),
+                    ),
+                    true,
+                )],
+            )
+            .unwrap(),
+            datatypes::arrow::datatypes::UnionMode::Sparse,
+        );
+        assert!(!cacheable_prefilter_expr(&Expr::Literal(union, None)));
+        let zoned_type = DataType::Timestamp(
+            datatypes::arrow::datatypes::TimeUnit::Second,
+            Some("UTC".into()),
+        );
+        let list = ScalarValue::List(ScalarValue::new_list(
+            &[ScalarValue::TimestampSecond(Some(0), Some("UTC".into()))],
+            &zoned_type,
+            true,
+        ));
+        assert!(!cacheable_prefilter_expr(&Expr::Literal(list, None)));
+        let null_list = ScalarValue::new_null_list(zoned_type, true, 1);
+        assert!(!cacheable_prefilter_expr(&Expr::Literal(null_list, None)));
+        let unzoned_list = ScalarValue::new_null_list(
+            DataType::Timestamp(datatypes::arrow::datatypes::TimeUnit::Second, None),
+            true,
+            1,
+        );
+        assert!(cacheable_prefilter_expr(&Expr::Literal(unzoned_list, None)));
+        for timestamp in [
+            ScalarValue::TimestampSecond(Some(0), None),
+            ScalarValue::TimestampMillisecond(Some(0), None),
+            ScalarValue::TimestampMicrosecond(Some(0), None),
+            ScalarValue::TimestampNanosecond(Some(0), None),
+        ] {
+            assert!(cacheable_prefilter_expr(&Expr::Literal(timestamp, None)));
+        }
+    }
+
+    #[test]
     fn test_filter_plan_stores_cache_exprs_only_when_enabled() {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Sparse,
@@ -2762,6 +2891,154 @@ mod tests {
             assert_eq!(builder.filters[0].cache_expr().is_some(), enabled);
             assert_eq!(builder.physical_filters.len(), 1);
             assert_eq!(builder.physical_filters[0].cache_expr().is_some(), enabled);
+            if enabled {
+                let context = builder.build(0);
+                for (planned, row_group, expected) in [
+                    (
+                        builder.filters[0].cache_expr().unwrap(),
+                        context.filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[1],
+                    ),
+                    (
+                        builder.physical_filters[0].cache_expr().unwrap(),
+                        context.physical_filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[2],
+                    ),
+                ] {
+                    assert_eq!(planned.as_ref(), expected);
+                    assert!(Arc::ptr_eq(planned, row_group));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_timezone_timestamp_tag_bypasses_the_whole_pk_group() {
+        use common_time::Timestamp;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::value::ValueRef;
+        use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt};
+        use store_api::metadata::ColumnMetadata;
+        use store_api::storage::RegionId;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            for (name, data_type, semantic_type, column_id) in [
+                (
+                    "tag_0",
+                    ConcreteDataType::timestamp_second_datatype(),
+                    SemanticType::Tag,
+                    0,
+                ),
+                (
+                    "tag_1",
+                    ConcreteDataType::string_datatype(),
+                    SemanticType::Tag,
+                    1,
+                ),
+                (
+                    "field_0",
+                    ConcreteDataType::uint64_datatype(),
+                    SemanticType::Field,
+                    2,
+                ),
+                (
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    SemanticType::Timestamp,
+                    3,
+                ),
+            ] {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        data_type,
+                        semantic_type != SemanticType::Timestamp,
+                    ),
+                    semantic_type,
+                    column_id,
+                });
+            }
+            builder.primary_key(vec![0, 1]);
+            builder.build().unwrap()
+        });
+        let file_schema = crate::sst::to_flat_sst_arrow_schema(
+            &metadata,
+            &crate::sst::FlatSchemaOptions {
+                raw_pk_columns: false,
+                ..Default::default()
+            },
+        );
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            Some(file_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let parquet_meta = stats_metadata(&[vec![1]], None);
+        let timestamp = col("tag_0").eq(Expr::Literal(
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            None,
+        ));
+        let normal = col("tag_1").eq(lit("x"));
+        let sibling = col("field_0").gt(lit(0_u64));
+        let matcher = |predicates| {
+            let plan = build_reader_filter_plan(
+                Some(&Predicate::new(predicates)),
+                None,
+                PreFilterMode::All,
+                true,
+                false,
+                true,
+                &read_format,
+                &codec,
+                &parquet_meta,
+            );
+            plan.prefilter_builder.unwrap()
+        };
+        let regular = matcher(vec![normal.clone()]);
+        assert!(regular.pk_cache_exprs.is_some());
+        for predicates in [
+            vec![timestamp.clone(), normal.clone(), sibling.clone()],
+            vec![normal.clone(), timestamp.clone(), sibling.clone()],
+        ] {
+            let builder = matcher(predicates);
+            assert!(builder.pk_cache_exprs.is_none());
+            assert_eq!(builder.pk_filters.as_ref().unwrap().len(), 2);
+            assert_eq!(builder.filters.len(), 1);
+            assert!(builder.filters[0].cache_expr().is_some());
+            let mut context = builder.build(0);
+            assert!(context.pk_filter.is_some());
+            let encode = |timestamp| {
+                DensePrimaryKeyCodec::new(&metadata)
+                    .encode(
+                        [
+                            ValueRef::Timestamp(Timestamp::new_second(timestamp)),
+                            ValueRef::String("x"),
+                        ]
+                        .into_iter(),
+                    )
+                    .unwrap()
+            };
+            assert!(
+                context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(0))
+                    .unwrap()
+            );
+            assert!(
+                !context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(1))
+                    .unwrap()
+            );
         }
     }
 
@@ -2805,7 +3082,7 @@ mod tests {
             &stats_metadata(&[vec![1]], None),
         );
 
-        let mut builder_ab = plan_ab.prefilter_builder.unwrap();
+        let builder_ab = plan_ab.prefilter_builder.unwrap();
         let builder_b_a = plan_b_a.prefilter_builder.unwrap();
         let exprs_ab = builder_ab.pk_cache_exprs.clone();
         let exprs_b_a = builder_b_a.pk_cache_exprs.clone();
@@ -2822,42 +3099,7 @@ mod tests {
         assert_eq!(exprs.len(), 2);
         assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_a));
         assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_b));
-        builder_ab.disable_pk_result_cache();
         assert!(builder_ab.build(0).pk_filter.is_some());
-    }
-
-    #[test]
-    fn test_simple_and_physical_contexts_preserve_exprs() {
-        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
-        let read_format = FlatReadFormat::new(
-            metadata.clone(),
-            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
-            None,
-            "test",
-            true,
-        )
-        .unwrap();
-
-        let simple_expr = col("tag_0").eq(lit("a"));
-        let mut simple = SimpleFilterContext::new_opt(&metadata, None, &simple_expr).unwrap();
-        assert!(simple.cache_expr().is_none());
-        simple.set_cache_expr(&simple_expr);
-        assert_eq!(simple.cache_expr().unwrap().as_ref(), &simple_expr);
-        assert!(Arc::ptr_eq(
-            simple.cache_expr().unwrap(),
-            simple.clone().cache_expr().unwrap()
-        ));
-
-        let physical_expr = col("field_0").in_list(vec![lit(1_u64), lit(2_u64)], false);
-        let mut physical =
-            PhysicalFilterContext::new_opt(&metadata, None, &read_format, &physical_expr).unwrap();
-        assert!(physical.cache_expr().is_none());
-        physical.set_cache_expr(&physical_expr);
-        assert_eq!(physical.cache_expr().unwrap().as_ref(), &physical_expr);
-        assert!(Arc::ptr_eq(
-            physical.cache_expr().unwrap(),
-            physical.clone().cache_expr().unwrap()
-        ));
     }
 
     #[test]
