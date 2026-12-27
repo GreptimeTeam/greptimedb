@@ -1533,7 +1533,7 @@ impl ParquetReaderBuilder {
                     .map(|meta| meta.schema_version)
                     .unwrap_or_else(|| read_format.metadata().schema_version);
                 Some(PredicateKey::new_minmax(
-                    Arc::from(predicate.exprs()),
+                    predicate.shared_exprs(),
                     schema_version,
                     skip_fields,
                 ))

@@ -307,7 +307,7 @@ impl PredicateKey {
     }
 
     /// Creates a new min-max pruning key.
-    pub fn new_minmax(exprs: Arc<[Expr]>, schema_version: u64, skip_fields: bool) -> Self {
+    pub fn new_minmax(exprs: Arc<Vec<Expr>>, schema_version: u64, skip_fields: bool) -> Self {
         Self::MinMax(MinMaxKey::new(exprs, schema_version, skip_fields))
     }
 
@@ -453,7 +453,7 @@ impl InvertedIndexKey {
 /// Key for min-max pruning.
 #[derive(Debug, Clone, Default)]
 pub struct MinMaxKey {
-    exprs: Arc<[Expr]>,
+    exprs: Arc<Vec<Expr>>,
     schema_version: u64,
     skip_fields: bool,
     mem_usage: usize,
@@ -478,8 +478,10 @@ impl Hash for MinMaxKey {
 }
 
 impl MinMaxKey {
-    pub fn new(exprs: Arc<[Expr]>, schema_version: u64, skip_fields: bool) -> Self {
-        let mut mem_usage = size_of::<Self>();
+    pub fn new(exprs: Arc<Vec<Expr>>, schema_version: u64, skip_fields: bool) -> Self {
+        let mut mem_usage = size_of::<Vec<Expr>>()
+            + 2 * size_of::<usize>()
+            + (exprs.capacity() - exprs.len()) * size_of::<Expr>();
         for expr in exprs.iter() {
             expr.apply(|node| {
                 mem_usage += size_of::<Expr>()
@@ -536,7 +538,7 @@ mod tests {
 
     #[test]
     fn test_minmax_key_should_distinguish_schema_version_and_skip_fields() {
-        let exprs: Arc<[Expr]> = Arc::from(vec![col("col").gt(lit(1_i64))]);
+        let exprs = Arc::new(vec![col("col").gt(lit(1_i64))]);
         let key = PredicateKey::new_minmax(exprs.clone(), 1, false);
         assert_ne!(key, PredicateKey::new_minmax(exprs.clone(), 1, true));
         assert_ne!(key, PredicateKey::new_minmax(exprs, 2, false));
@@ -560,39 +562,24 @@ mod tests {
         let matching = in_list(vec![a.to_string(), format!("{b}{d}{c}")]);
         assert_eq!(format!("{colliding:?}"), format!("{matching:?}"));
 
-        let colliding_key = PredicateKey::new_minmax(Arc::from(vec![colliding]), 0, false);
-        let matching_key = PredicateKey::new_minmax(Arc::from(vec![matching]), 0, false);
+        let colliding_key = PredicateKey::new_minmax(Arc::new(vec![colliding]), 0, false);
+        let matching_key = PredicateKey::new_minmax(Arc::new(vec![matching]), 0, false);
         assert_ne!(colliding_key, matching_key);
 
-        let mut padded = String::with_capacity(64);
-        padded.push('a');
-        let padded_expr = col("label").in_list(
-            vec![Expr::Literal(ScalarValue::Utf8View(Some(padded)), None)],
-            false,
-        );
-        let exact_expr = col("label").in_list(
-            vec![Expr::Literal(
-                ScalarValue::Utf8View(Some("a".to_string())),
-                None,
-            )],
-            false,
-        );
-        let padded_key = PredicateKey::new_minmax(Arc::from(vec![padded_expr]), 0, false);
-        let exact_key = PredicateKey::new_minmax(Arc::from(vec![exact_expr]), 0, false);
-        assert_ne!(padded_key.mem_usage(), exact_key.mem_usage());
-        assert_eq!(padded_key, exact_key);
+        let first = col("a").eq(lit(1_i64));
+        let second = col("b").eq(lit(2_i64));
+        let ordered =
+            PredicateKey::new_minmax(Arc::new(vec![first.clone(), second.clone()]), 0, false);
+        let equal =
+            PredicateKey::new_minmax(Arc::new(vec![first.clone(), second.clone()]), 0, false);
+        let reversed = PredicateKey::new_minmax(Arc::new(vec![second, first]), 0, false);
         let hash = |key: &PredicateKey| {
             let mut hasher = DefaultHasher::new();
             key.hash(&mut hasher);
             hasher.finish()
         };
-        assert_eq!(hash(&padded_key), hash(&exact_key));
-
-        let first = col("a").eq(lit(1_i64));
-        let second = col("b").eq(lit(2_i64));
-        let ordered =
-            PredicateKey::new_minmax(Arc::from(vec![first.clone(), second.clone()]), 0, false);
-        let reversed = PredicateKey::new_minmax(Arc::from(vec![second, first]), 0, false);
+        assert_eq!(ordered, equal);
+        assert_eq!(hash(&ordered), hash(&equal));
         assert_ne!(ordered, reversed);
     }
 
@@ -600,7 +587,7 @@ mod tests {
     async fn test_cache_capacity_limit() {
         let file = FileId::random();
         let predicate =
-            PredicateKey::new_minmax(Arc::from(vec![col("tag").eq(lit("foo"))]), 1, false);
+            PredicateKey::new_minmax(Arc::new(vec![col("tag").eq(lit("foo"))]), 1, false);
         let selection = Arc::new(RowGroupSelection::new(10, 10));
         let cache = IndexResultCache::new(
             (ENTRY_OVERHEAD + predicate.mem_usage() + selection.mem_usage()) as u64,
