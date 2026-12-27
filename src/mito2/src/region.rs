@@ -490,6 +490,8 @@ impl MitoRegion {
                 .any(|visible| {
                     visible.file_id() != file.file_id()
                         || visible.dedup_marker_trusted() != file.dedup_marker_trusted
+                        || visible.meta_ref().json2_path_stats_trusted
+                            != file.json2_path_stats_trusted
                 })
         };
         // An edit can publish while an earlier writer, or a notification of another object, is
@@ -2089,6 +2091,7 @@ impl ManifestContext {
         &self,
         editing: LeaderState,
         actions: RegionMetaActionList,
+        external_import: bool,
     ) -> Result<ManifestVersion> {
         debug_assert_eq!(editing.operation(), Some(RegionOperation::Edit));
         let target = if editing.mode() == LeaderMode::Staging {
@@ -2096,7 +2099,8 @@ impl ManifestContext {
         } else {
             ManifestTarget::Committed
         };
-        self.update_manifest(editing, actions, target).await
+        self.update_manifest(editing, actions, target, external_import)
+            .await
     }
 
     /// The partition change is staged before the region enters staging mode.
@@ -2108,6 +2112,7 @@ impl ManifestContext {
             LeaderState::ENTERING_STAGING,
             actions,
             ManifestTarget::Staged,
+            false,
         )
         .await
     }
@@ -2132,7 +2137,7 @@ impl ManifestContext {
         expected: LeaderState,
         actions: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest(expected, actions, ManifestTarget::Committed)
+        self.update_manifest(expected, actions, ManifestTarget::Committed, false)
             .await
     }
 
@@ -2142,8 +2147,9 @@ impl ManifestContext {
         expect_state: LeaderState,
         action_list: RegionMetaActionList,
         target: ManifestTarget,
+        external_import: bool,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, target, expect_state.operation() == Some(RegionOperation::Edit), |current_state, region_id| {
+        self.update_manifest_with_state_check(action_list, target, expect_state.operation() == Some(RegionOperation::Edit), external_import, |current_state, region_id| {
             // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
             //
             // A downgrading leader rejects user writes but still allows
@@ -2263,6 +2269,7 @@ impl ManifestContext {
             action_list,
             ManifestTarget::Committed,
             false,
+            false,
             Self::check_compaction_state,
         )
         .await
@@ -2284,7 +2291,7 @@ impl ManifestContext {
         check(&manifest, &mut edit)?;
         self.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        Self::validate_edit_actions(&manifest, &action_list)?;
+        Self::validate_edit_actions(&manifest, &action_list, false)?;
         let pending = match self
             .update_locked(&mut manager, action_list, ManifestTarget::Committed)
             .await
@@ -2969,6 +2976,7 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         target: ManifestTarget,
         direct_edit: bool,
+        external_import: bool,
         check_state: impl FnOnce(RegionState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
         let timer = |stage: &str| {
@@ -2982,23 +2990,51 @@ impl ManifestContext {
         let manager = self.manifest_manager.write().await;
         drop(wait);
         let _commit = timer("manifest_publish");
+        debug_assert!(!external_import || (direct_edit && target == ManifestTarget::Committed));
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.
         check_state(self.current_state(), manifest.metadata.region_id)?;
-        Self::validate_edit_actions(&manifest, &action_list)?;
+        Self::validate_edit_actions(&manifest, &action_list, external_import)?;
         self.update_and_fire(manager, action_list, target).await
     }
 
     fn validate_edit_actions(
         manifest: &RegionManifest,
         action_list: &RegionMetaActionList,
+        external_import: bool,
     ) -> Result<()> {
         for action in &action_list.actions {
             // Checks whether the edit is still applicable.
             let RegionMetaAction::Edit(edit) = &action else {
                 continue;
             };
+
+            if external_import {
+                for file in &edit.files_to_remove {
+                    ensure!(
+                        !manifest
+                            .files
+                            .get(&file.file_id)
+                            .is_some_and(|existing| existing.level != file.level),
+                        InvalidRequestSnafu {
+                            region_id: manifest.metadata.region_id,
+                            reason: "Cannot remove a committed SST at a different level",
+                        }
+                    );
+                }
+                for file in &edit.files_to_add {
+                    ensure!(
+                        !manifest.files.get(&file.file_id).is_some_and(|existing| {
+                            existing.file_id() == file.file_id() && existing.level != file.level
+                        }),
+                        InvalidRequestSnafu {
+                            region_id: manifest.metadata.region_id,
+                            reason: "Cannot reimport a committed SST at a different level",
+                        }
+                    );
+                }
+            }
 
             // Checks whether the region is truncated.
             let Some(truncated_entry_id) = manifest.truncated_entry_id else {
@@ -4495,6 +4531,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_external_edit_committed_file_level_check() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let ctx = &region.manifest_ctx;
+        let editing = region.begin_edit(false).unwrap();
+        let file = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let actions = |file: FileMeta| {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![file.into()],
+                ..Default::default()
+            }))
+        };
+        ctx.update_manifest_for_edit(editing, actions(file.clone()), false)
+            .await
+            .unwrap();
+        let before = ctx.manifest().await;
+        let mut moved = file.clone();
+        moved.level = 1;
+        for remove in [false, true] {
+            let mut edit = RegionEdit {
+                files_to_add: vec![moved.clone().into()],
+                ..Default::default()
+            };
+            if remove {
+                edit.files_to_remove.push(file.clone());
+            }
+            let error = ctx
+                .update_manifest_for_edit(
+                    editing,
+                    RegionMetaActionList::with_action(RegionMetaAction::Edit(edit)),
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest { .. }));
+            let after = ctx.manifest().await;
+            assert_eq!(after.manifest_version, before.manifest_version);
+            assert_eq!(after.files, before.files);
+        }
+
+        let mut foreign_removed = moved.clone();
+        foreign_removed.region_id = RegionId::new(
+            region.region_id.table_id(),
+            region.region_id.region_number() + 1,
+        );
+        for (added, removed) in [
+            (None, moved.clone()),
+            (Some(file.clone()), moved.clone()),
+            (None, foreign_removed.clone()),
+            (Some(file.clone()), foreign_removed),
+        ] {
+            let error = ctx
+                .update_manifest_for_edit(
+                    editing,
+                    RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                        files_to_add: added.into_iter().map(Into::into).collect(),
+                        files_to_remove: vec![removed],
+                        ..Default::default()
+                    })),
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest { .. }));
+            let after = ctx.manifest().await;
+            assert_eq!(after.manifest_version, before.manifest_version);
+            assert_eq!(after.files, before.files);
+        }
+
+        ctx.update_manifest_for_edit(editing, actions(file.clone()), true)
+            .await
+            .unwrap();
+        let mut foreign = moved.clone();
+        foreign.region_id = RegionId::new(
+            region.region_id.table_id(),
+            region.region_id.region_number() + 1,
+        );
+        ctx.update_manifest_for_edit(editing, actions(foreign.clone()), true)
+            .await
+            .unwrap();
+        assert_eq!(ctx.manifest().await.files[&file.file_id].as_ref(), &foreign);
+        ctx.update_manifest_for_edit(editing, actions(file), false)
+            .await
+            .unwrap();
+        ctx.update_manifest_for_edit(editing, actions(moved.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(ctx.manifest().await.files[&moved.file_id].as_ref(), &moved);
+        region.finish_operation(editing);
+    }
+
+    #[tokio::test]
     async fn test_staged_edit_and_compaction_publish_to_different_manifests() {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
@@ -4518,7 +4650,7 @@ mod tests {
         let staged = FileId::random();
         let visible = FileId::random();
         let version = ctx.manifest_version().await;
-        ctx.update_manifest_for_edit(editing, add_file(staged))
+        ctx.update_manifest_for_edit(editing, add_file(staged), false)
             .await
             .unwrap();
         assert_eq!(version, ctx.manifest_version().await);
@@ -4560,7 +4692,7 @@ mod tests {
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
         let version = ctx.manifest_version().await;
         let err = ctx
-            .update_manifest_for_edit(stale, actions)
+            .update_manifest_for_edit(stale, actions, false)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::UpdateManifest { .. }));
@@ -4664,6 +4796,7 @@ mod tests {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
                 })),
+                false,
             )
             .await
             .unwrap();
@@ -4872,6 +5005,73 @@ mod tests {
             publish().await.unwrap(),
             IndexPublication::Committed { .. }
         ));
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_index_publication_preserves_json2_path_stats_trust(#[case] trusted: bool) {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let source = crate::sst::file::FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            json2_path_stats_trusted: trusted,
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_committed(
+                LeaderState::NORMAL,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                    files_to_add: vec![source.clone().into()],
+                    ..empty_edit()
+                })),
+            )
+            .await
+            .unwrap();
+        let build = IndexBuildSource::new(source.clone(), region.version().metadata.schema_version);
+        let mut updated = source.clone();
+        updated.index_version = 1;
+        updated.json2_path_stats_trusted = !trusted;
+        let committed = match region
+            .manifest_ctx
+            .update_manifest_for_index(&build, updated)
+            .await
+            .unwrap()
+        {
+            IndexPublication::Committed { file_meta, .. } => file_meta,
+            IndexPublication::Stale(_) => panic!("index publication should commit"),
+        };
+        assert_eq!(committed.json2_path_stats_trusted, trusted);
+        let mut revoked = committed.clone();
+        revoked.json2_path_stats_trusted = !trusted;
+        region
+            .manifest_ctx
+            .update_committed(
+                LeaderState::NORMAL,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                    files_to_add: vec![revoked.into()],
+                    ..empty_edit()
+                })),
+            )
+            .await
+            .unwrap();
+        let stale =
+            IndexBuildSource::new(committed.clone(), region.version().metadata.schema_version);
+        assert!(matches!(
+            region
+                .manifest_ctx
+                .update_manifest_for_index(&stale, committed)
+                .await
+                .unwrap(),
+            IndexPublication::Stale(IndexPublicationStale::SourceChanged)
+        ));
+        assert_eq!(
+            region.manifest_ctx.manifest().await.files[&source.file_id].json2_path_stats_trusted,
+            !trusted
+        );
     }
 
     #[tokio::test]

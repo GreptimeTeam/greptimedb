@@ -102,6 +102,8 @@ fn escaped_len(segment: &str) -> usize {
 /// Hex digits of the CRC32 checksum prefixed to the encoded payload.
 const CHECKSUM_CHARS: usize = 8;
 
+pub(crate) const MAX_CACHED_PATH_STATS_PAYLOAD_BYTES: usize = 256 * 1024;
+
 /// Child name of the Variant metadata part.
 const VARIANT_METADATA_FIELD: &str = "metadata";
 
@@ -538,7 +540,7 @@ struct Node {
 }
 
 /// Paths recorded in one row group.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct GroupPaths {
     /// Rows of the row group.
     rows: usize,
@@ -585,6 +587,7 @@ impl GroupPaths {
 ///
 /// The caller must only ask about paths that the source cannot resolve from an explicit column,
 /// because only the root remainder of each JSON2 column is described. See the module documentation.
+#[derive(Debug)]
 pub(crate) struct PathStats {
     /// Children of each trie node, keyed by segment.
     children: HashMap<u32, HashMap<String, u32>>,
@@ -597,6 +600,53 @@ pub(crate) struct PathStats {
 }
 
 impl PathStats {
+    pub(crate) fn from_metadata_for_cache(metadata: &ParquetMetaData) -> Option<Self> {
+        let payload = metadata
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == JSON2_REMAINDER_PATHS_KEY)?
+            .value
+            .as_deref()?;
+        if payload.len() > MAX_CACHED_PATH_STATS_PAYLOAD_BYTES {
+            return None;
+        }
+        Self::from_metadata(metadata)
+    }
+
+    /// Estimates the boxed value and its retained allocations.
+    pub(crate) fn estimated_heap_size(&self) -> usize {
+        let mut size = mem::size_of::<Self>()
+            .saturating_add(map_heap_size(&self.children))
+            .saturating_add(map_heap_size(&self.array_children))
+            .saturating_add(map_heap_size(&self.roots))
+            .saturating_add(
+                self.groups
+                    .capacity()
+                    .saturating_mul(mem::size_of::<EncodedGroup>()),
+            );
+        for children in self.children.values() {
+            size = size.saturating_add(map_heap_size(children));
+            for segment in children.keys() {
+                size = size.saturating_add(segment.capacity());
+            }
+        }
+        for column in self.roots.keys() {
+            size = size.saturating_add(column.capacity());
+        }
+        for group in &self.groups {
+            size = size
+                .saturating_add(group.nodes.capacity().saturating_mul(mem::size_of::<u32>()))
+                .saturating_add(
+                    group
+                        .opaque
+                        .capacity()
+                        .saturating_mul(mem::size_of::<u32>()),
+                );
+        }
+        size
+    }
+
     /// Reads the statistics of a file, or nothing when the footer has no usable entry.
     pub(crate) fn from_metadata(metadata: &ParquetMetaData) -> Option<Self> {
         let mut entries = metadata
@@ -774,6 +824,23 @@ impl PathStats {
             groups,
         })
     }
+}
+
+fn map_heap_size<K, V>(map: &HashMap<K, V>) -> usize {
+    let capacity = map.capacity();
+    if capacity == 0 {
+        return 0;
+    }
+    // Allow for the 7/8 load limit, control bytes and aligned SIMD control tail.
+    let buckets = (capacity / 7)
+        .saturating_mul(8)
+        .saturating_add((capacity % 7 * 8).div_ceil(7))
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    buckets
+        .saturating_mul(mem::size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+        .saturating_add(mem::align_of::<(K, V)>())
 }
 
 /// Returns `ids` when it is strictly increasing and stays in `0..node_count`.
@@ -1443,6 +1510,60 @@ mod tests {
     }
 
     #[test]
+    fn test_path_stats_weight_counts_nested_allocations() {
+        let mut segment = String::with_capacity(200);
+        segment.push_str("leaf");
+        let mut column = String::with_capacity(100);
+        column.push_str("data");
+        let mut nested = HashMap::with_capacity(20);
+        nested.insert(segment, 2);
+        let mut children = HashMap::with_capacity(10);
+        children.insert(1, nested);
+        let mut array_children = HashMap::with_capacity(5);
+        array_children.insert(2, 3);
+        let mut roots = HashMap::with_capacity(8);
+        roots.insert(column, 1);
+        let mut nodes = Vec::with_capacity(30);
+        nodes.extend([1, 2, 3]);
+        let mut opaque = Vec::with_capacity(12);
+        opaque.push(2);
+        let mut groups = Vec::with_capacity(4);
+        groups.push(EncodedGroup {
+            rows: 1,
+            nodes,
+            opaque,
+        });
+        let stats = PathStats {
+            children,
+            array_children,
+            roots,
+            groups,
+        };
+
+        let nested = &stats.children[&1];
+        let group = &stats.groups[0];
+        let slot_bytes = stats.children.capacity()
+            * (mem::size_of::<(u32, HashMap<String, u32>)>() + 1)
+            + nested.capacity() * (mem::size_of::<(String, u32)>() + 1)
+            + stats.array_children.capacity() * (mem::size_of::<(u32, u32)>() + 1)
+            + stats.roots.capacity() * (mem::size_of::<(String, u32)>() + 1);
+        let retained = mem::size_of::<PathStats>()
+            + slot_bytes
+            + nested.keys().next().unwrap().capacity()
+            + stats.roots.keys().next().unwrap().capacity()
+            + stats.groups.capacity() * mem::size_of::<EncodedGroup>()
+            + (group.nodes.capacity() + group.opaque.capacity()) * mem::size_of::<u32>();
+        assert!(stats.estimated_heap_size() >= retained);
+        let empty = PathStats {
+            children: HashMap::new(),
+            array_children: HashMap::new(),
+            roots: HashMap::new(),
+            groups: Vec::new(),
+        };
+        assert_eq!(empty.estimated_heap_size(), mem::size_of::<PathStats>());
+    }
+
+    #[test]
     fn test_wide_and_long_paths_are_recorded() {
         let keys = (0..256)
             .map(|index| format!(r#""k{index}": {{"v": {index}}}"#))
@@ -1585,6 +1706,26 @@ mod tests {
         let nodes = stats["nodes"].as_array().expect("nodes");
         assert!(nodes.len() > 4096);
         assert!(payload.len() <= MAX_ENCODED_SIZE);
+        assert!(PathStats::from_metadata_for_cache(&metadata).is_some());
+        assert_eq!(stats["roots"], json!([1]));
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["parent"] == 1 && node["segment"] == "key_0000")
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["parent"] == 1 && node["segment"] == "key_1099")
+        );
+        assert_eq!(
+            stats["groups"],
+            json!([{
+                "rows": 1,
+                "nodes": (1..nodes.len() as u32).collect::<Vec<_>>(),
+                "opaque": [],
+            }])
+        );
         let decoded = PathStats::from_metadata(&metadata).expect("many keys stats");
         assert!(decoded.may_contain("data", 0, &path(&["key_0000"])));
         assert!(decoded.may_contain("data", 0, &path(&["key_0000", "subfield_a"])));

@@ -200,7 +200,8 @@ impl SstVersion {
                         }
                         let current = f.meta_ref();
                         if current.file_id() == file.file_id()
-                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                            && (current.dedup_marker_trusted != file.dedup_marker_trusted
+                                || current.json2_path_stats_trusted != file.json2_path_stats_trusted)
                         {
                             // Adopt the committed provenance with its file bounds and partition
                             // scope while keeping the current index generation.
@@ -558,6 +559,39 @@ mod tests {
         assert_eq!(trusted, old_reader.dedup_marker_trusted());
         assert_eq!(!trusted, current.dedup_marker_trusted());
         assert_eq!(3, current.num_rows());
+        assert_eq!(current.index_id(), old_reader.index_id());
+    }
+
+    #[rstest::rstest]
+    fn test_json2_path_stats_trust_update_retains_index(
+        #[values(false, true)] trusted: bool,
+        #[values(false, true)] dedup_trusted: bool,
+    ) {
+        let purger = new_noop_file_purger();
+        let indexed = FileMeta {
+            file_id: FileId::random(),
+            index_version: 2,
+            available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
+            dedup_marker_trusted: dedup_trusted,
+            json2_path_stats_trusted: trusted,
+            ..Default::default()
+        };
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        version.add_files(purger.clone(), [indexed.clone()].into_iter());
+        let old_reader = version.levels()[0].files[&indexed.file_id].clone();
+        version.add_files(
+            purger,
+            [FileMeta {
+                index_version: 1,
+                json2_path_stats_trusted: !trusted,
+                ..indexed.clone()
+            }]
+            .into_iter(),
+        );
+        let current = &version.levels()[0].files[&indexed.file_id];
+        assert_eq!(trusted, old_reader.meta_ref().json2_path_stats_trusted);
+        assert_eq!(!trusted, current.meta_ref().json2_path_stats_trusted);
+        assert_eq!(dedup_trusted, current.dedup_marker_trusted());
         assert_eq!(current.index_id(), old_reader.index_id());
     }
 

@@ -16,7 +16,7 @@
 //!
 //! It updates the manifest and applies the changes to the region in background.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -376,7 +376,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             EDIT_STAGE_ELAPSED
                 .with_label_values(&["task_wait"])
                 .observe(scheduled.elapsed().as_secs_f64());
-            let result = edit_region(&region, &mut edit, editing)
+            let result = edit_region(&region, &mut edit, editing, kind)
                 .await
                 .map(|()| {
                     if ingested_bytes > 0 {
@@ -894,8 +894,70 @@ fn prepare_region_edit(
             reason: "Unsupported SST level",
         }
     );
-    if is_ingest {
-        for index in &mut edit.series_indexes_to_add {
+    if matches!(kind, RegionEditKind::Import { external: true }) {
+        let mut removed_levels = HashMap::new();
+        // Removals address the bare file ID, regardless of the descriptor's creator.
+        for file in &edit.files_to_remove {
+            snafu::ensure!(
+                removed_levels
+                    .insert(file.file_id, file.level)
+                    .is_none_or(|level| level == file.level),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Cannot remove the same SST at different levels",
+                }
+            );
+            snafu::ensure!(
+                !current.version.ssts.levels().iter().any(|level| {
+                    level
+                        .files
+                        .get(&file.file_id)
+                        .is_some_and(|visible| visible.level() != file.level)
+                }),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Cannot remove a visible SST at a different level",
+                }
+            );
+        }
+        let mut levels = HashMap::new();
+        for file in &edit.files_to_add {
+            snafu::ensure!(
+                removed_levels
+                    .get(&file.file_id)
+                    .is_none_or(|level| *level == file.level),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Cannot add and remove the same SST at different levels",
+                }
+            );
+            snafu::ensure!(
+                levels
+                    .insert(file.file_id(), file.level)
+                    .is_none_or(|level| level == file.level),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Cannot import the same SST at different levels",
+                }
+            );
+            snafu::ensure!(
+                !current.version.ssts.levels().iter().any(|level| {
+                    level.files.get(&file.file_id).is_some_and(|visible| {
+                        visible.file_id() == file.file_id() && visible.level() != file.level
+                    })
+                }),
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Cannot reimport a visible SST at a different level",
+                }
+            );
+        }
+    }
+    for index in &mut edit.series_indexes_to_add {
+        if external {
+            index.make_mut().json2_path_stats_trusted = false;
+        }
+        if is_ingest {
             index.make_mut().partition_expr = ingest_scope.clone();
         }
     }
@@ -939,6 +1001,7 @@ fn prepare_region_edit(
             file.sequence = NonZeroU64::new(last);
             file.preserve_row_sequence = false;
             file.dedup_marker_trusted = false;
+            file.json2_path_stats_trusted = false;
             bytes = bytes.saturating_add(file.file_size);
             edit.files_to_add.push(sample);
             edit.series_indexes_to_add.push(index);
@@ -955,8 +1018,8 @@ fn prepare_region_edit(
     let next_sequence = current.last_sequence.checked_add(1);
     let mut assigns_sequence = false;
     edit.files_to_add.retain_mut(|file| {
-        // The proof is a statement about the bytes, so a visible object keeps whatever it already
-        // states; an external caller proves nothing about an object this region has not seen.
+        // Sequence provenance follows visible bytes; an external caller proves nothing about
+        // an object this region has not seen.
         let visible = current
             .version
             .ssts
@@ -968,6 +1031,9 @@ fn prepare_region_edit(
             return false;
         }
         let file = file.make_mut();
+        if external {
+            file.json2_path_stats_trusted = false;
+        }
         if let Some(visible) = visible {
             let existing = visible.meta_ref();
             file.row_sequence_provenance = existing.row_sequence_provenance;
@@ -1041,6 +1107,7 @@ async fn edit_region(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
     editing: LeaderState,
+    kind: RegionEditKind,
 ) -> Result<()> {
     let region_id = region.region_id;
     let narthex_format =
@@ -1061,7 +1128,11 @@ async fn edit_region(
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
     let result = region
         .manifest_ctx
-        .update_manifest_for_edit(editing, action_list)
+        .update_manifest_for_edit(
+            editing,
+            action_list,
+            matches!(kind, RegionEditKind::Import { external: true }),
+        )
         .await;
     if let Err(error) = &result
         && error.may_have_persisted_manifest_update()
@@ -1153,6 +1224,146 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_external_ingest_clears_json2_path_stats_trust() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(CreateRequestBuilder::new().build()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let file = FileMeta {
+            region_id,
+            file_id: FileId::random(),
+            json2_path_stats_trusted: true,
+            ..Default::default()
+        };
+        let mut internal = RegionEdit {
+            files_to_add: vec![file.clone().into()],
+            ..Default::default()
+        };
+        prepare_region_edit(
+            &region,
+            &mut internal,
+            RegionEditKind::Import { external: false },
+        )
+        .unwrap();
+        assert!(internal.files_to_add[0].json2_path_stats_trusted);
+        let mut edit = RegionEdit {
+            files_to_add: vec![file.into()],
+            ..Default::default()
+        };
+        prepare_region_edit(
+            &region,
+            &mut edit,
+            RegionEditKind::Ingest {
+                partition_expr_version: region.metadata().partition_expr_version,
+            },
+        )
+        .unwrap();
+        assert!(!edit.files_to_add[0].json2_path_stats_trusted);
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_grouped_ingest_skips_visible_samples_and_clears_index_trust() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(crate::test_util::sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/narthex/delta.json"
+        ))
+        .unwrap();
+        let fixture_edit = &fixture["actions"][0]["Edit"];
+        let mut sample: FileMeta =
+            serde_json::from_value(fixture_edit["files_to_add"][0].clone()).unwrap();
+        let mut index: FileMeta =
+            serde_json::from_value(fixture_edit["series_indexes_to_add"][0].clone()).unwrap();
+        sample.region_id = region_id;
+        sample.json2_path_stats_trusted = true;
+        index.region_id = region_id;
+        index.json2_path_stats_trusted = true;
+        let initial_edit = RegionEdit {
+            files_to_add: vec![sample.clone().into()],
+            ..Default::default()
+        };
+        let editing = region.begin_edit(false).unwrap();
+        region
+            .manifest_ctx
+            .update_manifest_for_edit(
+                editing,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(initial_edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(initial_edit, &[]).await;
+        region.finish_operation(editing);
+        let mut new_sample = sample.clone();
+        new_sample.file_id = FileId::random();
+        let mut new_index = index.clone();
+        new_index.file_id = FileId::random();
+        let kind = RegionEditKind::Ingest {
+            partition_expr_version: region.metadata().partition_expr_version,
+        };
+        let mut retry = RegionEdit {
+            files_to_add: vec![sample.clone().into(), sample.clone().into()],
+            series_indexes_to_add: vec![index.clone().into(), new_index.clone().into()],
+            ..Default::default()
+        };
+        assert_eq!(prepare_region_edit(&region, &mut retry, kind).unwrap(), 0);
+        assert!(retry.files_to_add.is_empty());
+        assert!(retry.series_indexes_to_add.is_empty());
+        assert_eq!(retry.committed_sequence, None);
+
+        let mut mixed = RegionEdit {
+            files_to_add: vec![sample.into(), new_sample.clone().into()],
+            series_indexes_to_add: vec![index.clone().into(), new_index.clone().into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_region_edit(&region, &mut mixed, kind).unwrap(),
+            new_sample.file_size
+        );
+        assert_eq!(mixed.files_to_add.len(), 1);
+        assert_eq!(mixed.files_to_add[0].file_id, new_sample.file_id);
+        assert!(!mixed.files_to_add[0].json2_path_stats_trusted);
+        assert_eq!(mixed.series_indexes_to_add.len(), 1);
+        assert_eq!(mixed.series_indexes_to_add[0].file_id, new_index.file_id);
+        assert!(!mixed.series_indexes_to_add[0].json2_path_stats_trusted);
+
+        for (kind, trusted) in [
+            (RegionEditKind::Import { external: false }, true),
+            (RegionEditKind::Import { external: true }, false),
+            (kind, false),
+        ] {
+            let mut edit = RegionEdit {
+                files_to_add: vec![new_sample.clone().into()],
+                series_indexes_to_add: vec![index.clone().into()],
+                ..Default::default()
+            };
+            prepare_region_edit(&region, &mut edit, kind).unwrap();
+            assert_eq!(
+                edit.series_indexes_to_add[0].json2_path_stats_trusted,
+                trusted
+            );
+        }
+        engine.stop().await.unwrap();
+    }
+
     #[rstest::rstest]
     #[case(false)]
     #[case(true)]
@@ -1189,7 +1400,14 @@ mod tests {
         };
         let editing = region.begin_edit(false).unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
-        let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
+        let error = edit_region(
+            &region,
+            &mut edit,
+            editing,
+            RegionEditKind::Import { external: true },
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(
             manifest_version,
@@ -1217,6 +1435,7 @@ mod tests {
             .update_manifest_for_edit(
                 LeaderState::EDITING,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
+                false,
             )
             .await
             .unwrap();

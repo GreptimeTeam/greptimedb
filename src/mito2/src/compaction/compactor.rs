@@ -65,6 +65,7 @@ use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList
 use crate::manifest::manager::{
     DecodedCheckpointCache, RegionManifestManager, RegionManifestOptions,
 };
+use crate::memtable::has_json2_path_stats;
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
 use crate::region::{LeaderState, ManifestContext, RegionState};
@@ -1209,6 +1210,7 @@ impl DefaultSstMerger {
                     primary_key_max,
                     preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
                     copied_row_sequence: None,
+                    json2_path_stats_trusted: has_json2_path_stats(sst_info),
                     dedup_marker_trusted: sst_info
                         .file_metadata
                         .as_deref()
@@ -1575,6 +1577,28 @@ mod tests {
             file_size: 100,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_remote_merge_output_json2_path_stats_trust_compatibility() {
+        let output = MergeOutput {
+            files_to_add: vec![FileMeta {
+                json2_path_stats_trusted: true,
+                ..dummy_file_meta()
+            }],
+            ..Default::default()
+        };
+        let mut encoded = serde_json::to_value(output).unwrap();
+        let current: MergeOutput = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(current.files_to_add[0].json2_path_stats_trusted);
+        assert!(current.into_region_edit().files_to_add[0].json2_path_stats_trusted);
+        encoded["files_to_add"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("json2_path_stats_trusted");
+        let legacy: MergeOutput = serde_json::from_value(encoded).unwrap();
+        assert!(!legacy.files_to_add[0].json2_path_stats_trusted);
+        assert!(!legacy.into_region_edit().files_to_add[0].json2_path_stats_trusted);
     }
 
     fn new_file_handle(meta: FileMeta) -> FileHandle {

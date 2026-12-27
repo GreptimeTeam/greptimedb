@@ -358,6 +358,7 @@ impl ParquetbenchCommand {
                 primary_key_max: None,
                 preserve_row_sequence: false,
                 dedup_marker_trusted: false,
+                json2_path_stats_trusted: false,
                 row_sequence_provenance: None,
                 copied_row_sequence: None,
                 format: Default::default(),

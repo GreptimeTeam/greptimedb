@@ -413,6 +413,9 @@ pub struct FileMeta {
     /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dedup_marker_trusted: bool,
+    /// Whether the JSON2 remainder path statistics were built by a native writer for this file.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub json2_path_stats_trusted: bool,
     /// Provenance of the physical `__sequence` column, present only when a producer
     /// proved it and omitted otherwise.
     ///
@@ -508,6 +511,9 @@ impl Debug for FileMeta {
             .field("num_series", &self.num_series);
         if self.dedup_marker_trusted {
             debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
+        }
+        if self.json2_path_stats_trusted {
+            debug_struct.field("json2_path_stats_trusted", &self.json2_path_stats_trusted);
         }
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
@@ -1758,6 +1764,34 @@ mod tests {
     use partition::expr::{PartitionExpr, col};
 
     use super::*;
+
+    #[test]
+    fn test_json2_path_stats_trust_defaults_false_and_round_trips() {
+        let legacy: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/compatibility/manifest/region_edit/legacy-edit.json"
+        ))
+        .unwrap();
+        let file: FileMeta =
+            serde_json::from_value(legacy["actions"][0]["Edit"]["files_to_add"][0].clone())
+                .unwrap();
+        assert!(!file.json2_path_stats_trusted);
+        assert!(
+            serde_json::to_value(&file)
+                .unwrap()
+                .get("json2_path_stats_trusted")
+                .is_none()
+        );
+        let trusted = FileMeta {
+            json2_path_stats_trusted: true,
+            ..file
+        };
+        let encoded = serde_json::to_value(&trusted).unwrap();
+        assert_eq!(encoded["json2_path_stats_trusted"], true);
+        assert_eq!(
+            trusted,
+            serde_json::from_value::<FileMeta>(encoded).unwrap()
+        );
+    }
 
     #[test]
     fn test_narthex_part_paths_follow_inventory_order() {

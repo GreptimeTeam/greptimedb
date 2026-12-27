@@ -1259,6 +1259,7 @@ impl IterBuilder for EncodedBulkRangeIterBuilder {
         Some(EncodedRange {
             data: self.part.encoded_data(),
             sst_info: self.part.to_sst_info(self.file_id)?,
+            native_parquet: self.part.parquet_part().is_some(),
             _charges: self.charges.clone(),
         })
     }

@@ -68,7 +68,7 @@ use crate::cache::index::result_cache::PredicateKey;
 use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
-    prepare_sst_meta,
+    decode_sst_meta, prepare_sst_meta,
 };
 use crate::error::{
     ComputeArrowSnafu, ParquetToArrowSchemaSnafu, ReadDataPartSnafu, Result,
@@ -703,7 +703,12 @@ impl ParquetReaderBuilder {
             build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
-            .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
+            .row_groups_to_read(
+                &read_format,
+                &parquet_meta,
+                &sst_meta,
+                &mut metrics.filter_metrics,
+            )
             .await;
 
         if selection.is_empty() {
@@ -1117,12 +1122,14 @@ impl ParquetReaderBuilder {
             }
             decoded
         } else {
-            Arc::new(CachedSstMeta::try_new_with_page_index_policy(
+            decode_sst_meta(
                 file_path,
                 metadata,
                 None,
                 page_index_policy,
-            )?)
+                &self.cache_strategy.sst_meta_runtime(),
+            )
+            .await?
         };
 
         Ok((decoded, true))
@@ -1142,6 +1149,7 @@ impl ParquetReaderBuilder {
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
+        sst_meta: &CachedSstMeta,
         metrics: &mut ReaderFilterMetrics,
     ) -> RowGroupSelection {
         let num_row_groups = parquet_meta.num_row_groups();
@@ -1188,6 +1196,7 @@ impl ParquetReaderBuilder {
         self.prune_row_groups_by_json_path_stats(
             read_format,
             parquet_meta,
+            sst_meta.path_stats(),
             &mut output,
             skip_fields,
         );
@@ -1250,14 +1259,18 @@ impl ParquetReaderBuilder {
         &self,
         read_format: &FlatReadFormat,
         parquet_meta: &ParquetMetaData,
+        stats: Option<&PathStats>,
         output: &mut RowGroupSelection,
         skip_fields: bool,
     ) {
         // A tag-only read cannot evaluate a field predicate, and a rewrite changes the layout
         // of the very rows it reads.
-        if skip_fields || self.compaction {
+        if skip_fields || self.compaction || !self.file_handle.meta_ref().json2_path_stats_trusted {
             return;
         }
+        let Some(stats) = stats else {
+            return;
+        };
         let Some(predicate) = self.predicate.as_ref() else {
             return;
         };
@@ -1274,9 +1287,6 @@ impl ParquetReaderBuilder {
         if targets.is_empty() {
             return;
         }
-        let Some(stats) = PathStats::from_metadata(parquet_meta) else {
-            return;
-        };
 
         for row_group in 0..parquet_meta.num_row_groups() {
             if !output.contains_row_group(row_group) {
@@ -3289,7 +3299,9 @@ mod tests {
     use crate::cache::CacheManager;
     use crate::cache::test_util::{GatedStorageReader, parquet_file_data_with_region_metadata};
     use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
-    use crate::sst::parquet::json_path_stats::PathStatsBuilder;
+    use crate::sst::parquet::json_path_stats::{
+        MAX_CACHED_PATH_STATS_PAYLOAD_BYTES, PathStatsBuilder,
+    };
     use crate::sst::parquet::metadata::MetadataLoader;
     use crate::sst::parquet::prefilter::{
         build_reader_filter_plan, evaluate_physical_mask, execute_prefilter,
@@ -6003,6 +6015,13 @@ mod tests {
         Ok((metadata, batch))
     }
 
+    fn json2_stats_file_handle() -> FileHandle {
+        let file = sst_file_handle(1, 2);
+        let mut meta = file.meta_ref().clone();
+        meta.json2_path_stats_trusted = true;
+        file.with_updated_index(meta)
+    }
+
     /// A JSON2 predicate on a path the file stores only in its remainder prunes the row
     /// groups whose remainder cannot hold it.
     #[tokio::test]
@@ -6011,7 +6030,7 @@ mod tests {
         // Only the remainder of the first row group holds `b.c`; the other row groups have
         // nothing in their remainder, and the file materializes `net.present` everywhere.
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,
@@ -6097,10 +6116,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_json2_remainder_pruning_reuses_cached_stats()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = json2_stats_file_handle();
+        let metadata = write_json2_stats_file(
+            &store,
+            &handle,
+            &[r#"{"b": {"c": 7}}"#, r#"{"x": 1}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let cache = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        );
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "b.c"),
+            Operator::Eq,
+            lit(7_i64),
+        )]);
+        let builder = ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store)
+            .cache(CacheStrategy::EnableAll(cache))
+            .page_index_policy(PageIndexPolicy::Skip)
+            .predicate(Some(predicate))
+            .expected_metadata(Some(metadata));
+        let mut first_metrics = ReaderMetrics::default();
+        let first = builder
+            .build_reader_input(&mut first_metrics)
+            .await?
+            .expect("first row group selected")
+            .1;
+        assert!(first.contains_row_group(0));
+        assert!(!first.contains_row_group(1));
+        let first_metadata = builder.read_statistics().await?;
+        let first_stats = first_metadata.path_stats().expect("populated path stats");
+
+        let mut second_metrics = ReaderMetrics::default();
+        let second = builder
+            .build_reader_input(&mut second_metrics)
+            .await?
+            .expect("first row group selected")
+            .1;
+        assert!(second.contains_row_group(0));
+        assert!(!second.contains_row_group(1));
+        let second_metadata = builder.read_statistics().await?;
+        assert!(Arc::ptr_eq(&first_metadata, &second_metadata));
+        assert!(std::ptr::eq(
+            first_stats,
+            second_metadata.path_stats().unwrap()
+        ));
+        assert!(second_metrics.metadata_cache_metrics.mem_cache_hit > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_json2_remainder_pruning_keeps_existing_values_for_non_equality()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,
@@ -6167,6 +6243,7 @@ mod tests {
         Valid,
         Missing,
         Bad,
+        Oversize,
     }
 
     async fn write_json2_stats_file(
@@ -6188,6 +6265,19 @@ mod tests {
                 JSON2_REMAINDER_PATHS_KEY.to_string(),
                 "00000000{}".to_string(),
             )),
+            Json2PathStatsMode::Oversize => {
+                let mut builder = PathStatsBuilder::new(row_group_rows);
+                builder.update(&batch);
+                let mut entry = builder.finish().expect("valid path stats");
+                let value = entry.value.as_mut().expect("path stats value");
+                let body = format!(
+                    "{}{}",
+                    &value[8..],
+                    " ".repeat(MAX_CACHED_PATH_STATS_PAYLOAD_BYTES)
+                );
+                *value = format!("{:08x}{body}", crc32fast::hash(body.as_bytes()));
+                Some(entry)
+            }
         };
         let mut key_values = vec![KeyValue::new(
             PARQUET_METADATA_KEY.to_string(),
@@ -6236,15 +6326,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json2_remainder_pruning_keeps_missing_or_bad_stats()
+    async fn test_json2_remainder_pruning_requires_trust()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let store = ObjectStore::new(Memory::default())?;
+        let trusted = json2_stats_file_handle();
+        let mut meta = trusted.meta_ref().clone();
+        meta.dedup_marker_trusted = true;
+        let trusted = trusted.with_updated_index(meta);
+        let mut meta = trusted.meta_ref().clone();
+        meta.json2_path_stats_trusted = false;
+        let untrusted = trusted.with_updated_index(meta);
+        let metadata = write_json2_stats_file(
+            &store,
+            &trusted,
+            &[r#"{"a": {"x": 1}}"#],
+            1,
+            Json2PathStatsMode::Valid,
+        )
+        .await?;
+        let predicate = Predicate::new(vec![binary_expr(
+            json_get_expr(col("j"), "missing"),
+            Operator::Eq,
+            lit(1_i64),
+        )]);
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        ));
+        let builder = |handle| {
+            ParquetReaderBuilder::new("json2".into(), PathType::Bare, handle, store.clone())
+                .cache(cache.clone())
+                .page_index_policy(PageIndexPolicy::Skip)
+                .predicate(Some(predicate.clone()))
+                .expected_metadata(Some(metadata.clone()))
+        };
+        let trusted = builder(trusted);
+        let cached_metadata = trusted.read_statistics().await?;
+        assert!(cached_metadata.path_stats().is_some());
+        let mut trusted_metrics = ReaderMetrics::default();
+        assert!(
+            trusted
+                .build_reader_input(&mut trusted_metrics)
+                .await?
+                .is_none()
+        );
+        assert!(trusted_metrics.metadata_cache_metrics.mem_cache_hit > 0);
+
+        let untrusted = builder(untrusted);
+        let mut untrusted_metrics = ReaderMetrics::default();
+        let selection = untrusted
+            .build_reader_input(&mut untrusted_metrics)
+            .await?
+            .ok_or("untrusted path stats must not prune")?
+            .1;
+        assert!(selection.contains_row_group(0));
+        assert!(untrusted_metrics.metadata_cache_metrics.mem_cache_hit > 0);
+        assert!(Arc::ptr_eq(
+            &cached_metadata,
+            &untrusted.read_statistics().await?
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_json2_remainder_pruning_keeps_missing_bad_or_oversize_stats()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         for (mode, expected_groups) in [
             (Json2PathStatsMode::Valid, None),
             (Json2PathStatsMode::Missing, Some(2)),
             (Json2PathStatsMode::Bad, Some(2)),
+            (Json2PathStatsMode::Oversize, Some(2)),
         ] {
             let store = ObjectStore::new(Memory::default())?;
-            let handle = sst_file_handle(1, 2);
+            let handle = json2_stats_file_handle();
             let metadata = write_json2_stats_file(
                 &store,
                 &handle,
@@ -6275,7 +6430,7 @@ mod tests {
     async fn test_json2_remainder_pruning_ignores_invalid_path()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,
@@ -6333,7 +6488,7 @@ mod tests {
     async fn test_json2_remainder_pruning_keeps_materialized_paths()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,
@@ -6360,7 +6515,7 @@ mod tests {
     async fn test_json2_remainder_pruning_keeps_other_column_id()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         write_json2_stats_file(
             &store,
             &handle,
@@ -6392,7 +6547,7 @@ mod tests {
     async fn test_json2_remainder_pruning_requires_every_conjunct_in_row_group()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,
@@ -6415,7 +6570,7 @@ mod tests {
     async fn test_json2_remainder_pruning_guards()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let store = ObjectStore::new(Memory::default())?;
-        let handle = sst_file_handle(1, 2);
+        let handle = json2_stats_file_handle();
         let metadata = write_json2_stats_file(
             &store,
             &handle,

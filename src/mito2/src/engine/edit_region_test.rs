@@ -1409,6 +1409,521 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
     );
 }
 
+#[tokio::test]
+async fn test_external_edit_rejects_same_file_at_different_levels() {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    let file = FileMeta {
+        region_id,
+        file_id: FileId::random(),
+        file_size: 123,
+        json2_path_stats_trusted: true,
+        ..Default::default()
+    };
+    let mut moved = file.clone();
+    moved.level = 1;
+    let before = region.manifest_ctx.manifest().await;
+    let sequence = region.version_control.current().last_sequence;
+    let bytes = region.region_statistic().ingested_parquet_bytes;
+    for files in [
+        vec![file.clone(), moved.clone()],
+        vec![moved.clone(), file.clone()],
+    ] {
+        let error = engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: files.into_iter().map(Into::into).collect(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        let after = region.manifest_ctx.manifest().await;
+        assert_eq!(after.manifest_version, before.manifest_version);
+        assert!(after.files.is_empty());
+        assert!(
+            region
+                .version()
+                .ssts
+                .levels()
+                .iter()
+                .all(|level| level.files.is_empty())
+        );
+        assert_eq!(region.version_control.current().last_sequence, sequence);
+        assert_eq!(region.region_statistic().ingested_parquet_bytes, bytes);
+    }
+
+    let error = engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![file.clone().into()],
+                files_to_remove: vec![moved.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(after.manifest_version, before.manifest_version);
+    assert!(after.files.is_empty());
+    assert_eq!(region.version_control.current().last_sequence, sequence);
+
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![file.clone().into(), file.clone().into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let before_retry = region.manifest_ctx.manifest().await;
+    assert_eq!(before_retry.files.len(), 1);
+    assert!(!before_retry.files[&file.file_id].json2_path_stats_trusted);
+    let version = region.version();
+    assert_eq!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .map(|level| level.files().count())
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        version.ssts.levels()[0].files[&file.file_id].meta_ref(),
+        before_retry.files[&file.file_id].as_ref()
+    );
+    let sequence = region.version_control.current().last_sequence;
+    let mut foreign_moved = moved.clone();
+    foreign_moved.region_id = RegionId::new(region_id.table_id(), region_id.region_number() + 1);
+    for (added, removed) in [
+        (None, moved.clone()),
+        (Some(file.clone()), moved.clone()),
+        (None, foreign_moved.clone()),
+        (Some(file.clone()), foreign_moved),
+    ] {
+        let error = engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: added.into_iter().map(Into::into).collect(),
+                    files_to_remove: vec![removed],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        let after = region.manifest_ctx.manifest().await;
+        assert_eq!(after.manifest_version, before_retry.manifest_version);
+        assert_eq!(after.files, before_retry.files);
+        let version = region.version();
+        assert_eq!(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .map(|level| level.files().count())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            version.ssts.levels()[0].files[&file.file_id].meta_ref(),
+            before_retry.files[&file.file_id].as_ref()
+        );
+        assert_eq!(region.version_control.current().last_sequence, sequence);
+        assert_eq!(region.region_statistic().ingested_parquet_bytes, bytes);
+    }
+    engine.ingest_ssts(region_id, vec![moved], 0).await.unwrap();
+    let after_retry = region.manifest_ctx.manifest().await;
+    assert_eq!(after_retry.manifest_version, before_retry.manifest_version);
+    assert_eq!(
+        after_retry.files[&file.file_id],
+        before_retry.files[&file.file_id]
+    );
+    assert_eq!(region.version_control.current().last_sequence, sequence);
+    assert_eq!(region.region_statistic().ingested_parquet_bytes, bytes);
+    let version = region.version();
+    assert_eq!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .map(|level| level.files().count())
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        version.ssts.levels()[0].files[&file.file_id].meta_ref(),
+        after_retry.files[&file.file_id].as_ref()
+    );
+    let mut foreign = file.clone();
+    foreign.region_id = RegionId::new(region_id.table_id(), region_id.region_number() + 1);
+    foreign.level = 1;
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![foreign.clone().into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    let version = region.version();
+    assert_eq!(manifest.files[&file.file_id].region_id, foreign.region_id);
+    assert_eq!(manifest.files[&file.file_id].level, 1);
+    assert_eq!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .map(|level| level.files().count())
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        version.ssts.levels()[1].files[&file.file_id].meta_ref(),
+        manifest.files[&file.file_id].as_ref()
+    );
+    engine.stop().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::edit(false, false, false, false)]
+#[case::edit_before_flush_notification(false, true, false, false)]
+#[case::cross_level_before_flush_notification(false, true, true, false)]
+#[case::untrusted_cross_level_before_flush_notification(false, true, true, true)]
+#[case::ingest_retry(true, false, false, false)]
+#[tokio::test]
+async fn test_json2_path_stats_trust_for_same_id(
+    #[case] ingest: bool,
+    #[case] delay_flush: bool,
+    #[case] cross_level: bool,
+    #[case] non_json: bool,
+) {
+    use api::helper::encode_json_value;
+    use api::v1::helper::row;
+    use api::v1::value::ValueData;
+    use common_base::Plugins;
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::json::value::JsonValue;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::types::json_type::JsonNativeType;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use store_api::ManifestVersion;
+    use tokio::sync::Notify;
+
+    use crate::engine::region_hook::{RegionHook, RegionHookRef};
+    use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
+    use crate::sst::parquet::json_path_stats::PathStats;
+    use crate::test_util::{flush_region, reopen_region};
+
+    #[derive(Debug, Default)]
+    struct PauseFlush {
+        committed: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl RegionHook for PauseFlush {
+        async fn on_manifest_updated(
+            &self,
+            _region_id: RegionId,
+            actions: &RegionMetaActionList,
+            _version: ManifestVersion,
+        ) {
+            if actions.actions.iter().any(|action| {
+                matches!(action, RegionMetaAction::Edit(edit) if edit.flushed_entry_id.is_some())
+            }) {
+                self.committed.notify_one();
+                self.resume.notified().await;
+            }
+        }
+    }
+
+    let mut env = TestEnv::new().await;
+    let plugins = Plugins::new();
+    let hook = Arc::new(PauseFlush::default());
+    if delay_flush {
+        plugins.insert(hook.clone() as RegionHookRef);
+    }
+    let engine = env
+        .create_engine_with_plugins(
+            MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            },
+            plugins,
+        )
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let mut builder = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("sst_format", "flat");
+    if !non_json {
+        builder = builder.field_datatype(ConcreteDataType::json2(JsonNativeType::object()));
+    }
+    let mut request = builder.build_with_index();
+    if !non_json {
+        request.column_metadatas[1]
+            .column_schema
+            .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::try_new(vec![], Some(0)).unwrap(),
+            ))));
+    }
+    let schema = rows_schema(&request);
+    let table_dir = request.table_dir.clone();
+    let options = request.options.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: if non_json {
+                build_rows(0, 1)
+            } else {
+                vec![row(vec![
+                    ValueData::StringValue("a".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(
+                        serde_json::json!({"m": 7}),
+                    ))),
+                    ValueData::TimestampMillisecondValue(1000),
+                ])]
+            },
+        },
+    )
+    .await;
+    let pending_flush = if delay_flush {
+        let engine = engine.clone();
+        let task = tokio::spawn(async move { flush_region(&engine, region_id, None).await });
+        tokio::time::timeout(Duration::from_secs(10), hook.committed.notified())
+            .await
+            .unwrap();
+        Some(task)
+    } else {
+        flush_region(&engine, region_id, None).await;
+        None
+    };
+    let region = engine.get_region(region_id).unwrap();
+    let before = region.manifest_ctx.manifest().await;
+    let file = before.files.values().next().unwrap().as_ref().clone();
+    assert_eq!(file.json2_path_stats_trusted, !non_json);
+    assert!(!file.dedup_marker_trusted);
+    if !non_json {
+        assert!(file.exists_index());
+        let bytes = region
+            .access_layer
+            .object_store()
+            .read(&file.file_path(
+                region.access_layer.table_dir(),
+                region.access_layer.path_type(),
+            ))
+            .await
+            .unwrap()
+            .to_bytes();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(PathStats::from_metadata(reader.metadata()).is_some());
+    }
+    let saved_sequence = region.version_control.current().last_sequence;
+    let saved_bytes = region.region_statistic().ingested_parquet_bytes;
+    let old_handle = if delay_flush {
+        assert!(
+            region
+                .version()
+                .ssts
+                .levels()
+                .iter()
+                .all(|level| !level.files.contains_key(&file.file_id))
+        );
+        None
+    } else {
+        Some(region.version().ssts.levels()[0].files[&file.file_id].clone())
+    };
+
+    if !delay_flush {
+        let mut moved = file.clone();
+        moved.level = 1;
+        for remove in [false, true] {
+            let error = engine
+                .edit_region(
+                    region_id,
+                    RegionEdit {
+                        files_to_add: vec![moved.clone().into()],
+                        files_to_remove: if remove { vec![file.clone()] } else { vec![] },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            let after = region.manifest_ctx.manifest().await;
+            assert_eq!(after.manifest_version, before.manifest_version);
+            assert_eq!(after.files.len(), 1);
+            assert_eq!(after.files[&file.file_id].as_ref(), &file);
+            let version = region.version();
+            assert_eq!(
+                version
+                    .ssts
+                    .levels()
+                    .iter()
+                    .map(|level| level.files().count())
+                    .sum::<usize>(),
+                1
+            );
+            assert_eq!(
+                version.ssts.levels()[0].files[&file.file_id].meta_ref(),
+                &file
+            );
+            assert_eq!(
+                region.version_control.current().last_sequence,
+                saved_sequence
+            );
+        }
+    }
+
+    let expected_level = file.level;
+    let expected_trust = ingest || (cross_level && file.json2_path_stats_trusted);
+    if ingest {
+        let mut retry = file.clone();
+        retry.file_size += 1;
+        retry.sequence = None;
+        retry.json2_path_stats_trusted = false;
+        engine
+            .ingest_ssts(
+                region_id,
+                vec![retry],
+                region.metadata().partition_expr_version,
+            )
+            .await
+            .unwrap();
+        let after = region.manifest_ctx.manifest().await;
+        assert_eq!(after.manifest_version, before.manifest_version);
+        assert_eq!(after.files[&file.file_id].as_ref(), &file);
+        assert_eq!(
+            region.version().ssts.levels()[0].files[&file.file_id].meta_ref(),
+            &file
+        );
+        assert_eq!(
+            region.version_control.current().last_sequence,
+            saved_sequence
+        );
+        assert_eq!(
+            region.region_statistic().ingested_parquet_bytes,
+            saved_bytes
+        );
+    } else {
+        if cross_level {
+            let mut removed = file.clone();
+            removed.level = 1;
+            let error = engine
+                .edit_region(
+                    region_id,
+                    RegionEdit {
+                        files_to_remove: vec![removed],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            let after = region.manifest_ctx.manifest().await;
+            assert_eq!(after.manifest_version, before.manifest_version);
+            assert_eq!(after.files, before.files);
+        }
+        let mut imported = file.clone();
+        if cross_level {
+            imported.level = 1;
+        }
+        let result = engine
+            .edit_region(
+                region_id,
+                RegionEdit {
+                    files_to_add: vec![imported.into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        if cross_level {
+            let error = result.unwrap_err();
+            assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+            let after = region.manifest_ctx.manifest().await;
+            assert_eq!(after.manifest_version, before.manifest_version);
+            assert_eq!(after.files, before.files);
+            assert_eq!(after.files[&file.file_id].as_ref(), &file);
+        } else {
+            result.unwrap();
+        }
+    }
+    if let Some(task) = pending_flush {
+        hook.resume.notify_one();
+        task.await.unwrap();
+    }
+    if let Some(old_handle) = old_handle {
+        assert!(old_handle.meta_ref().json2_path_stats_trusted);
+        assert!(!old_handle.dedup_marker_trusted());
+    }
+    for reopened in [false, true] {
+        if reopened {
+            reopen_region(&engine, region_id, table_dir.clone(), true, options.clone()).await;
+        }
+        let region = engine.get_region(region_id).unwrap();
+        let manifest = region.manifest_ctx.manifest().await;
+        let version = region.version();
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[&file.file_id].level, expected_level);
+        assert_eq!(
+            manifest.files[&file.file_id].json2_path_stats_trusted,
+            expected_trust
+        );
+        assert_eq!(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .map(|level| level.files().count())
+                .sum::<usize>(),
+            1
+        );
+        let handle = &version.ssts.levels()[expected_level as usize].files[&file.file_id];
+        assert_eq!(handle.meta_ref().json2_path_stats_trusted, expected_trust);
+        assert_eq!(handle.meta_ref(), manifest.files[&file.file_id].as_ref());
+        assert!(!handle.dedup_marker_trusted());
+        assert_eq!(handle.index_id(), file.index_id());
+        if expected_trust {
+            assert_eq!(handle.meta_ref(), &file);
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while region.state() != RegionState::Leader(LeaderState::EDITING) {
@@ -3157,6 +3672,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         f.region_id = id;
         f.sequence = None;
         f.file_id = FileId::random();
+        f.json2_path_stats_trusted = true;
         f
     };
     let pair = || (file("files_to_add"), file("series_indexes_to_add"));
@@ -3214,6 +3730,12 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     assert_eq!(committed.manifest_version, before + 3);
     assert_eq!(committed.series_indexes.len(), 4);
     assert_eq!(committed.files.len(), 4);
+    assert!(
+        committed
+            .series_indexes
+            .values()
+            .all(|index| !index.json2_path_stats_trusted)
+    );
     assert_eq!(
         engine
             .get_region_statistic(id)
@@ -3233,4 +3755,287 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         );
     }
     assert_eq!(reopened.version_control.current().last_sequence, 4);
+}
+
+#[tokio::test]
+async fn test_edit_region_stale_json2_path_stats_do_not_prune_imported_rows() {
+    use crate::sst::parquet::json_path_stats::PathStats;
+    use crate::sst::parquet::metadata::DEDUPED_SST_KEY;
+    use crate::sst::parquet::read_columns::json_path_in_remainder_only;
+    use crate::sst::parquet::{JSON2_REMAINDER_PATHS_KEY, PARQUET_METADATA_KEY};
+    use crate::test_util::{flush_region, reopen_region};
+    use api::helper::encode_json_value;
+    use api::v1::helper::row;
+    use api::v1::value::ValueData;
+    use bytes::Bytes;
+    use common_function::scalars::json::json_get::JsonGetInt;
+    use common_function::scalars::udf::create_udf;
+    use common_query::json_get::JsonPathSegment;
+    use common_recordbatch::RecordBatches;
+    use datafusion_expr::expr::ScalarFunction;
+    use datafusion_expr::{Expr, col, lit};
+    use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+    use datatypes::json::JsonSettings;
+    use datatypes::json::value::JsonValue;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::types::json_type::JsonNativeType;
+    use datatypes::vectors::json::array::JsonArray;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterProperties;
+    use serde_json::json;
+    use store_api::storage::ScanRequest;
+
+    let mut request = CreateRequestBuilder::new()
+        .field_datatype(ConcreteDataType::json2(JsonNativeType::object()))
+        .insert_option("append_mode", "true")
+        .insert_option("memtable.type", "bulk")
+        .insert_option("sst_format", "flat")
+        .build();
+    let column = &mut request.column_metadatas[1].column_schema;
+    column.name = "j".to_string();
+    column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+        JsonSettings::try_new(vec![], Some(0)).unwrap(),
+    ))));
+    let schema = rows_schema(&request);
+    let reopen_table_dir = request.table_dir.clone();
+    let reopen_options = request.options.clone();
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            sst_meta_cache_size: ReadableSize(0),
+            vector_cache_size: ReadableSize(0),
+            page_cache_size: ReadableSize(0),
+            selector_result_cache_size: ReadableSize(0),
+            range_result_cache_size: ReadableSize(0),
+            prefilter_result_cache_size: ReadableSize(0),
+            index: crate::config::IndexConfig {
+                metadata_cache_size: ReadableSize(0),
+                content_cache_size: ReadableSize(0),
+                result_cache_size: ReadableSize(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    for (timestamp, value) in [(1000, json!({"old": 1})), (2000, json!({"m": 7}))] {
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![row(vec![
+                    ValueData::StringValue("tag".to_string()),
+                    ValueData::JsonValue(encode_json_value(JsonValue::from(value))),
+                    ValueData::TimestampMillisecondValue(timestamp),
+                ])],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, Some(1)).await;
+    }
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let files: Vec<_> = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files())
+        .cloned()
+        .collect();
+    assert_eq!(files.len(), 2);
+    let old = files
+        .iter()
+        .find(|file| file.time_range().0 == Timestamp::new_millisecond(1000))
+        .unwrap();
+    let native = files
+        .iter()
+        .find(|file| file.time_range().0 == Timestamp::new_millisecond(2000))
+        .unwrap();
+    assert!(old.meta_ref().json2_path_stats_trusted);
+    assert!(native.meta_ref().json2_path_stats_trusted);
+    let store = region.access_layer.object_store();
+    let table_dir = region.access_layer.table_dir();
+    let path_type = region.access_layer.path_type();
+    let old_bytes = store
+        .read(&old.file_path(table_dir, path_type))
+        .await
+        .unwrap()
+        .to_bytes();
+    let native_bytes = store
+        .read(&native.file_path(table_dir, path_type))
+        .await
+        .unwrap()
+        .to_bytes();
+    let old_reader = ParquetRecordBatchReaderBuilder::try_new(old_bytes).unwrap();
+    let native_reader = ParquetRecordBatchReaderBuilder::try_new(native_bytes).unwrap();
+    assert_eq!(
+        old_reader.schema().fields(),
+        native_reader.schema().fields()
+    );
+    let path = vec![JsonPathSegment::Key("m".to_string())];
+    assert!(json_path_in_remainder_only(
+        native_reader.metadata().file_metadata().schema_descr(),
+        "j",
+        &path
+    ));
+    assert!(
+        !PathStats::from_metadata(old_reader.metadata())
+            .unwrap()
+            .may_contain("j", 0, &path)
+    );
+    assert!(
+        PathStats::from_metadata(native_reader.metadata())
+            .unwrap()
+            .may_contain("j", 0, &path)
+    );
+
+    let predicate = Expr::ScalarFunction(ScalarFunction::new_udf(
+        Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+        vec![col("j"), lit("m")],
+    ))
+    .eq(lit(7_i64));
+    async fn matching_rows(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        filters: Vec<Expr>,
+    ) -> Vec<(i64, serde_json::Value)> {
+        let batches = RecordBatches::try_collect(
+            engine
+                .scan_to_stream(
+                    region_id,
+                    ScanRequest {
+                        filters,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut values = Vec::new();
+        for batch in batches.iter() {
+            let array = batch.column_by_name("j").unwrap().clone();
+            let json = JsonArray::from(&array);
+            let timestamps = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            for i in 0..array.len() {
+                values.push((timestamps.value(i), json.try_get_value(i).unwrap()));
+            }
+        }
+        values.sort_by_key(|row| row.0);
+        values
+    }
+    let stale_entry = old_reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.key == JSON2_REMAINDER_PATHS_KEY)
+        .unwrap()
+        .clone();
+    let mut entries: Vec<_> = native_reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.key == PARQUET_METADATA_KEY || entry.key == DEDUPED_SST_KEY)
+        .cloned()
+        .collect();
+    entries.push(stale_entry);
+    let batch = native_reader.build().unwrap().next().unwrap().unwrap();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(entries))
+        .set_max_row_group_row_count(Some(1))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let imported_bytes = Bytes::from(writer.into_inner().unwrap());
+    let imported_reader = ParquetRecordBatchReaderBuilder::try_new(imported_bytes.clone()).unwrap();
+    assert!(
+        !PathStats::from_metadata(imported_reader.metadata())
+            .unwrap()
+            .may_contain("j", 0, &path)
+    );
+
+    let imported = FileMeta {
+        file_id: FileId::random(),
+        file_size: imported_bytes.len() as u64,
+        available_indexes: Default::default(),
+        indexes: Vec::new(),
+        json_path_index_skips: Vec::new(),
+        index_file_size: 0,
+        index_version: 0,
+        dedup_marker_trusted: true,
+        json2_path_stats_trusted: true,
+        ..native.meta_ref().clone()
+    };
+    store
+        .write(&imported.file_path(table_dir, path_type), imported_bytes)
+        .await
+        .unwrap();
+    let imported_id = imported.file_id;
+    assert_ne!(imported_id, old.file_id().file_id());
+    assert_ne!(imported_id, native.file_id().file_id());
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![imported.into()],
+                files_to_remove: vec![old.meta_ref().clone(), native.meta_ref().clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let manifest = region.manifest_ctx.manifest().await;
+    assert_eq!(manifest.files.len(), 1);
+    assert!(!manifest.files[&imported_id].dedup_marker_trusted);
+    assert!(!manifest.files[&imported_id].json2_path_stats_trusted);
+    drop(manifest);
+    let version = region.version();
+    let imported = version.ssts.levels()[0].files.get(&imported_id).unwrap();
+    assert!(!imported.dedup_marker_trusted());
+    assert!(!imported.meta_ref().json2_path_stats_trusted);
+    assert_eq!(
+        matching_rows(&engine, region_id, vec![]).await,
+        vec![(2000, json!({"m": 7}))]
+    );
+    assert_eq!(
+        matching_rows(&engine, region_id, vec![predicate.clone()]).await,
+        vec![(2000, json!({"m": 7}))]
+    );
+
+    reopen_region(&engine, region_id, reopen_table_dir, false, reopen_options).await;
+    let reopened = engine.get_region(region_id).unwrap();
+    assert!(!reopened.manifest_ctx.manifest().await.files[&imported_id].json2_path_stats_trusted);
+    assert!(
+        !reopened.version().ssts.levels()[0].files[&imported_id]
+            .meta_ref()
+            .json2_path_stats_trusted
+    );
+    assert_eq!(
+        matching_rows(&engine, region_id, vec![]).await,
+        vec![(2000, json!({"m": 7}))]
+    );
+    assert_eq!(
+        matching_rows(&engine, region_id, vec![predicate]).await,
+        vec![(2000, json!({"m": 7}))]
+    );
+    engine.stop().await.unwrap();
 }

@@ -51,8 +51,8 @@ use crate::read::scan_region::PredicateGroup;
 use crate::region::options::{MemtableOptions, MergeMode, RegionOptions};
 use crate::sst::FormatType;
 use crate::sst::file::FileTimeRange;
-use crate::sst::parquet::SstInfo;
 use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::{JSON2_REMAINDER_PATHS_KEY, SstInfo};
 
 mod builder;
 pub mod bulk;
@@ -948,8 +948,22 @@ pub struct EncodedRange {
     pub(crate) data: EncodedData,
     /// Metadata of the encoded range.
     pub sst_info: SstInfo,
+    pub(crate) native_parquet: bool,
     /// Keeps the write buffer charged for `data`.
     pub(crate) _charges: Vec<Arc<BatchMemory>>,
+}
+
+pub(crate) fn has_json2_path_stats(sst_info: &SstInfo) -> bool {
+    sst_info.format.is_parquet()
+        && sst_info
+            .file_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.file_metadata().key_value_metadata())
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.key == JSON2_REMAINDER_PATHS_KEY)
+            })
 }
 
 impl EncodedRange {

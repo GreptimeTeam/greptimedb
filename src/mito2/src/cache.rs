@@ -92,6 +92,7 @@ use crate::read::range_cache::RangeScanCacheKey;
 use crate::read::read_columns::JsonTargetTypes;
 use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
+use crate::sst::parquet::json_path_stats::PathStats;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 use file_cache::IndexKey;
@@ -242,6 +243,8 @@ pub(crate) struct CachedSstMeta {
     parquet_metadata_size: usize,
     region_metadata: RegionMetadataRef,
     region_metadata_weight: usize,
+    path_stats: Option<Box<PathStats>>,
+    path_stats_weight: usize,
     page_index_policy: PageIndexPolicy,
 }
 
@@ -480,20 +483,6 @@ impl CachedSstMeta {
         Self::try_new_with_page_index_policy(file_path, parquet_metadata, None, page_index_policy)
     }
 
-    pub(crate) fn try_new_with_region_metadata(
-        file_path: &str,
-        parquet_metadata: ParquetMetaData,
-        region_metadata: Option<RegionMetadataRef>,
-    ) -> Result<Self> {
-        let page_index_policy = infer_loaded_page_index_policy(&parquet_metadata);
-        Self::try_new_with_page_index_policy(
-            file_path,
-            parquet_metadata,
-            region_metadata,
-            page_index_policy,
-        )
-    }
-
     pub(crate) fn try_new_with_page_index_policy(
         file_path: &str,
         parquet_metadata: ParquetMetaData,
@@ -530,6 +519,10 @@ impl CachedSstMeta {
         };
         // Keep the previous JSON-byte floor and charge the decoded structures as well.
         let region_metadata_weight = region_metadata.estimated_size().max(json.len());
+        let path_stats = PathStats::from_metadata_for_cache(&parquet_metadata).map(Box::new);
+        let path_stats_weight = path_stats
+            .as_deref()
+            .map_or(0, PathStats::estimated_heap_size);
         let parquet_metadata = Arc::new(strip_region_metadata_from_parquet(parquet_metadata));
         let parquet_metadata_size = parquet_meta_size(&parquet_metadata);
 
@@ -538,8 +531,14 @@ impl CachedSstMeta {
             parquet_metadata_size,
             region_metadata,
             region_metadata_weight,
+            path_stats,
+            path_stats_weight,
             page_index_policy,
         })
+    }
+
+    pub(crate) fn path_stats(&self) -> Option<&PathStats> {
+        self.path_stats.as_deref()
     }
 
     pub(crate) fn parquet_metadata(&self) -> Arc<ParquetMetaData> {
@@ -1600,12 +1599,17 @@ impl CacheManager {
                 file_id.region_id(),
                 file_id.file_id()
             );
-            match CachedSstMeta::try_new_with_region_metadata(
+            let page_index_policy = infer_loaded_page_index_policy(&metadata);
+            match decode_sst_meta(
                 &file_path,
                 Arc::unwrap_or_clone(metadata),
                 region_metadata,
-            ) {
-                Ok(metadata) => self.put_sst_meta_data(file_id, Arc::new(metadata)).await,
+                page_index_policy,
+                &common_runtime::global_runtime(),
+            )
+            .await
+            {
+                Ok(metadata) => self.put_sst_meta_data(file_id, metadata).await,
                 Err(err) => warn!(
                     err; "Failed to decode region metadata while caching parquet metadata, region_id: {}, file_id: {}",
                     file_id.region_id(),
@@ -2293,11 +2297,13 @@ struct SstMetaLoadResult {
 impl SstMetaLoadResult {
     fn weight(key: &SstDecodedMetaKey, metadata: &CachedSstMeta) -> u32 {
         let size = size_of_val(key)
-            + size_of::<Self>()
-            + size_of::<UsageRegistration>()
-            + 2 * size_of::<usize>()
-            + metadata.parquet_metadata_size
-            + metadata.region_metadata_weight;
+            .saturating_add(size_of::<Self>())
+            .saturating_add(size_of::<UsageRegistration>())
+            .saturating_add(2 * size_of::<usize>())
+            .saturating_add(size_of::<CachedSstMeta>())
+            .saturating_add(metadata.parquet_metadata_size)
+            .saturating_add(metadata.region_metadata_weight)
+            .saturating_add(metadata.path_stats_weight);
         u32::try_from(size).unwrap_or(u32::MAX)
     }
 
@@ -2531,9 +2537,13 @@ mod tests {
 
     use api::v1::SemanticType;
     use api::v1::index::{BloomFilterMeta, InvertedIndexMetas};
+    use common_query::json_get::JsonPathSegment;
     use datatypes::schema::ColumnSchema;
     use datatypes::vectors::Int64Vector;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::KeyValue;
     use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
+    use parquet::file::properties::WriterProperties;
     use puffin::file_metadata::FileMetadata;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
     use store_api::storage::ColumnId;
@@ -2546,6 +2556,9 @@ mod tests {
     };
     use crate::read::range_cache::{RangeScanCacheKey, ScanRequestFingerprintBuilder};
     use crate::read::read_columns::ReadColumns;
+    use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
+    use crate::sst::parquet::json_path_stats::PathStatsBuilder;
+    use crate::sst::parquet::json_path_stats::test_util::json2_batch_with_key;
     use crate::sst::parquet::row_selection::RowGroupSelection;
 
     #[test]
@@ -2844,7 +2857,9 @@ mod tests {
     #[tokio::test]
     async fn test_sst_meta_load_cancellation_and_policy_isolation() {
         let strategy = CacheStrategy::EnableAll(Arc::new(
-            CacheManager::builder().sst_meta_cache_size(2000).build(),
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
         ));
         let (metadata, region) = sst_parquet_meta();
         let metadata = Arc::new(
@@ -2889,7 +2904,11 @@ mod tests {
     async fn test_sst_meta_load_failure_retry_and_disabled_cache() {
         use common_error::ext::ErrorExt;
 
-        let manager = Arc::new(CacheManager::builder().sst_meta_cache_size(2000).build());
+        let manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        );
         let strategy = CacheStrategy::EnableAll(manager);
         let (metadata, region) = sst_parquet_meta();
         let metadata = Arc::new(
@@ -3221,7 +3240,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parquet_meta_cache() {
-        let cache = CacheManager::builder().sst_meta_cache_size(2000).build();
+        let cache = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build();
         let mut metrics = MetadataCacheMetrics::default();
         let region_id = RegionId::new(1, 1);
         let file_id = RegionFileId::new(region_id, FileId::random());
@@ -3275,7 +3296,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parquet_meta_cache_with_provided_region_metadata() {
-        let cache = CacheManager::builder().sst_meta_cache_size(2000).build();
+        let cache = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build();
         let mut metrics = MetadataCacheMetrics::default();
         let region_id = RegionId::new(1, 1);
         let file_id = RegionFileId::new(region_id, FileId::random());
@@ -3457,7 +3480,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_parquet_meta_cache_respects_page_index_policy() {
-        let cache = CacheManager::builder().sst_meta_cache_size(2000).build();
+        let cache = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build();
         let region_id = RegionId::new(1, 1);
         let file_id = RegionFileId::new(region_id, FileId::random());
         let (metadata, _) = sst_parquet_meta();
@@ -3527,6 +3552,64 @@ mod tests {
         assert_eq!(1, metrics.mem_cache_hit);
     }
 
+    fn json2_sst_metadata(key: &str, batches: usize) -> (ParquetMetaData, RegionMetadataRef) {
+        let (region, batch) = json2_batch_with_key(key);
+        let mut builder = PathStatsBuilder::new(1);
+        for _ in 0..batches {
+            builder.update(&batch);
+        }
+        let path_stats = builder.finish().expect("path statistics");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new(PARQUET_METADATA_KEY.to_string(), region.to_json().unwrap()),
+                path_stats,
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        for _ in 0..batches {
+            writer.write(&batch).unwrap();
+        }
+        (writer.close().unwrap(), region)
+    }
+
+    fn path_stats_value(metadata: &ParquetMetaData) -> Option<&str> {
+        metadata
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|entry| entry.key == JSON2_REMAINDER_PATHS_KEY)?
+            .value
+            .as_deref()
+    }
+
+    fn replace_path_stats(metadata: ParquetMetaData, payload: Option<String>) -> ParquetMetaData {
+        let file = metadata.file_metadata();
+        let mut key_values = file.key_value_metadata().cloned().unwrap_or_default();
+        key_values.retain(|entry| entry.key != JSON2_REMAINDER_PATHS_KEY);
+        if let Some(payload) = payload {
+            key_values.push(KeyValue::new(
+                JSON2_REMAINDER_PATHS_KEY.to_string(),
+                payload,
+            ));
+        }
+        let file = FileMetaData::new(
+            file.version(),
+            file.num_rows(),
+            file.created_by().map(ToString::to_string),
+            Some(key_values),
+            file.schema_descr_ptr(),
+            file.column_orders().cloned(),
+        );
+        let mut builder = metadata.into_builder();
+        let row_groups = builder.take_row_groups();
+        let offset_index = builder.take_offset_index();
+        parquet::file::metadata::ParquetMetaDataBuilder::new(file)
+            .set_row_groups(row_groups)
+            .set_offset_index(offset_index)
+            .build()
+    }
+
     #[test]
     fn test_decoded_meta_cache_weight_accounts_for_region_metadata() {
         let region_metadata = Arc::new(wide_region_metadata(128));
@@ -3542,14 +3625,17 @@ mod tests {
         let value = SstMetaLoadResult::new(cached.clone(), false, SstMetaResolution::default());
 
         assert!(cached.region_metadata_weight > json_len);
+        assert_eq!(cached.path_stats_weight, 0);
         assert_eq!(
             decoded_meta_cache_weight(&key, &value) as usize,
             size_of_val(&key)
                 + size_of::<SstMetaLoadResult>()
                 + size_of::<UsageRegistration>()
                 + 2 * size_of::<usize>()
+                + size_of::<CachedSstMeta>()
                 + cached.parquet_metadata_size
                 + cached.region_metadata_weight
+                + cached.path_stats_weight
         );
         assert_eq!(
             cached.parquet_metadata_size,
@@ -3564,12 +3650,188 @@ mod tests {
     }
 
     #[test]
+    fn test_decoded_meta_cache_weight_accounts_for_path_stats() {
+        let (metadata, region) = json2_sst_metadata("a", 1);
+        let raw = metadata.clone();
+        let payload = path_stats_value(&metadata).unwrap().to_string();
+        let without = Arc::new(
+            CachedSstMeta::try_new("test.parquet", replace_path_stats(raw, None)).unwrap(),
+        );
+        let with = Arc::new(CachedSstMeta::try_new("test.parquet", metadata).unwrap());
+        let stats = with.path_stats().expect("decoded path stats");
+        assert!(stats.may_contain("j", 0, &[JsonPathSegment::Key("a".to_string())]));
+        assert!(!stats.may_contain("j", 0, &[JsonPathSegment::Key("missing".to_string())]));
+        assert!(without.path_stats().is_none());
+        assert_eq!(without.path_stats_weight, 0);
+        assert_eq!(with.path_stats_weight, stats.estimated_heap_size());
+        assert_eq!(
+            path_stats_value(&with.parquet_metadata),
+            Some(payload.as_str())
+        );
+
+        let key = SstDecodedMetaKey::new(
+            RegionFileId::new(region.region_id, FileId::random()),
+            PageIndexPolicy::Skip,
+        );
+        let value = SstMetaLoadResult::new(with.clone(), false, SstMetaResolution::default());
+        let without_value =
+            SstMetaLoadResult::new(without.clone(), false, SstMetaResolution::default());
+        let weight = decoded_meta_cache_weight(&key, &value) as usize;
+        assert_eq!(
+            weight,
+            size_of_val(&key)
+                + size_of::<SstMetaLoadResult>()
+                + size_of::<UsageRegistration>()
+                + 2 * size_of::<usize>()
+                + size_of::<CachedSstMeta>()
+                + with.parquet_metadata_size
+                + with.region_metadata_weight
+                + stats.estimated_heap_size()
+        );
+        assert!(weight > decoded_meta_cache_weight(&key, &without_value) as usize);
+        let usage = Arc::new(DecodedMetaUsage::default());
+        let value = MetaValue::from(DecodedMeta::Parquet(value));
+        assert_eq!(value.register(&key, &usage) as usize, weight);
+        assert_eq!(total_usage(&usage), (1, weight as u64));
+        drop(value);
+        assert_eq!(total_usage(&usage), (0, 0));
+
+        let (larger, _) = json2_sst_metadata(&"long-key-".repeat(64), 8);
+        let larger = CachedSstMeta::try_new("larger.parquet", larger).unwrap();
+        assert!(larger.path_stats().unwrap().estimated_heap_size() > stats.estimated_heap_size());
+        assert!(SstMetaLoadResult::weight(&key, &larger) as usize > weight);
+    }
+
+    #[test]
+    fn test_cached_path_stats_payload_budget_and_malformed() {
+        use crate::sst::parquet::json_path_stats::MAX_CACHED_PATH_STATS_PAYLOAD_BYTES;
+
+        let (metadata, _) = json2_sst_metadata("a", 1);
+        let payload = path_stats_value(&metadata).unwrap();
+        let body = &payload[8..];
+        for (len, expected) in [
+            (MAX_CACHED_PATH_STATS_PAYLOAD_BYTES, true),
+            (MAX_CACHED_PATH_STATS_PAYLOAD_BYTES + 1, false),
+        ] {
+            let body = format!("{body}{}", " ".repeat(len - 8 - body.len()));
+            let padded = format!("{:08x}{body}", crc32fast::hash(body.as_bytes()));
+            let raw = replace_path_stats(metadata.clone(), Some(padded.clone()));
+            assert!(PathStats::from_metadata(&raw).is_some());
+            let cached = CachedSstMeta::try_new("test.parquet", raw).unwrap();
+            assert_eq!(cached.path_stats().is_some(), expected);
+            assert_eq!(
+                path_stats_value(&cached.parquet_metadata),
+                Some(padded.as_str())
+            );
+        }
+        let malformed = "00000000{}".to_string();
+        let cached = CachedSstMeta::try_new(
+            "test.parquet",
+            replace_path_stats(metadata, Some(malformed.clone())),
+        )
+        .unwrap();
+        assert!(cached.path_stats().is_none());
+        assert_eq!(cached.path_stats_weight, 0);
+        assert_eq!(
+            path_stats_value(&cached.parquet_metadata),
+            Some(malformed.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cached_path_stats_reused_and_preserved_in_compact_metadata() {
+        let (metadata, region) = json2_sst_metadata("a", 1);
+        let payload = path_stats_value(&metadata).unwrap().to_string();
+        let prepared = prepare_sst_meta(
+            "test.parquet",
+            metadata,
+            None,
+            PageIndexPolicy::Skip,
+            &common_runtime::global_runtime(),
+        )
+        .await
+        .unwrap();
+        let SstMetaPreparation::Prepared(prepared) = prepared else {
+            panic!("valid metadata should produce a compact cache entry");
+        };
+        assert_eq!(
+            path_stats_value(&prepared.decoded.parquet_metadata),
+            Some(payload.as_str())
+        );
+        assert!(prepared.decoded.path_stats().is_some());
+        drop(prepared.decoded);
+        let decoded = prepared
+            .compact
+            .decode(&common_runtime::global_runtime())
+            .await
+            .unwrap();
+        assert_eq!(
+            path_stats_value(&decoded.parquet_metadata),
+            Some(payload.as_str())
+        );
+        let stats = decoded.path_stats().expect("reconstructed path stats");
+        assert!(stats.may_contain("j", 0, &[JsonPathSegment::Key("a".to_string())]));
+        assert!(stats.may_contain("j", 1, &[JsonPathSegment::Key("a".to_string())]));
+        assert!(!stats.may_contain("j", 1, &[JsonPathSegment::Key("missing".to_string())]));
+        let weak_hit = prepared
+            .compact
+            .decode(&common_runtime::global_runtime())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&decoded, &weak_hit));
+        assert!(std::ptr::eq(stats, weak_hit.path_stats().unwrap()));
+
+        let manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(1024 * 1024)
+                .build(),
+        );
+        let strategy = CacheStrategy::EnableAll(manager.clone());
+        let file_id = RegionFileId::new(region.region_id, FileId::random());
+        let (loaded, _) = strategy
+            .get_or_load_sst_meta(file_id, PageIndexPolicy::Skip, async {
+                Ok((decoded.clone(), true))
+            })
+            .await
+            .unwrap();
+        let SstMetaObservation::Decoded(hit) = strategy
+            .observe_sst_meta(
+                file_id,
+                PageIndexPolicy::Skip,
+                &mut MetadataCacheMetrics::default(),
+            )
+            .await
+        else {
+            panic!("decoded metadata should be reused");
+        };
+        assert!(Arc::ptr_eq(&loaded, &hit));
+        assert!(std::ptr::eq(stats, hit.path_stats().unwrap()));
+        manager
+            .sst_decoded_meta_cache
+            .as_ref()
+            .unwrap()
+            .run_pending_tasks()
+            .await;
+        assert_eq!(
+            manager
+                .sst_decoded_meta_cache
+                .as_ref()
+                .unwrap()
+                .weighted_size(),
+            u64::from(SstMetaLoadResult::weight(
+                &SstDecodedMetaKey::new(file_id, PageIndexPolicy::Skip),
+                &hit,
+            ))
+        );
+    }
+
+    #[test]
     fn test_decoded_meta_cache_weight_saturates_on_overflow() {
         let region_metadata = Arc::new(wide_region_metadata(1));
         let metadata = sst_parquet_meta_with_region_metadata(region_metadata.clone());
         let mut cached =
             CachedSstMeta::try_new("test.parquet", Arc::unwrap_or_clone(metadata)).unwrap();
-        cached.region_metadata_weight = u32::MAX as usize + 1;
+        cached.region_metadata_weight = usize::MAX;
         let cached = Arc::new(cached);
         let key = SstDecodedMetaKey::new(
             RegionFileId::new(region_metadata.region_id, FileId::random()),

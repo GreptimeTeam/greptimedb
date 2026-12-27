@@ -51,7 +51,7 @@ use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList
 use crate::memtable::bulk::ENCODE_ROW_THRESHOLD;
 use crate::memtable::{
     BoxedRecordBatchIterator, EncodedData, EncodedRange, MemtableRange, MemtableRanges,
-    RangesOptions, group_by_sequence,
+    RangesOptions, group_by_sequence, has_json2_path_stats,
 };
 use crate::metrics::{
     FLUSH_BYTES_TOTAL, FLUSH_ELAPSED, FLUSH_FAILURE_TOTAL, FLUSH_FILE_TOTAL, FLUSH_REQUESTS_TOTAL,
@@ -987,6 +987,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
+                    native_parquet,
                 } = result?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
@@ -1029,6 +1030,7 @@ impl MemtableSstWriter {
                             pk_range,
                             version.options.preserve_row_sequence,
                             dedup_marker_trusted,
+                            native_parquet && has_json2_path_stats(sst_info),
                             original_row_sequences.then_some(RowSequenceProvenance::Original),
                         )?
                         .into(),
@@ -1167,6 +1169,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
+                    native_parquet: true,
                 })
             });
             tasks.push(task);
@@ -1192,6 +1195,8 @@ impl MemtableSstWriter {
             // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
             // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
             let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
+            let native_parquet =
+                encoded.native_parquet && matches!(&encoded.data, EncodedData::Parquet(_));
             // Encoded parts reuse their file IDs across retries. An earlier edit may already
             // reference these files. Otherwise track them before upload in case it is cancelled.
             if !preserve_encoded_ssts {
@@ -1367,6 +1372,7 @@ impl MemtableSstWriter {
                     delta,
                     metrics,
                     original_row_sequences,
+                    native_parquet,
                 })
             });
             tasks.push(task);
@@ -1414,6 +1420,7 @@ impl MemtableSstWriter {
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
         dedup_marker_trusted: bool,
+        json2_path_stats_trusted: bool,
         row_sequence_provenance: Option<RowSequenceProvenance>,
     ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
@@ -1442,6 +1449,7 @@ impl MemtableSstWriter {
             primary_key_max,
             preserve_row_sequence,
             dedup_marker_trusted,
+            json2_path_stats_trusted,
             row_sequence_provenance,
             copied_row_sequence: None,
             format: sst_info.format.clone(),
@@ -1544,6 +1552,7 @@ struct FlushedSource {
     delta: Option<Arc<WrittenSeriesDelta>>,
     metrics: Metrics,
     original_row_sequences: bool,
+    native_parquet: bool,
 }
 
 struct DoFlushMemtablesResult {
@@ -3468,9 +3477,26 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case(false, false)]
+    #[case(false, true)]
+    #[case(true, false)]
+    #[case(true, true)]
     #[tokio::test]
-    async fn test_tail_replay_does_not_trust_a_preencoded_bulk_marker() {
+    async fn test_tail_replay_does_not_trust_dedup_marker_but_trusts_native_json2_stats(
+        #[case] json2: bool,
+        #[case] preencoded: bool,
+    ) {
+        use api::helper::encode_json_value;
+        use api::v1::helper::row;
+        use api::v1::value::ValueData;
+        use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
+        use datatypes::json::JsonSettings;
+        use datatypes::json::value::JsonValue;
+        use datatypes::prelude::ConcreteDataType;
+        use datatypes::types::json_type::JsonNativeType;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use serde_json::json;
         use store_api::region_engine::RegionEngine;
         use store_api::region_request::RegionRequest;
 
@@ -3482,24 +3508,53 @@ mod tests {
         let config = Arc::new(MitoConfig::default());
         let engine = env.create_engine(config.as_ref().clone()).await;
         let region_id = RegionId::new(1, 1);
-        let create = CreateRequestBuilder::new()
+        let mut builder = CreateRequestBuilder::new();
+        if json2 {
+            builder = builder.field_datatype(ConcreteDataType::json2(JsonNativeType::object()));
+        }
+        let mut create = builder
             .insert_option("memtable.type", "bulk")
-            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option(
+                "memtable.bulk.merge_threshold",
+                if preencoded { "2" } else { "100" },
+            )
             .insert_option("memtable.bulk.encode_row_threshold", "1")
             .insert_option("memtable.bulk.encode_bytes_threshold", "1")
             .build();
+        if json2 {
+            create.column_metadatas[1]
+                .column_schema
+                .with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                    JsonSettings::try_new(vec![], Some(0)).unwrap(),
+                ))));
+        }
         let schema = rows_schema(&create);
         engine
             .handle_request(region_id, RegionRequest::Create(create))
             .await
             .unwrap();
         for (start, end) in [(0, 3), (3, 6)] {
+            let rows = if json2 {
+                (start..end)
+                    .map(|timestamp| {
+                        row(vec![
+                            ValueData::StringValue("a".to_string()),
+                            ValueData::JsonValue(encode_json_value(JsonValue::from(
+                                json!({"remainder": timestamp}),
+                            ))),
+                            ValueData::TimestampMillisecondValue(timestamp as i64 * 1000),
+                        ])
+                    })
+                    .collect()
+            } else {
+                build_rows_for_key("a", start, end, 0)
+            };
             put_rows(
                 &engine,
                 region_id,
                 Rows {
                     schema: schema.clone(),
-                    rows: build_rows_for_key("a", start, end, 0),
+                    rows,
                 },
             )
             .await;
@@ -3527,12 +3582,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(written.encoded_part_count, 1);
+        assert_eq!(written.encoded_part_count, usize::from(preencoded));
         let [file] = written.file_metas.as_slice() else {
             panic!("expected one SST");
         };
         assert_eq!(file.num_rows, 6);
         assert!(!file.dedup_marker_trusted);
+        assert_eq!(json2, file.json2_path_stats_trusted);
         let bytes = region
             .access_layer
             .object_store()
@@ -3541,16 +3597,38 @@ mod tests {
             .unwrap()
             .to_bytes();
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
-        assert!(has_deduped_sst_marker(reader.metadata()));
+        assert_eq!(preencoded, has_deduped_sst_marker(reader.metadata()));
+        if !json2 {
+            assert!(
+                !reader
+                    .metadata()
+                    .file_metadata()
+                    .key_value_metadata()
+                    .is_some_and(|entries| entries.iter().any(|entry| {
+                        entry.key == crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY
+                    }))
+            );
+        }
+        assert_eq!(
+            json2,
+            crate::sst::parquet::json_path_stats::PathStats::from_metadata(reader.metadata())
+                .is_some()
+        );
         uncommitted.cleanup().await;
         engine.stop().await.unwrap();
     }
 
     #[test]
     fn test_memtable_flat_sources_uses_non_encoded_schema() -> Result<()> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::metadata::{KeyValue, ParquetMetaData};
+
         struct TestIterBuilder {
             schema: SchemaRef,
             batch: Option<RecordBatch>,
+            parquet_data: Bytes,
+            file_metadata: Option<Arc<ParquetMetaData>>,
         }
 
         impl IterBuilder for TestIterBuilder {
@@ -3582,8 +3660,12 @@ mod tests {
 
             fn encoded_range(&self) -> Option<EncodedRange> {
                 self.batch.is_none().then(|| EncodedRange {
-                    data: EncodedData::Parquet(Bytes::new()),
-                    sst_info: SstInfo::default(),
+                    data: EncodedData::Parquet(self.parquet_data.clone()),
+                    sst_info: SstInfo {
+                        file_metadata: self.file_metadata.clone(),
+                        ..Default::default()
+                    },
+                    native_parquet: false,
                     _charges: Vec::new(),
                 })
             }
@@ -3606,6 +3688,17 @@ mod tests {
         );
         converter.append_key_values(&kvs)?;
         let batch = converter.convert()?.batch;
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.append_key_value_metadata(KeyValue::new(
+            crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY.to_string(),
+            "forged".to_string(),
+        ));
+        let raw_bytes = Bytes::from(writer.into_inner().unwrap());
+        let forged_metadata = ParquetRecordBatchReaderBuilder::try_new(raw_bytes.clone())
+            .unwrap()
+            .metadata()
+            .clone();
         let encoded_schema = Arc::new(Schema::empty());
 
         let new_range = |id, builder| {
@@ -3631,6 +3724,8 @@ mod tests {
                 TestIterBuilder {
                     schema: encoded_schema.clone(),
                     batch: None,
+                    parquet_data: raw_bytes.clone(),
+                    file_metadata: Some(forged_metadata),
                 },
             ),
         );
@@ -3641,6 +3736,8 @@ mod tests {
                 TestIterBuilder {
                     schema: schema.clone(),
                     batch: Some(batch),
+                    parquet_data: Bytes::new(),
+                    file_metadata: None,
                 },
             ),
         );
@@ -3656,6 +3753,10 @@ mod tests {
             metadata.primary_key.len(),
         )?;
         assert_eq!(1, sources.encoded.len());
+        let encoded = &sources.encoded[0].0;
+        assert_eq!(encoded.parquet_data(), Some(&raw_bytes));
+        assert!(has_json2_path_stats(&encoded.sst_info));
+        assert!(!encoded.native_parquet);
         assert_eq!(1, sources.sources.len());
         assert_eq!(&schema, sources.sources[0].0.schema());
         Ok(())
