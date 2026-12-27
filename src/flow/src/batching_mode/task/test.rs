@@ -5399,3 +5399,87 @@ async fn test_concurrent_execution_serialization_clears_error_on_success() {
     );
     assert_eq!(task.last_execution_error(), None);
 }
+
+#[tokio::test]
+async fn test_execute_once_records_unmasked_sink_schema_mismatch_error() {
+    let query = "SELECT number, date_bin(INTERVAL '5 second', ts) AS time_window \
+                 FROM numbers_with_ts GROUP BY time_window, number";
+    let TestTaskParts {
+        task, query_engine, ..
+    } = new_time_window_test_task_with_query(query).await;
+    let (frontend_client, _handler) =
+        FrontendClient::from_empty_grpc_handler(QueryOptions::default());
+    let frontend_client = Arc::new(frontend_client);
+
+    // Register a sink table missing the `number` column so ColumnMatcherRewriter returns
+    // DataFusionError::Plan wrapped in flow::Error::Datafusion.
+    let mismatched_schema = Arc::new(Schema::new(vec![
+        ColumnSchema::new("time_window", CDT::timestamp_millisecond_datatype(), false)
+            .with_time_index(true),
+    ]));
+    let recordbatch = RecordBatch::new(
+        mismatched_schema,
+        vec![Arc::new(TimestampMillisecondVector::from_slice([0_i64])) as VectorRef],
+    )
+    .unwrap();
+    let table = MemTable::table("missing_sink", recordbatch);
+    let request = RegisterTableRequest {
+        catalog: DEFAULT_CATALOG_NAME.to_string(),
+        schema: DEFAULT_SCHEMA_NAME.to_string(),
+        table_name: "missing_sink".to_string(),
+        table_id: 9203,
+        table,
+    };
+    let catalog_manager = query_engine.engine_state().catalog_manager();
+    catalog_manager
+        .as_any()
+        .downcast_ref::<MemoryCatalogManager>()
+        .unwrap()
+        .register_table_sync(request)
+        .unwrap();
+
+    task.mark_all_windows_as_dirty().unwrap();
+
+    let err = task
+        .execute_once_serialized(&query_engine, &frontend_client, None)
+        .await
+        .expect_err("mismatched sink schema should fail execute_once_serialized");
+    assert!(matches!(err, Error::Datafusion { .. }), "{err:?}");
+    assert_eq!(err.status_code(), StatusCode::PlanQuery);
+
+    let recorded = task
+        .last_execution_error()
+        .expect("sink schema mismatch error should be recorded");
+    assert_eq!(recorded.message, limit_error_size(&err));
+    assert!(
+        !recorded.message.contains("Internal error"),
+        "DataFusion plan error should not be masked as Internal error: {}",
+        recorded.message
+    );
+    assert!(
+        recorded
+            .message
+            .contains("Flow output schema does not match sink table schema"),
+        "{}",
+        recorded.message
+    );
+    assert!(
+        recorded
+            .message
+            .contains("extra flow columns not in sink: [\"number\"]"),
+        "{}",
+        recorded.message
+    );
+
+    // Ensure DataFusion internal errors are still masked as StatusCode::Internal.
+    let df_internal_err = Error::Datafusion {
+        raw: datafusion_common::DataFusionError::Internal("secret df internal".to_string()),
+        context: "internal context".to_string(),
+        location: snafu::location!(),
+    };
+    assert_eq!(df_internal_err.status_code(), StatusCode::Internal);
+    assert_eq!(
+        limit_error_size(&df_internal_err),
+        format!("Internal error: {}", StatusCode::Internal as u32)
+    );
+}
