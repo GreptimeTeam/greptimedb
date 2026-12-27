@@ -112,7 +112,10 @@ pub async fn inner_auth<B>(
         }
     };
     // TODO(ruihang): move this out of auth module
-    let timezone = extract_timezone(&req);
+    let timezone = match extract_timezone(&req) {
+        Ok(timezone) => timezone,
+        Err(e) => return Err(ErrorResponse::from_error(e).into_response()),
+    };
     let query_ctx_builder = QueryContextBuilder::default()
         .current_catalog(catalog.clone())
         .current_schema(schema.unwrap_or_default())
@@ -433,7 +436,7 @@ pub(crate) fn parse_request_catalog_and_schema<B>(
     if let Some(header_db) = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
     {
@@ -464,7 +467,7 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
     let dbname = request
         .headers()
         .get(GreptimeDbName::name())
-        // eat this invalid ascii error and give user the final IllegalParam error
+        // A value that is not visible ASCII is ignored, as if the header were absent.
         .and_then(|header| header.to_str().ok())
         .filter(|db| !db.is_empty())
         .or_else(|| {
@@ -480,15 +483,25 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
     parse_catalog_and_schema_from_db_string(dbname)
 }
 
-fn extract_timezone<B>(request: &Request<B>) -> Timezone {
-    // parse timezone from header
-    let timezone = request
-        .headers()
-        .get(&GREPTIME_TIMEZONE_HEADER_NAME)
-        // eat this invalid ascii error and give user the final IllegalParam error
-        .and_then(|header| header.to_str().ok())
-        .unwrap_or("");
-    parse_timezone(Some(timezone))
+/// Returns the timezone the `x-greptime-timezone` header selects, UTC when it
+/// is absent or empty. An invalid value is an error rather than UTC: answering
+/// in another timezone would silently shift every time the client reads or
+/// writes.
+fn extract_timezone<B>(request: &Request<B>) -> Result<Timezone> {
+    let Some(header) = request.headers().get(&GREPTIME_TIMEZONE_HEADER_NAME) else {
+        return Ok(parse_timezone(None));
+    };
+    let invalid = |reason: String| {
+        InvalidParameterSnafu {
+            reason: format!("invalid {GREPTIME_TIMEZONE_HEADER_NAME} header: {reason}"),
+        }
+        .build()
+    };
+    let timezone = header.to_str().map_err(|e| invalid(e.to_string()))?;
+    if timezone.is_empty() {
+        return Ok(parse_timezone(None));
+    }
+    Timezone::from_tz_string(timezone).map_err(|e| invalid(e.output_msg()))
 }
 
 fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username, Password)>> {
@@ -1552,5 +1565,32 @@ pub(crate) mod tests {
             .get::<session::context::QueryContext>()
             .unwrap();
         assert_eq!(ctx.current_schema(), "denied");
+    }
+
+    #[tokio::test]
+    async fn test_inner_auth_rejects_invalid_timezone_header() {
+        let request = |timezone: http::HeaderValue| {
+            Request::builder()
+                .uri("http://localhost/v1/sql")
+                .header(&GREPTIME_TIMEZONE_HEADER_NAME, timezone)
+                .body(())
+                .unwrap()
+        };
+
+        let authed = inner_auth::<()>(None, request(http::HeaderValue::from_static("+08:00")))
+            .await
+            .unwrap();
+        let ctx = authed.extensions().get::<QueryContext>().unwrap();
+        assert_eq!(ctx.timezone().to_string(), "+08:00");
+
+        for invalid in [
+            http::HeaderValue::from_static("Mars/Olympus_Mons"),
+            http::HeaderValue::from_bytes(b"Asia/\xe4\xb8\x8a\xe6\xb5\xb7").unwrap(),
+        ] {
+            let resp = inner_auth::<()>(None, request(invalid.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid:?}");
+        }
     }
 }
