@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::{Context, Poll};
 
 use common_recordbatch::adapter::{RecordBatchMetrics, RegionWatermarkEntry};
@@ -27,6 +28,7 @@ use futures_util::ready;
 use lazy_static::lazy_static;
 use prometheus::*;
 use session::context::QueryContextRef;
+use store_api::memory_pool::{STRIPES, thread_stripe};
 
 use crate::dist_plan::MergeScanExec;
 use crate::error::Result;
@@ -46,6 +48,59 @@ enum MergeState {
         /// Distinct proved watermark candidates reported for the region.
         watermarks: Vec<u64>,
     },
+}
+
+/// Aligned so that neighbouring counters do not share a cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct GaugeStripe(AtomicI64);
+
+/// An [`IntGauge`] spread over one counter per thread, for a value that every worker thread
+/// changes several times per series.
+#[derive(Clone)]
+pub struct StripedGauge {
+    gauge: IntGauge,
+    /// Only the sum is meaningful: a thread can subtract what another one added.
+    stripes: Arc<[GaugeStripe; STRIPES]>,
+}
+
+impl StripedGauge {
+    fn register(name: &str, help: &str) -> Self {
+        let gauge = Self {
+            gauge: IntGauge::new(name, help).unwrap(),
+            stripes: Arc::new(std::array::from_fn(|_| GaugeStripe::default())),
+        };
+        register(Box::new(gauge.clone())).unwrap();
+        gauge
+    }
+
+    pub fn add(&self, delta: i64) {
+        self.stripes[thread_stripe()]
+            .0
+            .fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn sub(&self, delta: i64) {
+        self.add(-delta);
+    }
+
+    pub fn get(&self) -> i64 {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+impl core::Collector for StripedGauge {
+    fn desc(&self) -> Vec<&core::Desc> {
+        self.gauge.desc()
+    }
+
+    fn collect(&self) -> Vec<proto::MetricFamily> {
+        self.gauge.set(self.get());
+        self.gauge.collect()
+    }
 }
 
 lazy_static! {
@@ -92,11 +147,10 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref QUERY_MEMORY_POOL_USAGE_BYTES: IntGauge = register_int_gauge!(
+    pub static ref QUERY_MEMORY_POOL_USAGE_BYTES: StripedGauge = StripedGauge::register(
         "greptime_query_memory_pool_usage_bytes",
         "current query memory pool usage in bytes"
-    )
-    .unwrap();
+    );
 
     pub static ref QUERY_MEMORY_POOL_REJECTED_TOTAL: IntCounter = register_int_counter!(
         "greptime_query_memory_pool_rejected_total",
