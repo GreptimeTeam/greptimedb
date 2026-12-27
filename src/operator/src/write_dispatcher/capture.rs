@@ -583,9 +583,7 @@ impl FirstRoundCapture {
 
     fn record_applied(&mut self, attempt: &PreparedAttempt, acknowledged: usize) {
         let expected = write_row_count(&attempt.request);
-        let error = if !attempt.attribution.is_tracked() {
-            None
-        } else if acknowledged > expected {
+        let error = if is_row_write(&attempt.request) && acknowledged > expected {
             // A single-entry response identifies the applied write even if its count is impossible.
             Some(
                 UnexpectedSnafu {
@@ -595,6 +593,8 @@ impl FirstRoundCapture {
                 }
                 .build(),
             )
+        } else if !attempt.attribution.is_tracked() {
+            None
         } else {
             let error = attempt.attribution.record(acknowledged).err();
             if error.is_some() {

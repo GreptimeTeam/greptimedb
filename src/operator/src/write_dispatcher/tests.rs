@@ -3958,26 +3958,34 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
     let server = RegionTestServer::start().await;
     *server.service.response_rows.lock().unwrap() = Some(3);
     let dispatcher = server.create_dispatcher(0).await;
-    let progress = Arc::new(WriteProgress::default());
-    let captured = dispatcher
-        .capture_first_round(
-            vec![build_capture_insert_request(&[(1, 2)])],
-            Some(progress.clone()),
-        )
-        .await
-        .unwrap();
-    let error = captured.result.unwrap_err();
-    assert!(error.output_msg().contains("cannot attribute"));
-    assert_eq!(captured.report.affected_rows, 3);
-    assert_eq!(progress.written(), 0);
-    let entry = &captured.report.entries()[0];
-    assert_eq!(
-        entry.outcome(),
-        FirstRoundOutcome::Applied {
-            affected_rows: Some(3)
+    for progress in [Some(Arc::new(WriteProgress::default())), None] {
+        let captured = dispatcher
+            .capture_first_round(
+                vec![build_capture_insert_request(&[(1, 2)])],
+                progress.clone(),
+            )
+            .await
+            .unwrap();
+        let error = captured.result.unwrap_err();
+        assert!(error.output_msg().contains("cannot attribute"));
+        assert_eq!(captured.report.affected_rows, 3);
+        let entry = &captured.report.entries()[0];
+        assert_eq!(entry.attribution().is_tracked(), progress.is_some());
+        if let Some(progress) = progress {
+            assert_eq!(progress.written(), 0);
         }
-    );
-    assert!(entry.request().is_none());
+        assert!(matches!(
+            entry.error().unwrap().as_ref(),
+            Error::Unexpected { .. }
+        ));
+        assert_eq!(
+            entry.outcome(),
+            FirstRoundOutcome::Applied {
+                affected_rows: Some(3)
+            }
+        );
+        assert!(entry.request().is_none());
+    }
 
     // Only the five rows in successful slots can explain the acknowledgement.
     for (affected_rows, expected_progress) in [(4, 4), (6, 0)] {
