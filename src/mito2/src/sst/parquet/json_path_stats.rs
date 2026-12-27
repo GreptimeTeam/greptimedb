@@ -1138,6 +1138,12 @@ mod tests {
                 ],
             })
         );
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["d"])));
+        assert!(!stats.may_contain("data", 0, &path(&["e"])));
+        assert!(stats.may_contain("data", 1, &path(&["e"])));
+        assert!(!stats.may_contain("data", 1, &path(&["a"])));
     }
 
     #[test]
@@ -1195,6 +1201,11 @@ mod tests {
                 "groups": [{"rows": 3, "nodes": [1, 2, 3, 4], "opaque": []}],
             })
         );
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["c"])));
+        assert!(!stats.may_contain("data", 0, &path(&["d"])));
+        assert!(stats.may_contain("data", 1, &path(&["a"])));
     }
 
     #[test]
@@ -1368,9 +1379,10 @@ mod tests {
     #[test]
     fn test_shredded_variant_layout_marks_root_opaque() {
         let batch = shredded_variant_batch();
-        assert_footer_stats(
-            &[batch],
-            1,
+        let metadata = footer(&[batch], 1);
+        let (_, stats) = path_stats_json(&metadata);
+        assert_eq!(
+            stats,
             json!({
                 "version": 1,
                 "nodes": [
@@ -1379,8 +1391,11 @@ mod tests {
                 ],
                 "roots": [1],
                 "groups": [{"rows": 1, "nodes": [1], "opaque": [1]}],
-            }),
+            })
         );
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 0, &path(&["a"])));
+        assert!(stats.may_contain("data", 0, &path(&["missing"])));
     }
 
     #[test]
@@ -1769,9 +1784,10 @@ mod tests {
             None,
             Some(r#"{"c": 1}"#),
         ]);
-        assert_footer_stats(
-            &[batch.slice(1, 2)],
-            2,
+        let metadata = footer(&[batch.slice(1, 2)], 2);
+        let (_, stats) = path_stats_json(&metadata);
+        assert_eq!(
+            stats,
             json!({
                 "version": 1,
                 "nodes": [
@@ -1781,8 +1797,12 @@ mod tests {
                 ],
                 "roots": [1],
                 "groups": [{"rows": 2, "nodes": [1, 2], "opaque": []}],
-            }),
+            })
         );
+        let stats = PathStats::from_metadata(&metadata).expect("statistics");
+        assert!(stats.may_contain("data", 0, &path(&["b"])));
+        assert!(!stats.may_contain("data", 0, &path(&["a"])));
+        assert!(!stats.may_contain("data", 0, &path(&["c"])));
     }
 
     #[test]
@@ -1864,22 +1884,6 @@ mod tests {
     }
 
     #[test]
-    fn test_final_short_row_group_across_batches() {
-        let batches = [
-            one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
-            one_column(&[Some(r#"{"c": 1}"#), Some(r#"{"d": 1}"#)]),
-            one_column(&[Some(r#"{"e": 1}"#)]),
-        ];
-        let stats = stats_of(&batches, 4);
-
-        assert!(stats.may_contain("data", 0, &path(&["a"])));
-        assert!(stats.may_contain("data", 0, &path(&["d"])));
-        assert!(!stats.may_contain("data", 0, &path(&["e"])));
-        assert!(stats.may_contain("data", 1, &path(&["e"])));
-        assert!(!stats.may_contain("data", 1, &path(&["a"])));
-    }
-
-    #[test]
     fn test_batches_spanning_row_groups() {
         let batches = [
             one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
@@ -1894,20 +1898,6 @@ mod tests {
         assert!(stats.may_contain("data", 1, &path(&["d"])));
         assert!(stats.may_contain("data", 1, &path(&["f"])));
         assert!(!stats.may_contain("data", 1, &path(&["c"])));
-    }
-
-    #[test]
-    fn test_single_row_group_covers_every_batch() {
-        let batches = [
-            one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
-            one_column(&[Some(r#"{"c": 1}"#)]),
-        ];
-        let stats = stats_of(&batches, usize::MAX);
-
-        assert!(stats.may_contain("data", 0, &path(&["a"])));
-        assert!(stats.may_contain("data", 0, &path(&["c"])));
-        assert!(!stats.may_contain("data", 0, &path(&["d"])));
-        assert!(stats.may_contain("data", 1, &path(&["a"])));
     }
 
     #[test]
@@ -2272,15 +2262,6 @@ mod tests {
     }
 
     #[test]
-    fn test_shredded_variant_layout_is_opaque() {
-        let batch = shredded_variant_batch();
-        let stats = PathStats::decode(&footer_value(&[batch], 1)).expect("decode");
-
-        assert!(stats.may_contain("data", 0, &path(&["a"])));
-        assert!(stats.may_contain("data", 0, &path(&["missing"])));
-    }
-
-    #[test]
     fn test_empty_object_key_round_trip() {
         let sorted = r#"{"": {"a": 1}, "b": 2}"#;
         let unsorted = r#"{"": {"x": 1}, "a": 1}"#;
@@ -2362,21 +2343,6 @@ mod tests {
         assert!(mutated(&|value| value["nodes"][marker]["segment"] = json!("a")).is_none());
         assert!(mutated(&|value| value["nodes"][marker]["parent"] = json!(ROOT)).is_none());
         assert!(mutated(&|value| value["version"] = json!(LEGACY_FORMAT_VERSION)).is_none());
-    }
-
-    #[test]
-    fn test_sliced_batch() {
-        let batch = one_column(&[
-            Some(r#"{"a": 1}"#),
-            Some(r#"{"b": 1}"#),
-            None,
-            Some(r#"{"c": 1}"#),
-        ]);
-        let stats = stats_of(&[batch.slice(1, 2)], 2);
-
-        assert!(stats.may_contain("data", 0, &path(&["b"])));
-        assert!(!stats.may_contain("data", 0, &path(&["a"])));
-        assert!(!stats.may_contain("data", 0, &path(&["c"])));
     }
 
     #[test]
