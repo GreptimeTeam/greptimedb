@@ -3541,7 +3541,7 @@ async fn damaged_shared_timestamp_references_are_errors() {
         })
         .collect::<Vec<_>>();
     type Edit = fn(&mut [metadata::Block]);
-    let edits: [(&str, Edit); 6] = [
+    let edits: [(&str, Edit); 7] = [
         ("none", |_| {}),
         ("own column", |b| {
             b[1].columns[0].payload.offset = b[1].columns[3].payload.offset
@@ -3554,6 +3554,9 @@ async fn damaged_shared_timestamp_references_are_errors() {
         }),
         ("more timestamps with equal bounds", |b| {
             b[2].columns[0].payload = b[0].columns[0].payload
+        }),
+        ("unknown compression", |b| {
+            b[1].columns[0].payload.compression = 99
         }),
         ("behind the payloads", |b| {
             b[1].columns[0].payload.offset += 1 << 20
@@ -3592,14 +3595,17 @@ fn scraped_rows(series: u64, targets: u64, points: i64) -> Vec<Sample> {
         .collect()
 }
 
+#[rstest::rstest]
+// More targets than a stream keeps decoded, used again in later prefetch windows. The blocks keep
+// the first window too far from the shared timestamps to read what lies between.
+#[case(scraped_rows(400, 100, 256))]
+// Small blocks: one read could span a window, the blocks of all later ones and its timestamps.
+#[case(scraped_rows(1024, 1024, 1))]
 #[tokio::test]
-async fn full_scan_reads_shared_timestamps_once() {
+async fn full_scan_reads_payloads_once(#[case] rows: Vec<Sample>) {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    // More targets than a stream keeps decoded, used again in later prefetch windows. The blocks
-    // keep the first window too far from the shared timestamps to read what lies between.
-    let rows = scraped_rows(400, 100, 256);
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
     let (store, reads) = record_reads(store);
     let path = sample_part_path(&handle, 0);
@@ -3619,6 +3625,66 @@ async fn full_scan_reads_shared_timestamps_once() {
         .map(|(start, end)| end.min(areas.payload_end) - start)
         .sum::<u64>();
     assert_eq!(areas.payload_end - areas.payload_start, payload_bytes);
+}
+
+/// Reads a part written before encodings 10 to 12, with the timestamps in front of each block.
+#[tokio::test]
+async fn frozen_timestamps_first_part_is_readable() {
+    use crate::cache::{CacheManager, CacheStrategy};
+
+    let bytes =
+        include_bytes!("../../../../../tests/compatibility/manifest/narthex/samples-v1.part")
+            .to_vec();
+    // Series 1 and 2 have the same irregular timestamps, those of series 3 are regular.
+    let rows = (1..=3)
+        .flat_map(|id| {
+            (0..3000i64).map(move |i| {
+                let ts = i * 1000 + i64::from(id < 3 && i % 7 == 0);
+                let value = (i % 50 != 0).then_some((i as f64 / 4.0).to_bits());
+                (1, id, ts, 1, 1, value)
+            })
+        })
+        .collect::<Vec<Sample>>();
+    let store = store();
+    let file_id = FileId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
+    let handle = samples_handle(
+        RegionFileId::new(metadata().region_id, file_id),
+        smallvec::smallvec![NarthexSamplePartMeta {
+            file_size: bytes.len() as u64,
+            tail_size: part_tail_size(&bytes) as u64,
+        }],
+    );
+    store
+        .write(&sample_part_path(&handle, 0), bytes)
+        .await
+        .unwrap();
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let blocks = leaf_blocks(page);
+    assert!(blocks.len() > 3 && blocks.iter().all(|block| !block.shares_time()));
+
+    let cached = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    // The second read with caches finds the metadata pages there.
+    for cache in [None, cached.narthex_cache(), cached.narthex_cache()] {
+        let reader =
+            reader::SamplesReader::open_cached(store.clone(), handle.clone(), REGION_DIR, cache)
+                .await
+                .unwrap();
+        for (start, end) in [(None, None), (Some(500_000), Some(2_500_001))] {
+            let mut request = full_request();
+            (request.start, request.end) = (start, end);
+            let batches = reader.read(request).unwrap();
+            let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+            let expected = rows.iter().copied().filter(|row| {
+                start.is_none_or(|start| row.2 >= start) && end.is_none_or(|end| row.2 < end)
+            });
+            assert_eq!(expected.collect::<Vec<_>>(), collect_rows(&batches));
+        }
+    }
 }
 
 #[tokio::test]

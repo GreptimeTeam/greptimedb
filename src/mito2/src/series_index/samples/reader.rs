@@ -51,7 +51,7 @@ use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::cached_page::Leaf;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{
-    self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference,
+    self, Areas, Block, BlockOrder, Bounds, Column, Page, PageReference, PayloadReference,
 };
 use crate::series_index::samples::{
     CachedPage, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
@@ -1552,11 +1552,13 @@ struct ReadScratch {
     times: GroupTimes,
 }
 
-/// Shared timestamps of the current group by their stored offset. They stay until the group ends,
-/// so a scan reads each of them once. The writer bounds their stored size.
+/// Shared timestamps of the current group. They stay until the group ends, so a scan reads each of
+/// them once. The writer bounds their stored size.
+///
+/// The key is the whole reference: a block with a damaged one must not find the values of another.
 #[derive(Default)]
 struct GroupTimes {
-    values: HashMap<u64, SharedTime>,
+    values: HashMap<PayloadReference, SharedTime>,
     decoded: usize,
     reservation: Option<MemoryReservation>,
 }
@@ -1570,6 +1572,8 @@ enum SharedTime {
 impl GroupTimes {
     /// At most 64 KiB each. Other timestamps are decoded for every block.
     const MAX_DECODED: usize = 64;
+    /// Charged per entry. A map that has just grown has more than two buckets for each.
+    const ENTRY_BYTES: usize = 3 * std::mem::size_of::<(PayloadReference, SharedTime)>();
 
     fn try_reserve(&self, bytes: usize) -> bool {
         self.reservation
@@ -1578,28 +1582,35 @@ impl GroupTimes {
     }
 
     /// Copies `bytes` out of their read when the pool has room for them.
-    fn insert_stored(&mut self, offset: u64, bytes: &[u8]) {
-        if self.try_reserve(bytes.len()) {
+    fn insert_stored(&mut self, payload: PayloadReference, bytes: &[u8]) {
+        if self.try_reserve(Self::ENTRY_BYTES + bytes.len()) {
             let bytes = bytes::Bytes::copy_from_slice(bytes);
-            self.values.insert(offset, SharedTime::Stored(bytes));
+            self.values.insert(payload, SharedTime::Stored(bytes));
         }
     }
 
     /// Keeps `values`, or the `stored` bytes when enough others are decoded.
-    fn insert_decoded(&mut self, offset: u64, stored: &[u8], values: &SampleTimestamps) {
+    fn insert_decoded(
+        &mut self,
+        payload: PayloadReference,
+        stored: &[u8],
+        values: &SampleTimestamps,
+    ) {
+        let is_new = !self.values.contains_key(&payload);
+        let entry = if is_new { Self::ENTRY_BYTES } else { 0 };
         let bytes = match values {
             SampleTimestamps::Explicit(values) => values.inner().len(),
             SampleTimestamps::Regular(_) => 0,
         };
-        if self.decoded == Self::MAX_DECODED || !self.try_reserve(bytes) {
-            if !self.values.contains_key(&offset) {
-                self.insert_stored(offset, stored);
+        if self.decoded == Self::MAX_DECODED || !self.try_reserve(entry + bytes) {
+            if is_new {
+                self.insert_stored(payload, stored);
             }
             return;
         }
         self.decoded += 1;
         let decoded = SharedTime::Decoded(values.clone());
-        if let Some(SharedTime::Stored(stored)) = self.values.insert(offset, decoded)
+        if let Some(SharedTime::Stored(stored)) = self.values.insert(payload, decoded)
             && let Some(reservation) = &self.reservation
         {
             reservation.shrink(stored.len());
@@ -1607,7 +1618,8 @@ impl GroupTimes {
     }
 
     fn clear(&mut self) {
-        self.values.clear();
+        // Frees the buckets too, as they are no longer charged.
+        self.values = HashMap::new();
         self.decoded = 0;
         if let Some(reservation) = &self.reservation {
             reservation.free();
@@ -1758,7 +1770,7 @@ async fn read_block(
     let own_time = needs_time && !shared_time;
     let time_payload = block.columns[0].payload;
     let group_time = shared_time
-        .then(|| scratch.times.values.get(&time_payload.offset).cloned())
+        .then(|| scratch.times.values.get(&time_payload).cloned())
         .flatten();
     let reservation = buffers_consumer
         .zip(request.memory_pool.as_ref())
@@ -1885,10 +1897,8 @@ async fn read_block(
                 SampleTimestamps::Explicit(ScalarBuffer::from(Buffer::from_vec(decoded)))
             };
             if shared_time {
-                let offset = time_payload.offset;
-                scratch
-                    .times
-                    .insert_decoded(offset, &scratch.buffers[&offset], &values);
+                let stored = &scratch.buffers[&time_payload.offset];
+                scratch.times.insert_decoded(time_payload, stored, &values);
             }
             values
         };
@@ -2255,6 +2265,18 @@ async fn fetch_ranges(
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
+    let merge = || merge_read_ranges(ranges, max_gap);
+    fetch_merged_ranges(reader, ranges, merge, reservation, metrics).await
+}
+
+/// Fetches sorted `ranges` with the reads that `merge` returns. Each range lies inside one read.
+async fn fetch_merged_ranges(
+    reader: &PartArea,
+    ranges: &[Range<u64>],
+    merge: impl FnOnce() -> Vec<Range<u64>>,
+    reservation: Option<&MemoryReservation>,
+    metrics: &mut SamplesReadMetrics,
+) -> Result<Vec<bytes::Bytes>> {
     metrics.column_ranges += ranges.len() as u64;
     metrics.requested_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
     if ranges.is_empty() {
@@ -2275,7 +2297,7 @@ async fn fetch_ranges(
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
-    let merged = merge_read_ranges(ranges, max_gap);
+    let merged = merge();
     metrics.payload_reads += 1;
     let fetched = reader
         .reader
@@ -2361,13 +2383,17 @@ fn merge_read_ranges(ranges: &[Range<u64>], max_gap: u64) -> Vec<Range<u64>> {
 fn merge_read_ranges_into(ranges: &[Range<u64>], merged: &mut Vec<Range<u64>>, max_gap: u64) {
     merged.clear();
     for range in ranges {
-        if let Some(previous) = merged.last_mut()
-            && can_merge_ranges(previous, range, max_gap)
-        {
-            previous.end = range.end;
-        } else {
-            merged.push(range.clone());
-        }
+        push_read_range(merged, range, max_gap);
+    }
+}
+
+fn push_read_range(merged: &mut Vec<Range<u64>>, range: &Range<u64>, max_gap: u64) {
+    if let Some(previous) = merged.last_mut()
+        && can_merge_ranges(previous, range, max_gap)
+    {
+        previous.end = range.end;
+    } else {
+        merged.push(range.clone());
     }
 }
 
@@ -2552,7 +2578,7 @@ async fn prefetch_blocks(
         let time = &block.columns[0].payload;
         let new_time = needs_time
             && block.shares_time()
-            && !times.values.contains_key(&time.offset)
+            && !times.values.contains_key(time)
             && !shared_times.contains_key(&time.offset);
         let time_bytes = if new_time { time.stored as usize } else { 0 };
         if next_size.bytes + shared_bytes + time_bytes > MAX_READ_BYTES as usize {
@@ -2561,7 +2587,7 @@ async fn prefetch_blocks(
         }
         if new_time {
             time.validate(areas.payload_start, areas.payload_end, false)?;
-            shared_times.insert(time.offset, time.end()?);
+            shared_times.insert(time.offset, *time);
             shared_bytes += time_bytes;
         }
         size = next_size;
@@ -2588,21 +2614,29 @@ async fn prefetch_blocks(
         .as_ref()
         .map(|pool| MemoryConsumer::new("ColumnarSamplesPrefetch").register(pool));
     let own_ranges = ranges.len();
-    ranges.extend(shared_times.into_iter().map(|(start, end)| start..end));
+    for time in shared_times.values() {
+        ranges.push(time.offset..time.end()?);
+    }
     // The leaf validates nonempty payloads in offset order across its blocks.
     // Selecting projected columns retains that order. Shared timestamps follow all blocks.
     require(
         ranges.is_sorted_by(|a, b| a.end <= b.start),
         "sample payload ranges overlap",
     )?;
+    let mut merged = merge_read_ranges(&ranges[..own_ranges], max_gap);
+    // Later windows of a full scan read the blocks between this one and the shared timestamps, so
+    // only a small gap is worth reading twice.
+    let mut gap = max_gap.min(MAX_READ_GAP);
     for range in &ranges[own_ranges..] {
-        size.push(range.clone(), max_gap);
+        push_read_range(&mut merged, range, gap);
+        gap = max_gap;
     }
+    let read_bytes = merged.iter().map(|r| r.end - r.start).sum::<u64>() as usize;
     // Include aligned payload buffers in the optional read-ahead reservation.
     if let Some(reservation) = &reservation
         && reservation
             .try_grow(
-                2 * size.bytes
+                2 * read_bytes
                     + ranges.len() * 256
                     + plans.capacity() * std::mem::size_of::<PrefetchedBlock>(),
             )
@@ -2616,16 +2650,16 @@ async fn prefetch_blocks(
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
-        fetch_ranges(reader, &ranges, max_gap, reservation.as_ref(), metrics).await?
+        fetch_merged_ranges(reader, &ranges, || merged, reservation.as_ref(), metrics).await?
     };
-    let mut fetched = ranges.into_iter().map(|range| range.start).zip(fetched);
-    let buffers = fetched
-        .by_ref()
-        .take(own_ranges)
-        .map(|(offset, bytes)| (offset, Some(bytes)))
+    let mut fetched = fetched.into_iter();
+    let buffers = ranges[..own_ranges]
+        .iter()
+        .zip(fetched.by_ref())
+        .map(|(range, bytes)| (range.start, Some(bytes)))
         .collect();
-    for (offset, bytes) in fetched {
-        times.insert_stored(offset, &bytes);
+    for (time, bytes) in shared_times.into_values().zip(fetched) {
+        times.insert_stored(time, &bytes);
     }
     Ok(PrefetchedBlocks {
         end,
@@ -2681,7 +2715,7 @@ mod tests {
         let column = |role, id, offset| Column {
             role,
             id,
-            payload: metadata::PayloadReference {
+            payload: PayloadReference {
                 offset,
                 stored: 8,
                 decoded: 8,
@@ -2723,6 +2757,33 @@ mod tests {
                 assert!(selected.next().is_none());
             }
         }
+    }
+
+    #[test]
+    fn group_times_charge_their_map() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut times = GroupTimes {
+            reservation: Some(MemoryConsumer::new("test").register(&pool)),
+            ..Default::default()
+        };
+        let regular = SampleTimestamps::Regular(codec::decode_regular_time(&[0; 16], 1).unwrap());
+        for offset in 0..1000 {
+            let payload = PayloadReference {
+                offset,
+                stored: 16,
+                decoded: 16,
+                encoding: 1,
+                compression: 0,
+            };
+            times.insert_decoded(payload, &[0; 16], &regular);
+        }
+        assert_eq!(1000, times.values.len());
+        let entry = std::mem::size_of::<(PayloadReference, SharedTime)>();
+        assert!(pool.reserved() > times.values.capacity() * entry);
+        times.clear();
+        assert_eq!((0, 0), (pool.reserved(), times.values.capacity()));
     }
 
     #[test]

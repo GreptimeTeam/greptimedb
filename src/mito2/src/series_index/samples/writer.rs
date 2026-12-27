@@ -245,7 +245,7 @@ struct SharedTimes {
 }
 
 impl SharedTimes {
-    /// Irregular timestamps repeat too rarely to buffer more of them.
+    /// Irregular timestamps repeat too rarely to buffer more of them. The last chunk may exceed it.
     const LIMIT: usize = 1024 * 1024;
     /// Added to offsets in `encoded` until the group is written.
     const PENDING: u64 = 1 << 63;

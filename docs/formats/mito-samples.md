@@ -147,7 +147,7 @@ Blocks of a group with equal timestamps reference one timestamp chunk, which lie
 behind the chunks of all blocks and before `payload_end`. A block uses a shared
 chunk when its timestamp offset is larger than the offset of its next column.
 Otherwise its timestamps precede its other columns, as in files of older versions
-and in groups with more than 1 MiB of distinct timestamp chunks. The other columns
+and in groups with more than about 1 MiB of distinct timestamp chunks. The other columns
 of a block are contiguous and follow the order of the blocks.
 
 Legacy `series_blocks` descriptors include a key offset (u64) and length (u32)

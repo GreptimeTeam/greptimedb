@@ -151,6 +151,9 @@ series JSON written by mito2. The samples tests also verify descriptor ownership
 `frozen_grid_time_bytes` those of timestamp encoding 11. Binaries that predate
 encodings 10 to 12 cannot read blocks that use them or shared timestamp chunks, so
 downgrading below them is not supported.
+`frozen_timestamps_first_part_is_readable` opens a complete samples part written by
+`0a2b405d2a`, before these encodings, with the timestamps in front of each block. It
+reads all rows and a time range, with and without cached metadata pages.
 `narthex_id_layout_and_legacy_selection` checks the dense and IPC ID-only descriptors,
 verifies that neither layout writes key frames, and reads legacy samples after
 corrupting only their key frames.
