@@ -1225,8 +1225,18 @@ pub(crate) async fn write_bulk_series(
         Some(guard),
     )
     .await?;
+    // Every write decision is made, so the final file range is known before the
+    // index opens a write stream: a stream that could not publish would only
+    // reserve staging slots. `finish` still checks the range as a backstop.
+    let range = if selection.covers_bucket() {
+        selection
+            .bounds()
+            .map_or(time_range, |bounds| bounds.union(time_range))
+    } else {
+        time_range
+    };
     #[cfg(feature = "enterprise")]
-    index.set_remote_write(remote_write, None);
+    index.set_remote_write(remote_write.filter(|ctx| ctx.matches_window(range.1)), None);
     let written = if all_tight {
         index.writer.append_blocks(series).await
     } else if all_cover {
@@ -1240,13 +1250,6 @@ pub(crate) async fn write_bulk_series(
     if let Err(error) = written {
         return Err(abort_narthex_write(index.writer, error).await);
     }
-    let range = if selection.covers_bucket() {
-        selection
-            .bounds()
-            .map_or(time_range, |bounds| bounds.union(time_range))
-    } else {
-        time_range
-    };
     let series_index = index.finish(range).await?;
     if let Some(role) = role {
         crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL

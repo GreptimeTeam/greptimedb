@@ -34,6 +34,8 @@ use store_api::storage::{FileId, RegionId};
 use super::metadata::{Bounds, Group, HEADER_SIZE, Page, PayloadReference, TAIL_TRAILER_SIZE};
 use super::*;
 #[cfg(feature = "enterprise")]
+use crate::cache::columnar::SliceKind;
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::CacheSlice;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
@@ -257,6 +259,108 @@ async fn bulk_series_rewrites_a_mixed_part() {
             tsid: 12
         }],
         delta.tight()
+    );
+}
+
+/// A staged bulk part shorter than the encoder announced fails its upload before the
+/// object becomes authoritative, and nothing reaches the shared cache.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn bulk_upload_rejects_a_short_staged_part() {
+    use crate::cache::file_cache::{FileType, IndexKey};
+    use crate::cache::remote_cache::RemoteWriteContext;
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
+    use crate::test_util::TestEnv;
+
+    let env = TestEnv::new().await;
+    let metadata = metadata();
+    let rows = [(1, 1, 1_000, 1, 1, Some(1))];
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch(&metadata, &rows, true)).unwrap();
+    let part = writer.finish_memory().unwrap();
+    assert_eq!(1, part.parts().len());
+    let expected = part.parts()[0].bytes.len() as u64;
+    let key = IndexKey::new(metadata.region_id, part.file_id(), FileType::Samples(0));
+
+    // Only the staged object of this key is shortened; any other stat stays untouched.
+    let local = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+    let truncating = local.clone();
+    let filename = key.to_string();
+    let layer = MockLayerBuilder::default()
+        .stat_interceptor(Arc::new(move |path: &str| {
+            let truncate = path.ends_with(&filename);
+            let store = truncating.clone();
+            let path = path.to_string();
+            Box::pin(async move {
+                if truncate {
+                    store
+                        .write(&path, bytes::Bytes::from_static(b"short"))
+                        .await
+                        .unwrap();
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        }))
+        .build()
+        .unwrap();
+    let write_cache = env
+        .create_write_cache(
+            local.clone().layer(layer),
+            common_base::readable_size::ReadableSize::mb(8),
+        )
+        .await;
+    let cache_path = write_cache.file_cache().cache_file_path(key);
+
+    // The shared cache authorizes this file's window, so the part is offered to it too.
+    let end = common_time::Timestamp::new_millisecond(59_999);
+    let memory = Arc::new(InMemoryRemoteCache::default());
+    let ctx = RemoteWriteContext::for_narthex_at(memory.clone(), None, metadata.region_id, 60, end)
+        .unwrap();
+    let remote = store();
+    let prefix = location::narthex_samples_dir(REGION_DIR, part.file_id());
+    let error = part
+        .upload(
+            &remote,
+            &prefix,
+            metadata.region_id,
+            Some(write_cache.as_ref()),
+            false,
+            Some(bulk::NarthexPartWriteThrough {
+                ctx: &ctx,
+                file_time_end: end,
+            }),
+        )
+        .await
+        .expect_err("a short staged part must fail its upload");
+    match error {
+        crate::error::Error::Upload { error, .. } => {
+            assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
+            assert!(
+                error.to_string().contains(&format!("5 of {expected}")),
+                "{error}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // The shared copy was offered, then settled without finishing, and nothing was shared.
+    assert!(
+        memory.opened_streams() > 0,
+        "the upload must offer the part to the cache"
+    );
+    memory.assert_nothing_published().await;
+    assert!(
+        memory
+            .streams()
+            .iter()
+            .all(|stream| finished_size(stream).is_none()),
+        "an unverified part must never finish its shared copy"
+    );
+    let path = location::narthex_part_path(&prefix, 0, "samples");
+    assert!(!remote.exists(&path).await.unwrap());
+    assert!(!write_cache.file_cache().contains_key(&key));
+    assert!(
+        !local.exists(&cache_path).await.unwrap(),
+        "the known-bad staged copy is gone"
     );
 }
 
@@ -4597,6 +4701,52 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
     assert_eq!(0, pool.reserved());
 }
 
+/// The pieces of `range` under the fixed boundary table a reader used to build per
+/// stream: the header, then the data and index area of every group, then the tail.
+#[cfg(feature = "enterprise")]
+fn table_pieces(
+    groups: &[Group],
+    tail_start: u64,
+    range: std::ops::Range<u64>,
+) -> Vec<(SliceKind, std::ops::Range<u64>)> {
+    let mut spans = vec![(0, SliceKind::Metadata)];
+    for group in groups {
+        spans.push((group.start, SliceKind::Data));
+        spans.push((group.payload_end, SliceKind::Index));
+    }
+    spans.push((tail_start, SliceKind::Metadata));
+    let mut pieces = Vec::new();
+    let mut index = spans.partition_point(|(start, _)| *start <= range.start);
+    let mut position = range.start;
+    while position < range.end {
+        let kind = spans[index - 1].1;
+        let end = spans
+            .get(index)
+            .map_or(range.end, |(next, _)| (*next).min(range.end));
+        pieces.push((kind, position..end));
+        position = end;
+        index += 1;
+    }
+    pieces
+}
+
+/// The purpose and range of every slice a part read asked the shared cache for.
+#[cfg(feature = "enterprise")]
+fn slice_pieces(slices: &[CacheSlice]) -> Vec<(SliceKind, std::ops::Range<u64>)> {
+    slices
+        .iter()
+        .map(|slice| match slice {
+            CacheSlice::Metadata(Some(range)) => (SliceKind::Metadata, range.clone()),
+            CacheSlice::Index(range) => (SliceKind::Index, range.clone()),
+            CacheSlice::Data(Some(range)) => (SliceKind::Data, range.clone()),
+            // A part read always names its range; only a whole-object read omits it.
+            CacheSlice::Metadata(None) | CacheSlice::Data(None) => {
+                panic!("a part read names its range")
+            }
+        })
+        .collect()
+}
+
 /// A scanner with no local write cache reads an IPC part from the shared cache
 /// alone, asking for one slice per purpose and never touching the store.
 #[cfg(feature = "enterprise")]
@@ -4629,6 +4779,8 @@ async fn remote_only_scan_reads_ipc_parts_through_the_shared_cache() {
     );
     let path = sample_part_path(&handle, 0);
     let bytes = store.read(&path).await.unwrap().to_bytes();
+    let groups = part_groups(&bytes);
+    let tail_start = bytes.len() as u64 - part_tail_size(&bytes) as u64;
 
     let remote = Arc::new(InMemoryRemoteCache::default());
     let object = test_narthex_object(&path, bytes.len() as u64, ObjectKind::NarthexSamples);
@@ -4669,6 +4821,129 @@ async fn remote_only_scan_reads_ipc_parts_through_the_shared_cache() {
     assert!(slices.iter().any(|s| matches!(s, CacheSlice::Metadata(_))));
     assert!(slices.iter().any(|s| matches!(s, CacheSlice::Data(_))));
     assert!(slices.iter().any(|s| matches!(s, CacheSlice::Index(_))));
+    // Every read of this multi-ID scan is classified from the shared groups alone,
+    // so it splits exactly where the fixed per-stream table used to split it.
+    for read in remote.reads() {
+        let pieces = slice_pieces(&read.slices);
+        let range = pieces
+            .first()
+            .expect("a read never asks for nothing")
+            .1
+            .start..pieces.last().unwrap().1.end;
+        assert_eq!(
+            pieces,
+            table_pieces(&groups, tail_start, range),
+            "{:?}",
+            read.slices
+        );
+    }
+}
+
+/// A multi-ID read has no per-stream group subset, so it classifies against the shared
+/// group list. Every read still splits where the fixed table split and returns the bytes
+/// the store holds.
+#[cfg(feature = "enterprise")]
+#[tokio::test]
+async fn multi_id_reads_split_on_the_shared_group_boundaries() {
+    use crate::cache::columnar::{
+        NarthexCache, NarthexPartKey, ObjectReader, PartArea, SliceSpans,
+    };
+    use crate::cache::file_cache::FileType;
+    use crate::cache::remote_cache::{ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    let store = store();
+    let (m, handle, bytes, groups, _, _) = ipc_point_fixture(&store).await;
+    let path = sample_part_path(&handle, 0);
+    let len = bytes.len() as u64;
+    let tail_size = part_tail_size(&bytes) as u64;
+    let tail_start = len - tail_size;
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    let object = test_narthex_object(&path, len, ObjectKind::NarthexSamples);
+    remote.insert(&object, bytes.clone());
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote.clone()),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(m.region_id),
+        },
+    );
+    let (store, reads) = record_reads(store);
+    let reader = ObjectReader::open(
+        cache.as_ref(),
+        Some(&handle),
+        FileType::Samples(0),
+        &store,
+        &path,
+        len,
+    )
+    .await
+    .unwrap();
+    let area = PartArea::with_spans(
+        reader,
+        cache,
+        NarthexPartKey {
+            samples_location: None,
+            generation: handle.file_id().file_id(),
+            part_id: 0,
+        },
+        0..len,
+        SliceSpans::Groups(Arc::new(groups.clone())),
+    );
+
+    // Every group and part boundary, so most reads cross one.
+    let mut offsets = vec![0, 1, HEADER_SIZE - 1, HEADER_SIZE, tail_start, len];
+    for group in &groups {
+        offsets.extend([
+            group.start,
+            group.payload_end,
+            group.root.payload.end().unwrap(),
+        ]);
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    for &start in &offsets {
+        for &end in offsets.iter().filter(|&&end| end > start) {
+            let taken = remote.reads().len();
+            assert_eq!(
+                area.read(start..end).await.unwrap(),
+                bytes.slice(start as usize..end as usize),
+                "{start}..{end}"
+            );
+            let recorded = remote.reads();
+            assert_eq!(recorded.len(), taken + 1, "{start}..{end}");
+            assert_eq!(
+                slice_pieces(&recorded[taken].slices),
+                table_pieces(&groups, tail_start, start..end),
+                "{start}..{end}"
+            );
+        }
+    }
+    assert!(
+        reads.take().is_empty(),
+        "a full shared-cache hit must not read the object store"
+    );
+
+    // Several ranges in one request keep their own bytes and their request order.
+    let ranges = vec![
+        groups[1].start..groups[2].payload_end,
+        tail_start..len,
+        groups[0].start..groups[0].payload_end,
+    ];
+    let taken = remote.reads().len();
+    let fetched = area.fetch(ranges.clone()).await.unwrap();
+    for (part, range) in fetched.iter().zip(&ranges) {
+        assert_eq!(*part, bytes.slice(range.start as usize..range.end as usize));
+    }
+    let recorded = remote.reads();
+    assert_eq!(recorded.len(), taken + 1);
+    let expected = ranges
+        .iter()
+        .flat_map(|range| table_pieces(&groups, tail_start, range.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(slice_pieces(&recorded[taken].slices), expected);
 }
 
 /// Scan partitions select different series from the same small IPC page.
@@ -4992,6 +5267,213 @@ async fn ipc_point_read_skips_an_invalid_unvisited_directory_entry() {
         .await
         .expect_err("the full directory must reject the invalid entry");
     assert!(error.to_string().contains("sample group"), "{error}");
+}
+
+/// One damaged directory entry of a samples part.
+#[cfg(feature = "enterprise")]
+#[derive(Clone, Copy, Debug)]
+enum DamagedEntry {
+    /// The payload reference points past `u64::MAX`.
+    PayloadOffset,
+    /// The group depth is not a metadata page depth.
+    Depth,
+}
+
+#[cfg(feature = "enterprise")]
+impl DamagedEntry {
+    /// Returns `bytes` with one directory entry of `group` damaged.
+    fn apply(self, bytes: &bytes::Bytes, group: usize) -> Vec<u8> {
+        use super::metadata::GROUP_BYTES;
+
+        let entry = bytes.len() - part_tail_size(bytes) + group * GROUP_BYTES;
+        let mut damaged = bytes.to_vec();
+        match self {
+            // Keep the nonzero length: only the reference itself becomes invalid.
+            Self::PayloadOffset => {
+                damaged[entry + 40..entry + 48].copy_from_slice(&u64::MAX.to_le_bytes())
+            }
+            Self::Depth => damaged[entry + 64..entry + 68].fill(0),
+        }
+        damaged
+    }
+
+    /// Failure a full scan reports. A damaged reference already fails while decoding the
+    /// entry, before the group boundaries are checked.
+    fn full_scan_error(self) -> &'static str {
+        match self {
+            Self::PayloadOffset => "sample payload offset overflow",
+            Self::Depth => "sample group",
+        }
+    }
+}
+
+/// A point read whose page spans a damaged neighbour still returns the selected series,
+/// with and without a shared route, while a full scan still rejects the directory.
+#[cfg(feature = "enterprise")]
+#[rstest::rstest]
+#[case::bad_payload_offset(DamagedEntry::PayloadOffset, false)]
+#[case::bad_depth(DamagedEntry::Depth, true)]
+#[tokio::test]
+async fn ipc_point_read_survives_a_damaged_neighbour_entry(
+    #[case] damage: DamagedEntry,
+    // A whole-part page makes the aligned read classify the damaged neighbour too.
+    #[case] page_cache: bool,
+) {
+    use crate::cache::columnar::NarthexCache;
+    use crate::cache::remote_cache::{ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+    use crate::cache::{CacheManager, CacheStrategy};
+
+    let store = store();
+    let (m, handle, bytes, groups, target, expected_rows) = ipc_point_fixture(&store).await;
+    let path = sample_part_path(&handle, 0);
+    let len = bytes.len() as u64;
+    // The third group is a neighbour of the selected one.
+    assert_ne!(groups[2].root.bounds.first, target);
+    let damaged = damage.apply(&bytes, 2);
+    let handle = rewrite_part(&store, handle, damaged.clone()).await;
+
+    // Without a route the reader classifies nothing.
+    let plain = reader::SamplesReader::open(store.clone(), handle.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    let mut request = full_request();
+    request.selection = select_ids(target.table_id, [target.tsid]);
+    let rows = plain
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&rows), expected_rows, "{damage:?}");
+
+    let cache = page_cache.then(|| {
+        let manager = CacheManager::builder()
+            .sst_meta_cache_size(1024 * 1024)
+            .build_with_page_cache(1024 * 1024, len);
+        CacheStrategy::EnableAll(Arc::new(manager)).narthex_cache()
+    });
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    let object = test_narthex_object(&path, len, ObjectKind::NarthexSamples);
+    remote.insert(&object, bytes::Bytes::from(damaged));
+    let cache = NarthexCache::with_remote(
+        cache.flatten(),
+        Some(remote),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(m.region_id),
+        },
+    );
+    let reader = reader::SamplesReader::open_cached(store, handle, REGION_DIR, cache)
+        .await
+        .unwrap();
+    let mut request = full_request();
+    request.selection = select_ids(target.table_id, [target.tsid]);
+    let rows = reader
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&rows),
+        expected_rows,
+        "{damage:?} through a shared route"
+    );
+    let error = reader
+        .read(full_request())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .expect_err("a full scan must reject the damaged directory");
+    // The metadata cache wraps loader failures in `LoadSstMeta`.
+    let cause = match &error {
+        crate::error::Error::LoadSstMeta { source, .. } => source.as_ref(),
+        other => other,
+    };
+    assert!(
+        cause.to_string().contains(damage.full_scan_error()),
+        "{error:?}"
+    );
+}
+
+/// A directory the classifier cannot read costs only the classification: the request is
+/// served directly, in order, duplicates and empty ranges included.
+#[cfg(feature = "enterprise")]
+#[rstest::rstest]
+#[case::bad_payload_offset(DamagedEntry::PayloadOffset)]
+#[case::bad_depth(DamagedEntry::Depth)]
+#[tokio::test]
+async fn unreadable_directory_falls_back_to_direct_reads(#[case] damage: DamagedEntry) {
+    use crate::cache::columnar::{
+        NarthexCache, NarthexPartKey, ObjectReader, PartArea, SliceSpans,
+    };
+    use crate::cache::file_cache::FileType;
+    use crate::cache::remote_cache::{ObjectKind, RemoteReadContext};
+    use crate::cache::test_util::{InMemoryRemoteCache, test_narthex_object};
+
+    let store = store();
+    let (m, handle, bytes, _, _, _) = ipc_point_fixture(&store).await;
+    let len = bytes.len() as u64;
+    let tail_start = len - part_tail_size(&bytes) as u64;
+    let manifest = manifest(&store, &handle).await;
+    let damaged = damage.apply(&bytes, 2);
+    let (directory, _) = metadata::decode_part_tail(&damaged[tail_start as usize..]).unwrap();
+    let index = metadata::PartTailIndex::new(
+        bytes::Bytes::copy_from_slice(directory),
+        tail_start,
+        &manifest.files[0],
+    )
+    .unwrap();
+    // The cache holds other bytes, so serving a classified piece from it would show.
+    let remote = Arc::new(InMemoryRemoteCache::default());
+    let path = sample_part_path(&handle, 0);
+    let object = test_narthex_object(&path, len, ObjectKind::NarthexSamples);
+    remote.insert(&object, bytes::Bytes::from(vec![0; len as usize]));
+    let cache = NarthexCache::with_remote(
+        None,
+        Some(remote.clone()),
+        RemoteReadContext {
+            storage_name: None,
+            time_window_size: Some(60),
+            logical_region_id: Some(m.region_id),
+        },
+    );
+    let reader = ObjectReader::open(
+        cache.as_ref(),
+        Some(&handle),
+        FileType::Samples(0),
+        &store,
+        &path,
+        len,
+    )
+    .await
+    .unwrap();
+    let area = PartArea::with_spans(
+        reader,
+        cache,
+        NarthexPartKey {
+            samples_location: None,
+            generation: handle.file_id().file_id(),
+            part_id: 0,
+        },
+        0..len,
+        SliceSpans::Directory(index),
+    );
+
+    // The tail classifies without a search, the next range crosses the damaged entry.
+    let ranges = vec![tail_start..len, 0..tail_start, tail_start..len, 0..0];
+    let fetched = area.fetch(ranges.clone()).await.unwrap();
+    let expected = ranges
+        .iter()
+        .map(|range| bytes.slice(range.start as usize..range.end as usize))
+        .collect::<Vec<_>>();
+    assert_eq!(fetched, expected, "{damage:?}");
+    assert!(
+        remote.reads().is_empty(),
+        "a fallback must not consult the shared cache"
+    );
 }
 
 /// Narthex readers pin the samples SST until the stream is dropped.

@@ -133,6 +133,23 @@ pub trait RemoteCache: Send + Sync + 'static {
     /// The receiver publishes the object only after a valid
     /// [WriteFrame::Finish] and a normally ended stream.
     async fn put_object(&self, obj: &CacheObject<'_>, frames: BoxWriteFrameStream);
+
+    /// Notes that the writer opened a write stream for `object`.
+    ///
+    /// The writer calls this synchronously on its own thread, before the task that
+    /// forwards the stream is spawned, so an observer sees an opened stream without
+    /// waiting for any task to run. [`Self::note_write_stream_closed`] reports the
+    /// matching end. Production caches ignore both; a test double pairs them to know
+    /// that no opened stream can still publish.
+    fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {}
+
+    /// Notes that the forwarding task of `object` ended, whatever ended it.
+    ///
+    /// The task reports this exactly once on every exit path: a normal end, an
+    /// upstream error, a cancellation, or a panic while unwinding. Together with the
+    /// [`Self::note_write_stream_opened`] call that preceded the spawn, the pair tells
+    /// an observer that no stream of this object can publish anymore.
+    fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {}
 }
 
 /// Shared handle of a [RemoteCache].

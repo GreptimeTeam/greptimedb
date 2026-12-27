@@ -237,6 +237,10 @@ pub(crate) struct InMemoryRemoteCache {
     hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// Write streams that have not returned yet.
     inflight: Arc<AtomicUsize>,
+    /// Write streams the writer opened, counted before any task was spawned.
+    opened_streams: AtomicUsize,
+    /// Opened write streams whose forwarding task has ended.
+    settled_streams: AtomicUsize,
 }
 
 /// One batch read the cache was asked to answer.
@@ -259,6 +263,8 @@ impl Default for InMemoryRemoteCache {
             hits: AtomicUsize::new(0),
             hold: Mutex::new(None),
             inflight: Arc::new(AtomicUsize::new(0)),
+            opened_streams: AtomicUsize::new(0),
+            settled_streams: AtomicUsize::new(0),
         }
     }
 }
@@ -295,6 +301,11 @@ impl InMemoryRemoteCache {
     /// Returns the frames of every opened write stream.
     pub(crate) fn streams(&self) -> Vec<Vec<WriteFrame>> {
         self.streams.lock().unwrap().clone()
+    }
+
+    /// Drops the recorded frames, releasing the bytes they still hold.
+    pub(crate) fn clear_streams(&self) {
+        self.streams.lock().unwrap().clear();
     }
 
     /// Holds the next write stream until the returned sender fires.
@@ -337,6 +348,16 @@ impl InMemoryRemoteCache {
         self.inflight.load(Ordering::Relaxed)
     }
 
+    /// Returns how many write streams the writer opened.
+    pub(crate) fn opened_streams(&self) -> usize {
+        self.opened_streams.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many of the opened write streams have ended.
+    pub(crate) fn settled_streams(&self) -> usize {
+        self.settled_streams.load(Ordering::Relaxed)
+    }
+
     /// Waits until at least `streams` write streams have completed.
     pub(crate) async fn wait_streams(&self, streams: usize) -> Vec<Vec<WriteFrame>> {
         self.wait_until(
@@ -361,11 +382,16 @@ impl InMemoryRemoteCache {
 
     /// Asserts that nothing was published.
     ///
-    /// Publication only follows a `Finish` frame, so waiting for every write
-    /// stream to return makes a later publication impossible instead of racing
-    /// a fixed delay.
+    /// `opened` is counted synchronously on the writer's thread before its task is
+    /// spawned, while `settled` is counted at the end of that task. A task that has
+    /// not been polled yet therefore keeps the two counts apart, so waiting for them
+    /// to meet cannot observe a stream that could still publish.
     pub(crate) async fn assert_nothing_published(&self) {
-        self.wait_idle().await;
+        self.wait_until(
+            || self.settled_streams() == self.opened_streams(),
+            "every opened write stream to end",
+        )
+        .await;
         assert!(self.published().is_empty(), "nothing may be published");
     }
 
@@ -512,6 +538,14 @@ impl RemoteCache for InMemoryRemoteCache {
         // Recorded last, so a test that waits for the stream also sees the
         // published object.
         self.streams.lock().unwrap().push(recorded);
+    }
+
+    fn note_write_stream_opened(&self, _object: &CacheObject<'_>) {
+        self.opened_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_write_stream_closed(&self, _object: &CacheObject<'_>) {
+        self.settled_streams.fetch_add(1, Ordering::Relaxed);
     }
 }
 

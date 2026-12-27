@@ -1571,6 +1571,7 @@ impl IndexBuildTask {
                     UploadOptions {
                         op_type: OperationType::Compact,
                         write_buffer_size: crate::sst::DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await

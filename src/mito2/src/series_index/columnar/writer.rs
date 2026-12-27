@@ -511,7 +511,9 @@ impl ColumnarWriter {
             extension_size: 0,
         };
         self.outputs.write(trailer.encode().into()).await?;
-        self.outputs.close(FileType::Series(part_id)).await?;
+        self.outputs
+            .close(FileType::Series(part_id), file_length)
+            .await?;
         self.parts[part_id as usize].file_size = file_length;
         self.position = 0;
         self.part_rows = 0;

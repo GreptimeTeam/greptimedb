@@ -645,7 +645,9 @@ impl SamplesFormatReader for SamplesReader {
                     } else if point.is_some() {
                         SliceSpans::Directory(directory.clone())
                     } else {
-                        SliceSpans::samples(&groups, meta.file_size, meta.tail_size)
+                        // Every stream of a multi-ID scan sees the same groups, so it
+                        // classifies against the shared list instead of building a table.
+                        SliceSpans::Groups(groups.clone())
                     };
                     let area = PartArea::with_spans(
                         reader.clone(),

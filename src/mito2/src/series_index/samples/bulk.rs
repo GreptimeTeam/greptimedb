@@ -155,6 +155,8 @@ impl NarthexBulkPart {
                         UploadOptions {
                             op_type: OperationType::Flush,
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                            // The staged copy of this resident part is exactly these bytes.
+                            expected_size: Some(bytes.len() as u64),
                         },
                     )
                     .await?;

@@ -124,7 +124,11 @@ impl Outputs {
             .context(OpenDalSnafu)?;
         Ok(())
     }
-    pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
+    /// Closes the open output and uploads it when this output stages one.
+    ///
+    /// `expected_size` is the length the encoder announced for the part; the upload
+    /// refuses a staged file of any other length.
+    pub(super) async fn close(&mut self, kind: FileType, expected_size: u64) -> Result<()> {
         let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.close));
         let file = self
             .active
@@ -139,7 +143,7 @@ impl Outputs {
         file.writer = None;
         if let Some(upload) = &mut self.upload {
             let path = file.path.strip_prefix(WriteCache::NARTHEX_STAGE).unwrap();
-            upload.upload_closed(path, kind).await?;
+            upload.upload_closed(path, kind, expected_size).await?;
         }
         self.active = None;
         Ok(())
@@ -302,7 +306,11 @@ mod tests {
         ];
         outputs.write(Buffer::from(columns)).await.unwrap();
         outputs.write(vec![7].into()).await.unwrap();
-        outputs.close(FileType::Series(0)).await.unwrap();
+        // No upload is staged here, so only the encoder length is reported.
+        outputs
+            .close(FileType::Series(0), (chunk + 4) as u64)
+            .await
+            .unwrap();
         outputs.commit().await;
 
         let bytes = store.read("series").await.unwrap().to_vec();
@@ -322,7 +330,7 @@ mod tests {
         tokio::spawn(async move {
             outputs.open("series".into()).await.unwrap();
             outputs.write(vec![1].into()).await.unwrap();
-            outputs.close(FileType::Series(0)).await.unwrap();
+            outputs.close(FileType::Series(0), 1).await.unwrap();
             outputs.commit().await;
         })
         .await
@@ -371,7 +379,7 @@ mod tests {
                     .write(vec![0; DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize + 1].into())
                     .await
             } else {
-                outputs.close(FileType::Series(0)).await
+                outputs.close(FileType::Series(0), 0).await
             };
             assert!(result.is_err());
             let counter = if fail_write {
@@ -398,7 +406,7 @@ mod tests {
         let mut outputs = Outputs::new(store.clone());
         outputs.open(format!("{dir}part-0.series")).await.unwrap();
         outputs.write(vec![1, 2, 3].into()).await.unwrap();
-        outputs.close(FileType::Series(0)).await.unwrap();
+        outputs.close(FileType::Series(0), 3).await.unwrap();
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();
         assert!(!root.path().join(&dir).exists());

@@ -155,7 +155,7 @@ impl Destination {
     async fn close(&mut self, part_id: u32, file_size: u64, tail_size: u64) -> Result<()> {
         match self {
             Self::Store { outputs, parts } => {
-                outputs.close(FileType::Samples(part_id)).await?;
+                outputs.close(FileType::Samples(part_id), file_size).await?;
                 parts.push(NarthexSamplePartMeta {
                     file_size,
                     tail_size,

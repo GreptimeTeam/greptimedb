@@ -30,15 +30,48 @@ use store_api::storage::RegionId;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteWriteContext, WriteFrame};
+use crate::cache::remote_cache::{
+    ObjectKind, RemoteCacheRef, RemoteObjectInfo, RemoteWriteContext, WriteFrame,
+};
 use crate::cache::window::align_window_start;
 
 /// One queue slot per producer write, even for a segmented columnar buffer.
 /// The consumer expands the segments without copying or reserving a slot per column.
 enum PendingFrame {
     Chunk(Buffer),
-    Resident(Bytes, SemaphorePermit<'static>),
+    /// An encoded part whose bytes own their admission charge.
+    Resident(Bytes),
     Finish(u64),
+}
+
+/// Bytes the shared cache may hold for one encoded bulk part.
+///
+/// Reserving the budget here ties the admission charge to the buffer: every clone and
+/// slice of the bytes keeps it, and the charge ends with the last of them - which may be
+/// after the plugin finished the stream. The part's own reference stays independent.
+struct ResidentSamples {
+    bytes: Bytes,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl ResidentSamples {
+    /// Returns `bytes` as a shared buffer charged to `budget`, or `None` when the budget
+    /// cannot take them.
+    fn reserve(budget: &'static Semaphore, bytes: &Bytes) -> Option<Bytes> {
+        let permit = budget
+            .try_acquire_many(u32::try_from(bytes.len()).ok()?)
+            .ok()?;
+        Some(Bytes::from_owner(Self {
+            bytes: bytes.clone(),
+            _permit: permit,
+        }))
+    }
+}
+
+impl AsRef<[u8]> for ResidentSamples {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 struct BypassState {
@@ -49,6 +82,25 @@ struct BypassState {
     /// Whether a Finish frame was queued, which hands the stream to the receiver.
     finished: bool,
 }
+
+/// Reports the end of one bypass stream to the shared cache.
+///
+/// The task owns it from before it is first polled until it ends, so a normal end,
+/// an upstream error, a cancellation and a panic all report exactly one close.
+struct StreamSettled {
+    cache: RemoteCacheRef,
+    object: RemoteObjectInfo,
+}
+
+impl Drop for StreamSettled {
+    fn drop(&mut self) {
+        self.cache.note_write_stream_closed(&self.object.object());
+    }
+}
+
+/// Bytes the resident sample path may leave retained by the shared cache at once,
+/// across every concurrent flush.
+static RESIDENT_SAMPLES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
 
 /// One bypass stream of one physical SST.
 pub(crate) struct RemoteSstBypass {
@@ -96,9 +148,21 @@ impl RemoteSstBypass {
         let cancel = CancellationToken::new();
         let (sender, mut receiver) = mpsc::channel(ctx.queue_capacity.max(1));
         let cache = ctx.cache.clone();
+        // Reported here, on the writer's thread: a caller can then tell that this
+        // path opened a stream without waiting for the forwarding task to run.
+        ctx.cache.note_write_stream_opened(&object.object());
+        // Owned by the task, so every way it can end reports the same single close,
+        // including a future that is dropped before it is ever polled.
+        let settled = StreamSettled {
+            cache: cache.clone(),
+            object: object.clone(),
+        };
         let consumer_pending = pending.clone();
         let consumer_cancel = cancel.clone();
         common_runtime::spawn_global(async move {
+            // Moved in only so the close is reported when this task ends, not when its
+            // future is built.
+            let _settled = settled;
             let object = object.object();
             let frames = async_stream::stream! {
                 while let Some(frame) = receiver.recv().await {
@@ -111,9 +175,8 @@ impl RemoteSstBypass {
                                 }
                             }
                         }
-                        PendingFrame::Resident(bytes, permit) => {
+                        PendingFrame::Resident(bytes) => {
                             yield WriteFrame::Chunk(bytes);
-                            drop(permit);
                         }
                         PendingFrame::Finish(file_size) => {
                             yield WriteFrame::Finish { file_size, layout_slices: Vec::new() };
@@ -154,17 +217,27 @@ impl RemoteSstBypass {
         owner: RegionId,
         bytes: &Bytes,
     ) -> Option<Arc<Self>> {
-        static RESIDENT_BYTES: Semaphore = Semaphore::const_new(512 * 1024 * 1024);
-        let permit = RESIDENT_BYTES
-            .try_acquire_many(u32::try_from(bytes.len()).ok()?)
-            .ok()?;
+        Self::open_resident_samples_charged(&RESIDENT_SAMPLES, ctx, path, owner, bytes)
+    }
+
+    /// Charges `bytes` to `budget` before queueing the part, so the cap and the
+    /// retained bytes cannot diverge.
+    fn open_resident_samples_charged(
+        budget: &'static Semaphore,
+        ctx: &RemoteWriteContext,
+        path: String,
+        owner: RegionId,
+        bytes: &Bytes,
+    ) -> Option<Arc<Self>> {
+        let resident = ResidentSamples::reserve(budget, bytes)?;
         let stream = Self::open_object(ctx, path, owner, ObjectKind::NarthexSamples);
         {
             let mut state = stream.state.lock().unwrap();
+            // A frame that is never taken releases its charge with its own ownership.
             state
                 .sender
                 .as_ref()?
-                .try_send(PendingFrame::Resident(bytes.clone(), permit))
+                .try_send(PendingFrame::Resident(resident))
                 .ok()?;
             state.sent_bytes = bytes.len() as u64;
         }
@@ -697,6 +770,66 @@ mod tests {
 
         drop(bypass);
         wait_dropped(&cache).await;
+    }
+
+    /// A resident part keeps its admission charge until the last byte reference drops,
+    /// and a part that never finishes gives it back.
+    #[tokio::test]
+    async fn resident_part_holds_its_charge_until_the_bytes_drop() {
+        static BUDGET: Semaphore = Semaphore::const_new(8);
+        let end = Timestamp::new_millisecond(59_999);
+        let part = Bytes::from(vec![1; 8]);
+        let open = |budget: &'static Semaphore, cache: &Arc<InMemoryRemoteCache>, path: &str| {
+            let ctx =
+                RemoteWriteContext::for_narthex_at(cache.clone(), None, cache_owner(), 60, end)
+                    .unwrap();
+            RemoteSstBypass::open_resident_samples_charged(
+                budget,
+                &ctx,
+                path.to_string(),
+                cache_owner(),
+                &part,
+            )
+        };
+
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let first = open(&BUDGET, &cache, "part-0.samples").expect("the part fits the budget");
+        assert_eq!(
+            0,
+            BUDGET.available_permits(),
+            "the part holds the whole budget"
+        );
+        first.finish(part.len() as u64, end);
+        let streams = cache.wait_streams(1).await;
+        assert_eq!(finished_size(&streams[0]), Some(part.len() as u64));
+        // The recorded chunk still owns the bytes, so the charge outlives the stream and
+        // blocks the next admission.
+        assert_eq!(0, BUDGET.available_permits());
+        assert!(
+            open(&BUDGET, &cache, "blocked.samples").is_none(),
+            "a charged part blocks the next admission"
+        );
+
+        // Only a slice of those bytes remains once the cache drops its record.
+        let held = match &streams[0][0] {
+            WriteFrame::Chunk(bytes) => bytes.slice(2..4),
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        drop(streams);
+        cache.clear_streams();
+        assert_eq!(0, BUDGET.available_permits(), "a slice keeps the charge");
+
+        drop(held);
+        assert_eq!(8, BUDGET.available_permits(), "the last reference frees it");
+
+        // A part that never finishes releases its charge when the stream ends.
+        let cancelled = Arc::new(InMemoryRemoteCache::default());
+        let stream = open(&BUDGET, &cancelled, "part-1.samples").expect("the budget is free");
+        assert_eq!(0, BUDGET.available_permits());
+        stream.abandon();
+        cancelled.assert_nothing_published().await;
+        cancelled.clear_streams();
+        assert_eq!(8, BUDGET.available_permits());
     }
 
     fn cache_owner() -> RegionId {

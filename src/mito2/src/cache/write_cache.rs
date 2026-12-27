@@ -272,6 +272,7 @@ impl WriteCache {
                     // `put_and_upload_sst` is only used by the flush path.
                     op_type: OperationType::Flush,
                     write_buffer_size,
+                    expected_size: None,
                 },
             )
             .await;
@@ -294,6 +295,7 @@ impl WriteCache {
                     UploadOptions {
                         op_type: OperationType::Flush,
                         write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                        expected_size: None,
                     },
                 )
                 .await;
@@ -418,6 +420,7 @@ impl WriteCache {
                     UploadOptions {
                         op_type,
                         write_buffer_size: write_opts.write_buffer_size,
+                        expected_size: None,
                     },
                     context.cancellation.as_ref(),
                 )
@@ -443,6 +446,7 @@ impl WriteCache {
                         UploadOptions {
                             op_type,
                             write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                            expected_size: None,
                         },
                         context.cancellation.as_ref(),
                     )
@@ -553,6 +557,22 @@ impl WriteCache {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return error::SstWriteCancelledSnafu.fail();
             }
+            if let Some(expected) = options.expected_size
+                && bytes_written != expected
+            {
+                // This staged file is known bad, so drop it before the caller aborts the
+                // remote writer: an unindexed short copy must not survive a restart.
+                self.file_cache.remove(index_key).await;
+                return Err(error::UploadSnafu {
+                    region_id,
+                    file_id,
+                    file_type: index_key.file_type,
+                }
+                .into_error(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("staged upload holds {bytes_written} of {expected} expected bytes"),
+                )));
+            }
             writer
                 .close()
                 .await
@@ -632,7 +652,14 @@ impl NarthexUpload {
     }
 
     /// Uploads the closed part under the cache key supplied by its writer.
-    pub(crate) async fn upload_closed(&mut self, path: &str, kind: FileType) -> Result<()> {
+    ///
+    /// `expected_size` is the length the part encoder announced.
+    pub(crate) async fn upload_closed(
+        &mut self,
+        path: &str,
+        kind: FileType,
+        expected_size: u64,
+    ) -> Result<()> {
         let key = IndexKey::new(self.file.region_id(), self.file.file_id(), kind);
         self.uploaded.push(key);
         let disk = self.cache.file_cache();
@@ -648,6 +675,7 @@ impl NarthexUpload {
                 UploadOptions {
                     op_type: self.op_type,
                     write_buffer_size: DEFAULT_WRITE_BUFFER_SIZE,
+                    expected_size: Some(expected_size),
                 },
                 self.cancellation.as_ref(),
             )
@@ -684,6 +712,8 @@ pub(crate) struct UploadOptions {
     pub op_type: OperationType,
     /// Buffer size for the remote writer.
     pub write_buffer_size: ReadableSize,
+    /// Length the encoder announced for a staged Narthex part, if it has one.
+    pub expected_size: Option<u64>,
 }
 
 /// A structs to track files to upload and clean them if upload failed.
@@ -858,6 +888,7 @@ mod tests {
                 UploadOptions {
                     op_type: OperationType::Compact,
                     write_buffer_size: ReadableSize::kb(1),
+                    expected_size: None,
                 },
                 Some(&cancellation),
             )
@@ -960,6 +991,7 @@ mod tests {
                 UploadOptions {
                     op_type: OperationType::Compact,
                     write_buffer_size: ReadableSize::kb(1),
+                    expected_size: None,
                 },
             )
             .await
@@ -1058,7 +1090,7 @@ mod tests {
         );
         for (part, (_, path)) in inventory[..2].iter().enumerate() {
             upload
-                .upload_closed(path, FileType::Series(part as u32))
+                .upload_closed(path, FileType::Series(part as u32), 16)
                 .await
                 .unwrap();
             assert!(remote.exists(path).await.unwrap());
@@ -1070,7 +1102,7 @@ mod tests {
             );
         }
         let error = upload
-            .upload_closed(&inventory[2].1, FileType::Series(2))
+            .upload_closed(&inventory[2].1, FileType::Series(2), 16)
             .await
             .unwrap_err();
         let directory = remote_root.path().join(&artifact_dir);
@@ -1097,6 +1129,63 @@ mod tests {
             );
             assert!(!cache.file_cache.contains_key(&key));
         }
+    }
+
+    /// A staged Narthex part shorter than its encoder announced fails the upload before
+    /// the remote writer closes, leaving no object and no cache entry behind.
+    #[tokio::test]
+    async fn narthex_upload_rejects_a_short_staged_part() {
+        let env = TestEnv::new().await;
+        let root = create_temp_dir("narthex-short-part");
+        let cache = env
+            .create_write_cache_from_path(root.path().to_str().unwrap(), ReadableSize::mb(8))
+            .await;
+        let local = cache.file_cache().local_store();
+        let remote = ObjectStore::new(Memory::default()).unwrap();
+        let owner = RegionId::new(1024, 1);
+        let file = RegionFileId::new(owner, FileId::random());
+        let artifact_dir =
+            crate::sst::location::narthex_series_index_dir("region/", file.file_id());
+        let path = crate::sst::location::narthex_part_path(&artifact_dir, 0, "series");
+        let key = IndexKey::new(owner, file.file_id(), FileType::Series(0));
+        let cache_path = cache.file_cache().cache_file_path(key);
+        // The staging write completed, but it holds fewer bytes than the encoder named.
+        local
+            .write(&WriteCache::narthex_stage(&path), vec![7; 12])
+            .await
+            .unwrap();
+        let mut upload = NarthexUpload::new(
+            &cache,
+            &remote,
+            artifact_dir.clone(),
+            file,
+            OperationType::Flush,
+            None,
+        );
+        let error = upload
+            .upload_closed(&path, FileType::Series(0), 32)
+            .await
+            .expect_err("a short staged part must fail its upload");
+        match error {
+            error::Error::Upload {
+                region_id,
+                file_id,
+                file_type,
+                error,
+                ..
+            } => {
+                assert_eq!(owner, region_id);
+                assert_eq!(file.file_id(), file_id);
+                assert_eq!(FileType::Series(0), file_type);
+                assert_eq!(std::io::ErrorKind::InvalidData, error.kind());
+                assert!(error.to_string().contains("12 of 32"), "{error}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        // Nothing was published, and the known-bad staged file is gone.
+        assert!(!remote.exists(&path).await.unwrap());
+        assert!(!cache.file_cache().contains_key(&key));
+        assert!(!local.exists(&cache_path).await.unwrap());
     }
 
     #[tokio::test]
@@ -1127,6 +1216,7 @@ mod tests {
                 UploadOptions {
                     op_type: OperationType::Compact,
                     write_buffer_size: ReadableSize::kb(1),
+                    expected_size: None,
                 },
             )
             .await
@@ -1199,7 +1289,7 @@ mod tests {
             None,
         );
         upload
-            .upload_closed(&upload_path, FileType::Series(0))
+            .upload_closed(&upload_path, FileType::Series(0), data.len() as u64)
             .await
             .unwrap();
 
