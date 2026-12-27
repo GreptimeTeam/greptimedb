@@ -62,7 +62,7 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -88,179 +88,46 @@ pub(crate) fn float_range_expr(col_name: &str, start: f64, end: f64) -> Partitio
         .and(col(col_name).lt(Value::Float64(end.into())))
 }
 
+/// A staging region rejects ALTER and TRUNCATE and keeps its options and manifest.
+#[rstest::rstest]
+#[case::alter(true)]
+#[case::truncate(false)]
 #[tokio::test]
-async fn test_staging_state_integration() {
-    test_staging_state_integration_with_format(false).await;
-    test_staging_state_integration_with_format(true).await;
-}
-
-async fn test_staging_state_integration_with_format(flat_format: bool) {
+async fn test_staging_rejects_alter_and_truncate(#[case] alter: bool) {
     let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
-
+    let engine = env.create_engine(MitoConfig::default()).await;
     let region_id = RegionId::new(1, 1);
-    let request = CreateRequestBuilder::new().build();
-
-    // Create region
     engine
-        .handle_request(region_id, RegionRequest::Create(request))
+        .handle_request(
+            region_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
         .await
         .unwrap();
+    enter_staging(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.manifest_ctx.manifest_version().await;
+    let ttl = region.version().options.ttl;
 
-    // Test external API patterns work correctly
-    use store_api::region_engine::SettableRegionRoleState;
-
-    let (role_req, _receiver) = WorkerRequest::new_set_readonly_gracefully(
-        region_id,
-        SettableRegionRoleState::StagingLeader,
-    );
-    match role_req {
-        WorkerRequest::SetRegionRoleStateGracefully {
-            region_id: req_region_id,
-            region_role_state,
-            ..
-        } => {
-            assert_eq!(req_region_id, region_id);
-            assert_eq!(region_role_state, SettableRegionRoleState::StagingLeader);
-        }
-        _ => panic!("Expected SetRegionRoleStateGracefully request"),
-    }
-
-    let (role_req, _receiver) =
-        WorkerRequest::new_set_readonly_gracefully(region_id, SettableRegionRoleState::Leader);
-    match role_req {
-        WorkerRequest::SetRegionRoleStateGracefully {
-            region_id: req_region_id,
-            region_role_state,
-            ..
-        } => {
-            assert_eq!(req_region_id, region_id);
-            assert_eq!(region_role_state, SettableRegionRoleState::Leader);
-        }
-        _ => panic!("Expected SetRegionRoleStateGracefully request"),
-    }
-}
-
-#[tokio::test]
-async fn test_staging_blocks_alter_operations() {
-    test_staging_blocks_alter_operations_with_format(false).await;
-    test_staging_blocks_alter_operations_with_format(true).await;
-}
-
-async fn test_staging_blocks_alter_operations_with_format(flat_format: bool) {
-    let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
+    let request = if alter {
+        RegionRequest::Alter(RegionAlterRequest {
+            kind: store_api::region_request::AlterKind::SetRegionOptions {
+                options: vec![store_api::region_request::SetRegionOption::Ttl(Some(
+                    Duration::from_secs(60).into(),
+                ))],
+            },
         })
-        .await;
-
-    let region_id = RegionId::new(1, 1);
-    let request = CreateRequestBuilder::new().build();
-
-    // Create region
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-
-    // Note: In the current implementation, we can't directly test staging mode
-    // through the engine interface since staging transitions are handled
-    // through worker requests. This test demonstrates the pattern that would
-    // be used once external control interfaces are implemented.
-
-    // Test that ALTER operations would be blocked in staging mode
-    let alter_request = RegionAlterRequest {
-        kind: store_api::region_request::AlterKind::AddColumns { columns: vec![] },
+    } else {
+        RegionRequest::Truncate(RegionTruncateRequest::All)
     };
-
-    // This currently succeeds since we're not in staging mode
-    let result = engine
-        .handle_request(region_id, RegionRequest::Alter(alter_request))
-        .await;
-    assert!(result.is_ok(), "ALTER should succeed in normal mode");
-}
-
-#[tokio::test]
-async fn test_staging_blocks_truncate_operations() {
-    test_staging_blocks_truncate_operations_with_format(false).await;
-    test_staging_blocks_truncate_operations_with_format(true).await;
-}
-
-async fn test_staging_blocks_truncate_operations_with_format(flat_format: bool) {
-    let mut env = TestEnv::new().await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: flat_format,
-            ..Default::default()
-        })
-        .await;
-
-    let region_id = RegionId::new(1, 1);
-    let request = CreateRequestBuilder::new().build();
-
-    // Create region
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-
-    // Test that TRUNCATE operations would be blocked in staging mode
-    let truncate_request = RegionTruncateRequest::All;
-
-    // This currently succeeds since we're not in staging mode
-    let result = engine
-        .handle_request(region_id, RegionRequest::Truncate(truncate_request))
-        .await;
-    assert!(result.is_ok(), "TRUNCATE should succeed in normal mode");
-}
-
-#[tokio::test]
-async fn test_staging_state_validation_patterns() {
-    // Test the state validation patterns used throughout the codebase
-    let staging_state = RegionRoleState::Leader(RegionLeaderState::Staging);
-    let writable_state = RegionRoleState::Leader(RegionLeaderState::Writable);
-
-    // Test staging detection
-    let is_staging = staging_state == RegionRoleState::Leader(RegionLeaderState::Staging);
-    assert!(is_staging, "Should correctly identify staging state");
-
-    let is_not_staging = writable_state == RegionRoleState::Leader(RegionLeaderState::Staging);
-    assert!(
-        !is_not_staging,
-        "Should correctly identify non-staging state"
+    let err = engine.handle_request(region_id, request).await.unwrap_err();
+    assert_matches!(
+        err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
+        Error::RegionState { .. }
     );
-
-    // Test writable state check
-    let staging_is_writable = matches!(
-        staging_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-    );
-    assert!(staging_is_writable, "Staging regions should be writable");
-
-    let writable_is_writable = matches!(
-        writable_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
-    );
-    assert!(writable_is_writable, "Writable regions should be writable");
-
-    // Test flushable state check
-    assert!(
-        staging_state.is_flushable(),
-        "Staging regions should be flushable"
-    );
-    assert!(
-        writable_state.is_flushable(),
-        "Writable regions should be flushable"
-    );
+    assert_eq!(region.manifest_ctx.manifest_version().await, version);
+    assert_eq!(region.version().options.ttl, ttl);
+    assert!(region.is_staging());
 }
 
 fn default_partition_expr() -> String {
@@ -392,7 +259,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         )
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
     assert_matches!(
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::PartitionExprVersionMismatch { .. }
@@ -475,7 +342,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         )
         .await
         .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+    assert_eq!(err.status_code(), StatusCode::RequestOutdated);
 
     let compat_rows = Rows {
         schema: column_schemas.clone(),
@@ -1204,7 +1071,7 @@ async fn test_write_stall_on_enter_staging(
         StalledWrite::Bulk => ["a0", "a1", "a2"],
         StalledWrite::BulkWithStaleVersion => {
             let err = result.unwrap_err();
-            assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+            assert_eq!(err.status_code(), StatusCode::RequestOutdated);
             assert_eq!(err.retry_hint(), RetryHint::RetryAfterRouteRefresh);
             assert_matches!(
                 err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
@@ -1278,12 +1145,12 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     assert_matches!(
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RegionState {
-            expect: RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            expect: RegionState::Leader(LeaderState::ENTERING_STAGING),
             ..
         }
     );
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     assert!(region.manifest_ctx.staging_partition_info().is_none());
 }
 
@@ -1346,7 +1213,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
             .await
             .expect("EnterStaging did not start waiting for the checkpoint");
         assert_eq!(
-            RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            RegionState::Leader(LeaderState::ENTERING_STAGING),
             region.state()
         );
         assert!(!enter.is_finished());
@@ -1357,10 +1224,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
             .await
             .expect("EnterStaging waited for a checkpoint it could still cancel");
     }
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     let store = {
         let manager = region.manifest_ctx.manifest_manager.read().await;
         assert_eq!(!published, manager.checkpointer().is_doing_checkpoint());
@@ -1498,10 +1362,7 @@ async fn test_failed_drop_keeps_staging_session() {
 
     engine.handle_request(region_id, drop()).await.unwrap_err();
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     assert!(region.manifest_ctx.staging_partition_info().is_some());
 
     fail.store(false, Ordering::Relaxed);
@@ -1564,7 +1425,7 @@ async fn test_enter_staging_error(env: &mut TestEnv, flat_format: bool) {
             .is_none()
     );
     let state = region.state();
-    assert_eq!(state, RegionRoleState::Leader(RegionLeaderState::Writable));
+    assert_eq!(state, RegionState::Leader(LeaderState::NORMAL));
 }
 
 async fn test_enter_staging_clean_staging_manifest_error_with_format(flat_format: bool) {
@@ -1749,7 +1610,7 @@ async fn start_staged_edit(
 ) -> tokio::task::JoinHandle<crate::error::Result<()>> {
     let edit = spawn_edit(engine, region.region_id, file);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
+        while region.state() != RegionState::Leader(LeaderState::EDITING_IN_STAGING) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -2373,10 +2234,7 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
 
     // The close failed, so the region is open, writable and no longer in staging.
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), region.state());
     let file = FileMeta {
         file_id: FileId::random(),
         ..first_file(&region).await

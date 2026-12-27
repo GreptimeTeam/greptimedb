@@ -58,7 +58,7 @@ mod test {
     use session::context::QueryContext;
     use session::protocol_ctx::{OtlpMetricCtx, ProtocolCtx};
     use store_api::region_engine::RegionEngine;
-    use store_api::storage::RegionId;
+    use store_api::storage::{RegionId, TableId};
     use tokio::sync::oneshot;
 
     use crate::standalone::{GreptimeDbStandalone, GreptimeDbStandaloneBuilder};
@@ -100,8 +100,9 @@ mod test {
         });
     }
 
+    /// Holds the first write that reaches any region of the table.
     struct TraceAuxWriteGate {
-        region_id: RegionId,
+        table_id: TableId,
         started: oneshot::Sender<()>,
         release: oneshot::Receiver<bool>,
     }
@@ -142,12 +143,13 @@ mod test {
             let gate = {
                 let mut gate = self.gate.lock().unwrap();
                 if gate.as_ref().is_some_and(|gate| match &request.body {
-                    Some(region_request::Body::Inserts(inserts)) => inserts
-                        .requests
-                        .iter()
-                        .any(|insert| insert.region_id == gate.region_id.as_u64()),
+                    Some(region_request::Body::Inserts(inserts)) => {
+                        inserts.requests.iter().any(|insert| {
+                            RegionId::from_u64(insert.region_id).table_id() == gate.table_id
+                        })
+                    }
                     Some(region_request::Body::BulkInsert(insert)) => {
-                        insert.region_id == gate.region_id.as_u64()
+                        RegionId::from_u64(insert.region_id).table_id() == gate.table_id
                     }
                     _ => false,
                 }) {
@@ -276,7 +278,7 @@ mod test {
                 .find_physical_table_route(table.table_info().table_id())
                 .await
                 .unwrap();
-            let region_id = route.region_routes[0].region.id;
+            let table_id = route.region_routes[0].region.id.table_id();
 
             for success in [true, false] {
                 let mut cold = warm.clone();
@@ -286,7 +288,7 @@ mod test {
                 let (started_tx, started_rx) = oneshot::channel();
                 let (release_tx, release_rx) = oneshot::channel();
                 *gate.lock().unwrap() = Some(TraceAuxWriteGate {
-                    region_id,
+                    table_id,
                     started: started_tx,
                     release: release_rx,
                 });
@@ -2182,20 +2184,12 @@ WITH(
             .await
             .unwrap()
             .unwrap();
-        let region_id = instance
-            .partition_manager()
-            .find_physical_table_route(table.table_info().table_id())
-            .await
-            .unwrap()
-            .region_routes[0]
-            .region
-            .id;
-        let region_id = RegionId::new(table.table_info().table_id(), region_id.region_number());
+        let table_id = table.table_info().table_id();
         for cancel in [false, true] {
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = oneshot::channel();
             *gate.lock().unwrap() = Some(TraceAuxWriteGate {
-                region_id,
+                table_id,
                 started: started_tx,
                 release: release_rx,
             });
@@ -3404,7 +3398,7 @@ WITH(
             .metrics(warm.clone(), Arc::new(ctx.clone()), None)
             .await
             .unwrap();
-        let region = async |name: &str| {
+        let physical_table_id = async |name: &str| {
             let table = instance
                 .catalog_manager()
                 .table(DEFAULT_CATALOG_NAME, "public", name, None)
@@ -3413,17 +3407,15 @@ WITH(
                 .unwrap();
             instance
                 .partition_manager()
-                .find_physical_table_route(table.table_info().table_id())
+                .find_physical_table_route_with_id(table.table_info().table_id())
                 .await
                 .unwrap()
-                .region_routes[0]
-                .region
-                .id
+                .0
         };
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         *gate.lock().unwrap() = Some(TraceAuxWriteGate {
-            region_id: region("ack_metric").await,
+            table_id: physical_table_id("ack_metric").await,
             started: started_tx,
             release: release_rx,
         });
@@ -3479,7 +3471,7 @@ WITH(
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         *gate.lock().unwrap() = Some(TraceAuxWriteGate {
-            region_id: region("greptime_otel_resource_info").await,
+            table_id: physical_table_id("greptime_otel_resource_info").await,
             started: started_tx,
             release: release_rx,
         });

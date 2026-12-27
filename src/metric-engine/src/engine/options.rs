@@ -40,8 +40,12 @@ use crate::error::{Error, ParseRegionOptionsSnafu, Result};
 /// value and appropriately increasing the size of the index, it results in an improved indexing effect.
 const SEG_ROW_COUNT_FOR_DATA_REGION: u32 = 256;
 
-/// The default compaction time window for metric engine data regions.
+/// The default compaction time window for Parquet data regions.
 const DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "1d";
+
+/// The default compaction time window for Narthex data regions. A Narthex merge writes one SST
+/// whatever its size, so the window bounds how much data one merge can rewrite.
+const DEFAULT_NARTHEX_DATA_REGION_COMPACTION_TIME_WINDOW: &str = "12h";
 
 /// Physical region options.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,14 +100,16 @@ pub fn set_data_region_options(options: &mut HashMap<String, String>) {
     }
 
     if !options.contains_key(TWCS_TIME_WINDOW) {
+        let time_window = if sst_format == "narthex" {
+            DEFAULT_NARTHEX_DATA_REGION_COMPACTION_TIME_WINDOW
+        } else {
+            DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW
+        };
         options.insert(
             COMPACTION_TYPE.to_string(),
             COMPACTION_TYPE_TWCS.to_string(),
         );
-        options.insert(
-            TWCS_TIME_WINDOW.to_string(),
-            DEFAULT_DATA_REGION_COMPACTION_TIME_WINDOW.to_string(),
-        );
+        options.insert(TWCS_TIME_WINDOW.to_string(), time_window.to_string());
     }
 }
 
@@ -169,6 +175,7 @@ mod tests {
         let mut options = HashMap::from([("sst_format".to_string(), format.to_string())]);
         set_data_region_options(&mut options);
         assert_eq!(options.get("sst_format").unwrap(), "narthex");
+        assert_eq!(options.get(TWCS_TIME_WINDOW).unwrap(), "12h");
         assert_eq!(options.get("memtable.type").unwrap(), "bulk");
         assert_eq!(options.get(PRIMARY_KEY_ENCODING).unwrap(), "sparse");
     }

@@ -297,6 +297,57 @@ fn batch_labels_borrow_values_and_retain_owner() {
 }
 
 #[test]
+fn batch_labels_mix_plain_and_dictionary_strings() {
+    use super::SeriesLabelBatch;
+    use arrow::array::{ArrayRef, DictionaryArray, StringArray, UInt32Array};
+    use arrow::datatypes::UInt32Type;
+    use arrow::record_batch::RecordBatch;
+
+    let hosts = DictionaryArray::<UInt32Type>::try_new(
+        UInt32Array::from(vec![Some(2), None, Some(0), Some(1), Some(2)]),
+        Arc::new(StringArray::from(vec![None, Some(""), Some("node")])),
+    )
+    .unwrap();
+    let make_batch = |host: ArrayRef| {
+        let zone = Arc::new(StringArray::from(vec!["west"; 5])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("zone", zone), ("host", host)]).unwrap();
+        let columns = vec![(Arc::from("zone"), 0), (Arc::from("host"), 1)];
+        Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap())
+    };
+    let mixed = make_batch(Arc::new(hosts));
+    let plain = make_batch(Arc::new(StringArray::from(vec![
+        Some("node"),
+        None,
+        None,
+        Some(""),
+        Some("node"),
+    ])));
+    for row in 0..5 {
+        let actual = SeriesLabels::from_batch(None, mixed.clone(), row).unwrap();
+        let expected = SeriesLabels::from_batch(None, plain.clone(), row).unwrap();
+        assert_eq!(actual.get("host"), expected.get("host"));
+        assert_eq!(actual.tags(), expected.tags());
+        assert_eq!(actual.detached(), expected.detached());
+    }
+}
+
+#[test]
+fn batch_labels_reject_non_string_dictionary_values() {
+    use super::SeriesLabelBatch;
+    use arrow::array::{ArrayRef, DictionaryArray, UInt32Array};
+    use arrow::datatypes::UInt32Type;
+    use arrow::record_batch::RecordBatch;
+
+    let hosts = DictionaryArray::<UInt32Type>::try_new(
+        UInt32Array::from(vec![0]),
+        Arc::new(UInt32Array::from(vec![42])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([("host", Arc::new(hosts) as ArrayRef)]).unwrap();
+    assert!(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], Arc::new(())).is_err());
+}
+
+#[test]
 fn detached_batch_labels_release_the_batch() {
     use super::{LabelStorage, SeriesLabelBatch};
     use arrow::array::{ArrayRef, StringArray};

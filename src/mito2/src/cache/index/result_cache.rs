@@ -205,6 +205,12 @@ impl IndexResultCache {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn invalidate_all(&self) {
+        self.cache.invalidate_if(|_, _| true).unwrap();
+        self.cache.run_pending_tasks().await;
+    }
+
     /// Removes cached Parquet results for the given file.
     pub fn invalidate_file(&self, file_id: FileId) {
         self.cache

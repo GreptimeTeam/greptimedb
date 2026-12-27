@@ -425,7 +425,6 @@ impl Election for PgElection {
                 }
             );
 
-            // Safety: origin is Some since we are using `get_value_with_lease` with `true`.
             self.update_value_with_lease(&key, &lease.origin, &node_info, self.candidate_lease_ttl)
                 .await?;
         }
@@ -526,7 +525,7 @@ impl Election for PgElection {
 }
 
 impl PgElection {
-    /// Returns value, expire time and current time. If `with_origin` is true, the origin string is also returned.
+    /// Returns the lease of `key`, or `None` if the key does not exist.
     async fn get_value_with_lease(&self, key: &str) -> Result<Option<Lease>> {
         let key = key.as_bytes();
         self.maybe_init_client().await?;
@@ -703,7 +702,6 @@ impl PgElection {
                     ) {
                         // Case 1.1
                         (true, true) => {
-                            // Safety: prev is Some since we are using `get_value_with_lease` with `true`.
                             self.update_value_with_lease(
                                 &key,
                                 &lease.origin,
@@ -824,20 +822,12 @@ impl PgElection {
         self.put_value_with_lease(&key, &self.leader_value, self.meta_lease_ttl)
             .await?;
 
-        if self
-            .is_leader
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            self.leader_infancy.store(true, Ordering::Release);
-
-            if let Err(e) = self
-                .leader_watcher
-                .send(LeaderChangeMessage::Elected(Arc::new(leader_key)))
-            {
-                error!(e; "Failed to send leader change message");
-            }
-        }
+        send_leader_change_and_set_flags(
+            &self.is_leader,
+            &self.leader_infancy,
+            &self.leader_watcher,
+            LeaderChangeMessage::Elected(Arc::new(leader_key)),
+        );
         Ok(())
     }
 }

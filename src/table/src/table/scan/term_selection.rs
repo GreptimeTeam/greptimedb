@@ -21,6 +21,7 @@ use datafusion_common::arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Result, internal_err};
+use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{Expr, Operator};
 use datafusion_physical_expr::{PhysicalExpr, conjunction};
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
@@ -45,10 +46,7 @@ impl TermSelectionRule {
     /// Returns the column the term filters among `filters` read.
     fn term_column(filters: &[Expr]) -> Option<String> {
         let mut name: Option<String> = None;
-        for expr in filters
-            .iter()
-            .flat_map(datafusion_expr::utils::split_conjunction)
-        {
+        for expr in filters.iter().flat_map(split_conjunction) {
             let expr = match expr {
                 Expr::Not(inner) => inner.as_ref(),
                 expr => expr,

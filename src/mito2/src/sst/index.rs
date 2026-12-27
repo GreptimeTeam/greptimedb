@@ -92,6 +92,7 @@ use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
 #[cfg(test)]
 use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::handler::SkippedJsonPaths;
 use crate::sst::index::intermediate::IntermediateManager;
 #[cfg(feature = "testing")]
@@ -161,7 +162,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -1347,6 +1348,17 @@ impl IndexBuildTask {
             IndexTarget::ColumnId(id) => (*id, None),
             IndexTarget::JsonPath(path) => (path.column_id(), Some(path.path())),
         };
+        // Only the native fulltext creator skips targets, and queries read a native
+        // target only from a native blob. A legacy Tantivy or a Bloom generation of the
+        // target is unusable, so the rebuild records the skip instead of keeping it.
+        if kind == IndexKind::Fulltext {
+            return source.indexes.iter().any(|index| {
+                index.column_id == column_id
+                    && index.json_path.as_deref() == json_path
+                    && index.created_indexes.contains(&index_type)
+                    && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+            });
+        }
         let has_descriptors = source
             .indexes
             .iter()
@@ -2052,7 +2064,7 @@ mod tests {
     use crate::config::{FulltextIndexConfig, IndexBuildMode, MitoConfig, Mode};
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::memtable::time_partition::TimePartitions;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::region::version::{VersionBuilder, VersionControl};
     use crate::schedule::scheduler::{LocalScheduler, Scheduler};
     use crate::sst::file::{FileMeta, RegionFileId};
@@ -2086,8 +2098,8 @@ mod tests {
 
     async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
         manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
@@ -2098,7 +2110,6 @@ mod tests {
                     compaction_time_window: None,
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4564,12 +4575,13 @@ mod tests {
             json_rebuild_task(&env, vec![json_hint("a")], IndexBuildType::Manual).await;
         let column = IndexTarget::ColumnId(1);
         let path = IndexTarget::new_json_path(1, vec!["a".into()]).unwrap();
-        let indexed = |json_path: Option<Vec<String>>| ColumnIndexMetadata {
+        let indexed_as = |json_path: Option<Vec<String>>, version| ColumnIndexMetadata {
             column_id: 1,
             json_path,
             created_indexes: smallvec![IndexType::FulltextIndex],
-            ..Default::default()
+            fulltext_bloom_version: version,
         };
+        let indexed = |json_path| indexed_as(json_path, FULLTEXT_NATIVE_VERSION);
         let mut indexer = Indexer {
             skipped: vec![(IndexKind::Fulltext, column.clone())],
             ..Default::default()
@@ -4579,8 +4591,10 @@ mod tests {
             (vec![], false, false),
             (vec![indexed(Some(vec!["a".into()]))], true, false),
             (vec![indexed(None)], true, true),
-            // Legacy file-level descriptors may cover any target.
-            (vec![], true, true),
+            // Legacy Tantivy and Bloom generations cannot serve a native target.
+            (vec![indexed_as(None, 0)], true, false),
+            (vec![indexed_as(None, FULLTEXT_BLOOM_VERSION)], true, false),
+            (vec![], true, false),
         ] {
             let source = FileMeta {
                 indexes,
@@ -5676,5 +5690,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }

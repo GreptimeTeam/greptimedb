@@ -151,11 +151,28 @@ impl KvBackend for EtcdStore {
     }
 
     async fn range(&self, req: RangeRequest) -> Result<RangeResponse> {
-        let Get { key, options } = req.try_into()?;
+        let RangeRequest {
+            key,
+            range_end,
+            limit,
+            keys_only,
+        } = req;
+        ensure!(!key.is_empty(), error::EmptyKeySnafu);
+
+        let mut options = GetOptions::default();
+        if !range_end.is_empty() {
+            options = options.with_range(range_end);
+            if limit > 0 {
+                options = options.with_limit(limit);
+            }
+        }
+        if keys_only {
+            options = options.with_keys_only();
+        }
 
         let mut res = self
             .kv_client()
-            .get(key, options)
+            .get(key, Some(options))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -172,15 +189,15 @@ impl KvBackend for EtcdStore {
     }
 
     async fn put(&self, req: PutRequest) -> Result<PutResponse> {
-        let Put {
+        let PutRequest {
             key,
             value,
-            options,
-        } = req.try_into()?;
+            prev_kv,
+        } = req;
 
         let mut res = self
             .kv_client()
-            .put(key, value, options)
+            .put(key, value, Some(put_options(prev_kv)))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -189,7 +206,8 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_put(&self, req: BatchPutRequest) -> Result<BatchPutResponse> {
-        let BatchPut { kvs, options } = req.try_into()?;
+        let BatchPutRequest { kvs, prev_kv } = req;
+        let options = Some(put_options(prev_kv));
 
         let put_ops = kvs
             .into_iter()
@@ -216,7 +234,8 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_get(&self, req: BatchGetRequest) -> Result<BatchGetResponse> {
-        let BatchGet { keys, options } = req.try_into()?;
+        let BatchGetRequest { keys } = req;
+        let options = Some(GetOptions::default());
 
         let groups = keys
             .chunks(self.max_txn_ops)
@@ -231,11 +250,24 @@ impl KvBackend for EtcdStore {
     }
 
     async fn delete_range(&self, req: DeleteRangeRequest) -> Result<DeleteRangeResponse> {
-        let Delete { key, options } = req.try_into()?;
+        let DeleteRangeRequest {
+            key,
+            range_end,
+            prev_kv,
+        } = req;
+        ensure!(!key.is_empty(), error::EmptyKeySnafu);
+
+        let mut options = DeleteOptions::default();
+        if !range_end.is_empty() {
+            options = options.with_range(range_end);
+        }
+        if prev_kv {
+            options = options.with_prev_key();
+        }
 
         let mut res = self
             .kv_client()
-            .delete(key, options)
+            .delete(key, Some(options))
             .await
             .context(error::EtcdFailedSnafu)?;
 
@@ -252,7 +284,12 @@ impl KvBackend for EtcdStore {
     }
 
     async fn batch_delete(&self, req: BatchDeleteRequest) -> Result<BatchDeleteResponse> {
-        let BatchDelete { keys, options } = req.try_into()?;
+        let BatchDeleteRequest { keys, prev_kv } = req;
+        let mut options = DeleteOptions::default();
+        if prev_kv {
+            options = options.with_prev_key();
+        }
+        let options = Some(options);
 
         let mut prev_kvs = Vec::with_capacity(keys.len());
 
@@ -311,166 +348,12 @@ impl TxnService for EtcdStore {
     }
 }
 
-struct Get {
-    key: Vec<u8>,
-    options: Option<GetOptions>,
-}
-
-impl TryFrom<RangeRequest> for Get {
-    type Error = Error;
-
-    fn try_from(req: RangeRequest) -> Result<Self> {
-        let RangeRequest {
-            key,
-            range_end,
-            limit,
-            keys_only,
-        } = req;
-
-        ensure!(!key.is_empty(), error::EmptyKeySnafu);
-
-        let mut options = GetOptions::default();
-        if !range_end.is_empty() {
-            options = options.with_range(range_end);
-            if limit > 0 {
-                options = options.with_limit(limit);
-            }
-        }
-        if keys_only {
-            options = options.with_keys_only();
-        }
-
-        Ok(Get {
-            key,
-            options: Some(options),
-        })
-    }
-}
-
-struct Put {
-    key: Vec<u8>,
-    value: Vec<u8>,
-    options: Option<PutOptions>,
-}
-
-impl TryFrom<PutRequest> for Put {
-    type Error = Error;
-
-    fn try_from(req: PutRequest) -> Result<Self> {
-        let PutRequest {
-            key,
-            value,
-            prev_kv,
-        } = req;
-
-        let mut options = PutOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(Put {
-            key,
-            value,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchGet {
-    keys: Vec<Vec<u8>>,
-    options: Option<GetOptions>,
-}
-
-impl TryFrom<BatchGetRequest> for BatchGet {
-    type Error = Error;
-
-    fn try_from(req: BatchGetRequest) -> Result<Self> {
-        let BatchGetRequest { keys } = req;
-
-        let options = GetOptions::default();
-
-        Ok(BatchGet {
-            keys,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchPut {
-    kvs: Vec<KeyValue>,
-    options: Option<PutOptions>,
-}
-
-impl TryFrom<BatchPutRequest> for BatchPut {
-    type Error = Error;
-
-    fn try_from(req: BatchPutRequest) -> Result<Self> {
-        let BatchPutRequest { kvs, prev_kv } = req;
-
-        let mut options = PutOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(BatchPut {
-            kvs,
-            options: Some(options),
-        })
-    }
-}
-
-struct BatchDelete {
-    keys: Vec<Vec<u8>>,
-    options: Option<DeleteOptions>,
-}
-
-impl TryFrom<BatchDeleteRequest> for BatchDelete {
-    type Error = Error;
-
-    fn try_from(req: BatchDeleteRequest) -> Result<Self> {
-        let BatchDeleteRequest { keys, prev_kv } = req;
-
-        let mut options = DeleteOptions::default();
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(BatchDelete {
-            keys,
-            options: Some(options),
-        })
-    }
-}
-
-struct Delete {
-    key: Vec<u8>,
-    options: Option<DeleteOptions>,
-}
-
-impl TryFrom<DeleteRangeRequest> for Delete {
-    type Error = Error;
-
-    fn try_from(req: DeleteRangeRequest) -> Result<Self> {
-        let DeleteRangeRequest {
-            key,
-            range_end,
-            prev_kv,
-        } = req;
-
-        ensure!(!key.is_empty(), error::EmptyKeySnafu);
-
-        let mut options = DeleteOptions::default();
-        if !range_end.is_empty() {
-            options = options.with_range(range_end);
-        }
-        if prev_kv {
-            options = options.with_prev_key();
-        }
-
-        Ok(Delete {
-            key,
-            options: Some(options),
-        })
+fn put_options(prev_kv: bool) -> PutOptions {
+    let options = PutOptions::default();
+    if prev_kv {
+        options.with_prev_key()
+    } else {
+        options
     }
 }
 
@@ -580,98 +463,6 @@ mod tests {
     use etcd_client::ConnectOptions;
 
     use super::*;
-
-    #[test]
-    fn test_parse_get() {
-        let req = RangeRequest {
-            key: b"test_key".to_vec(),
-            range_end: b"test_range_end".to_vec(),
-            limit: 64,
-            keys_only: true,
-        };
-
-        let get: Get = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), get.key);
-        let _ = get.options.unwrap();
-    }
-
-    #[test]
-    fn test_parse_put() {
-        let req = PutRequest {
-            key: b"test_key".to_vec(),
-            value: b"test_value".to_vec(),
-            prev_kv: true,
-        };
-
-        let put: Put = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), put.key);
-        assert_eq!(b"test_value".to_vec(), put.value);
-        let _ = put.options.unwrap();
-    }
-
-    #[test]
-    fn test_parse_batch_get() {
-        let req = BatchGetRequest {
-            keys: vec![b"k1".to_vec(), b"k2".to_vec(), b"k3".to_vec()],
-        };
-
-        let batch_get: BatchGet = req.try_into().unwrap();
-        let keys = batch_get.keys;
-
-        assert_eq!(b"k1".to_vec(), keys.first().unwrap().clone());
-        assert_eq!(b"k2".to_vec(), keys.get(1).unwrap().clone());
-        assert_eq!(b"k3".to_vec(), keys.get(2).unwrap().clone());
-    }
-
-    #[test]
-    fn test_parse_batch_put() {
-        let req = BatchPutRequest {
-            kvs: vec![KeyValue {
-                key: b"test_key".to_vec(),
-                value: b"test_value".to_vec(),
-            }],
-            prev_kv: true,
-        };
-
-        let batch_put: BatchPut = req.try_into().unwrap();
-
-        let kv = batch_put.kvs.first().unwrap();
-        assert_eq!(b"test_key", kv.key());
-        assert_eq!(b"test_value", kv.value());
-        let _ = batch_put.options.unwrap();
-    }
-
-    #[test]
-    fn test_parse_batch_delete() {
-        let req = BatchDeleteRequest {
-            keys: vec![b"k1".to_vec(), b"k2".to_vec(), b"k3".to_vec()],
-            prev_kv: true,
-        };
-
-        let batch_delete: BatchDelete = req.try_into().unwrap();
-
-        assert_eq!(batch_delete.keys.len(), 3);
-        assert_eq!(b"k1".to_vec(), batch_delete.keys.first().unwrap().clone());
-        assert_eq!(b"k2".to_vec(), batch_delete.keys.get(1).unwrap().clone());
-        assert_eq!(b"k3".to_vec(), batch_delete.keys.get(2).unwrap().clone());
-        let _ = batch_delete.options.unwrap();
-    }
-
-    #[test]
-    fn test_parse_delete() {
-        let req = DeleteRangeRequest {
-            key: b"test_key".to_vec(),
-            range_end: b"test_range_end".to_vec(),
-            prev_kv: true,
-        };
-
-        let delete: Delete = req.try_into().unwrap();
-
-        assert_eq!(b"test_key".to_vec(), delete.key);
-        let _ = delete.options.unwrap();
-    }
 
     fn size_limit_error() -> Error {
         let status = tonic::Status::out_of_range(

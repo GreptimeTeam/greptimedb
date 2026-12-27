@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod compaction_progress;
 pub(crate) mod file_metadata;
 pub(crate) mod manifest_size;
 
@@ -67,9 +68,6 @@ lazy_static! {
     /// Global write buffer size in bytes.
     pub static ref WRITE_BUFFER_BYTES: IntGauge =
         register_int_gauge!("greptime_mito_write_buffer_bytes", "mito write buffer bytes").unwrap();
-    /// Global memtable dictionary size in bytes.
-    pub static ref MEMTABLE_DICT_BYTES: IntGauge =
-        register_int_gauge!("greptime_mito_memtable_dict_bytes", "mito memtable dictionary size in bytes").unwrap();
     /// Gauge for open regions in each worker.
     pub static ref REGION_COUNT: IntGaugeVec =
         register_int_gauge_vec!(
@@ -468,6 +466,16 @@ lazy_static! {
         prometheus::register(Box::new(metrics.clone())).unwrap();
         metrics
     };
+    /// Decoded SST metadata cache size by kind of entry.
+    pub static ref SST_META_DECODED_BYTES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_bytes",
+        "weight of decoded SST metadata cache entries by kind",
+    );
+    /// Decoded SST metadata cache entries by kind.
+    pub static ref SST_META_DECODED_ENTRIES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_entries",
+        "number of decoded SST metadata cache entries by kind",
+    );
     /// Download bytes counter in the write cache.
     pub static ref WRITE_CACHE_DOWNLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
         "mito_write_cache_download_bytes_total",
@@ -570,6 +578,70 @@ lazy_static! {
         "greptime_mito_narthex_out_of_order_samples_skipped_total",
         "Narthex samples skipped for timestamp or sequence order violations",
     ).unwrap();
+    /// Series rows by the decision the series index cache returned for them.
+    pub static ref NARTHEX_SERIES_CACHE_SERIES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_series_total",
+        "Narthex series index rows by cache decision",
+        &["role", "result"],
+    ).unwrap();
+    /// Series index files by the action the cache chose for them.
+    pub static ref NARTHEX_SERIES_CACHE_FILES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_files_total",
+        "Narthex series index files by cache action",
+        &["role", "action"],
+    ).unwrap();
+    /// Series replaced in the cache before a bucket rolled over.
+    pub static ref NARTHEX_SERIES_CACHE_EVICTIONS: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_evictions_total",
+        "Narthex series cache slot replacements",
+        &["role", "kind"],
+    ).unwrap();
+    /// Deltas that stopped recording because the pending budget was exhausted.
+    pub static ref NARTHEX_SERIES_CACHE_DROPPED_DELTAS: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_series_cache_dropped_deltas_total",
+        "Narthex series cache deltas dropped for lack of pending budget",
+    ).unwrap();
+    /// Bytes held by series cache deltas that wait for their file to be published.
+    pub static ref NARTHEX_SERIES_CACHE_PENDING_BYTES: IntGauge = register_int_gauge!(
+        "greptime_mito_narthex_series_cache_pending_bytes",
+        "Narthex series cache bytes waiting for a published file",
+    ).unwrap();
+    /// Occupied slots of the series index cache table, by whether a published row still backs them.
+    ///
+    /// A slot stays counted after its window is revoked and turns reusable only when a later row
+    /// overwrites it, so `stale` is the part of the table that is not doing any work.
+    pub static ref NARTHEX_SERIES_CACHE_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_slots",
+        "Narthex series cache slots by state",
+        &["role", "state"],
+    ).unwrap();
+    /// Slots the series index cache table was built with.
+    pub static ref NARTHEX_SERIES_CACHE_CAPACITY_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_capacity_slots",
+        "Narthex series cache slots in the table",
+        &["role"],
+    ).unwrap();
+    /// Regions and windows the series index cache currently holds.
+    pub static ref NARTHEX_SERIES_CACHE_OWNERS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_owners",
+        "Narthex series cache region owners",
+        &["role"],
+    ).unwrap();
+    /// Windows of those owners, at most two per owner.
+    pub static ref NARTHEX_SERIES_CACHE_SCOPES: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_scopes",
+        "Narthex series cache windows",
+        &["role"],
+    ).unwrap();
+    /// Flushes the series index cache stayed out of, by the gate that rejected them.
+    ///
+    /// Counted once per flush task, not once per file: it answers "how much of the write traffic
+    /// never reaches the cache", which the per-file counters cannot.
+    pub static ref NARTHEX_SERIES_CACHE_GATE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_gate_total",
+        "Narthex flushes that bypass the series index cache by gate",
+        &["role", "reason"],
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",
@@ -659,9 +731,6 @@ lazy_static! {
     /// Counter of read operations on puffin files.
     pub static ref INDEX_PUFFIN_READ_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
         .with_label_values(&["read", "puffin"]);
-    /// Counter of seek operations on puffin files.
-    pub static ref INDEX_PUFFIN_SEEK_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
-        .with_label_values(&["seek", "puffin"]);
     /// Counter of write operations on puffin files.
     pub static ref INDEX_PUFFIN_WRITE_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
         .with_label_values(&["write", "puffin"]);
@@ -1070,6 +1139,14 @@ pub(crate) fn cache_page_fetch_metrics(
             .with_label_values(&[cache_type, kind])
             .inc_by(value);
     }
+}
+
+fn decoded_meta_metrics(name: &str, help: &str) -> common_cache::metrics::CacheSizeMetrics {
+    let metrics =
+        common_cache::metrics::CacheSizeMetrics::new(prometheus::Opts::new(name, help), &["kind"])
+            .unwrap();
+    prometheus::register(Box::new(metrics.clone())).unwrap();
+    metrics
 }
 
 #[cfg(test)]
