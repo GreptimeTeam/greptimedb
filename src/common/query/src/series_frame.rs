@@ -241,6 +241,52 @@ pub fn pack_raw_series_with(
     source: SendableRawSeriesStream,
     batching: PendingBatching,
 ) -> datafusion_common::Result<DfSendableRecordBatchStream> {
+    Ok(Box::pin(pack_raw_series_with_buffered(source, batching)?))
+}
+
+/// A packed frame stream that reports whether it still retains unissued rows.
+pub trait BufferedFrameStream: RecordBatchStream + Send {
+    /// Whether the builder or its installed cursor retains rows no emitted batch carries.
+    fn has_buffered_rows(&self) -> bool;
+}
+
+/// A packed raw frame stream reporting whether buffered rows remain.
+pub struct RawFrameStream {
+    inner: PackStream,
+}
+
+impl RawFrameStream {
+    /// Whether the builder or its installed cursor still retains rows no emitted batch carries.
+    pub fn has_buffered_rows(&self) -> bool {
+        self.inner.batches.has_buffered_rows()
+    }
+}
+
+impl BufferedFrameStream for RawFrameStream {
+    fn has_buffered_rows(&self) -> bool {
+        RawFrameStream::has_buffered_rows(self)
+    }
+}
+
+impl Stream for RawFrameStream {
+    type Item = datafusion_common::Result<DfRecordBatch>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.get_mut().inner).poll_next(cx)
+    }
+}
+
+impl RecordBatchStream for RawFrameStream {
+    fn schema(&self) -> ArrowSchemaRef {
+        self.inner.schema()
+    }
+}
+
+/// Packs raw chunks while exposing whether buffered rows or a cursor remain.
+pub fn pack_raw_series_with_buffered(
+    source: SendableRawSeriesStream,
+    batching: PendingBatching,
+) -> datafusion_common::Result<RawFrameStream> {
     let ordering = source.ordering();
     let schema = source.schema().clone();
     let decode = source.label_decode_spec().cloned();
@@ -263,15 +309,17 @@ pub fn pack_raw_series_with(
     )
     .and_then(|builder| builder.with_identity(encoding))
     .map_err(codec_error)?;
-    Ok(Box::pin(PackStream {
-        source: Some(source),
-        schema,
-        labels,
-        batches: PackBatches::new(builder, frame_schema),
-        ordering,
-        validator: SequenceValidator::new(ordering),
-        pending: PendingFlush::new(batching),
-    }))
+    Ok(RawFrameStream {
+        inner: PackStream {
+            source: Some(source),
+            schema,
+            labels,
+            batches: PackBatches::new(builder, frame_schema),
+            ordering,
+            validator: SequenceValidator::new(ordering),
+            pending: PendingFlush::new(batching),
+        },
+    })
 }
 
 /// Packs a stream of evaluated chunks into DataFusion record batches incrementally.
@@ -310,6 +358,12 @@ impl EvaluatedFrameStream {
     /// Whether the builder or its installed cursor still retains rows no emitted batch carries.
     pub fn has_buffered_rows(&self) -> bool {
         self.inner.has_buffered_rows()
+    }
+}
+
+impl BufferedFrameStream for EvaluatedFrameStream {
+    fn has_buffered_rows(&self) -> bool {
+        EvaluatedFrameStream::has_buffered_rows(self)
     }
 }
 
@@ -948,6 +1002,40 @@ impl PackBatches {
         }
     }
 
+    fn publish_buffered(
+        &mut self,
+        pending: &mut PendingFlush,
+    ) -> datafusion_common::Result<Poll<Option<datafusion_common::Result<DfRecordBatch>>>> {
+        match self.flush().map_err(codec_error)? {
+            Some(batch) => {
+                pending.flushed();
+                Ok(self.declare(batch))
+            }
+            None => {
+                pending.flushed();
+                Ok(Poll::Pending)
+            }
+        }
+    }
+
+    fn poll_pending(
+        &mut self,
+        pending: &mut PendingFlush,
+        cx: &mut Context<'_>,
+    ) -> datafusion_common::Result<Poll<Option<datafusion_common::Result<DfRecordBatch>>>> {
+        if !pending.first_flushed {
+            let flushed = self.publish_buffered(pending)?;
+            if matches!(&flushed, Poll::Ready(Some(Ok(_)))) {
+                pending.first_flushed = true;
+            }
+            return Ok(flushed);
+        }
+        if pending.arm(cx) {
+            return Ok(Poll::Pending);
+        }
+        self.publish_buffered(pending)
+    }
+
     /// Publishes the final flush of a stream that has already been finished.
     fn declare_last(
         &mut self,
@@ -1152,58 +1240,6 @@ impl PackStream {
         self.validator = SequenceValidator::new(self.ordering);
         self.pending.disarm();
     }
-
-    /// Publishes the rows buffered so far, or returns to waiting on the source when there are none.
-    fn publish_buffered(&mut self) -> Poll<Option<datafusion_common::Result<DfRecordBatch>>> {
-        match self.batches.flush() {
-            Ok(Some(batch)) => {
-                self.pending.flushed();
-                self.batches.declare(batch)
-            }
-            Ok(None) => {
-                // Nothing to publish, so the pending source stays the only wakeup.
-                self.pending.flushed();
-                Poll::Pending
-            }
-            Err(error) => {
-                self.finish();
-                Poll::Ready(Some(Err(codec_error(error))))
-            }
-        }
-    }
-
-    /// Decides what a pending source yields once its own waker is registered.
-    ///
-    /// The first buffered pending still publishes at once, keeping the first-batch latency of a
-    /// source that delivers one chunk at a time; every later pending period hands the decision to
-    /// the deadline or to the builder filling up, when the stream's [`PendingBatching`] allows a
-    /// deadline at all.
-    fn poll_pending(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<datafusion_common::Result<DfRecordBatch>>> {
-        if !self.pending.first_flushed {
-            return match self.batches.flush() {
-                Ok(Some(batch)) => {
-                    self.pending.first_flushed = true;
-                    self.pending.flushed();
-                    self.batches.declare(batch)
-                }
-                // Nothing is buffered, so the first buffered pending is still to come.
-                Ok(None) => Poll::Pending,
-                Err(error) => {
-                    self.finish();
-                    Poll::Ready(Some(Err(codec_error(error))))
-                }
-            };
-        }
-        if self.pending.arm(cx) {
-            return Poll::Pending;
-        }
-        // Either nothing is buffered here, or this stream may not wait for a deadline where it is
-        // polled, so publishing now is the only bounded choice.
-        self.publish_buffered()
-    }
 }
 
 impl Stream for PackStream {
@@ -1216,17 +1252,12 @@ impl Stream for PackStream {
             // publish are not postponed by a source that keeps waking, and polling the timer here is
             // what keeps this stream's waker registered with the runtime.
             if this.pending.elapsed(cx) {
-                match this.batches.flush() {
-                    Ok(Some(batch)) => {
-                        this.pending.flushed();
-                        return this.batches.declare(batch);
-                    }
-                    // The deadline was armed on rows that the builder already published, so reading
-                    // the source again is what the buffered estimate allows.
-                    Ok(None) => this.pending.flushed(),
+                match this.batches.publish_buffered(&mut this.pending) {
+                    Ok(Poll::Pending) => {}
+                    Ok(ready) => return ready,
                     Err(error) => {
                         this.finish();
-                        return Poll::Ready(Some(Err(codec_error(error))));
+                        return Poll::Ready(Some(Err(error)));
                     }
                 }
             }
@@ -1245,7 +1276,15 @@ impl Stream for PackStream {
             match polled {
                 // The source registered its waker above, so a later chunk, EOF, or error still wakes
                 // this stream even while the buffered rows wait for the deadline.
-                Poll::Pending => return this.poll_pending(cx),
+                Poll::Pending => {
+                    return match this.batches.poll_pending(&mut this.pending, cx) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            this.finish();
+                            Poll::Ready(Some(Err(error)))
+                        }
+                    };
+                }
                 Poll::Ready(None) => {
                     if let Err(error) = this.validator.finish() {
                         this.finish();
@@ -1382,42 +1421,6 @@ impl<C: PackChunks> PackChunkStream<C> {
         self.chunks.release();
         self.pending.disarm();
     }
-
-    /// Publishes the rows buffered so far, or returns to waiting on the source when there are none.
-    fn publish_buffered(&mut self) -> Poll<Option<datafusion_common::Result<DfRecordBatch>>> {
-        match self.batches.flush() {
-            Ok(Some(batch)) => {
-                self.pending.flushed();
-                self.batches.declare(batch)
-            }
-            Ok(None) => {
-                self.pending.flushed();
-                Poll::Pending
-            }
-            Err(error) => {
-                self.finish();
-                Poll::Ready(Some(Err(codec_error(error))))
-            }
-        }
-    }
-
-    /// Decides what a pending source yields once its own waker is registered.
-    fn poll_pending(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<datafusion_common::Result<DfRecordBatch>>> {
-        if !self.pending.first_flushed {
-            let flushed = self.publish_buffered();
-            if matches!(&flushed, Poll::Ready(Some(Ok(_)))) {
-                self.pending.first_flushed = true;
-            }
-            return flushed;
-        }
-        if self.pending.arm(cx) {
-            return Poll::Pending;
-        }
-        self.publish_buffered()
-    }
 }
 
 impl<C: PackChunks> Stream for PackChunkStream<C> {
@@ -1427,9 +1430,13 @@ impl<C: PackChunks> Stream for PackChunkStream<C> {
         let this = &mut *self;
         loop {
             if this.pending.elapsed(cx) {
-                match this.publish_buffered() {
-                    Poll::Pending => continue,
-                    ready => return ready,
+                match this.batches.publish_buffered(&mut this.pending) {
+                    Ok(Poll::Pending) => {}
+                    Ok(ready) => return ready,
+                    Err(error) => {
+                        this.finish();
+                        return Poll::Ready(Some(Err(error)));
+                    }
                 }
             }
             match this.batches.advance() {
@@ -1445,7 +1452,15 @@ impl<C: PackChunks> Stream for PackChunkStream<C> {
                 None => return Poll::Ready(None),
             };
             match polled {
-                Poll::Pending => return this.poll_pending(cx),
+                Poll::Pending => {
+                    return match this.batches.poll_pending(&mut this.pending, cx) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            this.finish();
+                            Poll::Ready(Some(Err(error)))
+                        }
+                    };
+                }
                 Poll::Ready(None) => {
                     if let Err(error) = this.chunks.end() {
                         this.finish();

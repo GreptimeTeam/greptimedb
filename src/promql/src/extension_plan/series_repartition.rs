@@ -124,9 +124,10 @@ use std::task::{Context, Poll, ready};
 
 use common_error::ext::BoxedError;
 use common_query::series_frame::{
-    EvaluatedFrameStream, PendingBatching, SendableEvaluatedSeriesStream,
-    pack_evaluated_series_with, pack_raw_series_with, raw_series_frame_schema_with_ordering,
-    series_frame_ordering, unpack_evaluated_series, unpack_raw_series,
+    BufferedFrameStream, PendingBatching, SendableEvaluatedSeriesStream,
+    pack_evaluated_series_with, pack_raw_series_with_buffered,
+    raw_series_frame_schema_with_ordering, series_frame_ordering, unpack_evaluated_series,
+    unpack_raw_series,
 };
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -888,7 +889,7 @@ impl ExecutionPlan for SeriesRepartitionExec {
         let deadline_batching = self.content == FrameContent::Evaluated
             && self.identity_completion == IdentityCompletion::CompleteDisjoint
             && self.outputs() == 1;
-        let (inner, schema) = match self.content {
+        let inner: Pin<Box<dyn BufferedFrameStream>> = match self.content {
             FrameContent::Evaluated => {
                 let packed = pack_evaluated_series_with(
                     Box::pin(EvaluatedOutputStream {
@@ -901,8 +902,7 @@ impl ExecutionPlan for SeriesRepartitionExec {
                         PendingBatching::Immediate
                     },
                 )?;
-                let schema = packed.schema();
-                (PackedInner::Evaluated(Box::new(packed)), schema)
+                Box::pin(packed)
             }
             FrameContent::Raw => {
                 let raw = RawOutputStream {
@@ -920,12 +920,13 @@ impl ExecutionPlan for SeriesRepartitionExec {
                 // Repartition runs inside the query engine's DataFusion execution, whose runtimes
                 // enable the time driver, so the packer may hold a partially filled batch across a
                 // pending period.
-                let packed = pack_raw_series_with(Box::pin(raw), PendingBatching::Deadline)?;
-                let schema = packed.schema();
-                (PackedInner::Stream(packed), schema)
+                let packed =
+                    pack_raw_series_with_buffered(Box::pin(raw), PendingBatching::Deadline)?;
+                Box::pin(packed)
             }
             FrameContent::AggregateState => unreachable!("aggregate state output handled above"),
         };
+        let schema = inner.schema();
         let output = Box::pin(PackedHandoffStream {
             inner: Some(inner),
             schema,
@@ -2888,24 +2889,8 @@ struct Handoff {
     completed: Vec<SeriesCharge>,
 }
 
-enum PackedInner {
-    Stream(SendableRecordBatchStream),
-    Evaluated(Box<EvaluatedFrameStream>),
-}
-
-impl Stream for PackedInner {
-    type Item = DataFusionResult<RecordBatch>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut() {
-            Self::Stream(stream) => stream.as_mut().poll_next(cx),
-            Self::Evaluated(stream) => Pin::new(stream.as_mut()).poll_next(cx),
-        }
-    }
-}
-
 struct PackedHandoffStream {
-    inner: Option<PackedInner>,
+    inner: Option<Pin<Box<dyn BufferedFrameStream>>>,
     schema: SchemaRef,
     handoff: Arc<Mutex<Handoff>>,
 }
@@ -2921,7 +2906,7 @@ impl Stream for PackedHandoffStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let result = match self.inner.as_mut() {
-            Some(inner) => Pin::new(inner).poll_next(cx),
+            Some(inner) => inner.as_mut().poll_next(cx),
             None => return Poll::Ready(None),
         };
         match &result {
@@ -2931,14 +2916,12 @@ impl Stream for PackedHandoffStream {
                 handoff.completed.clear();
             }
             Poll::Pending => {
-                let retained = matches!(
-                    self.inner.as_ref(),
-                    Some(PackedInner::Evaluated(stream)) if stream.has_buffered_rows()
-                );
-                if !retained {
+                if !self
+                    .inner
+                    .as_ref()
+                    .is_some_and(|stream| stream.has_buffered_rows())
+                {
                     let mut handoff = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
-                    // Immediate and raw packers flush their builder at every pending; only the
-                    // typed evaluated stream keeps completed charges while rows remain buffered.
                     handoff.completed.clear();
                 }
             }
