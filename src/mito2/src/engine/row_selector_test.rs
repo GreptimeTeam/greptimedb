@@ -24,8 +24,10 @@ use store_api::region_engine::RegionEngine;
 use store_api::region_request::RegionRequest;
 use store_api::storage::{RegionId, ScanRequest, TimeSeriesRowSelector};
 
+use crate::cache::SelectorResultKey;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
+use crate::manifest::action::RegionEdit;
 use crate::read::scan_region::Scanner;
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
@@ -499,6 +501,142 @@ async fn test_pre_merge_last_row_returns_older_put_after_newest_delete() {
             "flat_format: {flat_format}, flush_delete: {flush_delete}"
         );
     }
+}
+
+/// Without deletes among overlapping SSTs and memtables, each row group still picks its last
+/// row before the merge, so the selector results are cached per row group. The mutable
+/// memtable of the primary key format reads live series, so it never reports `put_only`.
+#[tokio::test]
+async fn test_pre_merge_last_row_selects_in_files_without_deletes() {
+    for (flat_format, memtable_put) in [(false, false), (true, false), (true, true)] {
+        let (_env, engine, region_id, schema, _delete_schema) =
+            new_merge_last_row_engine(flat_format).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![value_row("a", 1.0, 1000), value_row("a", 2.0, 3000)],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![value_row("a", 3.0, 2000), value_row("a", 4.0, 4000)],
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+        if memtable_put {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema,
+                    rows: vec![value_row("a", 5.0, 2500)],
+                },
+            )
+            .await;
+        }
+
+        let scanner = last_row_scanner(&engine, region_id).await;
+        assert_eq!(usize::from(memtable_put), scanner.num_memtables());
+        assert_eq!(
+            vec![("a".to_string(), 4.0, 4000)],
+            last_row_values(&scan_last_row_batches(&scanner).await),
+            "flat_format: {flat_format}, memtable_put: {memtable_put}"
+        );
+        let file_ids = scanner.file_ids();
+        assert_eq!(2, file_ids.len());
+        let cache_manager = engine.cache_manager();
+        for file_id in file_ids {
+            let key = SelectorResultKey {
+                file_id: file_id.file_id(),
+                row_group_idx: 0,
+                selector: TimeSeriesRowSelector::LastRow { after_merge: false },
+            };
+            assert!(
+                cache_manager.get_selector_result(&key).is_some(),
+                "flat_format: {flat_format}, memtable_put: {memtable_put}, file: {file_id}"
+            );
+        }
+    }
+}
+
+/// A region reading another region's SST gives its rows a local sequence. Selector
+/// results cached by the owner region must not carry the owner's sequences into that read.
+#[tokio::test]
+async fn test_pre_merge_last_row_cache_keeps_foreign_file_sequence() {
+    let (_env, engine, owner_id, schema, _delete_schema) = new_merge_last_row_engine(true).await;
+    // Several writes give the owner's row a sequence above the reader's local ones.
+    for value in [1.0, 2.0, 10.0] {
+        put_rows(
+            &engine,
+            owner_id,
+            Rows {
+                schema: schema.clone(),
+                rows: vec![value_row("a", value, 1000)],
+            },
+        )
+        .await;
+    }
+    flush_region(&engine, owner_id, None).await;
+    let scanner = last_row_scanner(&engine, owner_id).await;
+    assert_eq!(
+        vec![("a".to_string(), 10.0, 1000)],
+        last_row_values(&scan_last_row_batches(&scanner).await)
+    );
+    let owner_file = engine
+        .get_region(owner_id)
+        .unwrap()
+        .version()
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .map(|file| file.meta_ref().clone())
+        .next()
+        .unwrap();
+
+    let reader_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new()
+        .insert_option("sst_format", "flat")
+        .build();
+    engine
+        .handle_request(reader_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    engine
+        .edit_region(
+            reader_id,
+            RegionEdit {
+                files_to_add: vec![owner_file.into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    put_rows(
+        &engine,
+        reader_id,
+        Rows {
+            schema,
+            rows: vec![value_row("a", 20.0, 1000)],
+        },
+    )
+    .await;
+    flush_region(&engine, reader_id, None).await;
+
+    let scanner = last_row_scanner(&engine, reader_id).await;
+    assert_eq!(2, scanner.num_files());
+    assert_eq!(
+        vec![("a".to_string(), 20.0, 1000)],
+        last_row_values(&scan_last_row_batches(&scanner).await)
+    );
 }
 
 #[tokio::test]
