@@ -1482,9 +1482,14 @@ async fn load_metadata_page(
     )
     .await
 }
+/// Payload slices of one block, keyed by their stored offset.
+///
+/// Refilled for every block, so it avoids the slower hash of the std map.
+type ColumnBuffers = hashbrown::HashMap<u64, bytes::Bytes>;
+
 /// Keep column loads separate from metadata for future Mito cache integration.
 fn load_column_chunk<'a>(
-    buffers: &'a HashMap<u64, bytes::Bytes>,
+    buffers: &'a ColumnBuffers,
     column: &Column,
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
@@ -1543,7 +1548,7 @@ struct ReadScratch {
     /// [`Self::ranges`] after bounded gap coalescing.
     merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: ColumnBuffers,
     /// Projection indices in physical order.
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
@@ -2087,7 +2092,7 @@ async fn read_block(
 async fn fetch_columns(
     reader: &PartArea,
     columns: &[&Column],
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    buffers: &mut ColumnBuffers,
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
@@ -2298,7 +2303,7 @@ fn payload_reservation_bytes(
 ///
 /// A slice retains its whole shared fetch, whose charge leaves with the window, so the current
 /// block's slices are copied out first. The block's own reservation already covers them.
-fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut HashMap<u64, bytes::Bytes>) {
+fn release_read_ahead(prefetched: &mut PrefetchedBlocks, buffers: &mut ColumnBuffers) {
     for (offset, bytes) in buffers.iter_mut() {
         if prefetched
             .buffers
@@ -2526,7 +2531,7 @@ mod tests {
         let plan = prefetched.plan(10).unwrap();
         assert_eq!(plan.payload_bytes, 23);
         let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
-        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
+        let mut current = ColumnBuffers::from([(3, bytes.take().unwrap())]);
         assert!(prefetched.take(3).is_none());
         release_read_ahead(&mut prefetched, &mut current);
         assert_eq!(prefetched.end, 11);
