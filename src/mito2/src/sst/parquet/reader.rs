@@ -3563,6 +3563,227 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_parquet_prefilter_cache_distinguishes_equal_debug_in_lists(
+        #[case] matching_first: bool,
+    ) {
+        use datatypes::arrow::array::{StringDictionaryBuilder, StringViewArray};
+        use parquet::file::properties::EnabledStatistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+        use crate::test_util::sst_util::new_primary_key;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            builder
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "tag_0",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 0,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "label",
+                        ConcreteDataType::utf8_view_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 1,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "ts",
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    ),
+                    semantic_type: SemanticType::Timestamp,
+                    column_id: 2,
+                })
+                .primary_key(vec![0]);
+            builder.build().unwrap()
+        });
+        let mut tag = StringDictionaryBuilder::<UInt32Type>::new();
+        tag.append_value("t");
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        pk.append(new_primary_key(&["t"])).unwrap();
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                Arc::new(tag.finish()) as ArrayRef,
+                Arc::new(StringViewArray::from(vec!["a"])),
+                Arc::new(TimestampMillisecondArray::from(vec![0])),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from_value(1, 1)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 1)),
+            ],
+        )
+        .unwrap();
+
+        let separator = "\"), None), Literal(Utf8View(\"";
+        let in_list = |values: Vec<String>| {
+            Predicate::new(vec![
+                col("label").in_list(
+                    values
+                        .into_iter()
+                        .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                        .collect(),
+                    false,
+                ),
+            ])
+        };
+        let nonmatching = in_list(vec![format!("a{separator}b"), "c".to_string()]);
+        let matching = in_list(vec!["a".to_string(), format!("b{separator}c")]);
+        assert_ne!(nonmatching.exprs()[0], matching.exprs()[0]);
+        assert_eq!(
+            format!("{:?}", nonmatching.exprs()[0]),
+            format!("{:?}", matching.exprs()[0])
+        );
+
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::None)
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json().unwrap(),
+            )]))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let handle = sst_file_handle(0, 1);
+        let path = handle.file_path("prefilter_debug_in_lists", PathType::Bare);
+        store.write(&path, bytes).await.unwrap();
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .prefilter_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        assert!(cache.has_prefilter_result_cache());
+        assert!(!cache.sst_meta_cache_enabled());
+        assert!(cache.index_result_cache().is_none());
+        assert!(!cache.has_range_result_cache());
+        assert!(cache.sst_page_cache().is_none());
+        assert!(cache.write_cache().is_none());
+
+        let run = |predicate: Predicate, cache: CacheStrategy| {
+            let store = store.clone();
+            let handle = handle.clone();
+            let metadata = metadata.clone();
+            async move {
+                let builder = ParquetReaderBuilder::new(
+                    "prefilter_debug_in_lists".to_string(),
+                    PathType::Bare,
+                    handle,
+                    store,
+                )
+                .expected_metadata(Some(metadata))
+                .predicate(Some(predicate))
+                .enable_predicate_prefilter(true)
+                .cache(cache)
+                .page_index_policy(PageIndexPolicy::Skip);
+                let mut metrics = ReaderMetrics::default();
+                let (context, selection) = builder
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(selection.row_group_count(), 1);
+                assert_eq!(
+                    selection.get(0),
+                    Some(&RowSelection::from(vec![RowSelector::select(1)]))
+                );
+                assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+                assert_eq!(metrics.filter_metrics.minmax_cache_hit, 0);
+                assert_eq!(metrics.filter_metrics.minmax_cache_miss, 0);
+                let row_group_builder = context.reader_builder();
+                let parquet_meta = row_group_builder.parquet_metadata();
+                assert_eq!(parquet_meta.num_row_groups(), 1);
+                assert!(
+                    parquet_meta
+                        .row_group(0)
+                        .columns()
+                        .iter()
+                        .all(|column| column.statistics().is_none())
+                );
+                let prefilter = row_group_builder
+                    .prefilter_builder
+                    .as_ref()
+                    .unwrap()
+                    .build(0);
+                let cache_present =
+                    has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
+                let mut reader = ParquetReader::new(Arc::new(context), selection)
+                    .await
+                    .unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                let fetch = reader.fetch_metrics.data.lock().unwrap();
+                (
+                    batches,
+                    cache_present,
+                    fetch.prefilter_filtered_rows,
+                    fetch.pages_to_fetch_store,
+                )
+            }
+        };
+
+        let (empty, present, filtered, reads) =
+            run(nonmatching.clone(), CacheStrategy::Disabled).await;
+        assert!(empty.is_empty());
+        assert!(!present);
+        assert_eq!(filtered, 1);
+        assert!(reads > 0);
+        let (one_row, present, filtered, reads) =
+            run(matching.clone(), CacheStrategy::Disabled).await;
+        assert_eq!(one_row.len(), 1);
+        assert_eq!(one_row[0].num_rows(), 1);
+        let label = one_row[0].schema().index_of("label").unwrap();
+        assert_eq!(one_row[0].column(label).as_string_view().value(0), "a");
+        assert!(!present);
+        assert_eq!(filtered, 0);
+        assert!(reads > 0);
+
+        let (first, first_expected, second, second_expected) = if matching_first {
+            (matching, &one_row, nonmatching, &empty)
+        } else {
+            (nonmatching, &empty, matching, &one_row)
+        };
+        let (actual, present, filtered, reads) = run(first.clone(), cache.clone()).await;
+        assert_eq!(&actual, first_expected);
+        assert!(!present);
+        assert_eq!(filtered, usize::from(!matching_first));
+        assert!(reads > 0);
+        let (actual, present, filtered, reads) = run(first, cache.clone()).await;
+        assert_eq!(&actual, first_expected);
+        assert!(present);
+        assert_eq!(filtered, usize::from(!matching_first));
+        if !matching_first {
+            assert_eq!(reads, 0);
+        }
+
+        let (actual, present, filtered, _) = run(second.clone(), cache.clone()).await;
+        assert_eq!(second_expected, &actual, "second cache present: {present}");
+        assert_eq!(filtered, usize::from(matching_first));
+        let (actual, present, filtered, reads) = run(second, cache).await;
+        assert_eq!(&actual, second_expected);
+        assert!(present);
+        assert_eq!(filtered, usize::from(matching_first));
+        if matching_first {
+            assert_eq!(reads, 0);
+        }
+    }
+
     async fn prefilter_test_builder(
         object_store: ObjectStore,
         predicate: Predicate,
