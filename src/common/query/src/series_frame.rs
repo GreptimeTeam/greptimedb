@@ -244,49 +244,17 @@ pub fn pack_raw_series_with(
     Ok(Box::pin(pack_raw_series_with_buffered(source, batching)?))
 }
 
-/// A packed frame stream that reports whether it still retains unissued rows.
+/// A packed frame stream reporting whether a cursor is installed or builder rows are buffered.
 pub trait BufferedFrameStream: RecordBatchStream + Send {
-    /// Whether the builder or its installed cursor retains rows no emitted batch carries.
+    /// Whether a cursor is installed or the builder has buffered rows.
     fn has_buffered_rows(&self) -> bool;
 }
 
-/// A packed raw frame stream reporting whether buffered rows remain.
-pub struct RawFrameStream {
-    inner: PackStream,
-}
-
-impl RawFrameStream {
-    /// Whether the builder or its installed cursor still retains rows no emitted batch carries.
-    pub fn has_buffered_rows(&self) -> bool {
-        self.inner.batches.has_buffered_rows()
-    }
-}
-
-impl BufferedFrameStream for RawFrameStream {
-    fn has_buffered_rows(&self) -> bool {
-        RawFrameStream::has_buffered_rows(self)
-    }
-}
-
-impl Stream for RawFrameStream {
-    type Item = datafusion_common::Result<DfRecordBatch>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().inner).poll_next(cx)
-    }
-}
-
-impl RecordBatchStream for RawFrameStream {
-    fn schema(&self) -> ArrowSchemaRef {
-        self.inner.schema()
-    }
-}
-
-/// Packs raw chunks while exposing whether buffered rows or a cursor remain.
+/// Packs raw chunks while exposing whether a cursor is installed or builder rows are buffered.
 pub fn pack_raw_series_with_buffered(
     source: SendableRawSeriesStream,
     batching: PendingBatching,
-) -> datafusion_common::Result<RawFrameStream> {
+) -> datafusion_common::Result<impl BufferedFrameStream> {
     let ordering = source.ordering();
     let schema = source.schema().clone();
     let decode = source.label_decode_spec().cloned();
@@ -309,16 +277,14 @@ pub fn pack_raw_series_with_buffered(
     )
     .and_then(|builder| builder.with_identity(encoding))
     .map_err(codec_error)?;
-    Ok(RawFrameStream {
-        inner: PackStream {
-            source: Some(source),
-            schema,
-            labels,
-            batches: PackBatches::new(builder, frame_schema),
-            ordering,
-            validator: SequenceValidator::new(ordering),
-            pending: PendingFlush::new(batching),
-        },
+    Ok(PackStream {
+        source: Some(source),
+        schema,
+        labels,
+        batches: PackBatches::new(builder, frame_schema),
+        ordering,
+        validator: SequenceValidator::new(ordering),
+        pending: PendingFlush::new(batching),
     })
 }
 
@@ -349,13 +315,13 @@ pub fn pack_evaluated_series(
     Ok(packed)
 }
 
-/// A packed evaluated frame stream reporting whether buffered rows remain.
+/// A packed evaluated frame stream reporting whether a cursor is installed or builder rows are buffered.
 pub struct EvaluatedFrameStream {
     inner: PackChunkStream<EvaluatedChunks>,
 }
 
 impl EvaluatedFrameStream {
-    /// Whether the builder or its installed cursor still retains rows no emitted batch carries.
+    /// Whether a cursor is installed or the builder has buffered rows.
     pub fn has_buffered_rows(&self) -> bool {
         self.inner.has_buffered_rows()
     }
@@ -1006,15 +972,11 @@ impl PackBatches {
         &mut self,
         pending: &mut PendingFlush,
     ) -> datafusion_common::Result<Poll<Option<datafusion_common::Result<DfRecordBatch>>>> {
-        match self.flush().map_err(codec_error)? {
-            Some(batch) => {
-                pending.flushed();
-                Ok(self.declare(batch))
-            }
-            None => {
-                pending.flushed();
-                Ok(Poll::Pending)
-            }
+        let flushed = self.flush().map_err(codec_error)?;
+        pending.flushed();
+        match flushed {
+            Some(batch) => Ok(self.declare(batch)),
+            None => Ok(Poll::Pending),
         }
     }
 
@@ -1239,6 +1201,12 @@ impl PackStream {
         self.batches.release();
         self.validator = SequenceValidator::new(self.ordering);
         self.pending.disarm();
+    }
+}
+
+impl BufferedFrameStream for PackStream {
+    fn has_buffered_rows(&self) -> bool {
+        self.batches.has_buffered_rows()
     }
 }
 

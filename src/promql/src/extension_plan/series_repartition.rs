@@ -884,13 +884,13 @@ impl ExecutionPlan for SeriesRepartitionExec {
         }
         let inner = self.partition_stream(receiver, lease, &context);
         let handoff = Arc::clone(&inner.handoff);
-        // Only the single final output of a complete-disjoint evaluated read may hold a partially
-        // filled batch across a pending period; every other output keeps its first-batch latency.
-        let deadline_batching = self.content == FrameContent::Evaluated
-            && self.identity_completion == IdentityCompletion::CompleteDisjoint
-            && self.outputs() == 1;
         let inner: Pin<Box<dyn BufferedFrameStream>> = match self.content {
             FrameContent::Evaluated => {
+                // Only the single final output of a complete-disjoint evaluated read may hold a
+                // partially filled batch across a pending period.
+                let deadline_batching = self.identity_completion
+                    == IdentityCompletion::CompleteDisjoint
+                    && self.outputs() == 1;
                 let packed = pack_evaluated_series_with(
                     Box::pin(EvaluatedOutputStream {
                         inner: Some(Box::pin(inner)),

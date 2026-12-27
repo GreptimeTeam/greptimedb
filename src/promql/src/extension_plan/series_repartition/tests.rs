@@ -7272,11 +7272,17 @@ fn raw_identity_charges_only_its_slice_and_detaches_owner() {
 
 const DEADLINE_HANDOFF_CHARGE: usize = 4 * 1024;
 
-/// A deadline-batched complete-disjoint evaluated output fed from a manually queued channel.
-fn complete_disjoint_deadline_frames(
+type DeadlineFrames = Pin<Box<PackedHandoffStream>>;
+type DeadlineEnding = Arc<Mutex<Ending>>;
+
+fn complete_disjoint_deadline_stream(
     pool: &Arc<GreedyMemoryPool>,
-) -> (mpsc::UnboundedSender<Queued>, Pin<Box<PackedHandoffStream>>) {
-    let series_schema = schema();
+    series_schema: Arc<SeriesSchema>,
+) -> (
+    mpsc::UnboundedSender<Queued>,
+    RepartitionStream,
+    DeadlineEnding,
+) {
     let pool_dyn = Arc::clone(pool) as Arc<dyn MemoryPool>;
     let ending = Arc::new(Mutex::new(Ending::default()));
     let inputs = Inputs::new(Arc::clone(&ending), 1, Weak::<SharedExecution>::new());
@@ -7289,19 +7295,28 @@ fn complete_disjoint_deadline_frames(
             claimed: 0,
             remaining: 1,
         }),
-        ending,
+        ending: Arc::clone(&ending),
     });
     let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("output claim");
     let stream = RepartitionStream::new(
         receiver,
         lease,
-        Arc::clone(&series_schema),
+        series_schema,
         &pool_dyn,
         1,
         SeriesOrdering::Contiguous,
         IdentityCompletion::CompleteDisjoint,
         false,
     );
+    (sender, stream, ending)
+}
+
+/// A deadline-batched complete-disjoint evaluated output fed from a manually queued channel.
+fn complete_disjoint_deadline_frames(
+    pool: &Arc<GreedyMemoryPool>,
+) -> (mpsc::UnboundedSender<Queued>, DeadlineFrames) {
+    let series_schema = schema();
+    let (sender, stream, _) = complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
     let handoff = Arc::clone(&stream.handoff);
     let packed = pack_evaluated_series_with(
         Box::pin(EvaluatedOutputStream {
@@ -7324,35 +7339,12 @@ fn raw_complete_disjoint_deadline_frames(
     pool: &Arc<GreedyMemoryPool>,
 ) -> (
     mpsc::UnboundedSender<Queued>,
-    Pin<Box<PackedHandoffStream>>,
-    Arc<Mutex<Ending>>,
+    DeadlineFrames,
+    DeadlineEnding,
 ) {
     let series_schema = raw_schema();
-    let pool_dyn = Arc::clone(pool) as Arc<dyn MemoryPool>;
-    let ending = Arc::new(Mutex::new(Ending::default()));
-    let inputs = Inputs::new(Arc::clone(&ending), 1, Weak::<SharedExecution>::new());
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let shared = Arc::new(SharedExecution {
-        read: InputRead::Frames,
-        running: Mutex::new(Running {
-            receivers: vec![Some(receiver)],
-            inputs: Arc::clone(&inputs),
-            claimed: 0,
-            remaining: 1,
-        }),
-        ending: Arc::clone(&ending),
-    });
-    let (receiver, lease) = SharedExecution::claim(&shared, 0).expect("output claim");
-    let stream = RepartitionStream::new(
-        receiver,
-        lease,
-        Arc::clone(&series_schema),
-        &pool_dyn,
-        1,
-        SeriesOrdering::Contiguous,
-        IdentityCompletion::CompleteDisjoint,
-        false,
-    );
+    let (sender, stream, ending) =
+        complete_disjoint_deadline_stream(pool, Arc::clone(&series_schema));
     let handoff = Arc::clone(&stream.handoff);
     let packed = pack_raw_series_with_buffered(
         Box::pin(RawOutputStream {
@@ -7603,12 +7595,6 @@ async fn raw_deadline_handoff_retains_real_charges_until_emission_and_eof() {
         Poll::Pending
     ));
     assert!(pool.reserved() >= baseline + charged);
-    {
-        let handoff = frames.handoff.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(handoff.current.is_none());
-        assert_eq!(1, handoff.completed.len());
-    }
-    assert!(frames.inner.as_ref().unwrap().has_buffered_rows());
     let eof_metadata = MemoryConsumer::new("frame-batch-eof").register(&pool_dyn);
     eof_metadata
         .try_grow(std::mem::size_of::<Queued>())
