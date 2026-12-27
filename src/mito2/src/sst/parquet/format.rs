@@ -145,13 +145,25 @@ pub(crate) fn column_values_by_type(
     column_index: usize,
     is_min: bool,
 ) -> Option<ArrayRef> {
-    let column_index =
-        scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    let leaf_index = scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    leaf_values_by_type(row_groups, data_type, leaf_index, is_min)
+}
+
+/// Returns min/max values of the parquet leaf at `leaf_index` as `data_type`.
+///
+/// A row group without usable bounds contributes a typed NULL, so statistics of mixed
+/// availability still produce one array of the expected Arrow type.
+pub(crate) fn leaf_values_by_type(
+    row_groups: &[impl Borrow<RowGroupMetaData>],
+    data_type: &ArrowDataType,
+    leaf_index: usize,
+    is_min: bool,
+) -> Option<ArrayRef> {
     let null_scalar: ScalarValue = data_type.try_into().ok()?;
     let scalar_values = row_groups
         .iter()
         .map(|meta| {
-            let stats = meta.borrow().column(column_index).statistics()?;
+            let stats = meta.borrow().column(leaf_index).statistics()?;
             match stats {
                 Statistics::Boolean(s) => Some(ScalarValue::Boolean(Some(if is_min {
                     *s.min_opt()?
@@ -192,7 +204,11 @@ pub(crate) fn column_values_by_type(
                         s.max_bytes_opt()?
                     };
                     let s = String::from_utf8(bytes.to_vec()).ok();
-                    Some(ScalarValue::Utf8(s))
+                    Some(match data_type {
+                        ArrowDataType::Utf8View => ScalarValue::Utf8View(s),
+                        ArrowDataType::LargeUtf8 => ScalarValue::LargeUtf8(s),
+                        _ => ScalarValue::Utf8(s),
+                    })
                 }
                 Statistics::FixedLenByteArray(_) => None,
             }
@@ -209,10 +225,17 @@ pub(crate) fn column_null_counts(
     row_groups: &[impl Borrow<RowGroupMetaData>],
     column_index: usize,
 ) -> Option<ArrayRef> {
-    let column_index =
-        scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    let leaf_index = scalar_leaf_index(row_groups.first()?.borrow().schema_descr(), column_index)?;
+    leaf_null_counts(row_groups, leaf_index)
+}
+
+/// Returns null counts of the parquet leaf at `leaf_index`.
+pub(crate) fn leaf_null_counts(
+    row_groups: &[impl Borrow<RowGroupMetaData>],
+    leaf_index: usize,
+) -> Option<ArrayRef> {
     let values = row_groups.iter().map(|meta| {
-        let col = meta.borrow().column(column_index);
+        let col = meta.borrow().column(leaf_index);
         let stat = col.statistics()?;
         stat.null_count_opt()
     });
@@ -1782,5 +1805,61 @@ mod tests {
         let expected = RecordBatch::try_new(sst_schema, columns).unwrap();
 
         assert_eq!(expected, result);
+    }
+
+    #[test]
+    fn test_leaf_values_utf8_view_with_mixed_statistics() {
+        use datatypes::arrow::array::{Array, StringViewArray};
+        use parquet::basic::{LogicalType, Repetition, Type as PhysicalType};
+        use parquet::data_type::ByteArray;
+        use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+        use parquet::schema::types::Type;
+
+        let leaf = Arc::new(
+            Type::primitive_type_builder("s", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::String))
+                .with_repetition(Repetition::OPTIONAL)
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![leaf])
+                .build()
+                .unwrap(),
+        )));
+        let row_group = |statistics: Option<Statistics>| {
+            let mut builder = ColumnChunkMetaData::builder(schema.column(0));
+            if let Some(statistics) = statistics {
+                builder = builder.set_statistics(statistics);
+            }
+            RowGroupMetaData::builder(schema.clone())
+                .set_num_rows(2)
+                .set_total_byte_size(0)
+                .set_column_metadata(vec![builder.build().unwrap()])
+                .build()
+                .unwrap()
+        };
+        let groups = [
+            row_group(Some(Statistics::byte_array(
+                Some(ByteArray::from("a")),
+                Some(ByteArray::from("b")),
+                None,
+                Some(0),
+                false,
+            ))),
+            row_group(None),
+        ];
+
+        let mins = leaf_values_by_type(&groups, &ArrowDataType::Utf8View, 0, true).unwrap();
+        assert_eq!(mins.data_type(), &ArrowDataType::Utf8View);
+        let mins = mins.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(Some("a"), mins.iter().next().flatten());
+        assert!(mins.is_null(1));
+
+        let nulls = leaf_null_counts(&groups, 0).unwrap();
+        let nulls = nulls.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert_eq!(0, nulls.value(0));
+        assert!(nulls.is_null(1));
     }
 }
