@@ -143,24 +143,12 @@ impl FirstRoundEntry {
         })
     }
 
-    /// Maps the captured first-round facts to the write queue's first-round
-    /// outcome.
+    /// Maps first-round evidence to a queue outcome without deciding admission.
     ///
-    /// This is a pure fact mapping, not a queue-admission or replay-eligibility
-    /// decision. It does not choose retry ownership or construct a record, and
-    /// it never rewrites the recorded retry hint.
-    ///
-    /// The mapping reports [`QueueOutcome::RetryableFailure`](crate::write_queue::FirstRoundOutcome::RetryableFailure)
-    /// for an observed retryable failure,
-    /// [`QueueOutcome::NotSubmitted`](crate::write_queue::FirstRoundOutcome::NotSubmitted)
-    /// for typed not-submitted evidence, and
-    /// [`QueueOutcome::Unknown`](crate::write_queue::FirstRoundOutcome::Unknown)
-    /// for an unconfirmed retryable failure. Applied, terminal, and unadmittable
-    /// entries yield `None`. Callers must still check the recorded retry hint
-    /// and replay budget before admitting a request.
-    ///
-    /// Not-submitted evidence is kept independent of the retry hint: a typed
-    /// `NotSubmitted` attempt is mapped even when its hint is non-retryable.
+    /// Only typed `NotSubmitted` evidence qualifies with any retry hint.
+    /// Whole-call eligibility and admission rules still apply. A replay proven
+    /// not submitted does not count toward `max_attempts`, but remains subject
+    /// to the record deadline and backoff.
     pub(crate) fn queue_disposition(&self) -> Option<QueueOutcome> {
         match self.outcome {
             FirstRoundOutcome::Applied { .. }
@@ -183,8 +171,9 @@ impl FirstRoundEntry {
 pub(crate) enum FirstRoundOutcome {
     /// The server acknowledged the write.
     Applied {
-        /// Rows acknowledged for this attempt.
-        affected_rows: usize,
+        /// Rows acknowledged for this attempt, or `None` when the batch total
+        /// cannot be attributed to individual successful entries.
+        affected_rows: Option<usize>,
     },
     /// The server identified this attempt as a retryable failure.
     Retryable {
@@ -606,9 +595,12 @@ impl FirstRoundCapture {
             .sum::<usize>();
         if !single && !(row_accounted && response.affected_rows == expected) {
             // Keep the aggregate acknowledgement without guessing per-entry progress.
-            self.mark_unadmittable(
+            self.record_local_error(
                 attempts,
                 indices,
+                FirstRoundOutcome::Applied {
+                    affected_rows: None,
+                },
                 "the first-round acknowledgement does not cover the peer batch",
             );
             self.record_unattributed_acknowledgement(response.affected_rows);
@@ -642,7 +634,7 @@ impl FirstRoundCapture {
         self.entries[attempt.ordinal as usize] = Some(entry_from(
             attempt,
             FirstRoundOutcome::Applied {
-                affected_rows: acknowledged,
+                affected_rows: Some(acknowledged),
             },
             SubmissionDisposition::PotentiallySubmitted,
             error.map(Arc::new),
@@ -672,10 +664,12 @@ impl FirstRoundCapture {
             }
         }
         if ambiguous {
-            self.mark_unadmittable(
+            let reason = "the server reported an out-of-range or duplicate batch entry index";
+            self.record_local_error(
                 attempts,
                 indices,
-                "the server reported an out-of-range or duplicate batch entry index",
+                FirstRoundOutcome::Unadmittable { reason },
+                reason,
             );
             // Rows cannot be mapped to entries, but the aggregate
             // acknowledgement remains a trustworthy call-level count.
@@ -710,9 +704,12 @@ impl FirstRoundCapture {
                     .iter()
                     .map(|&slot| indices[slot])
                     .collect::<Vec<_>>();
-                self.mark_unadmittable(
+                self.record_local_error(
                     attempts,
                     &successful_indices,
+                    FirstRoundOutcome::Applied {
+                        affected_rows: None,
+                    },
                     "the server acknowledgement does not match the successful entries",
                 );
                 self.record_unattributed_acknowledgement(affected_rows);
@@ -767,17 +764,18 @@ impl FirstRoundCapture {
         }
     }
 
-    fn mark_unadmittable(
+    fn record_local_error(
         &mut self,
         attempts: &[PreparedAttempt],
         indices: &[usize],
+        outcome: FirstRoundOutcome,
         reason: &'static str,
     ) {
         let error = Arc::new(UnexpectedSnafu { err_msg: reason }.build());
         for &index in indices {
             self.entries[index] = Some(entry_from(
                 &attempts[index],
-                FirstRoundOutcome::Unadmittable { reason },
+                outcome,
                 SubmissionDisposition::PotentiallySubmitted,
                 Some(Arc::clone(&error)),
             ));

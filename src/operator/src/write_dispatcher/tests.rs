@@ -3613,7 +3613,9 @@ async fn test_capture_mixed_partial_success_and_out_of_order_failures() {
     );
     assert_eq!(
         entries[1].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 1 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(1)
+        }
     );
     assert_eq!(
         entries[2].outcome(),
@@ -3675,7 +3677,9 @@ async fn test_capture_distinguishes_entries_for_the_same_region() {
     );
     assert_eq!(
         applied.outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 1 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(1)
+        }
     );
     assert!(applied.request().is_none());
     assert_eq!(progress.written(), 1);
@@ -3756,7 +3760,9 @@ async fn test_capture_maps_peer_local_slots_to_original_attempts() {
         }
         assert_eq!(
             entries[0].outcome(),
-            FirstRoundOutcome::Applied { affected_rows: 1 }
+            FirstRoundOutcome::Applied {
+                affected_rows: Some(1)
+            }
         );
         assert!(entries[0].request().is_none());
         assert!(entries[0].error().is_none());
@@ -3939,13 +3945,19 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
         assert_eq!(captured.report.affected_rows, affected_rows);
         assert_eq!(progress.written(), affected_rows as u64);
         assert_eq!(captured.report.entries().len(), 2);
-        for mut entry in captured.report.into_entries() {
-            assert!(matches!(
+        for entry in captured.report.entries() {
+            assert_eq!(
                 entry.outcome(),
-                FirstRoundOutcome::Unadmittable { .. }
+                FirstRoundOutcome::Applied {
+                    affected_rows: None
+                }
+            );
+            assert!(matches!(
+                entry.error().unwrap().as_ref(),
+                Error::Unexpected { .. }
             ));
             assert_eq!(entry.queue_disposition(), None);
-            assert!(entry.take_request().unwrap().is_none());
+            assert!(entry.request().is_none());
         }
     }
 
@@ -3966,6 +3978,12 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
     let entries = captured.report.entries();
     assert_eq!(entries.len(), 3);
     assert_eq!(
+        entries[0].outcome(),
+        FirstRoundOutcome::Retryable {
+            hint: RetryHint::Retryable
+        }
+    );
+    assert_eq!(
         entries[0].queue_disposition(),
         Some(QueueOutcome::RetryableFailure)
     );
@@ -3981,14 +3999,20 @@ async fn test_capture_rejects_mismatched_acknowledgements() {
         RegionId::new(1, 1)
     );
     for entry in &entries[1..] {
-        assert!(matches!(
+        assert_eq!(
             entry.outcome(),
-            FirstRoundOutcome::Unadmittable { .. }
+            FirstRoundOutcome::Applied {
+                affected_rows: None
+            }
+        );
+        assert!(matches!(
+            entry.error().unwrap().as_ref(),
+            Error::Unexpected { .. }
         ));
+        assert_eq!(entry.queue_disposition(), None);
         assert!(entry.request().is_none());
     }
     let selected = captured.result.unwrap_err();
-    assert!(matches!(selected.as_ref(), Error::Unexpected { .. }));
     assert!(Arc::ptr_eq(&selected, entries[1].error().unwrap()));
     assert_eq!(captured.report.affected_rows, 4);
     assert_eq!(progress.written(), 4);
@@ -4021,10 +4045,19 @@ async fn test_capture_acknowledgement_errors_outrank_retryable_peer() {
         assert_eq!(entries[0].queue_disposition(), Some(QueueOutcome::Unknown));
         assert!(entries[0].request().is_some());
         for entry in &entries[1..] {
-            assert!(matches!(
-                entry.outcome(),
-                FirstRoundOutcome::Unadmittable { .. }
-            ));
+            if all_failed {
+                assert!(matches!(
+                    entry.outcome(),
+                    FirstRoundOutcome::Unadmittable { .. }
+                ));
+            } else {
+                assert_eq!(
+                    entry.outcome(),
+                    FirstRoundOutcome::Applied {
+                        affected_rows: None
+                    }
+                );
+            }
             assert!(entry.request().is_none());
         }
         let selected = captured.result.unwrap_err();
@@ -4305,11 +4338,15 @@ async fn test_capture_progress_counts_each_acknowledgement_once() {
     assert_eq!(entries[1].attribution().try_row_count().unwrap(), 3);
     assert_eq!(
         entries[0].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 2 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(2)
+        }
     );
     assert_eq!(
         entries[1].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 3 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(3)
+        }
     );
 
     let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
@@ -4330,7 +4367,9 @@ async fn test_capture_progress_counts_each_acknowledgement_once() {
     let entries = captured.report.entries();
     assert_eq!(
         entries[0].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 2 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(2)
+        }
     );
     assert_eq!(
         entries[1].outcome(),
@@ -4353,10 +4392,14 @@ async fn test_capture_progress_counts_each_acknowledgement_once() {
     let entries = captured.report.entries();
     assert_eq!(
         entries[0].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 1 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(1)
+        }
     );
     assert!(entries[0].request().is_none());
+    assert_eq!(entries[0].queue_disposition(), None);
     let error = captured.result.unwrap_err();
+    assert!(Arc::ptr_eq(&error, entries[0].error().unwrap()));
     assert!(
         error.output_msg().contains("cannot attribute"),
         "unexpected error: {error}"
@@ -4385,7 +4428,9 @@ async fn test_capture_retains_requests_only_for_replay_candidates() {
     let mut entries = captured.report.into_entries();
     assert_eq!(
         entries[0].outcome(),
-        FirstRoundOutcome::Applied { affected_rows: 1 }
+        FirstRoundOutcome::Applied {
+            affected_rows: Some(1)
+        }
     );
     assert!(entries[0].request().is_none());
     assert!(entries[0].take_request().unwrap().is_none());
