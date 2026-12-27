@@ -15,13 +15,15 @@
 //! Handling create request.
 
 use common_telemetry::info;
+use snafu::ensure;
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataBuilder;
 use store_api::region_request::{AffectedRows, RegionCreateRequest};
 use store_api::storage::RegionId;
 
-use crate::error::Result;
+use crate::error::{InvalidRegionOptionsSnafu, Result};
 use crate::region::opener::{RegionOpener, check_recovered_region};
+use crate::region::options::{RegionOptions, is_valid_compaction_time_window};
 use crate::sst::index::handler::IndexKindProviderRef;
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
@@ -61,6 +63,22 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             )?;
 
             return Ok(0);
+        }
+
+        // Rejected only on create, so regions created before the check still open.
+        if let Some(window) = RegionOptions::try_from_options(region_id, &request.options)?
+            .compaction
+            .time_window()
+        {
+            ensure!(
+                is_valid_compaction_time_window(window),
+                InvalidRegionOptionsSnafu {
+                    reason: format!(
+                        "compaction time window must be at least 1s, got {}",
+                        humantime::format_duration(window)
+                    ),
+                }
+            );
         }
 
         // Convert the request into a RegionMetadata and validate it.

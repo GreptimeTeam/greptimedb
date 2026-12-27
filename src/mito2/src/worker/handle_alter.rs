@@ -21,7 +21,7 @@ use common_base::readable_size::ReadableSize;
 use common_telemetry::tracing::warn;
 use common_telemetry::{error, info};
 use humantime_serde::re::humantime;
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -39,7 +39,7 @@ use crate::manifest::action::RegionChange;
 use crate::memtable::ensure_json2_uses_flat_format;
 use crate::region::MitoRegionRef;
 use crate::region::options::CompactionOptions::Twcs;
-use crate::region::options::{RegionOptions, TwcsOptions};
+use crate::region::options::{RegionOptions, TwcsOptions, is_valid_compaction_time_window};
 use crate::region::version::VersionRef;
 use crate::request::{DdlRequest, OptionOutputTx, SenderDdlRequest};
 use crate::sst::FormatType;
@@ -666,10 +666,11 @@ fn set_twcs_options(
             let window = if value.is_empty() {
                 default_option.time_window
             } else {
-                Some(
-                    humantime::parse_duration(value)
-                        .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?,
-                )
+                let window = humantime::parse_duration(value)
+                    .ok()
+                    .filter(|window| is_valid_compaction_time_window(*window))
+                    .context(InvalidSetRegionOptionRequestSnafu { key, value })?;
+                Some(window)
             };
             log_option_update(region_id, key, options.time_window, window);
             options.time_window = window;
