@@ -714,10 +714,10 @@ impl SamplesFormatReader for SamplesReader {
             let mut tail_block = Block::empty();
             let current_reservation = request.memory_pool.as_ref()
                 .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
-            // Only the consumer identity is hoisted: a reservation still belongs to one block's
-            // batch, so it is registered per block and released with that batch.
-            let buffers_consumer = request.memory_pool.as_ref()
-                .map(|_| MemoryConsumer::new("ColumnarSamplesBuffers"));
+            // Stays empty. Each block takes its own reservation from this registration and
+            // releases it with its batch.
+            let buffers_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBuffers").register(pool));
             // Traversal state: the last block this stream visited, whatever it selected, and
             // whether it is the block immediately before the next one in the artifact.
             let mut previous: Option<BlockOrder> = None;
@@ -862,7 +862,7 @@ impl SamplesFormatReader for SamplesReader {
                                     &manifest,
                                     &request,
                                     allow_float_put,
-                                    buffers_consumer.as_ref(),
+                                    buffers_reservation.as_ref(),
                                     &projection,
                                     &payload_projection,
                                     projected.clone(),
@@ -970,7 +970,7 @@ impl SamplesFormatReader for SamplesReader {
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
                                     let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
-                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_reservation.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
@@ -1677,7 +1677,7 @@ async fn read_block(
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
-    buffers_consumer: Option<&MemoryConsumer>,
+    buffers_reservation: Option<&MemoryReservation>,
     projection: &[usize],
     payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
@@ -1689,9 +1689,7 @@ async fn read_block(
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
     let needs_time = boundary || payload_projection.time;
-    let reservation = buffers_consumer
-        .zip(request.memory_pool.as_ref())
-        .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
+    let reservation = buffers_reservation.map(MemoryReservation::new_empty);
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
     let mut columns = Vec::new();
