@@ -60,6 +60,7 @@ use promql_parser::parser::{
 };
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
+    parse_promql_duration,
 };
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
@@ -525,6 +526,10 @@ pub async fn instant_query(
     Extension(mut query_ctx): Extension<QueryContext>,
     OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
+    let timeout = match parse_query_timeout(params.timeout.or(form_params.timeout)) {
+        Ok(timeout) => timeout,
+        Err(response) => return response,
+    };
     // Extract time from query string, or use current server time if not specified.
     let time = params
         .time
@@ -568,7 +573,46 @@ pub async fn instant_query(
         @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
         StatusCode::InvalidArguments
     );
-    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Instant).await
+    with_query_timeout(
+        timeout,
+        evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Instant),
+    )
+    .await
+}
+
+/// Parses the `timeout` parameter of a PromQL query, as Prometheus does.
+fn parse_query_timeout(
+    timeout: Option<String>,
+) -> std::result::Result<Option<std::time::Duration>, PrometheusJsonResponse> {
+    // Prometheus treats an empty value as unset.
+    timeout
+        .filter(|timeout| !timeout.is_empty())
+        .map(|timeout| {
+            parse_promql_duration(&timeout).map_err(|e| {
+                PrometheusJsonResponse::error(
+                    StatusCode::InvalidArguments,
+                    format!("invalid parameter \"timeout\": {e}"),
+                )
+            })
+        })
+        .transpose()
+}
+
+/// Cancels the query once the `timeout` parameter elapses. The request
+/// timeout (`x-greptime-timeout` or the server's HTTP timeout) still bounds the
+/// whole request, so the smaller of the two applies.
+async fn with_query_timeout(
+    timeout: Option<std::time::Duration>,
+    response: impl Future<Output = PrometheusJsonResponse>,
+) -> PrometheusJsonResponse {
+    let Some(timeout) = timeout else {
+        return response.await;
+    };
+    tokio::time::timeout(timeout, response)
+        .await
+        .unwrap_or_else(|_| {
+            PrometheusJsonResponse::error(StatusCode::Cancelled, "query timed out".to_string())
+        })
 }
 
 /// Applies `experimental_narthex` as the query's native PromQL option; native
@@ -638,6 +682,10 @@ pub async fn range_query(
     Extension(mut query_ctx): Extension<QueryContext>,
     OptionalForm(form_params): OptionalForm<RangeQuery>,
 ) -> PrometheusJsonResponse {
+    let timeout = match parse_query_timeout(params.timeout.or(form_params.timeout)) {
+        Ok(timeout) => timeout,
+        Err(response) => return response,
+    };
     let prom_query = PromQuery {
         query: params.query.or(form_params.query).unwrap_or_default(),
         start: params.start.or(form_params.start).unwrap_or_default(),
@@ -709,7 +757,11 @@ pub async fn range_query(
         _ => {}
     }
 
-    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Range).await
+    with_query_timeout(
+        timeout,
+        evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Range),
+    )
+    .await
 }
 
 /// Executes a single range query and returns response
@@ -3122,6 +3174,9 @@ mod tests {
         should_error: bool,
     }
 
+    /// A query [`TestPrometheusHandler`] executes until it is cancelled.
+    const HANGING_QUERY: &str = "hanging";
+
     struct TestPrometheusHandler {
         catalog_manager: CatalogManagerRef,
         /// Whether the query engine plans statements on the fused-series route.
@@ -3189,6 +3244,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
+            if query.query().query == HANGING_QUERY {
+                struct Execution<'a>(&'a Mutex<Vec<String>>);
+                impl Drop for Execution<'_> {
+                    fn drop(&mut self) {
+                        self.0.lock().unwrap().push("cancelled".into());
+                    }
+                }
+                let _execution = Execution(&self.queries);
+                return futures::future::pending().await;
+            }
             if self.series_hosts.is_empty() {
                 return Ok(Output::new_with_record_batches(RecordBatches::empty()));
             }
@@ -3679,6 +3744,99 @@ mod tests {
             assert_eq!(response.status_code, Some(StatusCode::Cancelled));
             assert_eq!(*handler.queries.lock().unwrap(), ["started", "cancelled"]);
         }
+    }
+
+    #[tokio::test]
+    async fn test_promql_timeout_parameter_cancels_query() {
+        let new_handler = || {
+            Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
+                catalog_manager: MemoryCatalogManager::new(),
+                deny_operation: false,
+                denied_table: None,
+                metric_names: Vec::new(),
+                label_metric_names: Vec::new(),
+                label_lookups: Mutex::new(Vec::new()),
+                queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
+                ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
+            })
+        };
+        let instant = |handler: Arc<TestPrometheusHandler>, timeout: &str| {
+            let state: PrometheusHandlerRef = handler;
+            instant_query(
+                None,
+                State(state),
+                Query(InstantQuery {
+                    query: Some(HANGING_QUERY.into()),
+                    time: Some("100".into()),
+                    timeout: Some(timeout.into()),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                OptionalForm(InstantQuery::default()),
+            )
+        };
+        let range = |handler: Arc<TestPrometheusHandler>, timeout: &str| {
+            let state: PrometheusHandlerRef = handler;
+            range_query(
+                None,
+                State(state),
+                Query(RangeQuery::default()),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                OptionalForm(RangeQuery {
+                    query: Some(HANGING_QUERY.into()),
+                    start: Some("0".into()),
+                    end: Some("100".into()),
+                    step: Some("10".into()),
+                    timeout: Some(timeout.into()),
+                    ..Default::default()
+                }),
+            )
+        };
+        async fn wait(
+            response: impl Future<Output = PrometheusJsonResponse>,
+        ) -> PrometheusJsonResponse {
+            tokio::time::timeout(std::time::Duration::from_secs(5), response)
+                .await
+                .expect("the timeout parameter must bound the query")
+        }
+
+        // Prometheus accepts a duration string or a number of seconds.
+        for timeout in ["10ms", "0.01"] {
+            let handler = new_handler();
+            let response = wait(instant(handler.clone(), timeout)).await;
+            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
+            assert_eq!(
+                *handler.queries.lock().unwrap(),
+                [HANGING_QUERY, "cancelled"]
+            );
+
+            let handler = new_handler();
+            let response = wait(range(handler.clone(), timeout)).await;
+            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
+            assert_eq!(
+                *handler.queries.lock().unwrap(),
+                [HANGING_QUERY, "cancelled"]
+            );
+        }
+
+        let handler = new_handler();
+        let response = wait(instant(handler.clone(), "soon")).await;
+        assert_eq!(response.status_code, Some(StatusCode::InvalidArguments));
+        let response = wait(range(handler.clone(), "soon")).await;
+        assert_eq!(response.status_code, Some(StatusCode::InvalidArguments));
+        assert!(handler.queries.lock().unwrap().is_empty());
+        // An empty duration string would otherwise parse as zero and cancel every query.
+        assert!(matches!(parse_query_timeout(Some(String::new())), Ok(None)));
     }
 
     #[tokio::test]

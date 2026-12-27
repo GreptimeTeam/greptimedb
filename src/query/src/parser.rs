@@ -179,6 +179,16 @@ fn parse_duration_string(raw: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_millis(millis))
 }
 
+/// Parses a duration parameter of the Prometheus HTTP API, such as `timeout`:
+/// a number of seconds or a duration string such as `1m30s`.
+pub fn parse_promql_duration(raw: &str) -> std::result::Result<Duration, String> {
+    match raw.parse::<f64>() {
+        Ok(secs) => Duration::try_from_secs_f64(secs)
+            .map_err(|_| format!("cannot parse {raw:?} to a valid duration")),
+        Err(_) => parse_duration_string(raw),
+    }
+}
+
 /// Returns the lookback to evaluate with. Like Prometheus, an unset, zero or
 /// negative lookback, including a zero duration string such as `0s`, uses the
 /// default. Other values are kept for [`parse_lookback`] to accept or reject.
