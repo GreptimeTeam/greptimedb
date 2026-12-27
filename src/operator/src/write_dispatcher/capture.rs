@@ -21,21 +21,17 @@
 //!
 //! # Memory
 //!
-//! The `Datanode` RPC takes one `RegionRequest`, so a multi-attempt peer batch
-//! necessarily owns a merged copy of its entries' payloads. A single-attempt
-//! batch shares the attempt's request instead. The transient peak is therefore
-//! bounded by twice the first-round payload: each attempt appears in exactly
-//! one batch, and only multi-attempt batches add a merged copy. Once classified,
-//! applied, terminal, and unadmittable entries release their payload; only
-//! entries that can still become replay candidates retain a request. This
-//! transient is not covered by the write queue's `MemoryLedger`, which accounts
-//! only for admitted records and their retained request charge.
+//! Capture holds each original row payload and at most one merged copy for
+//! a multi-entry peer batch. Single-entry batches share the original request.
+//! This counts payload copies only. Headers, containers, encoding and transport
+//! buffers also consume memory. After classification only potential replay
+//! candidates retain a request.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use api::region::{BatchRegionResponse, RegionResponse};
-use api::v1::region::{DeleteRequests, InsertRequests, RegionRequest, region_request::Body};
+use api::v1::region::{RegionRequest, region_request::Body};
 use common_error::ext::{BoxedError, ErrorExt, RetryHint, SubmissionDisposition};
 use common_meta::error::{BatchRequestSnafu, Error, ExternalSnafu, Result, UnexpectedSnafu};
 use common_meta::peer::{Peer, PeerRef};
@@ -59,12 +55,14 @@ pub(crate) struct FirstRoundEntry {
     ordinal: u32,
     /// The region targeted by the attempt.
     region_id: RegionId,
-    /// The peer that received the attempt.
+    /// The peer targeted by the attempt.
     peer: Peer,
     /// The slot of the attempt within its peer batch.
     peer_batch_slot: u32,
     /// The immutable first-round outcome.
     outcome: FirstRoundOutcome,
+    /// Original failure or local acknowledgement error for this ordinal.
+    error: Option<Arc<Error>>,
     /// Transport evidence about whether the attempt was submitted.
     ///
     /// An applied attempt was submitted, so it carries
@@ -93,7 +91,7 @@ impl FirstRoundEntry {
         self.region_id
     }
 
-    /// The peer that received the attempt.
+    /// The peer targeted by the attempt.
     pub(crate) fn peer(&self) -> &Peer {
         &self.peer
     }
@@ -106,6 +104,11 @@ impl FirstRoundEntry {
     /// The immutable first-round outcome.
     pub(crate) fn outcome(&self) -> FirstRoundOutcome {
         self.outcome
+    }
+
+    /// Returns this attempt's error even when the aggregate selects a different ordinal.
+    pub(crate) fn error(&self) -> Option<&Arc<Error>> {
+        self.error.as_ref()
     }
 
     /// Transport evidence about whether the attempt was submitted.
@@ -124,20 +127,20 @@ impl FirstRoundEntry {
         self.request.as_deref()
     }
 
-    /// Moves the retained request out of this entry.
-    ///
-    /// Returns `None` when the entry retains no request: an applied, terminal,
-    /// or unadmittable entry can never become a replay candidate. When the
-    /// `Arc` is still shared, the payload is cloned instead of panicking; right
-    /// after [`WriteDispatcher::execute_first_round`] the allocation is unique,
-    /// so the common path transfers ownership without copying.
-    pub(crate) fn take_request(&mut self) -> Option<RegionRequest> {
-        self.request
-            .take()
-            .map(|request| match Arc::try_unwrap(request) {
-                Ok(request) => request,
-                Err(shared) => (*shared).clone(),
-            })
+    /// Transfers the original allocation once, or returns `None` if absent.
+    /// A transport still holding the request prevents transfer. Keep it here
+    /// because a deep copy could invalidate the prepared size estimate.
+    pub(crate) fn take_request(&mut self) -> Result<Option<RegionRequest>> {
+        let Some(request) = self.request.take() else {
+            return Ok(None);
+        };
+        Arc::try_unwrap(request).map(Some).map_err(|shared| {
+            self.request = Some(shared);
+            UnexpectedSnafu {
+                err_msg: "first-round request is still shared after the RPC",
+            }
+            .build()
+        })
     }
 
     /// Maps the captured first-round facts to the write queue's first-round
@@ -163,13 +166,10 @@ impl FirstRoundEntry {
             FirstRoundOutcome::Applied { .. }
             | FirstRoundOutcome::Terminal { .. }
             | FirstRoundOutcome::Unadmittable { .. } => None,
-            FirstRoundOutcome::Retryable { hint } | FirstRoundOutcome::Unknown { hint } => {
+            FirstRoundOutcome::Retryable { .. } => Some(QueueOutcome::RetryableFailure),
+            FirstRoundOutcome::Unknown { .. } => {
                 if self.disposition == SubmissionDisposition::NotSubmitted {
                     Some(QueueOutcome::NotSubmitted)
-                } else if !hint.is_retryable() {
-                    None
-                } else if matches!(self.outcome, FirstRoundOutcome::Retryable { .. }) {
-                    Some(QueueOutcome::RetryableFailure)
                 } else {
                     Some(QueueOutcome::Unknown)
                 }
@@ -219,6 +219,8 @@ pub(crate) enum FirstRoundOutcome {
 pub(crate) struct FirstRoundReport {
     /// One entry per original region attempt, in ordinal order.
     entries: Vec<FirstRoundEntry>,
+    /// Aggregate server acknowledgements, including those that could not be attributed.
+    pub(crate) affected_rows: usize,
 }
 
 impl FirstRoundReport {
@@ -236,8 +238,9 @@ impl FirstRoundReport {
 /// The aggregated first-round result and its per-Region report.
 #[derive(Debug)]
 pub(crate) struct CapturedFirstRound {
-    /// The first-round write result, before any retry.
-    pub result: Result<RegionResponse>,
+    /// First-round result before any retry. The selected error is shared
+    /// with its report entry so other failures remain independently available.
+    pub result: std::result::Result<RegionResponse, Arc<Error>>,
     /// The complete per-Region report.
     pub report: FirstRoundReport,
 }
@@ -267,7 +270,7 @@ impl PreparedAttempt {
         self.region_id
     }
 
-    /// The peer that will receive the attempt.
+    /// The target peer for the attempt.
     pub(crate) fn peer(&self) -> &Peer {
         self.peer.as_ref()
     }
@@ -418,17 +421,9 @@ impl WriteDispatcher {
                 });
             }
         }
-        // The send order does not affect provenance, but it does decide which
-        // response metadata becomes the aggregated one. Order the batches by
-        // their lowest ordinal so aggregation is deterministic.
-        batches.sort_by_key(|batch| {
-            batch
-                .attempts
-                .iter()
-                .map(|index| attempts[*index].ordinal)
-                .min()
-                .unwrap_or(u32::MAX)
-        });
+        // Every batch has a first slot and slots follow ordinal order.
+        // Sort by that first ordinal for deterministic metadata aggregation.
+        batches.sort_by_key(|batch| batch.attempts[0]);
         Ok(PreparedFirstRound {
             attempts,
             batches,
@@ -494,35 +489,21 @@ fn is_row_write(request: &RegionRequest) -> bool {
 fn merge_capture_body(attempts: &[PreparedAttempt], indices: &[usize]) -> Result<Option<Body>> {
     let mut merged = None;
     for &index in indices {
-        let body = attempts[index].request.body.as_ref().ok_or_else(|| {
-            UnexpectedSnafu {
-                err_msg: "captured write has no body",
+        match (&mut merged, attempts[index].request.body.as_ref()) {
+            (None, Some(body)) => merged = Some(body.clone()),
+            (Some(Body::Inserts(batch)), Some(Body::Inserts(inserts))) => {
+                batch.requests.extend(inserts.requests.iter().cloned());
             }
-            .build()
-        })?;
-        merged = Some(match (merged.take(), body) {
-            (None, Body::Inserts(inserts)) => Body::Inserts(InsertRequests {
-                requests: inserts.requests.clone(),
-            }),
-            (Some(Body::Inserts(mut merged)), Body::Inserts(inserts)) => {
-                merged.requests.extend(inserts.requests.iter().cloned());
-                Body::Inserts(merged)
+            (Some(Body::Deletes(batch)), Some(Body::Deletes(deletes))) => {
+                batch.requests.extend(deletes.requests.iter().cloned());
             }
-            (None, Body::Deletes(deletes)) => Body::Deletes(DeleteRequests {
-                requests: deletes.requests.clone(),
-            }),
-            (Some(Body::Deletes(mut merged)), Body::Deletes(deletes)) => {
-                merged.requests.extend(deletes.requests.iter().cloned());
-                Body::Deletes(merged)
-            }
-            (None, body) => body.clone(),
-            (Some(_), _) => {
+            _ => {
                 return UnexpectedSnafu {
                     err_msg: "cannot combine different write kinds",
                 }
                 .fail();
             }
-        });
+        }
     }
     Ok(merged)
 }
@@ -535,7 +516,6 @@ fn classify_first_round(
 ) -> CapturedFirstRound {
     let mut capture = FirstRoundCapture {
         entries: (0..attempts.len()).map(|_| None).collect(),
-        failures: Vec::new(),
         affected_rows: 0,
         extensions: HashMap::new(),
         metadata: Vec::new(),
@@ -544,87 +524,38 @@ fn classify_first_round(
     for (indices, result) in sends {
         capture.apply(&attempts, &indices, result);
     }
-    // Every attempt must be classified exactly once. A missing entry means the
-    // round cannot account for that attempt, so fail closed instead of panicking.
-    for (index, entry) in capture.entries.iter_mut().enumerate() {
-        if entry.is_none() {
-            let reason = "the first round produced no outcome for this attempt";
-            let attempt = &attempts[index];
-            *entry = Some(entry_from(
-                attempt,
-                FirstRoundOutcome::Unadmittable { reason },
-                SubmissionDisposition::PotentiallySubmitted,
-            ));
-            capture.failures.push(FirstRoundFailure {
-                ordinal: attempt.ordinal,
-                terminal: true,
-                error: UnexpectedSnafu { err_msg: reason }.build(),
-            });
-        }
-    }
-
-    let result = match select_first_round_error(capture.failures) {
-        Some(error) => Err(error),
+    // Preparation puts each index in exactly one batch. join_all returns all
+    // batches, and each apply branch fills every slot in its batch.
+    let report = FirstRoundReport {
+        entries: capture.entries.into_iter().flatten().collect(),
+        affected_rows: capture.affected_rows,
+    };
+    let result = match select_first_round_error(&report.entries) {
+        Some(error) => Err(Arc::clone(error)),
         None => Ok(RegionResponse {
-            affected_rows: capture.affected_rows,
+            affected_rows: report.affected_rows,
             extensions: capture.extensions,
             metadata: capture.metadata,
             sketch: None,
         }),
     };
-    CapturedFirstRound {
-        result,
-        report: FirstRoundReport {
-            entries: capture
-                .entries
-                .into_iter()
-                .map(|entry| entry.expect("every captured attempt is classified exactly once"))
-                .collect(),
-        },
-    }
+    CapturedFirstRound { result, report }
 }
 
-/// A first-round failure and its caller-visible selection class.
-#[derive(Debug)]
-struct FirstRoundFailure {
-    ordinal: u32,
-    /// Terminal-class failures are selected ahead of retryable failures,
-    /// matching the legacy retry-enabled `merge_attempts`.
-    terminal: bool,
-    error: Error,
-}
-
-/// Selects the caller-visible first-round error.
-///
-/// Terminal-class failures — terminal errors, unadmittable provenance, and a
-/// local attribution error attached to an observed success — take precedence
-/// over retryable failures, matching the legacy retry-enabled `merge_attempts`
-/// and the RFC's error-selection rule. Within a class the lowest ordinal wins,
-/// so selection never depends on peer grouping or RPC completion order. Entry
-/// classification is unaffected by this choice.
-fn select_first_round_error(failures: Vec<FirstRoundFailure>) -> Option<Error> {
-    let mut terminal: Option<FirstRoundFailure> = None;
-    let mut retryable: Option<FirstRoundFailure> = None;
-    for failure in failures {
-        let slot = if failure.terminal {
-            &mut terminal
-        } else {
-            &mut retryable
-        };
-        if slot
-            .as_ref()
-            .is_none_or(|current| failure.ordinal < current.ordinal)
-        {
-            *slot = Some(failure);
-        }
-    }
-    terminal.or(retryable).map(|failure| failure.error)
+/// Local accounting errors, terminal failures and unadmittable entries take
+/// precedence over candidates. Within each class the lowest ordinal wins.
+/// Keep all original errors available for selection after publication.
+fn select_first_round_error(entries: &[FirstRoundEntry]) -> Option<&Arc<Error>> {
+    entries
+        .iter()
+        .filter_map(|entry| entry.error().map(|error| (entry, error)))
+        .min_by_key(|(entry, _)| (entry.queue_disposition().is_some(), entry.ordinal))
+        .map(|(_, error)| error)
 }
 
 /// Accumulates the deterministic aggregate for one first round.
 struct FirstRoundCapture {
     entries: Vec<Option<FirstRoundEntry>>,
-    failures: Vec<FirstRoundFailure>,
     affected_rows: usize,
     extensions: HashMap<String, Vec<u8>>,
     /// Metadata of the last successful peer response in ascending batch order.
@@ -664,6 +595,7 @@ impl FirstRoundCapture {
         indices: &[usize],
         response: RegionResponse,
     ) {
+        self.affected_rows += response.affected_rows;
         let single = indices.len() == 1;
         let row_accounted = indices
             .iter()
@@ -673,20 +605,13 @@ impl FirstRoundCapture {
             .map(|&index| write_row_count(&attempts[index].request))
             .sum::<usize>();
         if !single && !(row_accounted && response.affected_rows == expected) {
-            // A multi-entry acknowledgement that does not add up cannot be
-            // distributed to its entries without guessing. The RPC itself
-            // succeeded, so its result stays `Ok` and its aggregate
-            // acknowledgement is still counted once at the call level; only
-            // the per-entry classification becomes unadmittable and no
-            // per-Region attribution is recorded.
-            let acknowledged = response.affected_rows;
-            self.mark_unadmittable_entries(
+            // Keep the aggregate acknowledgement without guessing per-entry progress.
+            self.mark_unadmittable(
                 attempts,
                 indices,
                 "the first-round acknowledgement does not cover the peer batch",
             );
-            self.affected_rows += acknowledged;
-            self.record_unattributed_acknowledgement(acknowledged);
+            self.record_unattributed_acknowledgement(response.affected_rows);
             self.extensions.extend(response.extensions);
             self.metadata = response.metadata;
             return;
@@ -698,35 +623,30 @@ impl FirstRoundCapture {
             } else {
                 write_row_count(&attempt.request)
             };
-            if let Err(error) = attempt.attribution.record(acknowledged) {
-                // A local attribution error after an observed success is
-                // terminal-class: the server applied the write, so it must not
-                // be outranked by a retryable sibling.
-                self.failures.push(FirstRoundFailure {
-                    ordinal: attempt.ordinal,
-                    terminal: true,
-                    error,
-                });
-                // The server acknowledged these rows even though they cannot be
-                // attributed per entry. `record` only advances progress on
-                // success, so record the acknowledgement here to keep the
-                // call-level count; it is still counted exactly once.
-                self.record_unattributed_acknowledgement(acknowledged);
-            }
-            self.affected_rows += acknowledged;
-            self.entries[index] = Some(entry_from(
-                attempt,
-                FirstRoundOutcome::Applied {
-                    affected_rows: acknowledged,
-                },
-                SubmissionDisposition::PotentiallySubmitted,
-            ));
+            self.record_applied(attempt, acknowledged);
         }
         self.extensions.extend(response.extensions);
         // A successful response overwrites metadata even when it is empty,
         // matching the legacy `merge_response`. Batch order is deterministic,
         // so this is the last successful response in ascending ordinal order.
         self.metadata = response.metadata;
+    }
+
+    fn record_applied(&mut self, attempt: &PreparedAttempt, acknowledged: usize) {
+        let error = attempt.attribution.record(acknowledged).err();
+        if error.is_some() {
+            // A local error cannot undo the observed success. The failed
+            // attribution advanced no progress, so count the acknowledgement once.
+            self.record_unattributed_acknowledgement(acknowledged);
+        }
+        self.entries[attempt.ordinal as usize] = Some(entry_from(
+            attempt,
+            FirstRoundOutcome::Applied {
+                affected_rows: acknowledged,
+            },
+            SubmissionDisposition::PotentiallySubmitted,
+            error.map(Arc::new),
+        ));
     }
 
     fn apply_partial(
@@ -740,6 +660,9 @@ impl FirstRoundCapture {
             extensions,
             failures,
         } = response;
+        self.affected_rows += affected_rows;
+        // The distributed client validates wire indices. Keep this boundary
+        // fail-closed for other Datanode implementations returning PartialRegion.
         let mut failure_map = HashMap::with_capacity(failures.len());
         let mut ambiguous = false;
         for (slot, error) in failures {
@@ -780,63 +703,24 @@ impl FirstRoundCapture {
             if row_accounted && affected_rows == expected {
                 for slot in &successful {
                     let attempt = &attempts[indices[*slot]];
-                    let acknowledged = write_row_count(&attempt.request);
-                    if let Err(error) = attempt.attribution.record(acknowledged) {
-                        // Same terminal-class local attribution error as
-                        // `apply_success`.
-                        self.failures.push(FirstRoundFailure {
-                            ordinal: attempt.ordinal,
-                            terminal: true,
-                            error,
-                        });
-                        // Same as `apply_success`: the acknowledgement is
-                        // per-entry here, but once `record` fails it has not
-                        // advanced progress, so count it exactly once here.
-                        self.record_unattributed_acknowledgement(acknowledged);
-                    }
-                    self.affected_rows += acknowledged;
-                    self.entries[indices[*slot]] = Some(entry_from(
-                        attempt,
-                        FirstRoundOutcome::Applied {
-                            affected_rows: acknowledged,
-                        },
-                        SubmissionDisposition::PotentiallySubmitted,
-                    ));
+                    self.record_applied(attempt, write_row_count(&attempt.request));
                 }
             } else {
-                let reason = "the server acknowledgement does not match the successful entries";
-                for slot in &successful {
-                    let index = indices[*slot];
-                    self.entries[index] = Some(entry_from(
-                        &attempts[index],
-                        FirstRoundOutcome::Unadmittable { reason },
-                        SubmissionDisposition::PotentiallySubmitted,
-                    ));
-                }
                 let successful_indices = successful
                     .iter()
                     .map(|&slot| indices[slot])
                     .collect::<Vec<_>>();
-                self.failures.push(FirstRoundFailure {
-                    ordinal: min_ordinal(attempts, &successful_indices),
-                    // Unadmittable provenance is terminal-class: the call
-                    // outcome cannot be a clean success even if a retryable
-                    // sibling exists.
-                    terminal: true,
-                    error: UnexpectedSnafu { err_msg: reason }.build(),
-                });
-                // The successful entries stay unattributed, so the aggregate
-                // acknowledgement is the only call-level progress recorded for
-                // them. It is counted once.
+                self.mark_unadmittable(
+                    attempts,
+                    &successful_indices,
+                    "the server acknowledgement does not match the successful entries",
+                );
                 self.record_unattributed_acknowledgement(affected_rows);
             }
         }
         let ack_conflict_reason = "the server acknowledged rows but every batch entry failed";
-        // Each failed entry carries its own retry hint, so its outcome does not
-        // depend on the rest of the batch. A `PartialRegion` response proves the
-        // entries reached the server, so their disposition is always
-        // `PotentiallySubmitted`; entry errors never contribute submission
-        // evidence here.
+        // A partial response proves the RPC reached the server. Per-entry
+        // errors supply retry hints, never evidence of non-submission.
         for (slot, error) in failure_map {
             let attempt = &attempts[indices[slot]];
             let outcome = if all_failed_ack_conflict {
@@ -846,18 +730,11 @@ impl FirstRoundCapture {
             } else {
                 classify_entry_outcome(&error)
             };
-            // Preserve the original `PartialRegion` failure; an ack conflict
-            // changes the entry classification but does not fabricate an RPC
-            // failure. The failure keeps the error's own retry class.
-            self.failures.push(FirstRoundFailure {
-                ordinal: attempt.ordinal,
-                terminal: !error.retry_hint().is_retryable(),
-                error,
-            });
             self.entries[indices[slot]] = Some(entry_from(
                 attempt,
                 outcome,
                 SubmissionDisposition::PotentiallySubmitted,
+                Some(Arc::new(error)),
             ));
         }
         if all_failed_ack_conflict {
@@ -872,42 +749,20 @@ impl FirstRoundCapture {
     fn apply_rpc_failure(&mut self, attempts: &[PreparedAttempt], indices: &[usize], error: Error) {
         let hint = error.retry_hint();
         let disposition = error.submission_disposition();
-        // A whole-RPC failure cannot confirm success for any entry. A retryable
-        // hint means the write may have been submitted; only a non-retryable
-        // hint lets the whole batch be treated as terminally rejected.
+        // Only typed evidence proves non-submission. The hint independently
+        // describes retry policy when submission remains uncertain.
         let outcome = if disposition == SubmissionDisposition::NotSubmitted || hint.is_retryable() {
             FirstRoundOutcome::Unknown { hint }
         } else {
             FirstRoundOutcome::Terminal { hint }
         };
-        let error = Arc::new(error);
-        for &index in indices {
-            let attempt = &attempts[index];
-            self.entries[index] = Some(entry_from(attempt, outcome, disposition));
-            self.failures.push(FirstRoundFailure {
-                ordinal: attempt.ordinal,
-                terminal: !hint.is_retryable(),
-                error: BatchRequestSnafu.into_error(Arc::clone(&error)),
-            });
-        }
-    }
-
-    /// Marks entries unadmittable without recording a caller-visible failure.
-    ///
-    /// Used when the RPC succeeded but its acknowledgement cannot be attributed
-    /// per entry: the RPC result must stay `Ok` while the entries stay out of
-    /// the replay queue.
-    fn mark_unadmittable_entries(
-        &mut self,
-        attempts: &[PreparedAttempt],
-        indices: &[usize],
-        reason: &'static str,
-    ) {
+        let error = Arc::new(BatchRequestSnafu.into_error(Arc::new(error)));
         for &index in indices {
             self.entries[index] = Some(entry_from(
                 &attempts[index],
-                FirstRoundOutcome::Unadmittable { reason },
-                SubmissionDisposition::PotentiallySubmitted,
+                outcome,
+                disposition,
+                Some(Arc::clone(&error)),
             ));
         }
     }
@@ -918,26 +773,19 @@ impl FirstRoundCapture {
         indices: &[usize],
         reason: &'static str,
     ) {
-        self.mark_unadmittable_entries(attempts, indices, reason);
-        if !indices.is_empty() {
-            self.failures.push(FirstRoundFailure {
-                ordinal: min_ordinal(attempts, indices),
-                terminal: true,
-                error: UnexpectedSnafu { err_msg: reason }.build(),
-            });
+        let error = Arc::new(UnexpectedSnafu { err_msg: reason }.build());
+        for &index in indices {
+            self.entries[index] = Some(entry_from(
+                &attempts[index],
+                FirstRoundOutcome::Unadmittable { reason },
+                SubmissionDisposition::PotentiallySubmitted,
+                Some(Arc::clone(&error)),
+            ));
         }
     }
 
-    /// Records a server-reported acknowledgement that cannot be attributed to
-    /// individual entries.
-    ///
-    /// Per-Region attribution stays fail-closed: no entry becomes applied and no
-    /// `WriteAttribution` is advanced, so no replay candidate gains provenance.
-    /// The legacy send path still counted the aggregate `affected_rows` reported
-    /// by the server, so that call-level count is kept. Callers use this on
-    /// branches that skip per-entry attribution and in the error arm of a failed
-    /// `WriteAttribution::record`, which only advances progress on success;
-    /// either way the acknowledgement is counted exactly once.
+    /// Counts the server acknowledgement once when per-entry attribution
+    /// was skipped or failed before advancing progress.
     fn record_unattributed_acknowledgement(&self, affected_rows: usize) {
         if let Some(progress) = &self.progress {
             progress.add_written(affected_rows);
@@ -963,6 +811,7 @@ fn entry_from(
     attempt: &PreparedAttempt,
     outcome: FirstRoundOutcome,
     disposition: SubmissionDisposition,
+    error: Option<Arc<Error>>,
 ) -> FirstRoundEntry {
     FirstRoundEntry {
         ordinal: attempt.ordinal,
@@ -970,6 +819,7 @@ fn entry_from(
         peer: (*attempt.peer).clone(),
         peer_batch_slot: attempt.peer_batch_slot,
         outcome,
+        error,
         disposition,
         attribution: attempt.attribution.clone(),
         request: retains_request(outcome).then(|| Arc::clone(&attempt.request)),
@@ -983,12 +833,4 @@ fn retains_request(outcome: FirstRoundOutcome) -> bool {
         outcome,
         FirstRoundOutcome::Retryable { .. } | FirstRoundOutcome::Unknown { .. }
     )
-}
-
-fn min_ordinal(attempts: &[PreparedAttempt], indices: &[usize]) -> u32 {
-    indices
-        .iter()
-        .map(|index| attempts[*index].ordinal)
-        .min()
-        .unwrap_or(u32::MAX)
 }

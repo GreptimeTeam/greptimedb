@@ -3407,21 +3407,27 @@ where
     )
 }
 
-fn meta_error_with_hint(err_msg: &str, hint: RetryHint) -> common_meta::error::Error {
-    let code = match hint {
-        RetryHint::Retryable => StatusCode::RegionBusy,
-        RetryHint::RetryAfterRouteRefresh => StatusCode::Cancelled,
-        RetryHint::NonRetryable => StatusCode::InvalidArguments,
-    };
-    common_meta::error::Error::External {
-        source: BoxedError::new(client::Error::Server {
-            code,
-            msg: err_msg.to_string(),
-            retry_hint: hint,
-            location: snafu::location!(),
-        }),
-        location: snafu::location!(),
+// Route R1 and R3 to the first server and R2 to the second.
+async fn capture_dispatcher_for_peers(a: &Peer, b: &Peer) -> WriteDispatcher {
+    let backend = test_util::prepare_mocked_backend().await;
+    test_util::create_partition_rule_manager(backend.clone()).await;
+    let manager = TableRouteManager::new(backend.clone());
+    let storage = manager.table_route_storage();
+    let current = storage.get_with_raw_bytes(1).await.unwrap().unwrap();
+    let mut routes = current.region_routes().unwrap().clone();
+    for route in &mut routes {
+        let peer = if route.region.id.region_number() == 2 {
+            b
+        } else {
+            a
+        };
+        route.leader_peer = Some(peer.clone());
     }
+    let updated = current.update(routes).unwrap();
+    let (txn, _) = storage.build_update_txn(1, &current, &updated).unwrap();
+    assert!(backend.txn(txn).await.unwrap().succeeded);
+    let (partition_manager, _, _, _) = create_routing_caches(backend);
+    WriteDispatcher::new(Arc::new(NodeClients::default()), partition_manager)
 }
 
 fn capture_transport_error(
@@ -3460,18 +3466,41 @@ struct PartialFailureHandler {
 
 #[async_trait::async_trait]
 impl MockDatanodeHandler for PartialFailureHandler {
-    async fn handle(&self, _: &Peer, _: RegionRequest) -> Result<RegionResponse> {
-        Err(common_meta::error::Error::PartialRegion {
-            response: Box::new(api::region::BatchRegionResponse {
-                affected_rows: self.affected_rows,
-                extensions: Default::default(),
-                failures: self
-                    .failures
-                    .iter()
-                    .map(|&(slot, msg, hint)| (slot, meta_error_with_hint(msg, hint)))
-                    .collect(),
+    async fn handle(&self, _: &Peer, request: RegionRequest) -> Result<RegionResponse> {
+        let response = PbRegionResponse {
+            header: Some(ResponseHeader {
+                status: Some(PbStatus {
+                    status_code: StatusCode::PartialFailure as u32,
+                    ..Default::default()
+                }),
             }),
-        })
+            affected_rows: self.affected_rows as _,
+            failures: self
+                .failures
+                .iter()
+                .map(|&(slot, msg, hint)| {
+                    let code = match hint {
+                        RetryHint::Retryable => StatusCode::RegionBusy,
+                        RetryHint::RetryAfterRouteRefresh => StatusCode::Cancelled,
+                        RetryHint::NonRetryable => StatusCode::InvalidArguments,
+                    };
+                    api::v1::region::RegionRequestFailure {
+                        request_index: slot as u32,
+                        status: Some(PbStatus {
+                            status_code: code as u32,
+                            err_msg: msg.to_string(),
+                            retry_hint: hint.as_str().to_string(),
+                        }),
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        client::region::decode_region_response_for_write(
+            response,
+            client::region::partial_write_entry_count(&request),
+        )
+        .map_err(Into::into)
     }
 
     async fn handle_query(&self, _: &Peer, _: QueryRequest) -> Result<SendableRecordBatchStream> {
@@ -3613,17 +3642,181 @@ async fn test_capture_mixed_partial_success_and_out_of_order_failures() {
 }
 
 #[tokio::test]
-async fn test_capture_rejects_duplicate_and_out_of_range_failure_indices() {
-    for failures in [
-        vec![
-            (0, "first failure", RetryHint::Retryable),
-            (0, "duplicate failure", RetryHint::Retryable),
-        ],
-        vec![(7, "out-of-range failure", RetryHint::Retryable)],
-    ] {
+async fn test_capture_distinguishes_entries_for_the_same_region() {
+    let server = RegionTestServer::start().await;
+    server.fail_region(1, [RetryHint::Retryable]);
+    let dispatcher = server.create_dispatcher(0).await;
+    let progress = Arc::new(WriteProgress::default());
+    let request = two_entry_request([1, 1], [20, 40]);
+    let captured = dispatcher
+        .capture_first_round(vec![request.clone()], Some(progress.clone()))
+        .await
+        .unwrap();
+
+    let [failed, applied] = captured.report.entries() else {
+        panic!("expected two attempts for the same region");
+    };
+    assert_eq!((failed.ordinal(), applied.ordinal()), (0, 1));
+    assert_eq!(
+        failed.queue_disposition(),
+        Some(QueueOutcome::RetryableFailure)
+    );
+    assert!(Arc::ptr_eq(
+        &captured.result.unwrap_err(),
+        failed.error().unwrap()
+    ));
+    let Some(Body::Inserts(mut expected)) = request.body else {
+        unreachable!()
+    };
+    expected.requests.truncate(1);
+    assert_eq!(
+        failed.request().unwrap().body,
+        Some(Body::Inserts(expected))
+    );
+    assert_eq!(
+        applied.outcome(),
+        FirstRoundOutcome::Applied { affected_rows: 1 }
+    );
+    assert!(applied.request().is_none());
+    assert_eq!(progress.written(), 1);
+}
+
+#[tokio::test]
+async fn test_capture_maps_peer_local_slots_to_original_attempts() {
+    for delay_a in [true, false] {
+        let a = RegionTestServer::start().await;
+        let mut b = RegionTestServer::start().await;
+        b.peer.id = 2;
+        let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+        a.fail_region(3, [RetryHint::RetryAfterRouteRefresh]);
+        // A single-entry failure is returned as a whole-RPC tonic error.
+        b.fail_region(2, [RetryHint::Retryable]);
+        let progress = Arc::new(WriteProgress::default());
+        let prepared = dispatcher
+            .prepare_first_round(
+                vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+        let mapping = [(&a.peer, 0), (&b.peer, 0), (&a.peer, 1)];
+        let requests = [(1, 1), (2, 2), (3, 3)].map(|entry| {
+            let mut request = build_capture_insert_request(&[entry]);
+            api::region::set_accept_partial_result(request.header.get_or_insert_default());
+            request
+        });
+        assert_eq!(prepared.attempts().len(), 3);
+        for (index, attempt) in prepared.attempts().iter().enumerate() {
+            assert_eq!(attempt.ordinal(), index as u32);
+            assert_eq!((attempt.peer(), attempt.peer_batch_slot()), mapping[index]);
+            assert_eq!(attempt.region_id(), RegionId::new(1, index as u32 + 1));
+            assert_eq!(attempt.request(), &requests[index]);
+        }
+
+        // Hold one handler until the other has consumed its rejection.
+        let (slow, fast) = if delay_a { (&a, &b) } else { (&b, &a) };
+        let release = Arc::new(Semaphore::new(0));
+        *slow.service.release.lock().unwrap() = Some(release.clone());
+        let unblock = async {
+            while fast
+                .service
+                .rejections
+                .lock()
+                .unwrap()
+                .values()
+                .any(|q| !q.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+            release.add_permits(2);
+        };
+        let (captured, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dispatcher.execute_first_round(prepared), unblock)
+        })
+        .await
+        .unwrap();
+        assert_eq!(*a.service.request_sizes.lock().unwrap(), vec![2]);
+        assert_eq!(*b.service.request_sizes.lock().unwrap(), vec![1]);
+        assert_eq!(
+            *a.service.requests.lock().unwrap(),
+            vec![requests[0].clone(), requests[2].clone()]
+        );
+        assert_eq!(
+            *b.service.requests.lock().unwrap(),
+            vec![requests[1].clone()]
+        );
+        let entries = captured.report.entries();
+        assert_eq!(entries.len(), 3);
+        for (index, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.ordinal(), index as u32);
+            assert_eq!((entry.peer(), entry.peer_batch_slot()), mapping[index]);
+            assert_eq!(entry.region_id(), RegionId::new(1, index as u32 + 1));
+            assert_eq!(entry.attribution().try_row_count().unwrap(), index + 1);
+            assert!(entry.attribution().is_tracked());
+        }
+        assert_eq!(
+            entries[0].outcome(),
+            FirstRoundOutcome::Applied { affected_rows: 1 }
+        );
+        assert!(entries[0].request().is_none());
+        assert!(entries[0].error().is_none());
+        assert_eq!(
+            entries[1].outcome(),
+            FirstRoundOutcome::Unknown {
+                hint: RetryHint::Retryable
+            }
+        );
+        assert_eq!(
+            entries[2].outcome(),
+            FirstRoundOutcome::Retryable {
+                hint: RetryHint::RetryAfterRouteRefresh
+            }
+        );
+        assert_eq!(entries[1].request(), Some(&requests[1]));
+        assert_eq!(entries[2].request(), Some(&requests[2]));
+        assert_eq!(progress.written(), 1);
+        assert_eq!(captured.report.affected_rows, 1);
+        assert!(Arc::ptr_eq(
+            &captured.result.unwrap_err(),
+            entries[1].error().unwrap()
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_capture_does_not_retry_with_legacy_retries_enabled() {
+    let server = RegionTestServer::start().await;
+    server.fail_region(2, [RetryHint::Retryable]);
+    let dispatcher = server.create_dispatcher(2).await;
+    let captured = dispatcher
+        .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
+        .await
+        .unwrap();
+    // The rejection is consumed once. A legacy resend would succeed.
+    assert!(captured.result.is_err());
+    assert_eq!(
+        captured.report.entries()[1].queue_disposition(),
+        Some(QueueOutcome::RetryableFailure)
+    );
+    assert_eq!(*server.service.request_sizes.lock().unwrap(), vec![2]);
+    assert_eq!(
+        server.attempt_counts(),
+        HashMap::from([
+            (RegionId::new(1, 1).as_u64(), 1),
+            (RegionId::new(1, 2).as_u64(), 1),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_capture_rejects_missing_or_invalid_wire_failures() {
+    for slots in [vec![], vec![0, 0], vec![7]] {
         let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
             affected_rows: 2,
-            failures,
+            failures: slots
+                .into_iter()
+                .map(|slot| (slot, "failed", RetryHint::Retryable))
+                .collect(),
         })
         .await;
         let progress = Arc::new(WriteProgress::default());
@@ -3634,24 +3827,27 @@ async fn test_capture_rejects_duplicate_and_out_of_range_failure_indices() {
             )
             .await
             .unwrap();
-        let entries = captured.report.entries();
-        assert_eq!(entries.len(), 2);
-        for entry in entries {
-            assert_eq!(
+        // The decoder rejects the envelope before any per-entry result reaches capture.
+        let error = captured.result.unwrap_err();
+        let Error::BatchRequest { source } = error.as_ref() else {
+            panic!("{error:?}")
+        };
+        let Error::External { source, .. } = source.as_ref() else {
+            panic!("{source:?}")
+        };
+        assert!(matches!(
+            source.as_any().downcast_ref::<client::Error>(),
+            Some(client::Error::IllegalDatabaseResponse { .. })
+        ));
+        assert_eq!(captured.report.entries().len(), 2);
+        for entry in captured.report.entries() {
+            assert!(matches!(
                 entry.outcome(),
-                FirstRoundOutcome::Unadmittable {
-                    reason: "the server reported an out-of-range or duplicate batch entry index"
-                }
-            );
-            assert_eq!(entry.queue_disposition(), None);
+                FirstRoundOutcome::Terminal { .. }
+            ));
             assert!(entry.request().is_none());
         }
-        let error = captured.result.unwrap_err();
-        assert!(
-            error.output_msg().contains("out-of-range or duplicate"),
-            "unexpected error: {error}"
-        );
-        assert_eq!(progress.written(), 2);
+        assert_eq!(progress.written(), 0);
     }
 }
 
@@ -3726,65 +3922,130 @@ async fn test_capture_whole_rpc_failure_keeps_unknown_outcome() {
 }
 
 #[tokio::test]
-async fn test_capture_rejects_mismatched_and_all_failed_acknowledgements() {
-    let dispatcher =
-        capture_dispatcher_with_handler(FixedSuccessHandler { affected_rows: 3 }).await;
-    let progress = Arc::new(WriteProgress::default());
-    let captured = dispatcher
-        .capture_first_round(
-            vec![build_capture_insert_request(&[(1, 1), (2, 1)])],
-            Some(progress.clone()),
-        )
-        .await
-        .unwrap();
-    for entry in captured.report.entries() {
-        assert_eq!(
-            entry.outcome(),
-            FirstRoundOutcome::Unadmittable {
-                reason: "the first-round acknowledgement does not cover the peer batch"
-            }
-        );
-        assert_eq!(entry.queue_disposition(), None);
-        assert!(entry.request().is_none());
-    }
-    assert_eq!(captured.result.unwrap().affected_rows, 3);
-    assert_eq!(progress.written(), 3);
-
-    for regions in [vec![(1, 1)], vec![(1, 1), (2, 1)]] {
-        let failures = regions
-            .iter()
-            .enumerate()
-            .map(|(slot, _)| (slot, "failed entry", RetryHint::Retryable))
-            .collect();
-        let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
-            affected_rows: 2,
-            failures,
-        })
-        .await;
+async fn test_capture_rejects_mismatched_acknowledgements() {
+    for affected_rows in [1, 3] {
+        let dispatcher =
+            capture_dispatcher_with_handler(FixedSuccessHandler { affected_rows }).await;
         let progress = Arc::new(WriteProgress::default());
         let captured = dispatcher
             .capture_first_round(
-                vec![build_capture_insert_request(&regions)],
+                vec![build_capture_insert_request(&[(1, 1), (2, 1)])],
                 Some(progress.clone()),
             )
             .await
             .unwrap();
-        for entry in captured.report.entries() {
-            assert_eq!(
+        let error = captured.result.unwrap_err();
+        assert!(error.output_msg().contains("does not cover the peer batch"));
+        assert_eq!(captured.report.affected_rows, affected_rows);
+        assert_eq!(progress.written(), affected_rows as u64);
+        assert_eq!(captured.report.entries().len(), 2);
+        for mut entry in captured.report.into_entries() {
+            assert!(matches!(
                 entry.outcome(),
-                FirstRoundOutcome::Unadmittable {
-                    reason: "the server acknowledged rows but every batch entry failed"
-                }
-            );
-            assert_eq!(
-                entry.disposition(),
-                SubmissionDisposition::PotentiallySubmitted
-            );
+                FirstRoundOutcome::Unadmittable { .. }
+            ));
             assert_eq!(entry.queue_disposition(), None);
+            assert!(entry.take_request().unwrap().is_none());
+        }
+    }
+
+    // The two successful slots account for five rows, but only four were acknowledged.
+    let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
+        affected_rows: 4,
+        failures: vec![(0, "entry 0 retryable", RetryHint::Retryable)],
+    })
+    .await;
+    let progress = Arc::new(WriteProgress::default());
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+    let entries = captured.report.entries();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0].queue_disposition(),
+        Some(QueueOutcome::RetryableFailure)
+    );
+    assert!(
+        entries[0]
+            .error()
+            .unwrap()
+            .output_msg()
+            .contains("entry 0 retryable")
+    );
+    assert_eq!(
+        write_request::write_region_id(entries[0].request().unwrap()).unwrap(),
+        RegionId::new(1, 1)
+    );
+    for entry in &entries[1..] {
+        assert!(matches!(
+            entry.outcome(),
+            FirstRoundOutcome::Unadmittable { .. }
+        ));
+        assert!(entry.request().is_none());
+    }
+    let selected = captured.result.unwrap_err();
+    assert!(matches!(selected.as_ref(), Error::Unexpected { .. }));
+    assert!(Arc::ptr_eq(&selected, entries[1].error().unwrap()));
+    assert_eq!(captured.report.affected_rows, 4);
+    assert_eq!(progress.written(), 4);
+}
+
+#[tokio::test]
+async fn test_capture_acknowledgement_errors_outrank_retryable_peer() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    // R2 has the lowest ordinal. R1 and R3 either succeed with a short
+    // acknowledgement or both fail despite a nonzero acknowledgement.
+    *a.service.response_rows.lock().unwrap() = Some(1);
+    for all_failed in [false, true] {
+        b.fail_region(2, [RetryHint::Retryable]);
+        if all_failed {
+            a.fail_region(1, [RetryHint::Retryable]);
+            a.fail_region(3, [RetryHint::Retryable]);
+        }
+        let progress = Arc::new(WriteProgress::default());
+        let captured = dispatcher
+            .capture_first_round(
+                vec![build_capture_insert_request(&[(2, 1), (1, 1), (3, 1)])],
+                Some(progress.clone()),
+            )
+            .await
+            .unwrap();
+        let entries = captured.report.entries();
+        assert_eq!(entries[0].queue_disposition(), Some(QueueOutcome::Unknown));
+        assert!(entries[0].request().is_some());
+        for entry in &entries[1..] {
+            assert!(matches!(
+                entry.outcome(),
+                FirstRoundOutcome::Unadmittable { .. }
+            ));
             assert!(entry.request().is_none());
         }
-        assert!(captured.result.is_err());
-        assert_eq!(progress.written(), 2);
+        let selected = captured.result.unwrap_err();
+        assert!(Arc::ptr_eq(&selected, entries[1].error().unwrap()));
+        if all_failed {
+            assert_eq!(selected.retry_hint(), RetryHint::Retryable);
+            assert_eq!(selected.status_code(), StatusCode::RegionBusy);
+            assert!(
+                selected
+                    .output_msg()
+                    .contains(&RegionId::new(1, 1).as_u64().to_string())
+            );
+        } else {
+            assert!(
+                selected
+                    .output_msg()
+                    .contains("does not cover the peer batch")
+            );
+        }
+        assert_eq!(captured.report.affected_rows, 1);
+        assert_eq!(progress.written(), 1);
     }
 }
 
@@ -3865,6 +4126,86 @@ async fn test_capture_maps_submission_disposition_with_retry_hints() {
 }
 
 #[tokio::test]
+async fn test_capture_not_submitted_stays_a_candidate_while_transport_holds_request() {
+    use common_meta::node_manager::{
+        Datanode, DatanodeManager, DatanodeRef, FlownodeManager, FlownodeRef,
+    };
+
+    // The transport may outlive its response future. Retain the second
+    // single-entry RPC to exercise the actual shared allocation boundary.
+    #[derive(Clone, Default)]
+    struct Transport(Arc<Mutex<Option<Arc<RegionRequest>>>>);
+
+    #[async_trait::async_trait]
+    impl DatanodeManager for Transport {
+        async fn datanode(&self, _: &Peer) -> DatanodeRef {
+            Arc::new(self.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FlownodeManager for Transport {
+        async fn flownode(&self, _: &Peer) -> FlownodeRef {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Datanode for Transport {
+        async fn handle_request(&self, request: Arc<RegionRequest>) -> Result<RegionResponse> {
+            if write_request::write_region_id(&request)?.region_number() == 1 {
+                return Err(capture_transport_error(
+                    SubmissionDisposition::PotentiallySubmitted,
+                    RetryHint::Retryable,
+                    "first",
+                ));
+            }
+            *self.0.lock().unwrap() = Some(request);
+            Err(capture_transport_error(
+                SubmissionDisposition::NotSubmitted,
+                RetryHint::NonRetryable,
+                "second",
+            ))
+        }
+
+        async fn handle_query(&self, _: QueryRequest) -> Result<SendableRecordBatchStream> {
+            unreachable!()
+        }
+    }
+
+    let transport = Arc::new(Transport::default());
+    let backend = test_util::prepare_mocked_backend().await;
+    let manager = test_util::create_partition_rule_manager(backend).await;
+    let dispatcher = WriteDispatcher::new(transport.clone(), manager);
+    let captured = dispatcher
+        .capture_first_round(
+            vec![
+                build_capture_insert_request(&[(1, 1)]),
+                build_capture_insert_request(&[(2, 1)]),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let mut entries = captured.report.into_entries();
+    assert!(Arc::ptr_eq(
+        &captured.result.unwrap_err(),
+        entries[0].error().unwrap()
+    ));
+    let second = &mut entries[1];
+    assert_eq!(second.queue_disposition(), Some(QueueOutcome::NotSubmitted));
+    assert_eq!(
+        second.error().unwrap().retry_hint(),
+        RetryHint::NonRetryable
+    );
+    assert!(second.take_request().is_err());
+    let held = transport.0.lock().unwrap().take().unwrap();
+    assert!(std::ptr::eq(second.request().unwrap(), held.as_ref()));
+    drop(held);
+    assert!(second.take_request().unwrap().is_some());
+}
+
+#[tokio::test]
 async fn test_capture_selects_error_deterministically() {
     let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
         affected_rows: 0,
@@ -3893,27 +4234,25 @@ async fn test_capture_selects_error_deterministically() {
         ],
     })
     .await;
-    for _ in 0..4 {
-        let captured = dispatcher
-            .capture_first_round(
-                vec![build_capture_insert_request(&[(1, 1), (2, 1), (3, 1)])],
-                None,
-            )
-            .await
-            .unwrap();
-        let error = captured.result.unwrap_err();
-        assert!(
-            error.output_msg().contains("entry 0 terminal"),
-            "unexpected error: {error}"
-        );
-    }
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 1), (3, 1)])],
+            None,
+        )
+        .await
+        .unwrap();
+    let error = captured.result.unwrap_err();
+    assert!(
+        error.output_msg().contains("entry 0 terminal"),
+        "unexpected error: {error}"
+    );
 
     let dispatcher = capture_dispatcher_with_handler(PartialFailureHandler {
         affected_rows: 0,
         failures: vec![
             (2, "entry 2 retryable", RetryHint::Retryable),
             (0, "entry 0 retryable", RetryHint::Retryable),
-            (1, "entry 1 retryable", RetryHint::Retryable),
+            (1, "entry 1 moved", RetryHint::RetryAfterRouteRefresh),
         ],
     })
     .await;
@@ -3928,6 +4267,20 @@ async fn test_capture_selects_error_deterministically() {
     assert!(
         error.output_msg().contains("entry 0 retryable"),
         "unexpected error: {error}"
+    );
+    let entries = captured.report.into_entries();
+    assert!(Arc::ptr_eq(&error, entries[0].error().unwrap()));
+    // A later publication rejection can require the non-selected original error.
+    let moved = entries[1].error().unwrap();
+    assert_eq!(moved.status_code(), StatusCode::Cancelled);
+    assert_eq!(moved.retry_hint(), RetryHint::RetryAfterRouteRefresh);
+    assert!(moved.output_msg().contains("entry 1 moved"));
+    assert!(
+        entries[2]
+            .error()
+            .unwrap()
+            .output_msg()
+            .contains("entry 2 retryable")
     );
 }
 
@@ -3986,8 +4339,9 @@ async fn test_capture_progress_counts_each_acknowledgement_once() {
         }
     );
 
-    let dispatcher =
-        capture_dispatcher_with_handler(FixedSuccessHandler { affected_rows: 1 }).await;
+    let server = RegionTestServer::start().await;
+    *server.service.response_rows.lock().unwrap() = Some(1);
+    let dispatcher = server.create_dispatcher(0).await;
     let progress = Arc::new(WriteProgress::default());
     let captured = dispatcher
         .capture_first_round(
@@ -4034,13 +4388,13 @@ async fn test_capture_retains_requests_only_for_replay_candidates() {
         FirstRoundOutcome::Applied { affected_rows: 1 }
     );
     assert!(entries[0].request().is_none());
-    assert!(entries[0].take_request().is_none());
+    assert!(entries[0].take_request().unwrap().is_none());
     let region_id = write_request::write_region_id(entries[1].request().unwrap()).unwrap();
     assert_eq!(region_id, entries[1].region_id());
-    let taken = entries[1].take_request().unwrap();
+    let taken = entries[1].take_request().unwrap().unwrap();
     assert_eq!(write_request::write_region_id(&taken).unwrap(), region_id);
     assert!(entries[1].request().is_none());
-    assert!(entries[1].take_request().is_none());
+    assert!(entries[1].take_request().unwrap().is_none());
     assert_eq!(
         entries[2].outcome(),
         FirstRoundOutcome::Terminal {
@@ -4048,50 +4402,47 @@ async fn test_capture_retains_requests_only_for_replay_candidates() {
         }
     );
     assert!(entries[2].request().is_none());
-    assert!(entries[2].take_request().is_none());
+    assert!(entries[2].take_request().unwrap().is_none());
 
-    let dispatcher = capture_dispatcher_with_handler(WholeFailureHandler {
-        disposition: SubmissionDisposition::PotentiallySubmitted,
-        hint: RetryHint::Retryable,
-    })
-    .await;
+    // Single-entry batches share the original allocation with the RPC.
+    // Multi-entry batches send a merged copy. Both must return the original.
+    let server = RegionTestServer::start().await;
+    let dispatcher = server.create_dispatcher(0).await;
     for regions in [vec![(1, 1)], vec![(1, 1), (2, 1)]] {
-        let captured = dispatcher
-            .capture_first_round(vec![build_capture_insert_request(&regions)], None)
+        server
+            .service
+            .rpc_rejections
+            .lock()
+            .unwrap()
+            .push_back(Status::unavailable("lost response"));
+        let prepared = dispatcher
+            .prepare_first_round(vec![build_capture_insert_request(&regions)], None)
             .await
             .unwrap();
-        assert!(captured.result.is_err());
+        let allocations = prepared
+            .attempts()
+            .iter()
+            .map(|attempt| {
+                let Some(Body::Inserts(inserts)) = &attempt.request().body else {
+                    unreachable!()
+                };
+                inserts.requests.as_ptr().addr()
+            })
+            .collect::<Vec<_>>();
+        let captured = dispatcher.execute_first_round(prepared).await;
         let entries = captured.report.into_entries();
         assert_eq!(entries.len(), regions.len());
-        for mut entry in entries {
-            let expected = entry.region_id();
+        for (mut entry, allocation) in entries.into_iter().zip(allocations) {
+            let request = entry.take_request().unwrap().unwrap();
             assert_eq!(
-                entry.outcome(),
-                FirstRoundOutcome::Unknown {
-                    hint: RetryHint::Retryable
-                }
+                write_request::write_region_id(&request).unwrap(),
+                entry.region_id()
             );
-            let request = entry
-                .take_request()
-                .expect("unknown outcome retains request");
-            assert_eq!(write_request::write_region_id(&request).unwrap(), expected);
-            assert!(entry.request().is_none());
-            assert!(entry.take_request().is_none());
+            let Some(Body::Inserts(inserts)) = request.body else {
+                unreachable!()
+            };
+            assert_eq!(inserts.requests.as_ptr().addr(), allocation);
+            assert!(entry.take_request().unwrap().is_none());
         }
     }
-
-    let dispatcher =
-        capture_dispatcher_with_handler(FixedSuccessHandler { affected_rows: 3 }).await;
-    let captured = dispatcher
-        .capture_first_round(vec![build_capture_insert_request(&[(1, 1), (2, 1)])], None)
-        .await
-        .unwrap();
-    assert!(captured.result.is_ok());
-    let mut entries = captured.report.into_entries();
-    assert_eq!(entries.len(), 2);
-    assert!(
-        entries
-            .iter_mut()
-            .all(|entry| entry.request().is_none() && entry.take_request().is_none())
-    );
 }
