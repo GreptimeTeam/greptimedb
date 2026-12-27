@@ -1615,6 +1615,7 @@ async fn test_external_edit_rejects_same_file_at_different_levels() {
 #[case::edit_before_flush_notification(false, true, false, false)]
 #[case::cross_level_before_flush_notification(false, true, true, false)]
 #[case::untrusted_cross_level_before_flush_notification(false, true, true, true)]
+#[case::untrusted_cross_level_ingest_before_flush_notification(true, true, true, true)]
 #[case::ingest_retry(true, false, false, false)]
 #[tokio::test]
 async fn test_json2_path_stats_trust_for_same_id(
@@ -1810,31 +1811,44 @@ async fn test_json2_path_stats_trust_for_same_id(
     }
 
     let expected_level = file.level;
-    let expected_trust = ingest || (cross_level && file.json2_path_stats_trusted);
+    let expected_trust = (!cross_level && ingest) || (cross_level && file.json2_path_stats_trusted);
     if ingest {
         let mut retry = file.clone();
         retry.file_size += 1;
         retry.sequence = None;
         retry.json2_path_stats_trusted = false;
-        engine
+        if cross_level {
+            retry.level = 1;
+        }
+        let result = engine
             .ingest_ssts(
                 region_id,
                 vec![retry],
                 region.metadata().partition_expr_version,
             )
-            .await
-            .unwrap();
+            .await;
+        if cross_level {
+            assert_eq!(
+                result.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        } else {
+            result.unwrap();
+        }
         let after = region.manifest_ctx.manifest().await;
         assert_eq!(after.manifest_version, before.manifest_version);
+        assert_eq!(after.files, before.files);
         assert_eq!(after.files[&file.file_id].as_ref(), &file);
-        assert_eq!(
-            region.version().ssts.levels()[0].files[&file.file_id].meta_ref(),
-            &file
-        );
-        assert_eq!(
-            region.version_control.current().last_sequence,
-            saved_sequence
-        );
+        if !cross_level {
+            assert_eq!(
+                region.version().ssts.levels()[0].files[&file.file_id].meta_ref(),
+                &file
+            );
+            assert_eq!(
+                region.version_control.current().last_sequence,
+                saved_sequence
+            );
+        }
         assert_eq!(
             region.region_statistic().ingested_parquet_bytes,
             saved_bytes

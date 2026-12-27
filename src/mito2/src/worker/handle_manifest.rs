@@ -1131,7 +1131,7 @@ async fn edit_region(
         .update_manifest_for_edit(
             editing,
             action_list,
-            matches!(kind, RegionEditKind::Import { external: true }),
+            !matches!(kind, RegionEditKind::Import { external: false }),
         )
         .await;
     if let Err(error) = &result
