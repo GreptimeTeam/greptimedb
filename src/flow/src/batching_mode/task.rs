@@ -1097,10 +1097,6 @@ impl BatchingTask {
             .await
     }
 
-    /// The default execution path automatically updates the latest execution error status
-    /// in TaskState before releasing BatchingExecutionGuard; custom implementations that
-    /// completely bypass the default execution path will not automatically populate this
-    /// error status unless handled separately.
     async fn execute_once_with_guard(
         &self,
         guard: BatchingExecutionGuard,
@@ -1118,6 +1114,13 @@ impl BatchingTask {
             .await
     }
 
+    /// Updates or clears the last execution error in `TaskState` based on `out`.
+    ///
+    /// The default execution path calls this automatically; custom `BatchingExecution`
+    /// implementations that bypass the default execution path must call this before
+    /// releasing `BatchingExecutionGuard` to populate or clear the error status.
+    ///
+    /// `Ok(None)` preserves any previously recorded error; only `Ok(Some(_))` clears it.
     pub fn set_last_execution_error(&self, out: &ExecuteOnceOutcome) {
         let res = &out.result;
         if let Ok(None) = res {

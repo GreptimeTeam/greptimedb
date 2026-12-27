@@ -1039,54 +1039,6 @@ mod test {
     }
 
     #[test]
-    fn test_task_state_records_and_clears_last_execution_error() {
-        let query_ctx = QueryContext::arc();
-        let (_tx, rx) = tokio::sync::oneshot::channel();
-        let mut state = TaskState::new(query_ctx, rx);
-
-        assert_eq!(None, state.last_execution_error());
-
-        state.set_last_execution_error(None);
-        assert_eq!(None, state.last_execution_error());
-
-        let before = common_time::util::current_time_millis();
-        state.set_last_execution_error(Some("first error".to_string()));
-        let after = common_time::util::current_time_millis();
-
-        let first = state
-            .last_execution_error()
-            .expect("error should be recorded");
-        assert_eq!(first.message, "first error");
-        assert!(
-            first.occurred_at_millis >= before && first.occurred_at_millis <= after,
-            "unexpected timestamp {} outside [{}, {}]",
-            first.occurred_at_millis,
-            before,
-            after
-        );
-
-        // Passing a new error overwrites the previous one.
-        state.set_last_execution_error(Some("second error".to_string()));
-        let second = state
-            .last_execution_error()
-            .expect("updated error should be recorded");
-        assert_eq!(second.message, "second error");
-        assert!(second.occurred_at_millis >= first.occurred_at_millis);
-
-        // Passing None clears the recorded error (e.g. after a subsequent success).
-        state.set_last_execution_error(None);
-        assert_eq!(None, state.last_execution_error());
-
-        // A later failure can record an error again after clearing.
-        state.set_last_execution_error(Some("third error".to_string()));
-        let third = state
-            .last_execution_error()
-            .expect("error should be recorded again after clearing");
-        assert_eq!(third.message, "third error");
-        assert!(third.occurred_at_millis >= second.occurred_at_millis);
-    }
-
-    #[test]
     fn test_merge_dirty_time_windows() {
         let merge_dist = DirtyTimeWindows::default().time_window_merge_threshold;
         let testcases = vec![

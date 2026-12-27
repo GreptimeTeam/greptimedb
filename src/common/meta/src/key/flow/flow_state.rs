@@ -347,7 +347,7 @@ pub struct FlowStat {
 }
 
 /// The last execution error recorded for a flow.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LastExecutionError {
     /// User-facing, size-bounded error message.
     pub message: String,
