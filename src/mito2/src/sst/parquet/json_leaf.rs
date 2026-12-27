@@ -41,25 +41,24 @@ use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::storage::ColumnId;
 use table::predicate::Predicate;
 
-use crate::cache::index::result_cache::MinMaxLeafBinding;
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::read_columns::find_json_leaf_index;
 
 /// One proven JSON2 path access bound to one physical scalar leaf.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct JsonLeafBinding {
     /// Internal column name that replaces the equivalent `json_get` subtree.
-    synthetic_name: String,
+    pub(crate) synthetic_name: String,
     /// Name of the JSON2 root column.
-    root_column_name: String,
+    pub(crate) root_column_name: String,
     /// Metadata id of the JSON2 root column.
-    root_column_id: ColumnId,
+    pub(crate) root_column_id: ColumnId,
     /// Exact object path segments below the root column.
-    path: Vec<String>,
+    pub(crate) path: Vec<String>,
     /// Index of the unique non-repeated parquet leaf column.
-    leaf_index: usize,
+    pub(crate) leaf_index: usize,
     /// Arrow type of the physical leaf, with explicit strings normalized to `Utf8View`.
-    leaf_type: ArrowDataType,
+    pub(crate) leaf_type: ArrowDataType,
 }
 
 impl JsonLeafBinding {
@@ -75,7 +74,7 @@ impl JsonLeafBinding {
 /// File-local collection of proven JSON2 leaf bindings.
 #[derive(Debug, Clone)]
 pub(crate) struct JsonLeafBindings {
-    bindings: Vec<JsonLeafBinding>,
+    bindings: Arc<[JsonLeafBinding]>,
     by_name: HashMap<String, usize>,
 }
 
@@ -94,20 +93,8 @@ impl JsonLeafBindings {
             .collect()
     }
 
-    /// Returns the structured binding identity for the min-max result cache key.
-    pub(crate) fn minmax_bindings(&self) -> Arc<[MinMaxLeafBinding]> {
-        self.bindings
-            .iter()
-            .map(|binding| MinMaxLeafBinding {
-                synthetic_name: binding.synthetic_name.clone(),
-                root_column_name: binding.root_column_name.clone(),
-                root_column_id: binding.root_column_id,
-                path: binding.path.clone(),
-                leaf_index: binding.leaf_index,
-                leaf_type: binding.leaf_type.clone(),
-            })
-            .collect::<Vec<_>>()
-            .into()
+    pub(crate) fn bindings(&self) -> Arc<[JsonLeafBinding]> {
+        Arc::clone(&self.bindings)
     }
 }
 
@@ -169,7 +156,7 @@ pub(crate) fn bind_json_leaf_predicate(
     }
 
     let bindings = JsonLeafBindings {
-        bindings: builder.bindings,
+        bindings: builder.bindings.into(),
         by_name: builder.by_name,
     };
     let predicate = Predicate::with_dyn_filters(exprs, predicate.dyn_filters().as_ref().clone());

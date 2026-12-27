@@ -1567,7 +1567,7 @@ impl ParquetReaderBuilder {
             Some(match json_leaf_bindings {
                 Some(bindings) => PredicateKey::new_minmax_with_bindings(
                     exprs,
-                    bindings.minmax_bindings(),
+                    bindings.bindings(),
                     schema_version,
                     skip_fields,
                 ),
@@ -6737,7 +6737,8 @@ mod tests {
                     .schema_descr(),
             )
             .unwrap();
-            let bindings = bound.bindings.minmax_bindings();
+            let bindings = bound.bindings.bindings();
+            assert!(Arc::ptr_eq(&bindings, &bound.bindings.bindings()));
             assert_eq!(
                 expected_paths,
                 bindings
