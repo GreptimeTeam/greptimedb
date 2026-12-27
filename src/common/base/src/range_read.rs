@@ -19,12 +19,11 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use futures::AsyncRead;
-use pin_project::pin_project;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::Mutex;
 
@@ -93,34 +92,30 @@ impl<R: ?Sized + RangeReader> RangeReader for &R {
 }
 
 /// `AsyncReadAdapter` adapts a `RangeReader` to an `AsyncRead`.
-#[pin_project]
 pub struct AsyncReadAdapter<R> {
-    /// The inner `RangeReader`.
-    /// Use `Mutex` to get rid of the borrow checker issue.
-    inner: Arc<Mutex<R>>,
+    /// Shared with the in-flight read.
+    inner: Arc<R>,
 
     /// The current position from the view of the reader.
     position: u64,
 
-    /// The buffer for the read bytes.
-    buffer: Vec<u8>,
+    /// The unread part of the last range returned by the reader.
+    buffer: Bytes,
 
     /// The length of the content.
     content_length: u64,
 
     /// The future for reading the next bytes.
-    #[pin]
     read_fut: Option<Pin<Box<dyn Future<Output = io::Result<Bytes>> + Send>>>,
 }
 
 impl<R: RangeReader + 'static> AsyncReadAdapter<R> {
     pub async fn new(inner: R) -> io::Result<Self> {
-        let inner = inner;
         let metadata = inner.metadata().await?;
         Ok(AsyncReadAdapter {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(inner),
             position: 0,
-            buffer: Vec::new(),
+            buffer: Bytes::new(),
             content_length: metadata.content_length,
             read_fut: None,
         })
@@ -132,59 +127,35 @@ const MAX_SIZE_PER_READ: usize = 8 * 1024 * 1024; // 8MB
 
 impl<R: RangeReader + 'static> AsyncRead for AsyncReadAdapter<R> {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut this = self.as_mut().project();
-
-        if *this.position >= *this.content_length {
+        let this = self.get_mut();
+        if buf.is_empty() || this.position >= this.content_length {
             return Poll::Ready(Ok(0));
         }
 
-        if !this.buffer.is_empty() {
-            let to_read = this.buffer.len().min(buf.len());
-            buf[..to_read].copy_from_slice(&this.buffer[..to_read]);
-            this.buffer.drain(..to_read);
-            *this.position += to_read as u64;
-            return Poll::Ready(Ok(to_read));
+        if this.buffer.is_empty() {
+            let fut = this.read_fut.get_or_insert_with(|| {
+                let size = (this.content_length - this.position).min(MAX_SIZE_PER_READ as u64);
+                let range = this.position..this.position + size;
+                let inner = this.inner.clone();
+                Box::pin(async move { inner.read(range).await })
+            });
+            let result = ready!(fut.as_mut().poll(cx));
+            this.read_fut = None;
+            this.buffer = result?;
         }
 
-        if this.read_fut.is_none() {
-            let size = (*this.content_length - *this.position).min(MAX_SIZE_PER_READ as u64);
-            let range = *this.position..(*this.position + size);
-            let inner = this.inner.clone();
-            let fut = async move {
-                let inner = inner.lock().await;
-                inner.read(range).await
-            };
-
-            *this.read_fut = Some(Box::pin(fut));
+        let to_read = this.buffer.len().min(buf.len());
+        this.buffer.copy_to_slice(&mut buf[..to_read]);
+        if this.buffer.is_empty() {
+            // An exhausted Bytes still holds the backing allocation.
+            this.buffer = Bytes::new();
         }
-
-        match this
-            .read_fut
-            .as_mut()
-            .as_pin_mut()
-            .expect("checked above")
-            .poll(cx)
-        {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(bytes)) => {
-                *this.read_fut = None;
-
-                if !bytes.is_empty() {
-                    this.buffer.extend_from_slice(&bytes);
-                    self.poll_read(cx, buf)
-                } else {
-                    Poll::Ready(Ok(0))
-                }
-            }
-            Poll::Ready(Err(e)) => {
-                *this.read_fut = None;
-                Poll::Ready(Err(e))
-            }
-        }
+        this.position += to_read as u64;
+        Poll::Ready(Ok(to_read))
     }
 }
 
@@ -264,6 +235,8 @@ impl RangeReader for FileReader {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use common_test_util::temp_dir::create_named_temp_file;
     use futures::io::AsyncReadExt as _;
 
@@ -278,6 +251,56 @@ mod tests {
         let mut buf = Vec::new();
         adapter.read_to_end(&mut buf).await.unwrap();
         assert_eq!(buf, data);
+    }
+
+    #[tokio::test]
+    async fn test_async_read_adapter_retry_after_error() {
+        struct FailOnceReader(AtomicBool);
+
+        #[async_trait]
+        impl RangeReader for FailOnceReader {
+            async fn metadata(&self) -> io::Result<Metadata> {
+                Ok(Metadata { content_length: 3 })
+            }
+
+            async fn read(&self, range: Range<u64>) -> io::Result<Bytes> {
+                assert_eq!(range, 0..3);
+                if !self.0.swap(true, Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(Bytes::from_static(b"abc"))
+            }
+        }
+
+        let reader = FailOnceReader(AtomicBool::new(false));
+        let mut adapter = AsyncReadAdapter::new(reader).await.unwrap();
+        let mut buf = [0; 3];
+
+        // An empty read must not start the first range request.
+        assert_eq!(adapter.read(&mut []).await.unwrap(), 0);
+        let err = adapter.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(adapter.read(&mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+    }
+
+    #[tokio::test]
+    async fn test_async_read_adapter_partial_reads() {
+        let mut adapter = AsyncReadAdapter::new(b"abcdefg".to_vec()).await.unwrap();
+        let mut buf = [0; 3];
+        assert_eq!(adapter.read(&mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+
+        // Consuming another chunk should leave the unread tail in place.
+        let tail = adapter.buffer[3..].as_ptr();
+        assert_eq!(adapter.read(&mut buf).await.unwrap(), 3);
+        assert_eq!(&buf, b"def");
+        assert_eq!(adapter.buffer.as_ptr(), tail);
+
+        assert_eq!(adapter.read(&mut buf).await.unwrap(), 1);
+        assert_eq!(buf[0], b'g');
+        assert_eq!(adapter.read(&mut buf).await.unwrap(), 0);
     }
 
     #[tokio::test]
