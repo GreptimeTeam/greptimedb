@@ -408,17 +408,30 @@ where
     )
     .with_arrow_schema_override(arrow_schema_override);
 
+    let rows: RowStream<CopyData> = Box::pin(
+        row_stream
+            .map(move |result| match result {
+                Ok(rows) => Box::pin(stream::iter(rows.into_iter().map(Ok))) as RowStream<CopyData>,
+                Err(e) => Box::pin(stream::once(future::ready(Err(e)))) as RowStream<CopyData>,
+            })
+            .flatten(),
+    );
+    // pgwire counts every CopyData message as a row in the `COPY n` tag, so the
+    // header goes out in the same message as the first row. An empty result
+    // still sends the header alone and reports `COPY 1`.
     let copy_stream: RowStream<CopyData> = Box::pin(
-        stream::iter(header.map(Ok)).chain(
-            row_stream
-                .map(move |result| match result {
-                    Ok(rows) => {
-                        Box::pin(stream::iter(rows.into_iter().map(Ok))) as RowStream<CopyData>
-                    }
-                    Err(e) => Box::pin(stream::once(future::ready(Err(e)))) as RowStream<CopyData>,
-                })
-                .flatten(),
-        ),
+        stream::unfold((rows, header), |(mut rows, mut header)| async move {
+            let item = match rows.next().await {
+                Some(Ok(row)) => Ok(match header.take() {
+                    Some(header) => CopyData::new([header.data, row.data].concat().into()),
+                    None => row,
+                }),
+                Some(Err(e)) => Err(e),
+                None => return header.take().map(|header| (Ok(header), (rows, None))),
+            };
+            Some((item, (rows, header)))
+        })
+        .boxed(),
     );
 
     Ok(Response::CopyOut(CopyResponse::new(
@@ -1059,7 +1072,7 @@ mod tests {
     }
 
     /// Runs the `COPY ... TO STDOUT` statement `sql` over a fixed two-column
-    /// result and returns the copied bytes.
+    /// result and returns the copied bytes, checking the `COPY n` tag.
     async fn copy_out(sql: &str) -> String {
         use common_recordbatch::RecordBatches;
         use datatypes::schema::ColumnSchema;
@@ -1087,12 +1100,24 @@ mod tests {
         .unwrap() else {
             panic!("expected a copy-out response");
         };
-        let chunks = response
-            .data_stream
-            .map(|data| data.unwrap().data)
-            .collect::<Vec<_>>()
-            .await;
-        String::from_utf8(chunks.concat()).unwrap()
+        let mut messages = Vec::new();
+        let mut client = (&mut messages)
+            .sink_map_err(|e: std::convert::Infallible| -> std::io::Error { match e {} });
+        pgwire::api::copy::send_copy_out_response(&mut client, response)
+            .await
+            .unwrap();
+        let mut copied = Vec::new();
+        let mut tag = None;
+        for message in messages {
+            match message {
+                PgWireBackendMessage::CopyData(data) => copied.extend_from_slice(&data.data),
+                PgWireBackendMessage::CommandComplete(complete) => tag = Some(complete.tag),
+                _ => {}
+            }
+        }
+        // The header is not a copied row.
+        assert_eq!(tag.as_deref(), Some("COPY 1"));
+        String::from_utf8(copied).unwrap()
     }
 
     #[tokio::test]
