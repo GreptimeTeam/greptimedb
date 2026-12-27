@@ -3464,6 +3464,7 @@ async fn equal_timestamps_share_one_payload() {
             })
         })
         .collect::<Vec<_>>();
+    let written = crate::metrics::NARTHEX_REUSED_TIMESTAMPS.get();
     let mut handles = Vec::new();
     for legacy in [false, true] {
         let input = [batch(&m, &rows, true)];
@@ -3477,6 +3478,24 @@ async fn equal_timestamps_share_one_payload() {
         assert_ne!(times[0], times[2]);
         assert_ne!(1, blocks[0].columns[0].payload.encoding);
         handles.push(handle);
+    }
+    assert!(crate::metrics::NARTHEX_REUSED_TIMESTAMPS.get() >= written + 2);
+    let metrics = crate::read::scan_util::PartitionMetrics::new(
+        m.region_id,
+        0,
+        "test",
+        std::time::Instant::now(),
+        true,
+        &Default::default(),
+    );
+    let reader = format.reader(store.clone(), handles[0].clone()).await;
+    let mut request = full_request();
+    request.metrics = Some(metrics.clone());
+    let batches = reader.unwrap().read(request).unwrap();
+    batches.try_collect::<Vec<_>>().await.unwrap();
+    let report = format!("{metrics:?}");
+    for count in ["\"shared_times_decoded\": 2", "\"shared_times_reused\": 1"] {
+        assert!(report.contains(count), "{report}");
     }
     // One block per part: the parts have different timestamps at the same offset.
     let parts = ColumnarSamplesFormat {
@@ -3687,29 +3706,118 @@ async fn frozen_timestamps_first_part_is_readable() {
     }
 }
 
+#[rstest::rstest]
+#[case(scraped_rows(100, 80, 512))]
+// Every block and its timestamps lie within a small gap of each other.
+#[case(scraped_rows(128, 128, 1))]
 #[tokio::test]
-async fn larger_memory_pools_do_not_fail_scans_that_smaller_ones_admit() {
+async fn small_memory_pools_neither_fail_admitted_scans_nor_multiply_reads(
+    #[case] rows: Vec<Sample>,
+) {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
-    let rows = scraped_rows(100, 80, 512);
     let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (_, group, page, _) = root_page(&store, &handle).await;
+    let blocks = leaf_blocks(page);
+    let areas = group.areas();
+    let (store, reads) = record_reads(store);
     let reader = format.reader(store, handle).await.unwrap();
-    for projection in [&["ts"][..], &["ts", "field_0"]] {
+    for names in [&["ts"][..], &["ts", "field_0"]] {
+        // What the blocks would read if none of them shared its timestamps.
+        let unshared = blocks
+            .iter()
+            .flat_map(|block| &block.columns)
+            .filter(|column| column.role == 1 || column.role == 4 && names.len() > 1)
+            .map(|column| u64::from(column.payload.stored))
+            .sum::<u64>();
         let mut admitted = false;
-        for capacity in (16 * 1024..1024 * 1024).step_by(8 * 1024) {
+        let metrics = crate::read::scan_util::PartitionMetrics::new(
+            m.region_id,
+            0,
+            "test",
+            std::time::Instant::now(),
+            true,
+            &Default::default(),
+        );
+        for capacity in (1024..1024 * 1024).step_by(7 * 1024) {
             let pool = Arc::new(GreedyMemoryPool::new(capacity));
-            let mut request = request(projection);
+            let mut request = request(names);
             request.memory_pool = Some(pool.clone());
+            request.metrics = Some(metrics.clone());
+            reads.clear();
             let result = reader.read(request).unwrap();
             let result = result.try_collect::<Vec<_>>().await;
             assert_eq!(0, pool.reserved());
-            assert!(result.is_ok() || !admitted, "{projection:?} {capacity}");
+            assert!(result.is_ok() || !admitted, "{names:?} {capacity}");
             admitted |= result.is_ok();
+            let bytes = reads
+                .take()
+                .iter()
+                .filter(|(_, range)| {
+                    (areas.payload_start..areas.payload_end).contains(&range.offset())
+                })
+                .map(|(_, range)| range.size().unwrap())
+                .sum::<u64>();
+            // Windows given up under memory pressure are read again block by block.
+            let limit = areas.payload_end - areas.payload_start + unshared;
+            assert!(bytes <= limit, "{names:?} {capacity}: {bytes} of {limit}");
         }
-        assert!(admitted, "{projection:?}");
+        assert!(admitted, "{names:?}");
+        let report = format!("{metrics:?}");
+        assert!(report.contains("\"prefetch_refused\""), "{report}");
+    }
+}
+
+#[tokio::test]
+async fn kept_timestamps_do_not_displace_read_ahead() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    // Large timestamps that no other series has, so keeping them never pays off.
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut rows = Vec::new();
+    for id in 0..150 {
+        let mut ts = 0;
+        for _ in 0..1024 {
+            ts += rng.random_range(1..1i64 << 50);
+            rows.push((1, id, ts, 1, 1, Some(rng.random::<u64>() >> 2)));
+        }
+    }
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let (store, reads) = record_reads(store);
+    let reader = format.reader(store, handle).await.unwrap();
+    let mut expected = None;
+    for capacity in [
+        None,
+        Some(4096),
+        Some(2560),
+        Some(1792),
+        Some(1280),
+        Some(1024),
+    ] {
+        let mut request = full_request();
+        request.memory_pool = capacity.map(|kib| Arc::new(GreedyMemoryPool::new(kib * 1024)) as _);
+        reads.clear();
+        let batches = reader.read(request).unwrap();
+        let batches = batches.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(
+            rows.len(),
+            batches.iter().map(|b| b.num_rows()).sum::<usize>()
+        );
+        let reads = reads.take();
+        let bytes = reads
+            .iter()
+            .map(|(_, range)| range.size().unwrap())
+            .sum::<u64>();
+        let expected = *expected.get_or_insert((reads.len(), bytes));
+        assert_eq!(expected, (reads.len(), bytes), "{capacity:?}");
     }
 }
 

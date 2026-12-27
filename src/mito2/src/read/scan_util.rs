@@ -1090,6 +1090,10 @@ columnar_metrics! {
             payload_cache_hits,
             payload_cache_misses,
             payload_reads,
+            prefetch_refused,
+            prefetch_released,
+            shared_times_decoded,
+            shared_times_reused,
         ],
         bytes: [
             fetched_bytes => "fetched",

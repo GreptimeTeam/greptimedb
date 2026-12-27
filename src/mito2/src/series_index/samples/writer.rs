@@ -15,7 +15,7 @@
 //! Streaming sample writing with bounded blocks and owned outputs.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,6 +40,10 @@ use store_api::storage::{FileId, consts};
 
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
+use crate::metrics::{
+    NARTHEX_REUSED_TIMESTAMP_BYTES, NARTHEX_REUSED_TIMESTAMPS, NARTHEX_SAMPLE_CHUNK_BYTES,
+    NARTHEX_SAMPLE_CHUNKS,
+};
 use crate::read::FlatSource;
 use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics, StageTimer};
 use crate::series_index::cache::{SeriesSelection, SeriesWriteDecision};
@@ -54,9 +58,9 @@ use crate::series_index::samples::metadata::{
 };
 use crate::series_index::samples::{
     ColumnarSamplesFormat, DECIMAL_FLOAT64_ENCODING, DECIMAL_PLANES_ENCODING, FLOAT64_ENCODING,
-    MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact, MemorySamplePart, MetricSeriesId, Part,
-    PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema, TimestampColumn,
-    TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
+    GRID_TIME_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact, MemorySamplePart,
+    MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING, SamplesLayout, SamplesSchema,
+    TimestampColumn, TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
     validate_narthex_metadata,
 };
 use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
@@ -242,6 +246,8 @@ struct SharedTimes {
     encoded: Vec<u8>,
     /// Row count and payload by a hash of a few timestamps.
     payloads: HashMap<u64, (usize, PayloadReference)>,
+    /// Blocks and stored bytes that referred to an earlier block, over all groups.
+    reused: (u64, u64),
 }
 
 impl SharedTimes {
@@ -273,6 +279,8 @@ impl SharedTimes {
             let bytes = payload.unpack(&self.encoded[at..at + payload.stored as usize])?;
             let stored = codec::decode_numbers(&bytes, payload.encoding, rows)?;
             if stored.iter().zip(times).all(|(&a, &b)| a as i64 == b) {
+                self.reused.0 += 1;
+                self.reused.1 += u64::from(payload.stored);
                 return Ok(PayloadReference {
                     offset: payload.offset + Self::PENDING,
                     ..payload
@@ -420,6 +428,8 @@ pub(crate) struct SamplesWriter {
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
     times: SharedTimes,
+    /// Written chunks and their stored bytes by encoding.
+    chunks: BTreeMap<u16, (u64, u64)>,
     /// Cache decisions of the series index this writer feeds.
     selection: SeriesSelection,
     /// Rows appended to the series index, ignoring skipped ones.
@@ -567,6 +577,7 @@ impl SamplesWriter {
             group_blocks: 0,
             keys: Vec::new(),
             times: SharedTimes::default(),
+            chunks: BTreeMap::new(),
             selection: SeriesSelection::disabled(),
             index_rows: 0,
             failed: false,
@@ -1119,6 +1130,7 @@ impl SamplesWriter {
             self.position = metadata::HEADER_SIZE;
         }
         self.scratch.time.clear();
+        let reused = self.times.reused.0;
         let time = self.times.place(
             &self.rows.timestamps,
             &mut self.compressor,
@@ -1131,6 +1143,12 @@ impl SamplesWriter {
         for column in &mut block.columns[shared..] {
             column.payload.offset = self.position;
             self.position = column.payload.end()?;
+        }
+        let reused = usize::from(self.times.reused.0 > reused);
+        for column in &block.columns[reused..] {
+            let (chunks, bytes) = self.chunks.entry(column.payload.encoding).or_default();
+            *chunks += 1;
+            *bytes += u64::from(column.payload.stored);
         }
         for bytes in [&self.scratch.time, &self.scratch.encoded] {
             self.output_buffer.write(&mut self.outputs, bytes).await?;
@@ -1294,7 +1312,19 @@ impl SamplesWriter {
     async fn finish_parts(&mut self) -> Result<()> {
         require(!self.failed, "sample writer failed previously")?;
         self.flush_block().await?;
-        self.finish_part().await
+        self.finish_part().await?;
+        for (&encoding, &(chunks, bytes)) in &self.chunks {
+            let labels = encoding_labels(encoding);
+            NARTHEX_SAMPLE_CHUNKS
+                .with_label_values(&labels)
+                .inc_by(chunks);
+            NARTHEX_SAMPLE_CHUNK_BYTES
+                .with_label_values(&labels)
+                .inc_by(bytes);
+        }
+        NARTHEX_REUSED_TIMESTAMPS.inc_by(self.times.reused.0);
+        NARTHEX_REUSED_TIMESTAMP_BYTES.inc_by(self.times.reused.1);
+        Ok(())
     }
 
     async fn complete(&mut self) -> Result<(u64, NarthexSamplesMeta)> {
@@ -1389,6 +1419,25 @@ fn pack_dense_float(
     }
     scratch.decimals.append(&mut scratch.encoded);
     pack(&mut scratch.encoded, DECIMAL_FLOAT64_ENCODING)
+}
+
+/// Metric labels for the column and the encoding of a chunk.
+fn encoding_labels(encoding: u16) -> [&'static str; 2] {
+    match encoding {
+        1 => ["timestamp", "constant_step"],
+        2 => ["timestamp", "delta_of_delta"],
+        GRID_TIME_ENCODING => ["timestamp", "grid"],
+        3 => ["sequence", "constant"],
+        4 => ["sequence", "delta"],
+        6 => ["operation", "constant"],
+        7 => ["operation", "raw"],
+        FLOAT64_ENCODING => ["float64", "nullable_xor"],
+        SHUFFLED_FLOAT64_ENCODING => ["float64", "byte_planes"],
+        DECIMAL_FLOAT64_ENCODING => ["float64", "packed_decimal"],
+        DECIMAL_PLANES_ENCODING => ["float64", "decimal_planes"],
+        histogram::ENCODING => ["histogram", "arrow"],
+        _ => ["unknown", "unknown"],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

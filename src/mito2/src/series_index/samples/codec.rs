@@ -207,9 +207,10 @@ fn pack_bits(values: impl Iterator<Item = u64>, bits: usize, out: &mut Vec<u8>) 
 #[inline(always)]
 fn unpack_bits(packed: &[u8], index: usize, bits: usize) -> u64 {
     let bit = index * bits;
-    debug_assert!(packed.len() >= bit / 8 + 8);
-    let word = packed[bit / 8..].first_chunk().copied().unwrap_or_default();
-    (u64::from_le_bytes(word) >> (bit % 8)) & ((1 << bits) - 1)
+    let word = packed[bit / 8..]
+        .first_chunk()
+        .expect("eight padding bytes");
+    (u64::from_le_bytes(*word) >> (bit % 8)) & ((1 << bits) - 1)
 }
 
 pub(super) fn append_time(values: &[i64], out: &mut Vec<u8>) -> u16 {
