@@ -2,7 +2,7 @@
 -- Invalid paths must report errors; a valid path with no match returns NULL.
 SELECT json_get_int(parse_json('{"a": 1}'), '$.a[');
 
-Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.a[": InvalidJsonPath
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
 
 SELECT json_get_int(parse_json('{"a": 1}'), '$.missing');
 
@@ -15,7 +15,7 @@ SELECT json_get_int(parse_json('{"a": 1}'), '$.missing');
 -- Unterminated quoted fields must return errors without panicking.
 SELECT json_get_int(parse_json('{"a": 1}'), '$."a');
 
-Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.\"a": InvalidJsonPath
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.\"a": InvalidJsonPath
 
 SELECT json_get_object(parse_json('{"a": {}}'), '$["a');
 
@@ -25,9 +25,36 @@ CREATE TABLE jsonpath_unterminated(j JSON2, ts TIMESTAMP TIME INDEX) WITH (appen
 
 Affected Rows: 0
 
+-- Literal path errors are independent of whether any rows are read.
+SELECT json_get_int(j, '$.a[') FROM jsonpath_unterminated;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
+SELECT json_get_float(j, '$.a[') FROM jsonpath_unterminated;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
+SELECT json_get_string(j, '$.a[') FROM jsonpath_unterminated;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
+SELECT json_get_bool(j, '$.a[') FROM jsonpath_unterminated;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
 INSERT INTO jsonpath_unterminated VALUES ('{"a": 1}', 1);
 
 Affected Rows: 1
+
+SELECT json_get_int(j, '$.missing') AS i, json_get_float(j, '$.missing') AS f,
+       json_get_string(j, '$.missing') AS s, json_get_bool(j, '$.missing') AS b
+FROM jsonpath_unterminated;
+
++---+---+---+---+
+| i | f | s | b |
++---+---+---+---+
+|   |   |   |   |
++---+---+---+---+
 
 SELECT json_get(j, '$."a') FROM jsonpath_unterminated;
 
@@ -46,15 +73,15 @@ DROP TABLE jsonpath_unterminated;
 Affected Rows: 0
 
 -- JSON and JSON2 share integer conversion rules.
-CREATE TABLE json_integer_conversion(j JSON, j2 JSON2, ts TIMESTAMP TIME INDEX)
-WITH (append_mode='true');
+CREATE TABLE json_integer_conversion(j JSON, j2 JSON2, n BIGINT, ts TIMESTAMP TIME INDEX)
+WITH (append_mode='true', sst_format='flat');
 
 Affected Rows: 0
 
 INSERT INTO json_integer_conversion VALUES
-    ('{"a":1.5}', '{"a":1.5}', 1),
-    ('{"a":-1.5}', '{"a":-1.5}', 2),
-    ('{"a":"1.5"}', '{"a":"1.5"}', 3);
+    ('{"a":1.5}', '{"a":1.5}', 1, 1),
+    ('{"a":-1.5}', '{"a":-1.5}', 2, 2),
+    ('{"a":"1.5"}', '{"a":"1.5"}', 3, 3);
 
 Affected Rows: 3
 
@@ -72,6 +99,65 @@ FROM json_integer_conversion ORDER BY ts;
 | -1       | -1        | -1           | -1            |
 |          |           |              |               |
 +----------+-----------+--------------+---------------+
+
+ADMIN FLUSH_TABLE('json_integer_conversion');
+
++----------------------------------------------+
+| ADMIN FLUSH_TABLE('json_integer_conversion') |
++----------------------------------------------+
+| 0                                            |
++----------------------------------------------+
+
+SELECT ts FROM json_integer_conversion WHERE n = 1 AND json_get_int(j2, '$.a') = 1;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
++-------------------------+
+
+SELECT ts FROM json_integer_conversion WHERE n = 100;
+
++----+
+| ts |
++----+
++----+
+
+SELECT ts FROM json_integer_conversion WHERE n = 1 AND json_get_int(j2, '$.missing') = 1;
+
++----+
+| ts |
++----+
++----+
+
+SELECT ts FROM json_integer_conversion WHERE n = 100 AND json_get_int(j2, '$.missing') = 1;
+
++----+
+| ts |
++----+
++----+
+
+SELECT ts FROM json_integer_conversion
+WHERE n = 100 AND json_get_int(j2, '$.missing') = 1 AND json_get_int(j2, '$.a[') > 0;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
+SELECT ts FROM json_integer_conversion
+WHERE json_get_int(j2, '$.a[') > 0 AND json_get_int(j2, '$.missing') = 1 AND n = 100;
+
+Error: 3000(PlanQuery), Error during planning: Invalid JSONPath "$.a[": InvalidJsonPath
+
+SELECT json_get_int(j, '$.missing') AS i, json_get_float(j, '$.missing') AS f,
+       json_get_string(j, '$.missing') AS s, json_get_bool(j, '$.missing') AS b
+FROM json_integer_conversion ORDER BY ts;
+
++---+---+---+---+
+| i | f | s | b |
++---+---+---+---+
+|   |   |   |   |
+|   |   |   |   |
+|   |   |   |   |
++---+---+---+---+
 
 DROP TABLE json_integer_conversion;
 

@@ -11,7 +11,20 @@ SELECT json_get_object(parse_json('{"a": {}}'), '$["a');
 
 CREATE TABLE jsonpath_unterminated(j JSON2, ts TIMESTAMP TIME INDEX) WITH (append_mode='true');
 
+-- Literal path errors are independent of whether any rows are read.
+SELECT json_get_int(j, '$.a[') FROM jsonpath_unterminated;
+
+SELECT json_get_float(j, '$.a[') FROM jsonpath_unterminated;
+
+SELECT json_get_string(j, '$.a[') FROM jsonpath_unterminated;
+
+SELECT json_get_bool(j, '$.a[') FROM jsonpath_unterminated;
+
 INSERT INTO jsonpath_unterminated VALUES ('{"a": 1}', 1);
+
+SELECT json_get_int(j, '$.missing') AS i, json_get_float(j, '$.missing') AS f,
+       json_get_string(j, '$.missing') AS s, json_get_bool(j, '$.missing') AS b
+FROM jsonpath_unterminated;
 
 SELECT json_get(j, '$."a') FROM jsonpath_unterminated;
 
@@ -20,19 +33,39 @@ SELECT json_get(j, '$."a"')::BIGINT FROM jsonpath_unterminated;
 DROP TABLE jsonpath_unterminated;
 
 -- JSON and JSON2 share integer conversion rules.
-CREATE TABLE json_integer_conversion(j JSON, j2 JSON2, ts TIMESTAMP TIME INDEX)
-WITH (append_mode='true');
+CREATE TABLE json_integer_conversion(j JSON, j2 JSON2, n BIGINT, ts TIMESTAMP TIME INDEX)
+WITH (append_mode='true', sst_format='flat');
 
 INSERT INTO json_integer_conversion VALUES
-    ('{"a":1.5}', '{"a":1.5}', 1),
-    ('{"a":-1.5}', '{"a":-1.5}', 2),
-    ('{"a":"1.5"}', '{"a":"1.5"}', 3);
+    ('{"a":1.5}', '{"a":1.5}', 1, 1),
+    ('{"a":-1.5}', '{"a":-1.5}', 2, 2),
+    ('{"a":"1.5"}', '{"a":"1.5"}', 3, 3);
 
 SELECT
     json_get(j, 'a')::BIGINT AS json_int,
     json_get(j2, 'a')::BIGINT AS json2_int,
     json_get_int(j, 'a') AS json_get_int,
     json_get_int(j2, 'a') AS json2_get_int
+FROM json_integer_conversion ORDER BY ts;
+
+ADMIN FLUSH_TABLE('json_integer_conversion');
+
+SELECT ts FROM json_integer_conversion WHERE n = 1 AND json_get_int(j2, '$.a') = 1;
+
+SELECT ts FROM json_integer_conversion WHERE n = 100;
+
+SELECT ts FROM json_integer_conversion WHERE n = 1 AND json_get_int(j2, '$.missing') = 1;
+
+SELECT ts FROM json_integer_conversion WHERE n = 100 AND json_get_int(j2, '$.missing') = 1;
+
+SELECT ts FROM json_integer_conversion
+WHERE n = 100 AND json_get_int(j2, '$.missing') = 1 AND json_get_int(j2, '$.a[') > 0;
+
+SELECT ts FROM json_integer_conversion
+WHERE json_get_int(j2, '$.a[') > 0 AND json_get_int(j2, '$.missing') = 1 AND n = 100;
+
+SELECT json_get_int(j, '$.missing') AS i, json_get_float(j, '$.missing') AS f,
+       json_get_string(j, '$.missing') AS s, json_get_bool(j, '$.missing') AS b
 FROM json_integer_conversion ORDER BY ts;
 
 DROP TABLE json_integer_conversion;

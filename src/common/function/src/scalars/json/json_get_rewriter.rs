@@ -18,13 +18,16 @@ use std::sync::Arc;
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{DFSchema, Result, plan_datafusion_err};
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::scalar::ScalarValue;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{Cast, Expr};
 
 use crate::scalars::json::JsonGetWithType;
+use crate::scalars::json::json_get::{
+    JsonGetBool, JsonGetFloat, JsonGetInt, JsonGetString, parse_json_get_path,
+};
 
 #[derive(Debug)]
 pub struct JsonGetRewriter;
@@ -42,7 +45,26 @@ impl FunctionRewrite for JsonGetRewriter {
     ) -> Result<Transformed<Expr>> {
         Ok(match expr {
             Expr::Cast(cast) => inject_type_from_cast_expr(cast)?,
-            Expr::ScalarFunction(cast) => inject_type_from_cast_func(cast)?,
+            Expr::ScalarFunction(func) => {
+                if func.args.len() == 2
+                    && [
+                        JsonGetInt::NAME,
+                        JsonGetFloat::NAME,
+                        JsonGetString::NAME,
+                        JsonGetBool::NAME,
+                    ]
+                    .iter()
+                    .any(|name| func.func.name().eq_ignore_ascii_case(name))
+                    && let Some(path) = func.args[1]
+                        .as_literal()
+                        .and_then(|value| value.try_as_str())
+                        .flatten()
+                {
+                    parse_json_get_path(path)
+                        .map_err(|e| plan_datafusion_err!("Invalid JSONPath {path:?}: {e}"))?;
+                }
+                inject_type_from_cast_func(func)?
+            }
             expr => Transformed::no(expr),
         })
     }
@@ -175,14 +197,162 @@ fn parse_data_type_from_string(type_str: &str) -> Option<DataType> {
 #[cfg(test)]
 mod tests {
     use arrow_schema::DataType;
-    use datafusion::common::DFSchema;
     use datafusion::common::config::ConfigOptions;
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::common::{DFSchema, DataFusionError};
     use datafusion::logical_expr::expr::Cast;
     use datafusion::scalar::ScalarValue;
-    use datafusion_expr::Expr;
     use datafusion_expr::expr::ScalarFunction;
+    use datafusion_expr::{Expr, Operator, ScalarUDF, Volatility, binary_expr, col, lit};
 
     use super::*;
+    use crate::scalars::json::json_get::JsonGetObject;
+    use crate::scalars::udf::create_udf;
+
+    fn typed_json_get_udfs() -> [Arc<ScalarUDF>; 4] {
+        [
+            Arc::new(create_udf(Arc::new(JsonGetInt::default()))),
+            Arc::new(create_udf(Arc::new(JsonGetFloat::default()))),
+            Arc::new(create_udf(Arc::new(JsonGetString::default()))),
+            Arc::new(create_udf(Arc::new(JsonGetBool::default()))),
+        ]
+    }
+
+    fn json_get_call(func: Arc<ScalarUDF>, args: Vec<Expr>) -> Expr {
+        Expr::ScalarFunction(ScalarFunction { func, args })
+    }
+
+    fn assert_unchanged(expr: Expr) {
+        let result = JsonGetRewriter
+            .rewrite(expr.clone(), &DFSchema::empty(), &ConfigOptions::new())
+            .unwrap();
+        assert!(!result.transformed);
+        assert_eq!(result.data, expr);
+    }
+
+    #[test]
+    fn test_typed_json_get_rejects_invalid_literal_paths() {
+        for func in typed_json_get_udfs() {
+            for path in ["$.a[", r#"$."a"#] {
+                for value in [
+                    ScalarValue::Utf8(Some(path.to_string())),
+                    ScalarValue::LargeUtf8(Some(path.to_string())),
+                    ScalarValue::Utf8View(Some(path.to_string())),
+                ] {
+                    let expr =
+                        json_get_call(func.clone(), vec![col("j"), Expr::Literal(value, None)]);
+                    let err = JsonGetRewriter
+                        .rewrite(expr, &DFSchema::empty(), &ConfigOptions::new())
+                        .unwrap_err();
+                    match err {
+                        DataFusionError::Plan(message) => assert!(
+                            message.contains(&format!("Invalid JSONPath {path:?}")),
+                            "{}: {message}",
+                            func.name()
+                        ),
+                        err => panic!("{}: expected a planning error, got {err:?}", func.name()),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_typed_json_get_accepts_valid_literal_paths() {
+        for func in typed_json_get_udfs() {
+            for path in [
+                "",
+                "$",
+                "a.b",
+                "$.missing",
+                r#"$."a.b""#,
+                "$.l[*]",
+                "$.o.*",
+                "$.l[0 to 2]",
+                "$.l ? (@.a == 1)",
+            ] {
+                assert_unchanged(json_get_call(func.clone(), vec![col("j"), lit(path)]));
+            }
+        }
+    }
+
+    #[test]
+    fn test_typed_json_get_leaves_other_arguments_unchanged() {
+        for func in typed_json_get_udfs() {
+            for path in [
+                Expr::Literal(ScalarValue::Utf8(None), None),
+                Expr::Literal(ScalarValue::LargeUtf8(None), None),
+                Expr::Literal(ScalarValue::Utf8View(None), None),
+                Expr::Literal(ScalarValue::Null, None),
+                lit(42_i64),
+                col("path"),
+                Expr::Cast(Cast::new(Box::new(lit("$.a[")), DataType::Utf8)),
+                binary_expr(lit("$."), Operator::StringConcat, lit("a[")),
+            ] {
+                assert_unchanged(json_get_call(func.clone(), vec![col("j"), path]));
+            }
+            assert_unchanged(json_get_call(func.clone(), vec![col("j")]));
+            assert_unchanged(json_get_call(func, vec![col("j"), lit("$.a["), lit(1_i64)]));
+        }
+    }
+
+    #[test]
+    fn test_json_get_validation_targets_only_typed_functions() {
+        let invalid_path = || vec![col("j"), lit("$.a[")];
+        assert_unchanged(json_get_call(JsonGetWithType::udf(), invalid_path()));
+        assert_unchanged(json_get_call(
+            Arc::new(create_udf(Arc::new(JsonGetObject::default()))),
+            invalid_path(),
+        ));
+
+        for name in ["JSON_GET_INT", "json_get_int_extra"] {
+            let func = Arc::new(datafusion_expr::create_udf(
+                name,
+                vec![DataType::Utf8, DataType::Utf8],
+                DataType::Int64,
+                Volatility::Immutable,
+                Arc::new(|_| unreachable!()),
+            ));
+            let expr = json_get_call(func, invalid_path());
+            if name == "JSON_GET_INT" {
+                assert!(matches!(
+                    JsonGetRewriter.rewrite(expr, &DFSchema::empty(), &ConfigOptions::new()),
+                    Err(DataFusionError::Plan(_))
+                ));
+            } else {
+                assert_unchanged(expr);
+            }
+        }
+    }
+
+    #[test]
+    fn test_json_get_validation_in_nested_expressions() {
+        let typed = json_get_call(
+            typed_json_get_udfs()[0].clone(),
+            vec![col("j"), lit("$.a[")],
+        );
+        let cast = Expr::Cast(Cast::new(Box::new(typed), DataType::Boolean));
+        let result = cast.transform_up(|expr| {
+            JsonGetRewriter.rewrite(expr, &DFSchema::empty(), &ConfigOptions::new())
+        });
+        assert!(matches!(result, Err(DataFusionError::Plan(_))));
+    }
+
+    #[test]
+    fn test_rewrite_arrow_cast_scalar_function() {
+        let generic = json_get_call(JsonGetWithType::udf(), vec![col("j"), lit("$.a[")]);
+        let cast = datafusion::functions::core::arrow_cast().call(vec![generic, lit("Int64")]);
+        let result = JsonGetRewriter
+            .rewrite(cast, &DFSchema::empty(), &ConfigOptions::new())
+            .unwrap();
+        assert!(result.transformed);
+        let Expr::ScalarFunction(func) = result.data else {
+            panic!("expected a json_get function");
+        };
+        assert_eq!(func.func.name(), JsonGetWithType::NAME);
+        assert_eq!(func.args[1], lit("$.a["));
+        assert_eq!(func.args[2], Expr::Literal(ScalarValue::Int64(None), None));
+    }
 
     #[test]
     fn test_rewrite_regular_cast() {
