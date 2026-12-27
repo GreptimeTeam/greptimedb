@@ -84,11 +84,14 @@ impl StripedGauge {
         self.add(-delta);
     }
 
+    /// Not a snapshot of one moment while other threads update. A release seen without its
+    /// reservation would make the sum negative, which reads as zero.
     pub fn get(&self) -> i64 {
         self.stripes
             .iter()
             .map(|stripe| stripe.0.load(Ordering::Relaxed))
-            .sum()
+            .sum::<i64>()
+            .max(0)
     }
 }
 

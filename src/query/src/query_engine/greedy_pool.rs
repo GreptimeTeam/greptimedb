@@ -27,7 +27,7 @@ use store_api::memory_pool::{STRIPES, thread_stripe};
 
 const MAX_BATCH: usize = 256 * 1024;
 
-/// Bytes charged to the pool that no reservation holds.
+/// Bytes charged to the pool that no reservation holds, at most two batches.
 ///
 /// Aligned so that neighbouring stocks do not share a cache line.
 #[derive(Debug, Default)]
@@ -35,10 +35,19 @@ const MAX_BATCH: usize = 256 * 1024;
 struct Stock(AtomicUsize);
 
 impl Stock {
-    /// Adds bytes that are already charged. `Release` pairs with the `Acquire` in the methods
-    /// that take bytes, so that returning them to the total is ordered after charging them.
-    fn put(&self, bytes: usize) -> usize {
-        self.0.fetch_add(bytes, Ordering::Release) + bytes
+    /// Adds bytes that are already charged and returns those the caller has to give back to the
+    /// total. More than two batches are cut to one in the same update, because threads can share
+    /// a stock and would otherwise see a release of any size.
+    ///
+    /// `Release` pairs with the `Acquire` in the methods that take bytes, so that returning them
+    /// to the total is ordered after charging them.
+    fn put(&self, bytes: usize, batch: usize) -> usize {
+        let keep = |held: usize| {
+            let total = held + bytes;
+            if total > 2 * batch { batch } else { total }
+        };
+        let held = self.0.update(Ordering::AcqRel, Ordering::Relaxed, keep);
+        held + bytes - keep(held)
     }
 
     fn take(&self, bytes: usize) -> bool {
@@ -49,13 +58,8 @@ impl Stock {
             .is_ok()
     }
 
-    /// Leaves at most `keep` bytes and returns what it took.
-    fn trim(&self, keep: usize) -> usize {
-        self.0
-            .try_update(Ordering::Acquire, Ordering::Relaxed, |held| {
-                (held > keep).then_some(keep)
-            })
-            .map_or(0, |held| held - keep)
+    fn take_all(&self) -> usize {
+        self.0.swap(0, Ordering::Acquire)
     }
 }
 
@@ -104,8 +108,16 @@ impl StockedGreedyPool {
             .is_ok()
     }
 
+    /// Puts bytes that are already charged into `stock`.
+    fn fill(&self, stock: &Stock, bytes: usize) {
+        let excess = stock.put(bytes, self.batch);
+        if excess > 0 {
+            self.charged.fetch_sub(excess, Ordering::Relaxed);
+        }
+    }
+
     fn drain(&self) {
-        let drained = self.stocks.iter().map(|stock| stock.trim(0)).sum();
+        let drained = self.stocks.iter().map(|stock| stock.take_all()).sum();
         self.charged.fetch_sub(drained, Ordering::Relaxed);
     }
 
@@ -159,11 +171,7 @@ impl MemoryPool for StockedGreedyPool {
             self.charged.fetch_sub(shrink, Ordering::Relaxed);
             return;
         }
-        let stock = &self.stocks[thread_stripe()];
-        if stock.put(shrink) > 2 * self.batch {
-            self.charged
-                .fetch_sub(stock.trim(self.batch), Ordering::Relaxed);
-        }
+        self.fill(&self.stocks[thread_stripe()], shrink);
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
@@ -173,7 +181,7 @@ impl MemoryPool for StockedGreedyPool {
         }
         // A larger request would leave the current stock unused and add another batch to it.
         if additional <= self.batch && self.charge(additional + self.batch, self.stock_limit()) {
-            stock.put(self.batch);
+            self.fill(stock, self.batch);
             return Ok(());
         }
         if self.charge(additional, self.limit) || self.drain_and_charge(additional) {
@@ -206,6 +214,7 @@ impl MemoryPool for StockedGreedyPool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier};
 
     use datafusion::execution::memory_pool::MemoryConsumer;
@@ -213,6 +222,34 @@ mod tests {
     use super::*;
 
     const LIMIT: usize = 64 << 20;
+
+    /// Threads can share a stock. One of them must not get to see a large release before it is
+    /// capped.
+    #[test]
+    fn large_release_is_never_available_from_a_stock() {
+        const ROUNDS: usize = 200_000;
+        let pool = StockedGreedyPool::new(LIMIT);
+        let stock = &pool.stocks[0];
+        let done = AtomicBool::new(false);
+        let taken = std::thread::scope(|scope| {
+            let taker = scope.spawn(|| {
+                let mut taken = 0;
+                while !done.load(Ordering::Relaxed) {
+                    taken += usize::from(stock.take(2 * pool.batch + 1));
+                }
+                taken
+            });
+            for _ in 0..ROUNDS {
+                pool.charged.fetch_add(LIMIT / 2, Ordering::Relaxed);
+                pool.fill(stock, LIMIT / 2);
+            }
+            done.store(true, Ordering::Relaxed);
+            taker.join().unwrap()
+        });
+        assert_eq!(0, taken);
+        pool.drain();
+        assert_eq!(0, pool.charged.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn stocks_of_other_threads_do_not_cost_a_reservation_memory() {
