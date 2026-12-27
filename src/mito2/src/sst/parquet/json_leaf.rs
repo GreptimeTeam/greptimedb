@@ -345,9 +345,6 @@ fn resolve_leaf_field<'a>(root_field: &'a Field, path: &[String]) -> Option<&'a 
         field = child;
         data_type = child.data_type();
     }
-    if is_variant_field(field) {
-        return None;
-    }
     Some(field)
 }
 
