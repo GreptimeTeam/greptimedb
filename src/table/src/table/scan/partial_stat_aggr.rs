@@ -279,7 +279,7 @@ impl PartialStatAggrRule {
     /// of `matches_term` calls, with its own conjunct of `predicate`, and
     /// returns the other conjuncts. Clauses and the calls within one match in
     /// any order. `schema` is the output of the scan `filters` were pushed to.
-    pub(super) fn term_filter_rest<'a>(
+    pub(crate) fn term_filter_rest<'a>(
         filters: &[Expr],
         schema: &SchemaRef,
         chain: &[&dyn ExecutionPlan],

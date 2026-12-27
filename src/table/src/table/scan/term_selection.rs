@@ -74,7 +74,7 @@ impl TermSelectionRule {
 
     /// Splits the scan of a statistics split's residual, which doesn't carry
     /// the `filters` pushed to the scan it replaced.
-    pub(super) fn select_residual(
+    pub(crate) fn select_residual(
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
     ) -> Result<Arc<dyn ExecutionPlan>> {
