@@ -74,12 +74,11 @@ impl Stock {
             .is_ok()
     }
 
-    /// Leaves `state`, either zero or [`Self::CLOSED`], and returns what it took. A closed stock
-    /// stays closed.
-    fn empty(&self, state: usize) -> usize {
+    /// Returns the bytes it held.
+    fn close(&self) -> usize {
         self.0
             .try_update(Ordering::Acquire, Ordering::Relaxed, |held| {
-                (held != Self::CLOSED && held != state).then_some(state)
+                (held != Self::CLOSED).then_some(Self::CLOSED)
             })
             .unwrap_or(0)
     }
@@ -109,9 +108,8 @@ pub(crate) struct StockedGreedyPool {
     /// Zero for a small limit, which is then counted like in `GreedyMemoryPool`.
     batch: usize,
     stocks: [Stock; STRIPES],
-    /// Held while stocks are returned or reopened. Without it a thread could find the stocks
-    /// already empty, but their bytes not yet given back, and refuse a reservation that fits.
-    draining: Mutex<()>,
+    /// Held while stocks are closed or reopened.
+    closing: Mutex<()>,
 }
 
 impl StockedGreedyPool {
@@ -119,10 +117,10 @@ impl StockedGreedyPool {
         Self {
             limit,
             charged: AtomicUsize::new(0),
-            // A stock holds up to two batches, so all of them stay below an eighth of the limit.
+            // A stock holds up to two batches, so all of them hold at most an eighth of the limit.
             batch: (limit / (16 * STRIPES)).min(MAX_BATCH),
             stocks: std::array::from_fn(|_| Stock::default()),
-            draining: Mutex::new(()),
+            closing: Mutex::new(()),
         }
     }
 
@@ -140,8 +138,8 @@ impl StockedGreedyPool {
             .is_ok()
     }
 
-    /// Puts bytes that are already charged into `stock`, or returns them if it was closed in the
-    /// meantime.
+    /// Puts bytes that are already charged into `stock`. What it does not accept goes back to the
+    /// total.
     fn fill(&self, stock: &Stock, bytes: usize) {
         let excess = stock.put(bytes, self.batch);
         if excess > 0 {
@@ -149,34 +147,31 @@ impl StockedGreedyPool {
         }
     }
 
-    /// Returns all stocks to the total and leaves them in `state`. The caller holds `draining`.
-    fn drain(&self, state: usize) {
-        let drained = self.stocks.iter().map(|stock| stock.empty(state)).sum();
-        self.charged.fetch_sub(drained, Ordering::Relaxed);
+    /// Returns all stocks to the total and closes them. The caller holds `closing`.
+    fn close_stocks(&self) {
+        let returned = self.stocks.iter().map(|stock| stock.close()).sum();
+        self.charged.fetch_sub(returned, Ordering::Relaxed);
     }
 
-    /// Under the lock, so that a `grow` over the limit that this does not see closes the stock
-    /// again afterwards.
+    /// Reopens a closed stock once the total is low enough to fill it.
     fn reopen(&self, stock: &Stock) {
-        let _draining = self.draining.lock().unwrap();
-        if self.charged.load(Ordering::Relaxed) <= self.stock_limit() {
+        let low = || self.charged.load(Ordering::Relaxed) <= self.stock_limit();
+        if !low() {
+            return;
+        }
+        let _closing = self.closing.lock().unwrap();
+        // Checked under the lock: a `grow` over the limit that this does not see closes the stock
+        // again afterwards.
+        if low() {
             stock.reopen();
         }
     }
 
-    /// Charges `bytes` after returning all stocks. Repeats only while stocks that were refilled
-    /// in the meantime could cover it.
-    fn drain_and_charge(&self, bytes: usize) -> bool {
-        let _draining = self.draining.lock().unwrap();
-        loop {
-            self.drain(0);
-            if self.charge(bytes, self.limit) {
-                return true;
-            }
-            if self.reserved().saturating_add(bytes) > self.limit {
-                return false;
-            }
-        }
+    /// Charges `bytes` with all stocks closed, so that none of the total is held by them.
+    fn close_and_charge(&self, bytes: usize) -> bool {
+        let _closing = self.closing.lock().unwrap();
+        self.close_stocks();
+        self.charge(bytes, self.limit)
     }
 }
 
@@ -205,8 +200,8 @@ impl MemoryPool for StockedGreedyPool {
         // Over the limit nothing may be granted, not even from a stock. Closing them also stops
         // threads that passed the check of the total before and have yet to fill their stock.
         if self.batch > 0 && charged.saturating_add(additional) > self.limit {
-            let _draining = self.draining.lock().unwrap();
-            self.drain(Stock::CLOSED);
+            let _closing = self.closing.lock().unwrap();
+            self.close_stocks();
         }
     }
 
@@ -223,15 +218,15 @@ impl MemoryPool for StockedGreedyPool {
         if stock.take(additional) {
             return Ok(());
         }
+        if stock.is_closed() {
+            self.reopen(stock);
+        }
         // A larger request would leave the current stock unused and add another batch to it.
         if additional <= self.batch && self.charge(additional + self.batch, self.stock_limit()) {
-            if stock.is_closed() {
-                self.reopen(stock);
-            }
             self.fill(stock, self.batch);
             return Ok(());
         }
-        if self.charge(additional, self.limit) || self.drain_and_charge(additional) {
+        if self.charge(additional, self.limit) || self.close_and_charge(additional) {
             return Ok(());
         }
         Err(resources_datafusion_err!(
@@ -274,14 +269,17 @@ mod tests {
         let pool = StockedGreedyPool::new(LIMIT);
         let stock = &pool.stocks[0];
         let done = AtomicBool::new(false);
+        let barrier = Barrier::new(2);
         let taken = std::thread::scope(|scope| {
             let taker = scope.spawn(|| {
                 let mut taken = 0;
+                barrier.wait();
                 while !done.load(Ordering::Relaxed) {
                     taken += usize::from(stock.take(2 * pool.batch + 1));
                 }
                 taken
             });
+            barrier.wait();
             for _ in 0..ROUNDS {
                 pool.charged.fetch_add(LIMIT / 2, Ordering::Relaxed);
                 pool.fill(stock, LIMIT / 2);
@@ -290,7 +288,7 @@ mod tests {
             taker.join().unwrap()
         });
         assert_eq!(0, taken);
-        pool.drain(0);
+        pool.close_stocks();
         assert_eq!(0, pool.charged.load(Ordering::Relaxed));
     }
 
@@ -340,7 +338,9 @@ mod tests {
                             refused.fetch_add(1, Ordering::Relaxed);
                         }
                         barrier.wait();
+                        // Before the rest is freed, so that it does not end up in the stock.
                         reservation.free();
+                        barrier.wait();
                         barrier.wait();
                     }
                 });
@@ -349,6 +349,7 @@ mod tests {
             for _ in 0..ROUNDS {
                 barrier.wait();
                 rest.grow(LIMIT - THREADS * BYTES);
+                barrier.wait();
                 barrier.wait();
                 barrier.wait();
                 rest.free();
@@ -364,11 +365,8 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(StockedGreedyPool::new(LIMIT));
         let reservation = MemoryConsumer::new("small").register(&pool);
         reservation.try_grow(1).unwrap();
-        // On another thread, so that the bytes do not come from this thread's stock.
         let forced = MemoryConsumer::new("forced").register(&pool);
-        std::thread::scope(|scope| {
-            scope.spawn(|| forced.grow(LIMIT));
-        });
+        forced.grow(LIMIT);
         assert_eq!(LIMIT + 1, pool.reserved());
         reservation.try_grow(1).unwrap_err();
         drop(forced);
@@ -397,7 +395,7 @@ mod tests {
         assert_eq!(pool.batch, stock.held());
     }
 
-    /// The threads together ask for more than the limit, so they keep refilling, draining and
+    /// The threads together ask for more than the limit, so they keep filling, closing and
     /// being refused.
     #[test]
     fn concurrent_reservations_stay_within_the_limit() {
