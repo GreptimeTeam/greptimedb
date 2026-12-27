@@ -262,7 +262,7 @@ fn batch_labels_borrow_values_and_retain_owner() {
     assert!(SeriesLabels::from_batch(None, batch.clone(), 3).is_err());
     assert_eq!(empty.get("host"), Some(""));
     assert_eq!(absent.get("host"), None);
-    let LabelStorage::Batch(view) = &empty.tags else {
+    let LabelStorage::Batch { row: view, .. } = &empty.tags else {
         panic!("expected row view")
     };
     assert!(view.materialized.get().is_none());
@@ -303,45 +303,55 @@ fn local_labels_share_names_only_within_a_reader() {
 
     use super::{LocalLabels, SeriesLabelBatch};
 
-    let batches: Vec<_> = [vec![Some("a"), None], vec![Some("b"), Some("")]]
+    let name: Arc<str> = Arc::from("cpu");
+    let host: Arc<str> = Arc::from("host");
+    let series: Vec<_> = [vec![Some("a"), None], vec![Some(""), Some("b")]]
         .into_iter()
-        .map(|hosts| {
+        .flat_map(|hosts| {
             let hosts = Arc::new(StringArray::from(hosts)) as ArrayRef;
             let batch = RecordBatch::try_from_iter([("host", hosts)]).unwrap();
-            let columns = vec![(Arc::from("host"), 0)];
-            Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap())
+            let columns = vec![(host.clone(), 0)];
+            let batch = Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap());
+            [0, 1].map(|row| {
+                SeriesLabels::from_batch(Some(name.clone()), batch.clone(), row).unwrap()
+            })
         })
         .collect();
-    let names: [Arc<str>; 2] = [Arc::from("cpu"), Arc::from("memory")];
-    let mut local = LocalLabels::default();
-    let mut first_name: Option<Arc<str>> = None;
-    // Names and batches alternate.
-    for (name, batch, row) in [(0, 0, 0), (1, 1, 0), (0, 1, 1), (0, 0, 1), (1, 0, 0)] {
-        let shared =
-            SeriesLabels::from_batch(Some(names[name].clone()), batches[batch].clone(), row)
-                .unwrap();
-        let copy = local.localize(&shared);
-        assert_eq!(shared, copy);
-        assert_eq!(shared.get("host"), copy.get("host"));
-        assert!(!Arc::ptr_eq(&names[name], copy.name.as_ref().unwrap()));
-        if let ([tag], [shared_tag]) = (copy.tags(), shared.tags()) {
-            assert!(!Arc::ptr_eq(&tag.name, &shared_tag.name));
-            if batch == 0 {
-                let first = first_name.get_or_insert_with(|| tag.name.clone());
-                assert!(Arc::ptr_eq(first, &tag.name));
-            }
+
+    // One reader returns rows of both batches, interleaved.
+    let mut reader = LocalLabels::default();
+    let local = [0, 2, 1, 3].map(|i| {
+        let local = reader.localize(&series[i]);
+        assert_eq!(local.get("host"), series[i].get("host"));
+        assert_eq!(local.tags(), series[i].tags());
+        local
+    });
+    let local_name = local[0].name.as_ref().unwrap();
+    let local_host = &local[0].tags()[0].name;
+    assert!(!Arc::ptr_eq(local_name, &name));
+    assert!(!Arc::ptr_eq(local_host, &host));
+    for labels in &local {
+        assert!(Arc::ptr_eq(labels.name.as_ref().unwrap(), local_name));
+        for tag in labels.tags() {
+            assert!(Arc::ptr_eq(&tag.name, local_host));
         }
     }
 
-    let shared = SeriesLabels::from_batch(Some(names[0].clone()), batches[0].clone(), 0).unwrap();
-    let [first, second] = [local.localize(&shared), local.localize(&shared)];
-    assert!(Arc::ptr_eq(
-        first.name.as_ref().unwrap(),
-        second.name.as_ref().unwrap()
-    ));
+    // A reader of the same series has its own names but does not materialize the row again.
+    let other = LocalLabels::default().localize(&series[0]);
+    assert!(!Arc::ptr_eq(other.name.as_ref().unwrap(), local_name));
+    assert!(std::ptr::eq(other.tags(), local[0].tags()));
 
-    let owned = SeriesLabels::try_new(None, vec![label("host", "a")]).unwrap();
-    assert_eq!(owned, local.localize(&owned));
+    // Other names replace the copies.
+    let jobs = Arc::new(StringArray::from(vec!["a"])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([("job", jobs)]).unwrap();
+    let batch = SeriesLabelBatch::try_new(batch, vec![(Arc::from("job"), 0)], Arc::new(()));
+    let renamed =
+        SeriesLabels::from_batch(Some(Arc::from("memory")), Arc::new(batch.unwrap()), 0).unwrap();
+    let renamed = reader.localize(&renamed);
+    assert_eq!(renamed.name(), Some("memory"));
+    assert_eq!(renamed.get("host"), None);
+    assert_eq!(renamed.tags(), [label("job", "a")]);
 }
 
 #[test]
@@ -410,7 +420,7 @@ fn detached_batch_labels_release_the_batch() {
     let batch =
         Arc::new(SeriesLabelBatch::try_new(batch, vec![(Arc::from("host"), 0)], owner).unwrap());
     let view = SeriesLabels::from_batch(Some(Arc::from("cpu")), batch.clone(), 0).unwrap();
-    assert!(matches!(view.tags, LabelStorage::Batch(_)));
+    assert!(matches!(view.tags, LabelStorage::Batch { .. }));
 
     let detached = view.detached();
     let LabelStorage::Owned(tags) = &detached.tags else {

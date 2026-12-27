@@ -96,11 +96,14 @@ impl<'de> serde::Deserialize<'de> for SeriesLabels {
     }
 }
 
+/// Label names in order, with the index of the batch column that has their values.
+type LabelColumns = Arc<[(Arc<str>, usize)]>;
+
 /// Shared, bounded series metadata and the owner of its memory reservation.
 /// Labels use plain or UInt32 dictionary-encoded UTF-8. Null keys and values are absent.
 pub struct SeriesLabelBatch {
     batch: RecordBatch,
-    columns: Vec<(Arc<str>, usize)>,
+    columns: LabelColumns,
     _owner: Arc<dyn Any + Send + Sync>,
 }
 
@@ -136,34 +139,33 @@ impl SeriesLabelBatch {
         }
         Ok(Self {
             batch,
-            columns,
+            columns: columns.into(),
             _owner: owner,
         })
     }
 
-    /// Estimates retained buffers and two row views per batch row, the shared one and the one
-    /// [`LocalLabels`] makes from it, including lazy owned-label materialization of one of
-    /// them. The names [`LocalLabels`] copies once per reader are not included. Shared buffers
-    /// are conservatively counted per array. Additional independent views of a row need their
-    /// own reservation.
+    /// Estimates retained buffers and one row view per batch row, including lazy
+    /// owned-label materialization. Shared buffers are conservatively counted per
+    /// array. Additional independent views of a row need their own reservation. The names
+    /// copied by each [`LocalLabels`] are not included.
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
         let arc_header = 2 * std::mem::size_of::<usize>();
         let row_views = self
             .batch
             .num_rows()
-            .saturating_mul(2 * (std::mem::size_of::<BatchLabels>() + arc_header));
+            .saturating_mul(std::mem::size_of::<BatchLabels>() + arc_header);
         let mut bytes = self
             .batch
             .get_array_memory_size()
             .saturating_add(std::mem::size_of::<Self>() + arc_header)
             .saturating_add(
                 self.columns
-                    .capacity()
+                    .len()
                     .saturating_mul(std::mem::size_of::<(Arc<str>, usize)>()),
             )
             .saturating_add(row_views);
-        for (name, column) in &self.columns {
+        for (name, column) in self.columns.iter() {
             bytes = bytes.saturating_add(name.len() + arc_header);
             for row in 0..self.batch.num_rows() {
                 if let Some(value) = self.value(*column, row) {
@@ -191,71 +193,59 @@ impl SeriesLabelBatch {
     }
 }
 
-/// Copies the metric name and the label names of batch-backed series that one reader returns, so
-/// that it does not share them with other readers.
+/// One reader's copy of the metric name and the label names, so that it does not share them with
+/// other readers.
 ///
 /// Operators clone the labels of every series they pass on, and each clone counts references to
 /// these names. Partitions of a query that count on the same names wait for each other's cache
 /// lines.
 #[derive(Default)]
 pub struct LocalLabels {
-    /// The shared metric name seen last, and its copy.
-    name: Option<(Arc<str>, Arc<str>)>,
-    /// The shared batches seen so far, and their copies, which share the label values.
-    batches: Vec<(Arc<SeriesLabelBatch>, Arc<SeriesLabelBatch>)>,
+    name: Option<Arc<str>>,
+    columns: Option<LabelColumns>,
 }
 
 impl LocalLabels {
-    /// Returns labels equal to `labels` that refer to this reader's names. Labels that are not
+    /// Returns `labels` with this reader's names. The row view and its materialized labels stay
+    /// shared, and have the names of the reader that materializes them first. Labels that are not
     /// views of a batch keep their tags.
     pub fn localize(&mut self, labels: &SeriesLabels) -> SeriesLabels {
         let name = labels.name.as_ref().map(|name| match &self.name {
-            Some((shared, local)) if Arc::ptr_eq(shared, name) => local.clone(),
-            _ => {
-                let local: Arc<str> = Arc::from(name.as_ref());
-                self.name = Some((name.clone(), local.clone()));
-                local
-            }
+            Some(local) if local == name => local.clone(),
+            _ => self.name.insert(Arc::from(name.as_ref())).clone(),
         });
         let tags = match &labels.tags {
-            LabelStorage::Batch(view) => LabelStorage::Batch(Arc::new(BatchLabels {
-                batch: self.local_batch(&view.batch),
-                row: view.row,
-                materialized: OnceLock::new(),
-            })),
+            LabelStorage::Batch { columns, row } => {
+                // The batches of a scan bind the same columns, so one copy serves all of them.
+                let columns = match &self.columns {
+                    Some(local) if local == columns => local.clone(),
+                    _ => {
+                        let copy = columns
+                            .iter()
+                            .map(|(name, column)| (Arc::from(name.as_ref()), *column))
+                            .collect();
+                        self.columns.insert(copy).clone()
+                    }
+                };
+                LabelStorage::Batch {
+                    columns,
+                    row: row.clone(),
+                }
+            }
             LabelStorage::Owned(tags) => LabelStorage::Owned(tags.clone()),
         };
         SeriesLabels { name, tags }
-    }
-
-    fn local_batch(&mut self, shared: &Arc<SeriesLabelBatch>) -> Arc<SeriesLabelBatch> {
-        // Neighbouring series are mostly rows of the same batch, the newest one.
-        if let Some((_, local)) = self
-            .batches
-            .iter()
-            .rev()
-            .find(|(known, _)| Arc::ptr_eq(known, shared))
-        {
-            return local.clone();
-        }
-        let local = Arc::new(SeriesLabelBatch {
-            batch: shared.batch.clone(),
-            columns: shared
-                .columns
-                .iter()
-                .map(|(name, column)| (Arc::from(name.as_ref()), *column))
-                .collect(),
-            _owner: shared._owner.clone(),
-        });
-        self.batches.push((shared.clone(), local.clone()));
-        local
     }
 }
 
 #[derive(Clone, Debug)]
 enum LabelStorage {
     Owned(Arc<[Label]>),
-    Batch(Arc<BatchLabels>),
+    Batch {
+        /// Equal to the columns of the row's batch.
+        columns: LabelColumns,
+        row: Arc<BatchLabels>,
+    },
 }
 
 #[derive(Debug)]
@@ -268,10 +258,9 @@ struct BatchLabels {
 
 impl BatchLabels {
     /// The label array this row materializes to, shared by every reader that needs owned labels.
-    fn materialized(&self) -> &Arc<[Label]> {
+    fn materialized(&self, columns: &LabelColumns) -> &Arc<[Label]> {
         self.materialized.get_or_init(|| {
-            self.batch
-                .columns
+            columns
                 .iter()
                 .filter_map(|(name, column)| {
                     self.batch.value(*column, self.row).map(|value| Label {
@@ -290,7 +279,8 @@ impl PartialEq for SeriesLabels {
         if self.name != other.name {
             return false;
         }
-        if let (LabelStorage::Batch(a), LabelStorage::Batch(b)) = (&self.tags, &other.tags)
+        if let (LabelStorage::Batch { row: a, .. }, LabelStorage::Batch { row: b, .. }) =
+            (&self.tags, &other.tags)
             && Arc::ptr_eq(a, b)
         {
             return true;
@@ -337,19 +327,12 @@ impl SeriesLabels {
                     .saturating_add(tag.name.len())
                     .saturating_add(tag.value.len())
             }),
-            LabelStorage::Batch(labels) => {
-                labels
-                    .batch
-                    .columns
-                    .iter()
-                    .fold(name_bytes, |bytes, (name, column)| {
-                        labels
-                            .batch
-                            .value(*column, labels.row)
-                            .map_or(bytes, |value| {
-                                bytes.saturating_add(name.len()).saturating_add(value.len())
-                            })
+            LabelStorage::Batch { columns, row } => {
+                columns.iter().fold(name_bytes, |bytes, (name, column)| {
+                    row.batch.value(*column, row.row).map_or(bytes, |value| {
+                        bytes.saturating_add(name.len()).saturating_add(value.len())
                     })
+                })
             }
         }
     }
@@ -358,7 +341,7 @@ impl SeriesLabels {
     pub fn tags(&self) -> &[Label] {
         match &self.tags {
             LabelStorage::Owned(tags) => tags,
-            LabelStorage::Batch(labels) => labels.materialized(),
+            LabelStorage::Batch { columns, row } => row.materialized(columns),
         }
     }
 
@@ -371,7 +354,7 @@ impl SeriesLabels {
     pub fn detached(&self) -> Self {
         let tags = match &self.tags {
             LabelStorage::Owned(tags) => Arc::clone(tags),
-            LabelStorage::Batch(labels) => Arc::clone(labels.materialized()),
+            LabelStorage::Batch { columns, row } => Arc::clone(row.materialized(columns)),
         };
         Self {
             name: self.name.clone(),
@@ -390,11 +373,14 @@ impl SeriesLabels {
         }
         Ok(Self {
             name,
-            tags: LabelStorage::Batch(Arc::new(BatchLabels {
-                batch,
-                row,
-                materialized: OnceLock::new(),
-            })),
+            tags: LabelStorage::Batch {
+                columns: batch.columns.clone(),
+                row: Arc::new(BatchLabels {
+                    batch,
+                    row,
+                    materialized: OnceLock::new(),
+                }),
+            },
         })
     }
 
@@ -402,13 +388,11 @@ impl SeriesLabels {
     pub fn get(&self, label: &str) -> Option<&str> {
         if label == "__name__" {
             self.name()
-        } else if let LabelStorage::Batch(labels) = &self.tags {
-            let i = labels
-                .batch
-                .columns
+        } else if let LabelStorage::Batch { columns, row } = &self.tags {
+            let i = columns
                 .binary_search_by(|(name, _)| name.as_ref().cmp(label))
                 .ok()?;
-            labels.batch.value(labels.batch.columns[i].1, labels.row)
+            row.batch.value(columns[i].1, row.row)
         } else {
             self.tags()
                 .binary_search_by(|tag| tag.name.as_ref().cmp(label))
