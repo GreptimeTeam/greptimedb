@@ -68,6 +68,11 @@ FROM json2_query_respect_type_hint LIMIT 1;
 EXPLAIN SELECT j.a::STRING, json_get(j, 'a')::STRING
 FROM json2_query_respect_type_hint;
 
+-- A STRING cast on a STRING-hinted path reads the path directly.
+-- SQLNESS REPLACE (peers.*) REDACTED
+EXPLAIN SELECT j.b::STRING, json_get(j, 'b')::STRING
+FROM json2_query_respect_type_hint;
+
 -- An explicit CAST changes the expression result type.
 SELECT
     j.a::STRING AS cast_string,

@@ -68,6 +68,18 @@ fn inject_type_from_cast_expr(cast: Cast) -> Result<Transformed<Expr>> {
         {
             f
         }
+        // A STRING type hint already reads the path as a string. Dropping the cast keeps the
+        // bare `json_get` that index pushdown matches, like the two-argument form above.
+        Expr::ScalarFunction(f)
+            if data_type.is_string()
+                && f.func.name().eq_ignore_ascii_case(JsonGetWithType::NAME)
+                && f.args.len() == 3
+                && f.args[2]
+                    .as_literal()
+                    .is_some_and(|value| value.data_type().is_string()) =>
+        {
+            return Ok(Transformed::yes(Expr::ScalarFunction(f)));
+        }
         expr => {
             return Ok(Transformed::no(Expr::Cast(Cast {
                 expr: Box::new(expr),
@@ -240,6 +252,43 @@ mod tests {
             }
             _ => panic!("Result should be a ScalarFunction"),
         }
+    }
+
+    #[test]
+    fn test_string_cast_over_typed_json_get() {
+        let typed_json_get = |data_type: &DataType| {
+            Expr::ScalarFunction(ScalarFunction {
+                func: JsonGetWithType::udf(),
+                args: vec![
+                    Expr::Literal(ScalarValue::Utf8(Some("{\"a\":1}".to_string())), None),
+                    Expr::Literal(ScalarValue::Utf8(Some("$.a".to_string())), None),
+                    Expr::Literal(ScalarValue::try_new_null(data_type).unwrap(), None),
+                ],
+            })
+        };
+        let rewrite = |expr| {
+            JsonGetRewriter
+                .rewrite(expr, &DFSchema::empty(), &ConfigOptions::new())
+                .unwrap()
+        };
+
+        // A string read needs no string cast.
+        let string_read = typed_json_get(&DataType::Utf8View);
+        let result = rewrite(Expr::Cast(Cast::new(
+            Box::new(string_read.clone()),
+            DataType::Utf8,
+        )));
+        assert!(result.transformed);
+        assert_eq!(result.data, string_read);
+
+        // A number read keeps the cast that formats it as a string.
+        let cast = Expr::Cast(Cast::new(
+            Box::new(typed_json_get(&DataType::Int64)),
+            DataType::Utf8,
+        ));
+        let result = rewrite(cast.clone());
+        assert!(!result.transformed);
+        assert_eq!(result.data, cast);
     }
 
     #[test]
