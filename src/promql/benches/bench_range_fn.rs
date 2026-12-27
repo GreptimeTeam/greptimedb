@@ -224,13 +224,13 @@ fn make_edge_count_input(
 }
 
 fn make_edge_count_input_with_ranges(
-    values: Vec<f64>,
+    values: impl Into<Float64Array>,
     ranges: Vec<(u32, u32)>,
 ) -> Vec<ColumnarValue> {
+    let values = Arc::new(values.into());
     let timestamps = Arc::new(TimestampMillisecondArray::from_iter_values(
         (0..values.len()).map(|index| index as i64 * 1_000),
     ));
-    let values = Arc::new(Float64Array::from(values));
     let timestamp_ranges = RangeArray::from_ranges(timestamps, ranges.clone()).unwrap();
     let value_ranges = RangeArray::from_ranges(values, ranges).unwrap();
     vec![
@@ -588,6 +588,19 @@ fn bench_presence_range_functions(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new(*name, "N4096_windows8_w4"), &(), |b, _| {
             b.iter(|| invoke_prepared(udf, &low_coverage))
         });
+    }
+
+    let count = CountOverTime::scalar_udf();
+    for width in [1, 4, 20, 31, 32, 360, 3_600] {
+        let values =
+            Float64Array::from_iter((0..4_095 + width).map(|i| (i % 8 != 0).then_some(i as f64)));
+        let ranges = (0..4_096).map(|i| (i, width)).collect();
+        let prepared = PreparedUdfCall::new(make_edge_count_input_with_ranges(values, ranges));
+        group.bench_with_input(
+            BenchmarkId::new("count_over_time_nullable", width),
+            &prepared,
+            |b, input| b.iter(|| invoke_prepared(&count, input)),
+        );
     }
 
     group.finish();

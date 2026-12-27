@@ -111,9 +111,17 @@ fn evaluate_presence(
     } else {
         match operation {
             PresenceEvaluator::Count => |values, offset, length| {
-                let count = (offset..offset + length)
-                    .filter(|&index| values.is_valid(index))
-                    .count();
+                let nulls = values.nulls()?;
+                // For short windows, checking each bit costs less than setting up bitmap chunks.
+                let count = if length < 32 {
+                    (offset..offset + length)
+                        .filter(|&index| nulls.is_valid(index))
+                        .count()
+                } else {
+                    nulls
+                        .buffer()
+                        .count_set_bits_offset(nulls.offset() + offset, length)
+                };
                 (count != 0).then_some(count as f64)
             },
             PresenceEvaluator::Last => |values, offset, length| {
@@ -1292,6 +1300,29 @@ mod test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn count_over_time_on_sliced_validity_bitmap() {
+        let values = sliced_float_values(
+            (0..129)
+                .map(|i| matches!(i, 0 | 63 | 64 | 127 | 128).then_some(f64::NAN))
+                .collect(),
+        );
+        let timestamps = TimestampMillisecondArray::from_iter_values(0..129);
+        let ranges = [(33, 31), (33, 32), (65, 62), (64, 65), (0, 129), (129, 0)];
+        let output = invoke_range_udf(
+            CountOverTime::scalar_udf(),
+            RangeArray::from_ranges(Arc::new(timestamps), ranges).unwrap(),
+            RangeArray::from_ranges(Arc::new(values), ranges).unwrap(),
+        )
+        .unwrap();
+        let array = extract_array(&output).unwrap();
+        let counts = array.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(
+            counts.iter().collect::<Vec<_>>(),
+            [Some(1.0), Some(2.0), None, Some(3.0), Some(5.0), None]
+        );
     }
 
     #[test]

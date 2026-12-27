@@ -17,7 +17,7 @@
 use datafusion::arrow::datatypes::Field;
 use datatypes::arrow::array::{Array, ArrayData, ArrayRef, DictionaryArray, Int64Array};
 use datatypes::arrow::datatypes::{DataType, Int64Type};
-use snafu::{OptionExt, ensure};
+use snafu::ensure;
 
 use crate::error::{EmptyRangeSnafu, IllegalRangeSnafu, Result};
 
@@ -75,13 +75,10 @@ impl RangeArray {
     }
 
     pub fn try_new(dict: DictionaryArray<Int64Type>) -> Result<Self> {
-        let ranges_iter = dict
-            .keys()
-            .iter()
-            .map(|compound_key| compound_key.map(unpack))
-            .collect::<Option<Vec<_>>>()
-            .context(EmptyRangeSnafu)?;
-        Self::check_ranges(dict.values().len(), ranges_iter)?;
+        let keys = dict.keys();
+        ensure!(keys.null_count() == 0, EmptyRangeSnafu);
+        let ranges = keys.values().iter().copied().map(unpack);
+        Self::check_ranges(dict.values().len(), ranges)?;
 
         Ok(Self { array: dict })
     }
@@ -374,6 +371,20 @@ mod test {
         let rounded_range_array = RangeArray::try_new(dict_array).unwrap();
         let formatted = expand_format(&rounded_range_array);
         assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn validate_only_keys_in_dictionary_slice() {
+        let keys = Int64Array::from(vec![None, Some(0), None]);
+        let values = Arc::new(UInt64Array::new_null(1));
+        let dict = DictionaryArray::try_new(keys, values).unwrap();
+
+        assert!(matches!(
+            RangeArray::try_new(dict.clone()),
+            Err(crate::error::Error::EmptyRange { .. })
+        ));
+        let range = RangeArray::try_new(dict.slice(1, 1)).unwrap();
+        assert_eq!(range.get_offset_length(0), Some((0, 0)));
     }
 
     #[test]
