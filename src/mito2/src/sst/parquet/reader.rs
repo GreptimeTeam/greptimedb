@@ -4925,6 +4925,172 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_minmax_cache_separates_timestamp_cast_timezones() {
+        use datafusion_expr::expr::Cast;
+        use datatypes::arrow::array::Date32Array;
+        use parquet::file::properties::EnabledStatistics;
+        use parquet::file::statistics::Statistics;
+
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+
+        let mut metadata = sst_region_metadata();
+        metadata.column_metadatas[2].column_schema = ColumnSchema::new(
+            "date_col".to_string(),
+            ConcreteDataType::date_datatype(),
+            true,
+        );
+        let metadata: RegionMetadataRef = Arc::new(
+            RegionMetadataBuilder::from_existing(metadata)
+                .build()
+                .unwrap(),
+        );
+        let mut tags = StringDictionaryBuilder::<UInt32Type>::new();
+        let mut keys = BinaryDictionaryBuilder::<UInt32Type>::new();
+        let key = crate::test_util::sst_util::new_primary_key(&["t", "t"]);
+        for _ in 0..2 {
+            tags.append_value("t");
+            keys.append(&key).unwrap();
+        }
+        let tags = Arc::new(tags.finish()) as ArrayRef;
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                tags.clone(),
+                tags,
+                Arc::new(Date32Array::from(vec![-1, 0])),
+                Arc::new(TimestampMillisecondArray::from_iter_values(0..2)),
+                Arc::new(keys.finish()),
+                Arc::new(UInt64Array::from_value(1, 2)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 2)),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_max_row_group_row_count(Some(1))
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json().unwrap(),
+            )]))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let object_store = ObjectStore::new(Memory::default()).unwrap();
+        let file_handle = sst_file_handle(0, 2);
+        let table_dir = "minmax_cache_timezones";
+        let file_path = file_handle.file_path(table_dir, PathType::Bare);
+        let file_size = bytes.len() as u64;
+        object_store.write(&file_path, bytes).await.unwrap();
+        let parquet_meta = MetadataLoader::new(object_store.clone(), &file_path, file_size)
+            .load(&mut MetadataCacheMetrics::default())
+            .await
+            .unwrap();
+        assert_eq!(2, parquet_meta.num_row_groups());
+        let date_index = parquet_meta
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .position(|column| column.name() == "date_col")
+            .unwrap();
+        for (row_group, expected) in parquet_meta.row_groups().iter().zip([-1, 0]) {
+            let Some(Statistics::Int32(stats)) = row_group.column(date_index).statistics() else {
+                panic!("missing Date32 statistics");
+            };
+            assert_eq!(Some(&expected), stats.min_opt());
+            assert_eq!(Some(&expected), stats.max_opt());
+        }
+
+        let utc = ScalarValue::TimestampSecond(Some(0), Some("UTC".into()));
+        let los_angeles = ScalarValue::TimestampSecond(Some(0), Some("America/Los_Angeles".into()));
+        assert_ne!(utc.data_type(), los_angeles.data_type());
+        assert_eq!(
+            ScalarValue::Date32(Some(0)),
+            utc.cast_to(&DataType::Date32).unwrap()
+        );
+        assert_eq!(
+            ScalarValue::Date32(Some(-1)),
+            los_angeles.cast_to(&DataType::Date32).unwrap()
+        );
+        let predicate = |lower| {
+            Predicate::new(vec![col("date_col").between(
+                Expr::Cast(Cast::new(Box::new(lit(lower)), DataType::Date32)),
+                lit(ScalarValue::Date32(Some(0))),
+            )])
+        };
+        let narrow = predicate(utc);
+        let wide = predicate(los_angeles);
+        let read = |predicate: Predicate, cache: CacheStrategy| {
+            let builder = ParquetReaderBuilder::new(
+                table_dir.to_string(),
+                PathType::Bare,
+                file_handle.clone(),
+                object_store.clone(),
+            )
+            .expected_metadata(Some(metadata.clone()))
+            .predicate(Some(predicate))
+            .cache(cache)
+            .pre_filter_mode(PreFilterMode::All)
+            .enable_predicate_prefilter(false)
+            .page_index_policy(PageIndexPolicy::Skip);
+            async move {
+                let mut metrics = ReaderMetrics::default();
+                let (context, selection) = builder
+                    .build_reader_input(&mut metrics)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!context.reader_builder().has_predicate_prefilter());
+                (selection, metrics.filter_metrics)
+            }
+        };
+        let (narrow_cold, narrow_metrics) = read(narrow.clone(), CacheStrategy::Disabled).await;
+        let (wide_cold, wide_metrics) = read(wide.clone(), CacheStrategy::Disabled).await;
+        assert_same_row_group_selection(
+            &narrow_cold,
+            &RowGroupSelection::from_full_row_group_ids([1], 1, 2),
+        );
+        assert_same_row_group_selection(
+            &wide_cold,
+            &RowGroupSelection::from_full_row_group_ids([0, 1], 1, 2),
+        );
+        assert_eq!(1, narrow_metrics.rg_minmax_filtered);
+        assert_eq!(0, wide_metrics.rg_minmax_filtered);
+        assert_eq!(
+            0,
+            narrow_metrics.minmax_cache_hit + narrow_metrics.minmax_cache_miss
+        );
+        assert_eq!(
+            0,
+            wide_metrics.minmax_cache_hit + wide_metrics.minmax_cache_miss
+        );
+
+        let shared_cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .index_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        assert!(shared_cache.index_result_cache().is_some());
+        let (narrow_warmup, narrow_metrics) = read(narrow, shared_cache.clone()).await;
+        assert_same_row_group_selection(&narrow_warmup, &narrow_cold);
+        let (wide_warm, wide_metrics) = read(wide, shared_cache).await;
+        assert_eq!(
+            wide_cold.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            wide_warm.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "narrow hits/misses: {}/{}, wide hits/misses: {}/{}",
+            narrow_metrics.minmax_cache_hit,
+            narrow_metrics.minmax_cache_miss,
+            wide_metrics.minmax_cache_hit,
+            wide_metrics.minmax_cache_miss,
+        );
+        assert_same_row_group_selection(&wide_warm, &wide_cold);
+        assert_eq!(0, wide_metrics.minmax_cache_hit);
+    }
+
     #[test]
     fn test_expr_is_immutable_checks_scalar_function_volatility() {
         #[derive(Debug, PartialEq, Eq, Hash)]
