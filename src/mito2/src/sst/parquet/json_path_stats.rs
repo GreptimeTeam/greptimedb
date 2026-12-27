@@ -99,9 +99,6 @@ fn escaped_len(segment: &str) -> usize {
     len
 }
 
-/// Version of a payload whose arrays are opaque and carry no element markers.
-const LEGACY_FORMAT_VERSION: u8 = 1;
-
 /// Hex digits of the CRC32 checksum prefixed to the encoded payload.
 const CHECKSUM_CHARS: usize = 8;
 
@@ -674,8 +671,7 @@ impl PathStats {
         }
 
         let encoded = serde_json::from_str::<EncodedStats>(body).ok()?;
-        let legacy = encoded.version == LEGACY_FORMAT_VERSION;
-        if (encoded.version != FORMAT_VERSION && !legacy) || encoded.nodes.is_empty() {
+        if encoded.version != FORMAT_VERSION || encoded.nodes.is_empty() {
             return None;
         }
 
@@ -697,7 +693,7 @@ impl PathStats {
             let parent = node.parent.filter(|parent| *parent < id)?;
             if node.array {
                 // Array markers have no name and never sit at column level.
-                if legacy || parent == ROOT || !node.segment.is_empty() {
+                if parent == ROOT || !node.segment.is_empty() {
                     return None;
                 }
                 if array_children.insert(parent, id).is_some() {
@@ -2292,24 +2288,6 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_opaque_array_payload_stays_possible() {
-        let body = r#"{"version":1,"nodes":[{"parent":null,"segment":""},{"parent":0,"segment":"data"},{"parent":1,"segment":"events"}],"roots":[1],"groups":[{"rows":1,"nodes":[1,2],"opaque":[2]}]}"#;
-        let stats = PathStats::decode(&with_checksum(body)).expect("legacy decode");
-
-        assert!(stats.may_contain(
-            "data",
-            0,
-            &[
-                JsonPathSegment::Key("events".to_string()),
-                JsonPathSegment::Array,
-                JsonPathSegment::Key("name".to_string())
-            ]
-        ));
-        assert!(stats.may_contain("data", 0, &path(&["events", "name"])));
-        assert!(!stats.may_contain("data", 0, &path(&["missing"])));
-    }
-
-    #[test]
     fn test_array_marker_payload_is_structured() {
         let batch = one_column(&[Some(r#"{"a": [{"b": 1}]}"#)]);
         let payload = payload_of(&[batch], 1);
@@ -2342,7 +2320,6 @@ mod tests {
         };
         assert!(mutated(&|value| value["nodes"][marker]["segment"] = json!("a")).is_none());
         assert!(mutated(&|value| value["nodes"][marker]["parent"] = json!(ROOT)).is_none());
-        assert!(mutated(&|value| value["version"] = json!(LEGACY_FORMAT_VERSION)).is_none());
     }
 
     #[test]
@@ -2387,6 +2364,8 @@ mod tests {
     fn test_decoded_payload_rejects_inconsistent_contents() {
         let batch = one_column(&[Some(r#"{"a": {"b": 1}}"#), Some(r#"{"c": 1}"#)]);
         let payload = payload_of(&[batch], 2);
+        assert_eq!(payload["version"], json!(1));
+        assert!(PathStats::decode(&with_checksum(&payload.to_string())).is_some());
         let mutate = |change: &dyn Fn(&mut serde_json::Value)| {
             let mut value = payload.clone();
             change(&mut value);
@@ -2394,7 +2373,7 @@ mod tests {
         };
 
         // A different version and an unknown field are rejected.
-        assert!(mutate(&|value| value["version"] = json!(FORMAT_VERSION + 1)).is_none());
+        assert!(mutate(&|value| value["version"] = json!(2)).is_none());
         assert!(mutate(&|value| value["extra"] = json!(1)).is_none());
         // A parent that does not precede its child would allow a cycle.
         assert!(mutate(&|value| value["nodes"][1]["parent"] = json!(3)).is_none());
