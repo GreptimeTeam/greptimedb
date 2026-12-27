@@ -1826,7 +1826,8 @@ mod tests {
         }
     }
 
-    /// A delete between two puts of a shared part must hide the value of the first one.
+    /// A delete between two puts of a shared part must hide the value of the first one, and
+    /// the memtable must not report `put_only`.
     #[tokio::test]
     async fn test_delete_in_shared_part() {
         let mut ctx = new_write_ctx(&new_last_non_null_region());
@@ -1834,6 +1835,10 @@ mod tests {
         ctx.wal_entry.mutations[1].op_type = OpType::Delete as i32;
         ctx.write_memtables().await;
         assert_eq!([None], merged_values(&ctx)[..]);
+        for (memtable, _) in ctx.version.memtables.list_memtables_with_time_ranges() {
+            let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+            assert!(ranges.ranges.values().all(|range| !range.stats().put_only));
+        }
         drop(ctx);
         for waiter in waiters {
             assert_eq!(1, waiter.await.unwrap().unwrap());
