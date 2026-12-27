@@ -141,16 +141,18 @@ impl SeriesLabelBatch {
         })
     }
 
-    /// Estimates retained buffers and one row view per batch row, including lazy
-    /// owned-label materialization. Shared buffers are conservatively counted per
-    /// array. Additional independent views of a row need their own reservation.
+    /// Estimates retained buffers and two row views per batch row, the shared one and the one
+    /// [`LocalLabels`] makes from it, including lazy owned-label materialization of one of
+    /// them. The names [`LocalLabels`] copies once per reader are not included. Shared buffers
+    /// are conservatively counted per array. Additional independent views of a row need their
+    /// own reservation.
     /// This is a reservation estimate, not an allocator-exact accounting contract.
     pub fn estimated_size(&self) -> usize {
         let arc_header = 2 * std::mem::size_of::<usize>();
         let row_views = self
             .batch
             .num_rows()
-            .saturating_mul(std::mem::size_of::<BatchLabels>() + arc_header);
+            .saturating_mul(2 * (std::mem::size_of::<BatchLabels>() + arc_header));
         let mut bytes = self
             .batch
             .get_array_memory_size()
@@ -186,6 +188,67 @@ impl SeriesLabelBatch {
             (dict.values().as_any().downcast_ref::<StringArray>()?, key)
         };
         (!strings.is_null(row)).then(|| strings.value(row))
+    }
+}
+
+/// Copies the metric name and the label names of batch-backed series that one reader returns, so
+/// that it does not share them with other readers.
+///
+/// Operators clone the labels of every series they pass on, and each clone counts references to
+/// these names. Partitions of a query that count on the same names wait for each other's cache
+/// lines.
+#[derive(Default)]
+pub struct LocalLabels {
+    /// The shared metric name seen last, and its copy.
+    name: Option<(Arc<str>, Arc<str>)>,
+    /// The shared batches seen so far, and their copies, which share the label values.
+    batches: Vec<(Arc<SeriesLabelBatch>, Arc<SeriesLabelBatch>)>,
+}
+
+impl LocalLabels {
+    /// Returns labels equal to `labels` that refer to this reader's names. Labels that are not
+    /// views of a batch keep their tags.
+    pub fn localize(&mut self, labels: &SeriesLabels) -> SeriesLabels {
+        let name = labels.name.as_ref().map(|name| match &self.name {
+            Some((shared, local)) if Arc::ptr_eq(shared, name) => local.clone(),
+            _ => {
+                let local: Arc<str> = Arc::from(name.as_ref());
+                self.name = Some((name.clone(), local.clone()));
+                local
+            }
+        });
+        let tags = match &labels.tags {
+            LabelStorage::Batch(view) => LabelStorage::Batch(Arc::new(BatchLabels {
+                batch: self.local_batch(&view.batch),
+                row: view.row,
+                materialized: OnceLock::new(),
+            })),
+            LabelStorage::Owned(tags) => LabelStorage::Owned(tags.clone()),
+        };
+        SeriesLabels { name, tags }
+    }
+
+    fn local_batch(&mut self, shared: &Arc<SeriesLabelBatch>) -> Arc<SeriesLabelBatch> {
+        // Neighbouring series are mostly rows of the same batch, the newest one.
+        if let Some((_, local)) = self
+            .batches
+            .iter()
+            .rev()
+            .find(|(known, _)| Arc::ptr_eq(known, shared))
+        {
+            return local.clone();
+        }
+        let local = Arc::new(SeriesLabelBatch {
+            batch: shared.batch.clone(),
+            columns: shared
+                .columns
+                .iter()
+                .map(|(name, column)| (Arc::from(name.as_ref()), *column))
+                .collect(),
+            _owner: shared._owner.clone(),
+        });
+        self.batches.push((shared.clone(), local.clone()));
+        local
     }
 }
 

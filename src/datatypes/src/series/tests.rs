@@ -297,6 +297,54 @@ fn batch_labels_borrow_values_and_retain_owner() {
 }
 
 #[test]
+fn local_labels_share_names_only_within_a_reader() {
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use super::{LocalLabels, SeriesLabelBatch};
+
+    let batches: Vec<_> = [vec![Some("a"), None], vec![Some("b"), Some("")]]
+        .into_iter()
+        .map(|hosts| {
+            let hosts = Arc::new(StringArray::from(hosts)) as ArrayRef;
+            let batch = RecordBatch::try_from_iter([("host", hosts)]).unwrap();
+            let columns = vec![(Arc::from("host"), 0)];
+            Arc::new(SeriesLabelBatch::try_new(batch, columns, Arc::new(())).unwrap())
+        })
+        .collect();
+    let names: [Arc<str>; 2] = [Arc::from("cpu"), Arc::from("memory")];
+    let mut local = LocalLabels::default();
+    let mut first_name: Option<Arc<str>> = None;
+    // Names and batches alternate.
+    for (name, batch, row) in [(0, 0, 0), (1, 1, 0), (0, 1, 1), (0, 0, 1), (1, 0, 0)] {
+        let shared =
+            SeriesLabels::from_batch(Some(names[name].clone()), batches[batch].clone(), row)
+                .unwrap();
+        let copy = local.localize(&shared);
+        assert_eq!(shared, copy);
+        assert_eq!(shared.get("host"), copy.get("host"));
+        assert!(!Arc::ptr_eq(&names[name], copy.name.as_ref().unwrap()));
+        if let ([tag], [shared_tag]) = (copy.tags(), shared.tags()) {
+            assert!(!Arc::ptr_eq(&tag.name, &shared_tag.name));
+            if batch == 0 {
+                let first = first_name.get_or_insert_with(|| tag.name.clone());
+                assert!(Arc::ptr_eq(first, &tag.name));
+            }
+        }
+    }
+
+    let shared = SeriesLabels::from_batch(Some(names[0].clone()), batches[0].clone(), 0).unwrap();
+    let [first, second] = [local.localize(&shared), local.localize(&shared)];
+    assert!(Arc::ptr_eq(
+        first.name.as_ref().unwrap(),
+        second.name.as_ref().unwrap()
+    ));
+
+    let owned = SeriesLabels::try_new(None, vec![label("host", "a")]).unwrap();
+    assert_eq!(owned, local.localize(&owned));
+}
+
+#[test]
 fn batch_labels_mix_plain_and_dictionary_strings() {
     use super::SeriesLabelBatch;
     use arrow::array::{ArrayRef, DictionaryArray, StringArray, UInt32Array};
