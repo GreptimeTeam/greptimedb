@@ -727,6 +727,7 @@ impl ParquetReaderBuilder {
             self.pre_filter_mode,
             self.enable_predicate_prefilter,
             self.postpone_time_index_filter,
+            self.cache_strategy.has_prefilter_result_cache(),
             &read_format,
             &codec,
             &parquet_meta,
@@ -2411,8 +2412,8 @@ impl MaybeFilter {
 pub(crate) struct SimpleFilterContext {
     /// Filter to evaluate.
     filter: MaybeFilter,
-    /// Debug string of the original logical expression.
-    expr_str: String,
+    /// Cache identity of the original logical expression, when needed.
+    cache_expr: Option<Arc<Expr>>,
     /// Id of the column to evaluate.
     column_id: ColumnId,
     /// Semantic type of the column.
@@ -2435,7 +2436,6 @@ impl SimpleFilterContext {
                 .column_by_name(name)
                 .map(|column| column.column_schema.data_type.as_arrow_type())
         })?;
-        let expr_str = format!("{expr:?}");
         let (column_metadata, maybe_filter) = match expected_meta {
             Some(meta) => {
                 // Gets the column metadata from the expected metadata.
@@ -2498,7 +2498,7 @@ impl SimpleFilterContext {
 
         Some(Self {
             filter: maybe_filter,
-            expr_str,
+            cache_expr: None,
             column_id: column_metadata.column_id,
             semantic_type: column_metadata.semantic_type,
         })
@@ -2509,9 +2509,12 @@ impl SimpleFilterContext {
         &self.filter
     }
 
-    /// Returns the original logical expression string.
-    pub(crate) fn expr_str(&self) -> &str {
-        &self.expr_str
+    pub(crate) fn set_cache_expr(&mut self, expr: &Expr) {
+        self.cache_expr = Some(Arc::new(expr.clone()));
+    }
+
+    pub(crate) fn cache_expr(&self) -> Option<&Arc<Expr>> {
+        self.cache_expr.as_ref()
     }
 
     /// Returns the column id.
@@ -2535,8 +2538,8 @@ pub(crate) struct PhysicalFilterContext {
     filter: Option<Arc<dyn PhysicalExpr>>,
     /// Producer-owned dynamic filter to snapshot for each prefilter pass.
     dynamic: Option<Arc<DynamicFilterPhysicalExpr>>,
-    /// Debug string of the original logical expression.
-    expr_str: String,
+    /// Cache identity of the original logical expression, when needed.
+    cache_expr: Option<Arc<Expr>>,
     /// Id of the column to evaluate.
     column_id: ColumnId,
     /// Name of the column to evaluate.
@@ -2577,7 +2580,6 @@ impl PhysicalFilterContext {
         if !Self::is_prefilter_candidate(expr) {
             return None;
         }
-        let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
@@ -2596,7 +2598,7 @@ impl PhysicalFilterContext {
         Some(Self {
             filter: Some(physical_expr),
             dynamic: None,
-            expr_str,
+            cache_expr: None,
             column_id: column_metadata.column_id,
             column_name,
             semantic_type: column_metadata.semantic_type,
@@ -2639,12 +2641,7 @@ impl PhysicalFilterContext {
         Some(Self {
             filter: None,
             dynamic: Some(Arc::clone(handle)),
-            // A stable debug string: the published expression changes between generations.
-            expr_str: format!(
-                "dynamic filter {:?} on {}",
-                handle.expression_id(),
-                column_name
-            ),
+            cache_expr: None,
             column_id: column_metadata.column_id,
             column_name,
             semantic_type: column_metadata.semantic_type,
@@ -2805,9 +2802,12 @@ impl PhysicalFilterContext {
         self.filter.as_ref()
     }
 
-    /// Returns the original logical expression string.
-    pub(crate) fn expr_str(&self) -> &str {
-        &self.expr_str
+    pub(crate) fn set_cache_expr(&mut self, expr: &Expr) {
+        self.cache_expr = Some(Arc::new(expr.clone()));
+    }
+
+    pub(crate) fn cache_expr(&self) -> Option<&Arc<Expr>> {
+        self.cache_expr.as_ref()
     }
 
     /// Returns the column id.
@@ -3774,6 +3774,7 @@ mod tests {
 
         let (actual, present, filtered, _) = run(second.clone(), cache.clone()).await;
         assert_eq!(second_expected, &actual, "second cache present: {present}");
+        assert!(!present);
         assert_eq!(filtered, usize::from(matching_first));
         let (actual, present, filtered, reads) = run(second, cache).await;
         assert_eq!(&actual, second_expected);
@@ -3893,6 +3894,7 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            cache_strategy.has_prefilter_result_cache(),
             &read_format,
             &codec,
             &parquet_meta,
@@ -4000,7 +4002,7 @@ mod tests {
         ]);
         let cache = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
-                .prefilter_result_cache_size(1024)
+                .prefilter_result_cache_size(1024 * 1024)
                 .build(),
         ));
         let (reader_builder, _) =
@@ -4067,6 +4069,69 @@ mod tests {
             result.refined_selection,
             RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)])
         );
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prefilter_evaluates_uncached_pk_with_cached_filters(#[case] mixed: bool) {
+        let cache = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .prefilter_result_cache_size(1024 * 1024)
+                .build(),
+        ));
+        let mut exprs = vec![col("tag_0").eq(lit("a"))];
+        if mixed {
+            exprs.push(col("field_0").in_list(vec![lit(5_u64)], true));
+        }
+        let (mut builder, _) = prefilter_test_builder(
+            ObjectStore::new(Memory::default()).unwrap(),
+            Predicate::new(exprs),
+            cache,
+        )
+        .await;
+        builder
+            .prefilter_builder
+            .as_mut()
+            .unwrap()
+            .disable_pk_result_cache();
+        for pass in 0..2 {
+            let mut context = builder.prefilter_builder.as_ref().unwrap().build(1);
+            let metrics = ParquetFetchMetrics::default();
+            if pass == 1 {
+                assert_eq!(
+                    has_cached_prefilter_result(&context, &builder, 1, None),
+                    mixed
+                );
+            }
+            let result = execute_prefilter(
+                &mut context,
+                &builder,
+                &RowGroupBuildContext {
+                    row_group_idx: 1,
+                    row_selection: None,
+                    fetch_metrics: Some(&metrics),
+                    prefetched: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.filtered_rows, if mixed { 2 } else { 1 });
+            assert_eq!(
+                result.refined_selection,
+                if mixed {
+                    RowSelection::from(vec![RowSelector::select(1), RowSelector::skip(2)])
+                } else {
+                    RowSelection::from(vec![
+                        RowSelector::select(1),
+                        RowSelector::skip(1),
+                        RowSelector::select(1),
+                    ])
+                }
+            );
+            assert!(metrics.data.lock().unwrap().pages_to_fetch_store > 0);
+        }
     }
 
     /// Builds a dynamic filter over `field_0` that a `HashJoin` starts as `true` and
@@ -4230,7 +4295,7 @@ mod tests {
         let handle = new_test_dynamic_filter();
         let cache = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
-                .prefilter_result_cache_size(1024)
+                .prefilter_result_cache_size(1024 * 1024)
                 .build(),
         ));
         // `ts >= 1` keeps the last two of the three rows, and the row group's time index
