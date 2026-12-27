@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -53,11 +54,62 @@ use crate::engine::MitoEngine;
 use crate::engine::MitoEngineBuilder;
 use crate::manifest::action::RegionEdit;
 use crate::memtable::KeyValues;
+use crate::memtable::bulk::BulkMemtableBuilder;
+use crate::memtable::time_partition::TimePartitions;
 use crate::read::scan_region::bounds::scan_version_bounds;
+use crate::region::options::MergeMode;
+use crate::region::version::VersionBuilder;
 use crate::sst::file::{FileMeta, RegionFileId};
 use crate::sst::location::sst_file_path;
+use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 use crate::test_util::{CreateRequestBuilder, TestEnv, flush_region, put_rows, rows_schema};
+
+#[tokio::test]
+async fn test_scan_bounds_counts_shared_dictionary_once() -> Result<(), Box<dyn Error>> {
+    let metadata = metadata_for_test();
+    let partitions = TimePartitions::new(
+        metadata.clone(),
+        Arc::new(BulkMemtableBuilder::new(None, true, MergeMode::LastRow)),
+        0,
+        Some(Duration::from_secs(1)),
+    );
+    let rows = build_key_values_with_ts_seq_values(
+        &metadata,
+        "k".repeat(4096),
+        1,
+        [1000, 2000].into_iter(),
+        [Some(1.0); 2].into_iter(),
+        100,
+    );
+    partitions.write(&rows)?;
+    let version = VersionBuilder::new(metadata, partitions).build();
+    let tables = version.memtables.list_memtables();
+    assert_eq!(2, tables.len());
+    let held = version.memtables.mutable_usage();
+    assert!(
+        tables
+            .iter()
+            .map(|t| t.stats().estimated_bytes)
+            .sum::<usize>()
+            >= held + 4096
+    );
+    let result = scan_version_bounds(
+        &version,
+        &CacheStrategy::Disabled,
+        false,
+        &RegionScanBoundsRequest::default(),
+    )
+    .await;
+    assert_eq!(
+        result.bounds,
+        Some(RegionScanBounds {
+            max_rows: 2,
+            scan_cost_bytes: held as u64
+        })
+    );
+    Ok(())
+}
 
 fn ts_ms(v: i64) -> Expr {
     lit(ScalarValue::TimestampMillisecond(Some(v), None))

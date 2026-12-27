@@ -283,13 +283,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         region.region_id, current_options.write_buffer_size, new_write_buffer_size
                     );
                     current_options.write_buffer_size = new_write_buffer_size;
-                    current_options.validate().map_err(|e| {
-                        store_api::metadata::InvalidRegionRequestSnafu {
-                            region_id: region.region_id,
-                            err: e.to_string(),
-                        }
-                        .build()
-                    })?;
                 }
                 SetRegionOption::Ttl(new_ttl) => {
                     info!(
@@ -344,6 +337,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                                 err: "Only allow changing append_mode from false to true",
                             }
                         );
+                        current_options.append_mode = new_append_mode;
                         // Clear merge_mode since it's incompatible with append_mode.
                         current_options.merge_mode = None;
                         all_options_altered = false;

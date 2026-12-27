@@ -867,6 +867,340 @@ async fn test_postgres_copy_out_in_timestamp_round_trip() {
     server.shutdown().await.unwrap();
 }
 
+/// `COPY ... TO STDOUT WITH (FORMAT arrow)` emits a standalone Arrow IPC
+/// stream — schema, batches, end-of-stream marker and nothing else — that
+/// a plain IPC reader decodes and `COPY ... FROM STDIN WITH (FORMAT arrow)`
+/// re-imports byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_arrow_round_trip() {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::DataType;
+    use arrow::ipc::reader::StreamReader;
+    use futures::StreamExt;
+    use std::io::Cursor;
+
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_arrow").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    client
+        .simple_query(
+            "CREATE TABLE arrow_src (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX);
+             CREATE TABLE arrow_dst (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX);
+             INSERT INTO arrow_src VALUES ('a', 1.5, '2024-01-01 00:00:00'), ('b', NULL, '2024-01-01 00:00:01'), ('c', 3.0, '2024-01-01 00:00:02');",
+        )
+        .await
+        .unwrap();
+    // A non-UTC session must not leak into the binary payload.
+    client
+        .simple_query("SET TIMEZONE TO 'Asia/Shanghai'")
+        .await
+        .unwrap();
+
+    async fn copy_out_arrow(client: &tokio_postgres::Client, sql: &str) -> Vec<u8> {
+        let mut exported = Vec::new();
+        let mut out = Box::pin(client.copy_out(sql).await.unwrap());
+        while let Some(chunk) = out.as_mut().next().await {
+            exported.extend_from_slice(&chunk.unwrap());
+        }
+        exported
+    }
+
+    let exported = copy_out_arrow(
+        &client,
+        "COPY (SELECT host, val, ts FROM arrow_src ORDER BY ts) TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+
+    // A standard IPC reader sees the schema and rows, and stops exactly at
+    // the end of the payload: no PGCOPY trailer or other bytes follow the
+    // end-of-stream marker.
+    let mut cursor = Cursor::new(exported.as_slice());
+    let reader = StreamReader::try_new(&mut cursor, None).expect("valid Arrow IPC stream");
+    let field_names: Vec<_> = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(field_names, vec!["host", "val", "ts"]);
+    let decoded: Vec<_> = reader.map(|rb| rb.unwrap()).collect();
+    let rows: usize = decoded.iter().map(|rb| rb.num_rows()).sum();
+    assert_eq!(rows, 3);
+    let first = &decoded[0];
+    assert_eq!(first.column(0).as_string::<i32>().value(0), "a");
+    assert_eq!(
+        first
+            .column(1)
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .value(0),
+        1.5
+    );
+    assert!(first.column(1).is_null(1));
+    let ts = first
+        .column(2)
+        .as_primitive::<arrow::datatypes::TimestampMillisecondType>()
+        .values();
+    assert_eq!(
+        ts[0], 1_704_067_200_000,
+        "epoch millis, not session-local time"
+    );
+    assert_eq!(
+        cursor.position() as usize,
+        exported.len(),
+        "bytes follow the Arrow IPC end-of-stream marker"
+    );
+
+    // The exact bytes re-import through the Arrow COPY IN path.
+    let written = feed_copy_in(
+        &client,
+        "COPY arrow_dst FROM STDIN WITH (FORMAT arrow)",
+        exported.chunks(1024).map(Bytes::copy_from_slice).collect(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(written, 3);
+    let messages = client
+        .simple_query("SELECT host, CAST(ts AS BIGINT) AS ts_millis FROM arrow_dst ORDER BY ts")
+        .await
+        .unwrap();
+    let rows: Vec<_> = messages
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some((host_of(m, 0), host_of(m, 1))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("a".to_string(), "1704067200000".to_string()),
+            ("b".to_string(), "1704067201000".to_string()),
+            ("c".to_string(), "1704067202000".to_string()),
+        ]
+    );
+    let messages = client
+        .simple_query(
+            "SELECT COUNT(*) FROM arrow_dst WHERE (host = 'a' AND val = 1.5) OR (host = 'b' AND val IS NULL) OR (host = 'c' AND val = 3.0)",
+        )
+        .await
+        .unwrap();
+    let count = messages
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some(host_of(m, 0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(count, "3");
+
+    // No matching rows still export a valid, empty IPC stream.
+    let empty = copy_out_arrow(
+        &client,
+        "COPY (SELECT host, val, ts FROM arrow_src WHERE host = 'nope') TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+    let reader =
+        StreamReader::try_new(empty.as_slice(), None).expect("valid empty Arrow IPC stream");
+    assert_eq!(reader.schema().fields().len(), 3);
+    assert_eq!(reader.count(), 0);
+
+    // Extended-protocol clients describe before executing. COPY describes
+    // no columns, so a type the PostgreSQL wire cannot carry (a nested
+    // list) still exports over `copy_out` instead of failing to prepare.
+    let nested = copy_out_arrow(
+        &client,
+        "COPY (SELECT make_array(make_array(1, 2)) AS nested) TO STDOUT WITH (FORMAT arrow)",
+    )
+    .await;
+    let reader = StreamReader::try_new(nested.as_slice(), None).expect("valid Arrow IPC stream");
+    let schema = reader.schema();
+    let DataType::List(inner) = schema.field(0).data_type() else {
+        panic!("expected a list, got {schema}");
+    };
+    assert!(
+        matches!(inner.data_type(), DataType::List(_)),
+        "expected a nested list, got {schema}"
+    );
+    let batches: Vec<_> = reader.map(|rb| rb.unwrap()).collect();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.num_rows(), 1);
+    // The single row is `[[1, 2]]`: one outer element holding a list of 1 and 2.
+    let outer = batch.column(0).as_list::<i32>();
+    let inner = outer.value(0);
+    let inner = inner.as_list::<i32>();
+    assert_eq!(inner.len(), 1);
+    let values: Vec<i64> = inner
+        .values()
+        .as_primitive::<arrow::datatypes::Int64Type>()
+        .values()
+        .to_vec();
+    assert_eq!(values, vec![1, 2]);
+
+    // An unsupported format is an error, not a silent text export.
+    let err = match client
+        .copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)")
+        .await
+    {
+        Ok(_) => panic!("FORMAT parquet must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    let message = err.as_db_error().map(|e| e.message().to_string());
+    assert_eq!(
+        message.as_deref(),
+        Some("COPY TO STDOUT does not support format \"parquet\"")
+    );
+    // The rejected Parse leaves the session usable.
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
+/// A simple-query batch holding an unsupported COPY OUT format is rejected
+/// as a whole, before any of its statements runs. Checking the format only
+/// when encoding the output would apply the statements around the COPY while
+/// the client sees nothing but the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_rejected_format_fails_whole_batch() {
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_batch").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    client
+        .simple_query(
+            "CREATE TABLE batch_src (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX);
+             CREATE TABLE batch_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX);
+             INSERT INTO batch_src VALUES ('a', '2024-01-01 00:00:00');",
+        )
+        .await
+        .unwrap();
+
+    let err = match client
+        .simple_query(
+            "INSERT INTO batch_dst VALUES ('before', '2024-01-01 00:00:01');
+             COPY (SELECT host, ts FROM batch_src) TO STDOUT WITH (FORMAT parquet);
+             INSERT INTO batch_dst VALUES ('after', '2024-01-01 00:00:02')",
+        )
+        .await
+    {
+        Ok(_) => panic!("the batch must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    let message = err.as_db_error().map(|e| e.message().to_string());
+    assert_eq!(
+        message.as_deref(),
+        Some("COPY TO STDOUT does not support format \"parquet\"")
+    );
+
+    // Neither the statement before the COPY nor the one after it ran.
+    let messages = client
+        .simple_query("SELECT COUNT(*) FROM batch_dst")
+        .await
+        .unwrap();
+    let count = messages
+        .iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(_) => Some(host_of(m, 0)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(count, "0");
+    // The session stays usable.
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
+/// A query the PostgreSQL compatibility parser cannot read falls through to
+/// GreptimeDB's own parser, which turns `COPY ... TO STDOUT` into its inner
+/// query. Such a query is rejected instead: answering a COPY with rows, or
+/// skipping the format check, is the silent fallback this PR removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_postgres_copy_out_in_unparsable_query_is_rejected() {
+    use arrow::ipc::reader::StreamReader;
+    use futures::StreamExt;
+
+    init_default_ut_logging();
+    let (_guard, server) = setup_pg_server(StorageType::File, "pg_copy_out_unparsable").await;
+    let port = server.bind_addr().unwrap().port();
+    let client = connect(port).await;
+
+    // `TIME INDEX` is not PostgreSQL syntax, so the whole batch fails to
+    // parse and no COPY OUT format can be resolved for it.
+    for copy in [
+        "COPY (SELECT 1) TO STDOUT",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT csv)",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT arrow)",
+        "COPY (SELECT 1) TO STDOUT WITH (FORMAT parquet)",
+    ] {
+        let sql = format!(
+            "CREATE TABLE unparse_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX); {copy}; INSERT INTO unparse_dst VALUES ('a', '2024-01-01 00:00:00')"
+        );
+        let err = match client.simple_query(&sql).await {
+            Ok(_) => panic!("the batch must be rejected: {copy}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED), "{copy}");
+        let message = err.as_db_error().map(|e| e.message().to_string());
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("COPY ... TO STDOUT cannot be served")),
+            "{message:?}"
+        );
+    }
+    // Nothing in the rejected batches ran: creating the table afresh works.
+    client
+        .simple_query("CREATE TABLE unparse_dst (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX)")
+        .await
+        .unwrap();
+
+    // The same COPY on its own parses and is served.
+    let mut out = Box::pin(
+        client
+            .copy_out("COPY (SELECT 1) TO STDOUT WITH (FORMAT arrow)")
+            .await
+            .unwrap(),
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = out.as_mut().next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        StreamReader::try_new(bytes.as_slice(), None)
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // GreptimeDB-only syntax inside the COPY's query is rejected the same
+    // way over the extended protocol, where each statement is parsed alone.
+    let err = match client
+        .copy_out(
+            "COPY (SELECT host, ts FROM unparse_dst ALIGN BY '1h') TO STDOUT WITH (FORMAT arrow)",
+        )
+        .await
+    {
+        Ok(_) => panic!("a COPY whose query is not PostgreSQL syntax must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    assert!(
+        err.as_db_error().is_some_and(|e| e
+            .message()
+            .starts_with("COPY ... TO STDOUT cannot be served")),
+        "{err:?}"
+    );
+    assert!(!client.simple_query("SELECT 1").await.unwrap().is_empty());
+
+    server.shutdown().await.unwrap();
+}
+
 /// Empty fields — quoted or not — import as NULL, matching the
 /// file-based COPY ... FROM 'file.csv' behavior exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -17,7 +17,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::sst::parquet::helper::MERGE_GAP;
+use crate::sst::byte_range;
 
 /// Inner data for ParquetFetchMetrics.
 #[derive(Default, Debug, Clone)]
@@ -230,7 +230,7 @@ pub(crate) fn compute_total_range_size(ranges: &[Range<u64>]) -> (u64, u64) {
         return (0, 0);
     }
 
-    let gap = MERGE_GAP as u64;
+    let gap = byte_range::MERGE_GAP as u64;
     let mut sorted_ranges = ranges.to_vec();
     sorted_ranges.sort_unstable_by_key(|a| a.start);
 

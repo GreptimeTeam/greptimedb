@@ -252,7 +252,13 @@ pub struct RemoveFileOptions {
 // trait MetaAction -> struct RegionMetaActionList
 // trait MetaActionIterator -> struct MetaActionIteratorImpl
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+/// Destination of a manifest update. Staged actions stay in memory until end staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManifestTarget {
+    Committed,
+    Staged,
+}
+
 /// Manage region's manifest. Provide APIs to access (create/modify/recover) region's persisted
 /// metadata.
 ///
@@ -313,6 +319,7 @@ pub struct RemoveFileOptions {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
+#[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,
@@ -397,41 +404,32 @@ impl RegionManifestManager {
         );
 
         let version = MIN_VERSION;
-        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
-        // set the initial metadata.
-        manifest_builder.apply_change(
-            version,
-            RegionChange {
-                metadata: metadata.clone(),
-                sst_format,
-                append_mode: Some(append_mode),
-            },
-        );
-        let manifest = manifest_builder.try_build()?;
         let region_id = metadata.region_id;
+        let change = RegionChange {
+            metadata,
+            sst_format,
+            append_mode: Some(append_mode),
+        };
+        let initial_edit = (flushed_entry_id > 0).then(|| RegionEdit {
+            flushed_entry_id: Some(flushed_entry_id),
+            ..Default::default()
+        });
+        // The in-memory manifest must match the persisted v0: a checkpoint built from it
+        // replaces v0 once later deltas are compacted.
+        let mut manifest_builder = RegionManifestBuilder::new(file_metadata_interner.clone());
+        manifest_builder.apply_change(version, change.clone());
+        if let Some(edit) = &initial_edit {
+            manifest_builder.apply_edit(version, edit.clone());
+        }
+        let manifest = manifest_builder.try_build()?;
 
         debug!(
             "Build region manifest in {}, manifest: {:?}",
             options.manifest_dir, manifest
         );
 
-        let mut actions = vec![RegionMetaAction::Change(RegionChange {
-            metadata,
-            sst_format,
-            append_mode: Some(append_mode),
-        })];
-        if flushed_entry_id > 0 {
-            actions.push(RegionMetaAction::Edit(RegionEdit {
-                files_to_add: vec![],
-                files_to_remove: vec![],
-                timestamp_ms: None,
-                compaction_time_window: None,
-                flushed_entry_id: Some(flushed_entry_id),
-                flushed_sequence: None,
-                committed_sequence: None,
-                ..Default::default()
-            }));
-        }
+        let mut actions = vec![RegionMetaAction::Change(change)];
+        actions.extend(initial_edit.map(RegionMetaAction::Edit));
 
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
@@ -861,7 +859,12 @@ impl RegionManifestManager {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_with_verification(action_list, is_staging, !is_staging, || true)
+        let target = if is_staging {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        self.update_with_verification(action_list, target, !is_staging, || true)
             .await
     }
 
@@ -874,7 +877,7 @@ impl RegionManifestManager {
     pub(crate) async fn update_with_verification(
         &mut self,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
         allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -907,7 +910,7 @@ impl RegionManifestManager {
                 }
             }
         }
-        if is_staging {
+        if target == ManifestTarget::Staged {
             self.stage(action_list)?;
             return Ok(self.last_version());
         }

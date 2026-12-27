@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +44,8 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::{CompactionListener, EventListener};
 use crate::read::scan_region::Scanner;
-use crate::sst::file::RegionFileId;
+use crate::region::MitoRegionRef;
+use crate::sst::file::{FileHandle, RegionFileId};
 use crate::test_util::batch_util::sort_batches_and_print;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, column_metadata_to_column_schema, put_rows,
@@ -933,6 +934,469 @@ fn strict_window_request(window_seconds: i64, parallelism: Option<u32>) -> Regio
         parallelism,
         ..Default::default()
     })
+}
+
+/// Picks every SST the way a datanode does for a remote job.
+fn serialized_pick_of_all_files(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) -> crate::compaction::picker::SerializedPickerOutput {
+    let version = engine.get_region(region_id).unwrap().version();
+    (&crate::compaction::picker::PickerOutput {
+        outputs: vec![crate::compaction::CompactionOutput {
+            output_level: 1,
+            inputs: version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files.values().cloned())
+                .collect(),
+            filter_deleted: true,
+            flushed_sequence: version.flushed_sequence,
+            output_time_range: None,
+            unselected_ranges: None,
+        }],
+        time_window_size: 3600,
+        ..Default::default()
+    })
+        .into()
+}
+
+/// Runs `picked` on a region opened from its manifest, then reopens the region on the engine.
+/// The engine closes the region first: its background jobs write the same manifest.
+async fn compact_remotely(
+    env: &TestEnv,
+    engine: &MitoEngine,
+    region_id: RegionId,
+    create: &store_api::region_request::RegionCreateRequest,
+    picked: crate::compaction::picker::SerializedPickerOutput,
+) {
+    use crate::compaction::compactor::{
+        CompactionRegionOpener, Compactor, DefaultCompactor, OpenCompactionRegionRequest,
+    };
+    use crate::compaction::picker::PickerOutput;
+
+    let region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(store_api::region_request::RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    let mut config = MitoConfig::default();
+    config.index.aux_path = env.data_home().join("remote").display().to_string();
+    let job = CompactionRegionOpener::new(config, env.get_object_store_manager().unwrap())
+        .await
+        .unwrap()
+        .open(
+            &OpenCompactionRegionRequest {
+                region_id,
+                table_dir: region.table_dir().to_string(),
+                path_type: region.path_type(),
+                region_options: region.version().options.clone(),
+                max_parallelism: 1,
+                plugins: Default::default(),
+            },
+            either::Either::Left(Default::default()),
+        )
+        .await
+        .unwrap();
+    let picked = PickerOutput::from_serialized(picked, crate::test_util::new_noop_file_purger());
+    let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
+    let merged = compactor.merge_ssts(&job, picked).await.unwrap();
+    compactor.update_manifest(&job, merged).await.unwrap();
+    crate::test_util::reopen_region(
+        engine,
+        region_id,
+        create.table_dir.clone(),
+        true,
+        create.options.clone(),
+    )
+    .await;
+    job.stop_purger_scheduler().await.unwrap();
+}
+
+/// Reads the row sequences of a Narthex SST by timestamp in milliseconds.
+async fn narthex_row_sequences(region: &MitoRegionRef, file: &FileHandle) -> BTreeMap<i64, u64> {
+    use datatypes::arrow::datatypes::UInt64Type;
+    use futures::TryStreamExt;
+
+    use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
+    use crate::series_index::samples::reader::SamplesReader;
+
+    let batches = SamplesReader::open(
+        region.access_layer.object_store().clone(),
+        file.clone(),
+        &region.access_layer.build_region_dir(region.region_id),
+    )
+    .await
+    .unwrap()
+    .read(SamplesReadRequest {
+        projection: vec!["ts".to_string(), "__sequence".to_string()],
+        ..Default::default()
+    })
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let ts = batch.column_by_name("ts").unwrap();
+            let sequences = batch.column_by_name("__sequence").unwrap();
+            ts.as_primitive::<TimestampMillisecondType>()
+                .values()
+                .iter()
+                .copied()
+                .zip(sequences.as_primitive::<UInt64Type>().values().to_vec())
+        })
+        .collect()
+}
+
+/// A merge that no other SST overlaps drops row sequences.
+#[tokio::test]
+async fn test_narthex_compaction_drops_row_sequences_without_overlaps() {
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    for (region_id, strict_window, remote) in [
+        (RegionId::new(1, 1), false, false),
+        (RegionId::new(1, 2), true, false),
+        (RegionId::new(1, 3), false, true),
+    ] {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let mut create = sparse_metric_create_request("narthex");
+        for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+            create
+                .options
+                .insert(format!("compaction.{key}"), value.to_string());
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+        let mut region = engine.get_region(region_id).unwrap();
+        let key = new_sparse_primary_key(&["a"], &region.metadata(), 42, 7);
+        let put = async |ts, value| {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(value)))
+                .await
+                .unwrap();
+            flush(&engine, region_id).await;
+        };
+        for (ts, value) in [(1000, 1.0), (2000, 2.0), (3000, 3.0), (1000, 10.0)] {
+            put(ts, value).await;
+        }
+        if remote {
+            let picked = serialized_pick_of_all_files(&engine, region_id);
+            compact_remotely(&env, &engine, region_id, &create, picked).await;
+            region = engine.get_region(region_id).unwrap();
+        } else if strict_window {
+            engine
+                .handle_request(region_id, strict_window_request(3600, None))
+                .await
+                .unwrap();
+        } else {
+            compact(&engine, region_id).await;
+        }
+
+        let version = region.version();
+        let files = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .collect::<Vec<_>>();
+        let [file] = files.as_slice() else {
+            panic!("expected one merged file, got {}", files.len());
+        };
+        let file_sequence = file.meta_ref().sequence.unwrap().get();
+        let sequences = narthex_row_sequences(&region, file).await;
+        let sequences = sequences.into_values().collect::<HashSet<_>>();
+        assert_eq!(HashSet::from([file_sequence]), sequences);
+
+        // A later write still replaces the merged row.
+        put(2000, 20.0).await;
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let mut rows = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                let batch = batch.df_record_batch();
+                let ts = batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>();
+                let value = batch
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>();
+                (0..batch.num_rows())
+                    .map(|i| (ts.value(i), value.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(vec![(1000, 10.0), (2000, 20.0), (3000, 3.0)], rows);
+        engine.stop().await.unwrap();
+    }
+}
+
+/// A merge next to an SST that shares one of its timestamps drops the row sequences elsewhere and
+/// keeps the ones at that timestamp, where the other SST holds a newer version.
+#[rstest::rstest]
+#[case::known_ranges(true)]
+#[case::from_older_datanode(false)]
+#[tokio::test]
+async fn test_narthex_compaction_keeps_row_sequences_inside_unselected_ssts(
+    #[case] known_ranges: bool,
+) {
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    engine
+        .handle_request(region_id, RegionRequest::Create(create.clone()))
+        .await
+        .unwrap();
+    let key = new_sparse_primary_key(
+        &["a"],
+        &engine.get_region(region_id).unwrap().metadata(),
+        42,
+        7,
+    );
+    // The middle SST is newer than the first one and older than the last one.
+    for rows in [
+        [(1000, 1.0), (2000, 2.0)].as_slice(),
+        &[(2000, 20.0)],
+        &[(3000, 3.0)],
+    ] {
+        for (ts, value) in rows {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), *ts, Some(*value)))
+                .await
+                .unwrap();
+        }
+        flush(&engine, region_id).await;
+    }
+
+    let version = engine.get_region(region_id).unwrap().version();
+    let shared = (
+        Timestamp::new_millisecond(2000),
+        Timestamp::new_millisecond(2000),
+    );
+    let (unselected, inputs): (Vec<_>, Vec<_>) = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values().cloned())
+        .partition(|file| file.time_range() == shared);
+    assert_eq!((1, 2), (unselected.len(), inputs.len()));
+    let picked = (&crate::compaction::picker::PickerOutput {
+        outputs: vec![crate::compaction::CompactionOutput {
+            output_level: 1,
+            inputs,
+            filter_deleted: false,
+            flushed_sequence: version.flushed_sequence,
+            output_time_range: None,
+            unselected_ranges: known_ranges.then(|| vec![shared]),
+        }],
+        time_window_size: 3600,
+        ..Default::default()
+    })
+        .into();
+    compact_remotely(&env, &engine, region_id, &create, picked).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let merged = version.ssts.levels()[1].files.values().next().unwrap();
+    let last = merged.meta_ref().sequence.unwrap().get();
+    let sequences = narthex_row_sequences(&region, merged).await;
+    assert_eq!(last, sequences[&3000]);
+    assert!(sequences[&2000] < unselected[0].meta_ref().sequence.unwrap().get());
+    assert_eq!(known_ranges, sequences[&1000] == last);
+
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 3.0, 20.0], values);
+    engine.stop().await.unwrap();
+}
+
+/// An imported SST gets a higher sequence than the last flush and than rows still in the memtable.
+/// Merging it with an older SST must neither lift the old rows above pending ones nor hide them
+/// from a snapshot taken before the import.
+#[rstest::rstest]
+#[case::pending_rows(true, false)]
+#[case::flushed(false, false)]
+#[case::flushed_before_remote_open(true, true)]
+#[tokio::test]
+async fn test_narthex_compaction_after_import_keeps_row_visibility(
+    #[case] pending: bool,
+    #[case] remote: bool,
+) {
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    for region_id in [source, target] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let key = new_sparse_primary_key(
+        &["a"],
+        &engine.get_region(source).unwrap().metadata(),
+        42,
+        7,
+    );
+    let put = async |region_id, ts, value| {
+        engine
+            .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for ts in [2000, 3000, 4000] {
+        put(source, ts, 1.0).await;
+        flush(&engine, source).await;
+    }
+    put(target, 1000, 1.0).await;
+    flush(&engine, target).await;
+    if pending {
+        put(target, 1000, 10.0).await;
+    }
+    // The import raises the committed sequence only, so this snapshot stays readable.
+    let snapshot = || ScanRequest {
+        snapshot_on_scan: true,
+        memtable_max_sequence: Some(1),
+        ..Default::default()
+    };
+
+    let manifest = engine
+        .get_region(source)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    engine
+        .edit_region(
+            target,
+            RegionEdit {
+                files_to_add: manifest.files.values().cloned().collect(),
+                series_indexes_to_add: manifest.series_indexes.values().cloned().collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let values = async |request| {
+        let stream = engine.scan_to_stream(target, request).await.unwrap();
+        let mut values = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .df_record_batch()
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert_eq!(vec![1.0], values(snapshot()).await);
+    if remote {
+        // The job was picked before the pending row was flushed, and opens the region after.
+        let picked = serialized_pick_of_all_files(&engine, target);
+        flush(&engine, target).await;
+        compact_remotely(&env, &engine, target, &create, picked).await;
+        assert_eq!(
+            vec![1.0, 1.0, 1.0, 10.0],
+            values(ScanRequest::default()).await
+        );
+        engine.stop().await.unwrap();
+        return;
+    }
+    compact(&engine, target).await;
+
+    let version = engine.get_region(target).unwrap().version();
+    let num_files: usize = version.ssts.levels().iter().map(|l| l.files.len()).sum();
+    assert_eq!(1, num_files);
+    assert_eq!(pending, !version.memtables.is_empty());
+    assert_eq!(vec![1.0], values(snapshot()).await);
+    let latest = if pending { 10.0 } else { 1.0 };
+    assert_eq!(
+        vec![1.0, 1.0, 1.0, latest],
+        values(ScanRequest::default()).await
+    );
+    engine.stop().await.unwrap();
 }
 
 /// Pauses the first unit at merge or commit while observing sibling progress.
@@ -1896,8 +2360,8 @@ async fn test_compaction_unit_commit_and_apply_can_interleave(#[case] scenario: 
     assert_eq!(expected, test_region.scan(&engine).await.timestamps);
 }
 
-/// Real-engine regression for the tombstone resurrection chain described in
-/// https://greptime.feishu.cn/wiki/L2WYwIM40iG9tckowrnctyw8nQc.
+/// Real-engine regression for #9205: after a tag is added, compaction compares
+/// primary key ranges across schema versions and must not resurrect a deleted row.
 /// No synthetic file sizes, PK ranges, or manually selected compaction inputs.
 #[rstest::rstest]
 #[tokio::test]
@@ -4823,12 +5287,12 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    region.set_altering().unwrap();
+    region.begin_alter().unwrap();
     let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
         .await
         .unwrap()
         .unwrap();
-    region.switch_state_to_writable(crate::region::RegionLeaderState::Altering);
+    region.finish_operation(crate::region::LeaderState::ALTERING);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));

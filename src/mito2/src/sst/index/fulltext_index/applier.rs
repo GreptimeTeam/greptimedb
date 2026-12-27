@@ -1087,7 +1087,7 @@ mod tests {
             writer.finish().unwrap()
         };
         let lowered = blob(false);
-        let count = async |clauses: &[&[&str]], negatives: &[&str]| {
+        let term_rows = async |clauses: &[&[&str]], negatives: &[&str]| {
             let clauses: Vec<Vec<String>> = clauses
                 .iter()
                 .map(|clause| clause.iter().map(|term| term.to_string()).collect())
@@ -1098,30 +1098,33 @@ mod tests {
                 .unwrap()
                 .map(|rows| rows.iter().collect::<Vec<_>>())
         };
-        assert_eq!(count(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
-        assert_eq!(count(&[&["error"], &["disk"]], &[]).await, Some(vec![0, 5]));
-        assert_eq!(count(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(term_rows(&[&["error"]], &[]).await, Some(vec![0, 1, 2, 5]));
         assert_eq!(
-            count(&[&["error"]], &["retry", "full"]).await,
+            term_rows(&[&["error"], &["disk"]], &[]).await,
+            Some(vec![0, 5])
+        );
+        assert_eq!(term_rows(&[&["error"]], &["disk"]).await, Some(vec![1, 2]));
+        assert_eq!(
+            term_rows(&[&["error"]], &["retry", "full"]).await,
             Some(vec![1, 2])
         );
-        assert_eq!(count(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
-        assert_eq!(count(&[&["missing"]], &["error"]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["error"], &["warn"]], &[]).await, Some(vec![]));
+        assert_eq!(term_rows(&[&["missing"]], &["error"]).await, Some(vec![]));
         assert_eq!(
-            count(&[&["error"]], &["missing"]).await,
+            term_rows(&[&["error"]], &["missing"]).await,
             Some(vec![0, 1, 2, 5])
         );
-        assert_eq!(count(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
+        assert_eq!(term_rows(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
         assert_eq!(
-            count(&[&["warn", "retry"], &["disk"]], &["full"]).await,
+            term_rows(&[&["warn", "retry"], &["disk"]], &["full"]).await,
             Some(vec![4, 5])
         );
         // The complement of a posting would also hold rows without text.
-        assert_eq!(count(&[], &["error"]).await, None);
+        assert_eq!(term_rows(&[], &["error"]).await, None);
         let long = "x".repeat(MAX_TERM_BYTES + 1);
         let long = long.as_str();
-        assert_eq!(count(&[&[long]], &[]).await, None);
-        assert_eq!(count(&[&["error"]], &[long]).await, None);
+        assert_eq!(term_rows(&[&[long]], &[]).await, None);
+        assert_eq!(term_rows(&[&["error"]], &[long]).await, None);
 
         let sensitive = blob(true);
         assert_eq!(
