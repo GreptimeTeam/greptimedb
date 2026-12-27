@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
-use common_memory_manager::{TrackAlloc, TrackedVec};
+use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec, TrackingAllocator};
 use common_query::prelude::{GREPTIME_TEMPORALITY_DELTA, OTLP_AGGREGATION_TEMPORALITY_LABEL};
 use common_query::prometheus::is_prometheus_stale_nan;
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -204,25 +204,29 @@ pub struct RangeEvaluator {
     point_parameters: Option<Vec<Option<f64>>>,
     #[cfg(test)]
     batch_calls: usize,
+    account: MemoryAccount,
 }
 
 /// The buffers the bulk ingest needs for a chunk whose samples are not retained as they arrive:
 /// the timestamps shifted by the selector offset, and one compacted column per field. Every
-/// buffer allocates through the same [`TrackAlloc`], so `bytes` reads the shared charge
+/// buffer allocates through the same [`TrackingAllocator`], so `bytes` reads the shared charge
 /// instead of walking capacities.
 struct BulkScratch {
     timestamps: TrackedVec<i64>,
     windows: TrackedVec<i64>,
     columns: TrackedVec<TrackedVec<f64>>,
+    account: MemoryAccount,
 }
 
 impl Default for BulkScratch {
     fn default() -> Self {
-        let allocator = TrackAlloc::default();
+        let account = MemoryAccount::default();
+        let allocator = account.allocator();
         Self {
             timestamps: allocator.vec(),
             windows: allocator.vec(),
             columns: TrackedVec::new_in(allocator),
+            account,
         }
     }
 }
@@ -230,7 +234,7 @@ impl Default for BulkScratch {
 impl BulkScratch {
     /// The bytes these buffers currently hold, as requested from their shared allocator.
     fn bytes(&self) -> usize {
-        self.columns.allocator().requested_bytes()
+        self.account.requested_bytes()
     }
 }
 
@@ -260,7 +264,7 @@ struct PendingBatch {
 }
 
 impl PendingBatch {
-    fn with_fields(fields: usize, allocator: &TrackAlloc) -> Self {
+    fn with_fields(fields: usize, allocator: &TrackingAllocator) -> Self {
         let mut ends = allocator.vec_with_capacity(fields);
         ends.resize(fields, 0);
         let mut positioned = allocator.vec_with_capacity(fields);
@@ -575,7 +579,7 @@ fn resets_between(resets: &[CounterReset], start: u64, end: u64) -> &[CounterRes
 }
 
 impl FieldSamples {
-    fn new(index_resets: bool, allocator: &TrackAlloc) -> Self {
+    fn new(index_resets: bool, allocator: &TrackingAllocator) -> Self {
         Self {
             timestamps: allocator.vec(),
             windows: None,
@@ -800,11 +804,14 @@ impl RangeEvaluator {
             fields: input.fields.clone(),
             eval_grid: Some(grid.clone()),
         });
-        let allocator = TrackAlloc::default();
+        let account = MemoryAccount::default();
+        let allocator = account.allocator();
+        let output = GridSeriesBuilder::try_new(output_schema.clone())?;
         let fields = allocator.vec_with(input.fields.len(), |allocator| {
             FieldSamples::new(index_resets, allocator)
         });
         let pending = PendingBatch::with_fields(fields.len(), fields.allocator());
+        account.requested_bytes();
         Ok(Self {
             grid,
             window,
@@ -813,7 +820,7 @@ impl RangeEvaluator {
             delta_kernel: None,
             function: None,
             annotations: None,
-            output: GridSeriesBuilder::try_new(output_schema.clone())?,
+            output,
             input_grid: input.eval_grid.as_ref().map(|grid| grid.spec()),
             output_schema,
             series: None,
@@ -832,6 +839,7 @@ impl RangeEvaluator {
             point_parameters: None,
             #[cfg(test)]
             batch_calls: 0,
+            account,
         })
     }
 
@@ -841,6 +849,7 @@ impl RangeEvaluator {
         for field in &mut self.fields {
             field.windows = (!unit.is_whole_millis()).then(|| field.timestamps.allocator().vec());
         }
+        self.account.requested_bytes();
         self
     }
 
@@ -905,7 +914,7 @@ impl RangeEvaluator {
     /// the bulk scratch. Excludes kernel scratch, the shared grid and the incoming chunk, which
     /// the caller charges for the duration of a push.
     pub(crate) fn retained_bytes(&self) -> usize {
-        let tracked = self.fields.allocator().requested_bytes();
+        let tracked = self.account.requested_bytes();
         let histogram_payload: usize = self.fields.iter().map(|field| field.histogram_bytes).sum();
         let row = self.row.capacity() * std::mem::size_of::<Option<GridSample>>();
         tracked
@@ -992,6 +1001,7 @@ impl RangeEvaluator {
     /// A series always closes exactly once: on the chunk holding its last rows, or on an empty
     /// chunk after it when nothing is left. The evaluator must not be reused after an error.
     pub fn push(&mut self, chunk: &RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
+        let _publish = self.account.clone();
         if self.input_grid.is_some() {
             return Err(DataFusionError::Execution(
                 "raw series chunk pushed to an evaluator of evaluated series".into(),
@@ -1032,6 +1042,7 @@ impl RangeEvaluator {
     /// A series may arrive in several deliveries; retained samples carry across them and only the
     /// `last` one closes it. An empty delivery is legal only when it is `last`.
     pub fn push_series(&mut self, series: &Series, last: bool) -> Result<Option<EvaluatedChunk>> {
+        let _publish = self.account.clone();
         self.check_parameters()?;
         let time = &series.time;
         let Some(grid) = time.grid() else {
@@ -1331,10 +1342,12 @@ impl RangeEvaluator {
             return Ok(());
         }
         let scratch = self.bulk_scratch.get_or_insert_with(BulkScratch::default);
+        let _publish = scratch.account.clone();
         let BulkScratch {
             timestamps: shifted,
             windows: kept_windows,
             columns: compacted,
+            ..
         } = scratch;
         shifted.clear();
         shifted.reserve(timestamps.len());

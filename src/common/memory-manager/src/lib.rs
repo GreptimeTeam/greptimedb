@@ -22,6 +22,7 @@ mod error;
 mod granularity;
 mod guard;
 mod manager;
+mod memory_tracking;
 mod policy;
 mod tracking;
 
@@ -32,6 +33,7 @@ pub use error::{Error, Result};
 pub use granularity::PermitGranularity;
 pub use guard::MemoryGuard;
 pub use manager::{MemoryManager, MemoryMetrics};
+pub use memory_tracking::{MemoryAccount, TlsTrackedVec, TrackingAllocator};
 pub use policy::{DEFAULT_MEMORY_WAIT_TIMEOUT, OnExhaustedPolicy};
 pub use tracking::{TrackAlloc, TrackedVec};
 

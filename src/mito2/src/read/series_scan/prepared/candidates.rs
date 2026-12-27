@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
+use std::ops::Deref;
 use std::sync::Arc;
 
-use common_memory_manager::TrackedVec;
+use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec};
 use datafusion::execution::memory_pool::MemoryReservation;
 use snafu::ResultExt;
 
@@ -44,21 +45,47 @@ pub(crate) struct CandidateRuns {
     last_input: Option<MetricSeriesId>,
     run_unsorted: bool,
     unsorted_runs: u64,
+    account: MemoryAccount,
 }
 
 impl Default for CandidateRuns {
     fn default() -> Self {
-        Self {
-            stack: Vec::new(),
-            run: TrackedVec::new_in(Default::default()),
-            last_input: None,
-            run_unsorted: false,
-            unsorted_runs: 0,
-        }
+        Self::new(MemoryAccount::default())
+    }
+}
+
+pub(super) struct CandidateSet {
+    values: TrackedVec<Candidate>,
+    _account: MemoryAccount,
+}
+
+impl CandidateSet {
+    #[cfg(test)]
+    pub(super) fn account(&self) -> MemoryAccount {
+        self._account.clone()
+    }
+}
+
+impl Deref for CandidateSet {
+    type Target = TrackedVec<Candidate>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
     }
 }
 
 impl CandidateRuns {
+    pub(super) fn new(account: MemoryAccount) -> Self {
+        Self {
+            stack: Vec::new(),
+            run: TrackedVec::new_in(account.allocator()),
+            last_input: None,
+            run_unsorted: false,
+            unsorted_runs: 0,
+            account,
+        }
+    }
+
     /// Returns whether `key` is already a candidate.
     ///
     /// Within one reader, a repeated key must be adjacent or the reader is unsorted; fresh keys
@@ -110,7 +137,7 @@ impl CandidateRuns {
             .try_grow(candidate.heap_bytes() + slot_bytes)
             .context(ScanMemoryExhaustedSnafu)?;
         if additional > 0 {
-            let before = self.run.allocator().requested_bytes();
+            let before = self.account.requested_bytes();
             self.run.reserve_exact(additional);
             self.reconcile(reservation, before + slot_bytes);
         }
@@ -120,12 +147,13 @@ impl CandidateRuns {
 
     /// Closes the current reader's run. Call it before each reader starts.
     pub(crate) fn finish_run(&mut self, reservation: &MemoryReservation) -> Result<()> {
+        let _publish = self.account.clone();
         for (_, cursor) in &mut self.stack {
             *cursor = 0;
         }
         self.last_input = None;
-        let before = self.run.allocator().requested_bytes();
-        let replacement = TrackedVec::new_in(self.run.allocator().clone());
+        let before = self.account.requested_bytes();
+        let replacement = TrackedVec::new_in(*self.run.allocator());
         let mut run = std::mem::replace(&mut self.run, replacement);
         if std::mem::take(&mut self.run_unsorted) {
             run.sort_unstable_by_key(|candidate| candidate.key);
@@ -176,21 +204,22 @@ impl CandidateRuns {
     }
 
     /// Returns one candidate per ID in strictly increasing order, including in append mode. Their charge stays in `reservation`.
-    pub(crate) fn into_sorted(
-        mut self,
-        reservation: &MemoryReservation,
-    ) -> Result<TrackedVec<Candidate>> {
+    pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<CandidateSet> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
-        let before = self.run.allocator().requested_bytes();
+        let before = self.account.requested_bytes();
         if let Some((run, _)) = self.stack.last_mut() {
             run.shrink_to_fit();
         }
         self.reconcile(reservation, before);
-        Ok(self.stack.pop().map(|(run, _)| run).unwrap_or(self.run))
+        Ok(CandidateSet {
+            values: self.stack.pop().map(|(run, _)| run).unwrap_or(self.run),
+            _account: self.account,
+        })
     }
 
     pub(crate) fn collapse(&mut self, reservation: &MemoryReservation) -> Result<()> {
+        let _publish = self.account.clone();
         while self.stack.len() > 1 {
             self.merge_top(reservation)?;
         }
@@ -204,12 +233,12 @@ impl CandidateRuns {
             return Err(invalid("merging fewer than two candidate runs"));
         };
         let len = top.len() + below.len();
-        let before = self.run.allocator().requested_bytes();
+        let before = self.account.requested_bytes();
         let precharged = len * SLOT_BYTES;
         reservation
             .try_grow(precharged)
             .context(ScanMemoryExhaustedSnafu)?;
-        let mut merged = TrackedVec::with_capacity_in(len, self.run.allocator().clone());
+        let mut merged = TrackedVec::with_capacity_in(len, *self.run.allocator());
         let mut top = top.into_iter().peekable();
         let mut below = below.into_iter().peekable();
         while let (Some(a), Some(b)) = (below.peek(), top.peek()) {
@@ -230,7 +259,7 @@ impl CandidateRuns {
     /// Reconciles the slot charge with the bytes the shared allocator holds after an
     /// operation whose allocation was charged beforehand.
     fn reconcile(&self, reservation: &MemoryReservation, charged: usize) {
-        let actual = self.run.allocator().requested_bytes();
+        let actual = self.account.requested_bytes();
         reservation.resize(reservation.size() - charged + actual);
     }
 }

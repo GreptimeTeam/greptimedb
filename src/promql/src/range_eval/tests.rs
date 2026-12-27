@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use common_memory_manager::{TrackAlloc, TrackedVec};
+use common_memory_manager::{MemoryAccount, TlsTrackedVec as TrackedVec};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{ArrayRef, Float64Array, TimestampMillisecondArray, UInt32Array};
@@ -85,7 +85,8 @@ fn expiration_probe_matches_full_search() {
 #[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
-        let allocator = TrackAlloc::default();
+        let account = MemoryAccount::default();
+        let allocator = account.allocator();
         let mut field = FieldSamples::new(false, &allocator);
         field
             .timestamps
@@ -1754,7 +1755,7 @@ fn retained_bytes_charges_the_outer_field_arrays_and_releases_them_on_drop() {
         RangeFunction::SumOverTime,
     )
     .unwrap();
-    let allocator = evaluator.fields.allocator().clone();
+    let allocator = evaluator.account.clone();
     let outer = fields
         * (std::mem::size_of::<FieldSamples>()
             + std::mem::size_of::<TrackedVec<Range<usize>>>()
@@ -2693,7 +2694,7 @@ fn offset_overflow_fails_unless_the_sample_is_stale() {
     execution_error(evaluator.push(&chunk(&[(late, vec![Some(1.0)])], 1, 0, true)));
     let scratch = evaluator.bulk_scratch.as_ref().unwrap();
     assert!(scratch.bytes() > 0);
-    let allocator = scratch.timestamps.allocator().clone();
+    let allocator = scratch.account.clone();
     drop(evaluator);
     assert_eq!(allocator.requested_bytes(), 0);
 
@@ -2746,7 +2747,7 @@ fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
     let mut evaluated = Vec::new();
     evaluated.extend(evaluator.push(&chunks[0]).unwrap());
     let scratch = evaluator.bulk_scratch.as_ref().unwrap();
-    let allocator = scratch.timestamps.allocator().clone();
+    let allocator = scratch.account.clone();
     let first = scratch.bytes();
     assert!(first > 0);
 
@@ -2770,6 +2771,231 @@ fn bulk_scratch_charge_tracks_growth_reuse_and_drop() {
     );
     evaluator.finish().unwrap();
     assert_eq!(allocator.requested_bytes(), 0);
+}
+
+fn expected_evaluator_account(evaluator: &RangeEvaluator) -> usize {
+    let fields = &evaluator.fields;
+    let pending = &evaluator.pending;
+    fields.capacity() * size_of::<FieldSamples>()
+        + fields
+            .iter()
+            .map(|field| {
+                field.timestamps.capacity() * size_of::<i64>()
+                    + field
+                        .windows
+                        .as_ref()
+                        .map_or(0, |v| v.capacity() * size_of::<i64>())
+                    + field.values.capacity() * size_of::<f64>()
+                    + field.histograms.capacity() * size_of::<(i64, FloatHistogram)>()
+                    + field.resets.capacity() * size_of::<CounterReset>()
+            })
+            .sum::<usize>()
+        + pending.indices.capacity() * size_of::<usize>()
+        + pending.eval_ts.capacity() * size_of::<i64>()
+        + pending.spans.capacity() * size_of::<TrackedVec<Range<usize>>>()
+        + pending
+            .spans
+            .iter()
+            .map(|v| v.capacity() * size_of::<Range<usize>>())
+            .sum::<usize>()
+        + pending.columns.capacity() * size_of::<TrackedVec<Option<f64>>>()
+        + pending
+            .columns
+            .iter()
+            .map(|v| v.capacity() * size_of::<Option<f64>>())
+            .sum::<usize>()
+        + pending.ends.capacity() * size_of::<usize>()
+        + pending.positioned.capacity() * size_of::<bool>()
+}
+
+fn expected_scratch_account(scratch: &super::BulkScratch) -> usize {
+    scratch.timestamps.capacity() * size_of::<i64>()
+        + scratch.windows.capacity() * size_of::<i64>()
+        + scratch.columns.capacity() * size_of::<TrackedVec<f64>>()
+        + scratch
+            .columns
+            .iter()
+            .map(|v| v.capacity() * size_of::<f64>())
+            .sum::<usize>()
+}
+
+#[test]
+fn evaluator_accounts_survive_thread_handoffs_errors_and_final_drop() {
+    let window = RangeWindow {
+        range_ms: 100,
+        offset_ms: 5,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = probe_evaluator(1, grid(0, 10, 4), window);
+    let main_account = evaluator.account.clone();
+    evaluator
+        .push(&chunk(&[(1, vec![Some(1.0)])], 1, 0, false))
+        .unwrap();
+    let scratch_account = evaluator.bulk_scratch.as_ref().unwrap().account.clone();
+    let observed_main = main_account.clone();
+    let observed_scratch = scratch_account.clone();
+
+    let (evaluator, main_bytes, scratch_bytes) = std::thread::spawn(move || {
+        let main_bytes = evaluator.account.requested_bytes();
+        let scratch_bytes = evaluator
+            .bulk_scratch
+            .as_ref()
+            .unwrap()
+            .account
+            .requested_bytes();
+        assert_eq!(main_bytes, expected_evaluator_account(&evaluator));
+        assert_eq!(
+            scratch_bytes,
+            expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap())
+        );
+        assert!(main_bytes > 0 && scratch_bytes > 0);
+        let mut evaluator = evaluator;
+        let rows: Vec<_> = (2..=50).map(|ts| (ts, vec![Some(ts as f64)])).collect();
+        evaluator.push(&chunk(&rows, 1, 0, false)).unwrap();
+        (evaluator, main_bytes, scratch_bytes)
+    })
+    .join()
+    .unwrap();
+
+    let expected_main = observed_main.requested_bytes();
+    let expected_scratch = observed_scratch.requested_bytes();
+    assert!(expected_main > main_bytes && expected_scratch > scratch_bytes);
+    assert_eq!(expected_main, expected_evaluator_account(&evaluator));
+    assert_eq!(
+        expected_scratch,
+        expected_scratch_account(evaluator.bulk_scratch.as_ref().unwrap())
+    );
+    let evaluator = std::thread::spawn(move || {
+        let mut evaluator = evaluator;
+        assert_eq!(evaluator.account.requested_bytes(), expected_main);
+        assert_eq!(
+            evaluator
+                .bulk_scratch
+                .as_ref()
+                .unwrap()
+                .account
+                .requested_bytes(),
+            expected_scratch
+        );
+        assert!(
+            evaluator
+                .push(&chunk(&[(i64::MAX - 1, vec![Some(3.0)])], 1, 0, true))
+                .is_err()
+        );
+        evaluator
+    })
+    .join()
+    .unwrap();
+    assert!(main_account.requested_bytes() > 0);
+    assert!(scratch_account.requested_bytes() > 0);
+    std::thread::spawn(move || drop(evaluator)).join().unwrap();
+    assert_eq!(main_account.requested_bytes(), 0);
+    assert_eq!(scratch_account.requested_bytes(), 0);
+}
+
+#[test]
+fn evaluated_series_push_publishes_before_handoff() {
+    let input_grid = grid(0, 10, 3);
+    let input = SeriesSchema {
+        fields: raw_schema(1).fields,
+        eval_grid: Some(input_grid.clone()),
+    };
+    let window = RangeWindow {
+        range_ms: 100,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let mut evaluator = RangeEvaluator::try_new(
+        &input,
+        input_grid.clone(),
+        window,
+        RangeFunction::SumOverTime,
+    )
+    .unwrap();
+    let time = GridRange::try_new(input_grid, 0, 3).unwrap();
+    let fields = SeriesFields::try_from_vec(vec![Samples::from_float(Float64Array::from(vec![
+        1.0, 2.0, 3.0,
+    ]))])
+    .unwrap();
+    let series = Series::try_new(&input, metric(0), TimeAxis::Grid(time), fields).unwrap();
+    evaluator.push_series(&series, false).unwrap();
+    let account = evaluator.account.clone();
+    std::thread::spawn(move || {
+        assert_eq!(
+            evaluator.account.requested_bytes(),
+            expected_evaluator_account(&evaluator)
+        );
+        drop(evaluator);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(account.requested_bytes(), 0);
+}
+
+#[test]
+fn evaluator_error_publishes_growth_before_handoff() {
+    let mut evaluator = probe_evaluator(
+        1,
+        grid(0, 10, 2),
+        RangeWindow {
+            range_ms: 10,
+            offset_ms: 5,
+            anchor_ms: None,
+            modifier: None,
+        },
+    );
+    assert!(
+        evaluator
+            .push(&chunk(&[(i64::MAX - 1, vec![Some(1.0)])], 1, 0, true))
+            .is_err()
+    );
+    let main = evaluator.account.clone();
+    let scratch = evaluator.bulk_scratch.as_ref().unwrap().account.clone();
+    std::thread::spawn(move || {
+        assert_eq!(
+            evaluator.account.requested_bytes(),
+            expected_evaluator_account(&evaluator)
+        );
+        let scratch = evaluator.bulk_scratch.as_ref().unwrap();
+        assert_eq!(
+            scratch.account.requested_bytes(),
+            expected_scratch_account(scratch)
+        );
+        assert!(scratch.account.requested_bytes() > 0);
+        drop(evaluator);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(main.requested_bytes(), 0);
+    assert_eq!(scratch.requested_bytes(), 0);
+}
+
+#[test]
+fn evaluator_constructor_publishes_before_a_thread_handoff() {
+    let evaluator = probe_evaluator(
+        4,
+        grid(0, 10, 2),
+        RangeWindow {
+            range_ms: 10,
+            offset_ms: 0,
+            anchor_ms: None,
+            modifier: None,
+        },
+    );
+    let account = evaluator.account.clone();
+    std::thread::spawn(move || {
+        assert_eq!(
+            evaluator.account.requested_bytes(),
+            expected_evaluator_account(&evaluator)
+        );
+        assert!(evaluator.account.requested_bytes() > 0);
+        drop(evaluator);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(account.requested_bytes(), 0);
 }
 
 #[test]
@@ -2875,7 +3101,8 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
                     _ => (i % period) as f64,
                 })
                 .collect();
-            let allocator = TrackAlloc::default();
+            let account = MemoryAccount::default();
+            let allocator = account.allocator();
             let mut scalar = FieldSamples::new(true, &allocator);
             let mut bulk = FieldSamples::new(true, &allocator);
             for field in [&mut scalar, &mut bulk] {

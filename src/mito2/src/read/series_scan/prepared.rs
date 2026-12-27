@@ -26,7 +26,6 @@ use std::time::Instant;
 
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
-use common_memory_manager::TrackedVec;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
@@ -347,7 +346,7 @@ struct PreparedData {
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
     has_large_tag: bool,
-    candidates: Arc<TrackedVec<Candidate>>,
+    candidates: Arc<candidates::CandidateSet>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.
