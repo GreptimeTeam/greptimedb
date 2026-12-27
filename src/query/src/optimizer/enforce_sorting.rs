@@ -147,7 +147,7 @@ mod tests {
             let partitions = partitions.into_iter().map(|p| vec![batch(p)]).collect();
             Arc::new(MemTable::try_new(schema.clone(), partitions).unwrap())
         };
-        // Placed as in `QueryEngineState`, before distribution is enforced.
+        // `QueryEngineState` also runs it before `EnsureRequirements`, which enforces distribution.
         let mut rules = PhysicalOptimizer::new().rules;
         let index = rules
             .iter()
