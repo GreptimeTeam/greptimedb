@@ -22,7 +22,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::error::Result;
 use crate::schedule::scheduler::SchedulerRef;
-use crate::sst::file::{FileMeta, delete_files};
+use crate::sst::file::{FileMeta, delete_files, delete_narthex_artifact};
 use crate::sst::file_ref::FileReferenceManagerRef;
 
 /// A worker to delete files in background.
@@ -159,19 +159,20 @@ impl LocalFilePurger {
         let sst_layer = self.sst_layer.clone();
         let cache_manager = self.cache_manager.clone();
         if let Err(e) = self.scheduler.schedule(Box::pin(async move {
-            let region_dir = sst_layer.build_region_dir(file_meta.region_id);
-            if let Some(dir) = file_meta.narthex_dir(&region_dir) {
+            if let Some((kind, parts)) = file_meta.narthex_kind_and_parts() {
                 if let Some(cache) = &cache_manager {
                     cache.remove_narthex_meta_data(file_meta.file_id).await;
                 }
-                if let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                    for (key, _, _) in
-                        crate::cache::file_cache::IndexKey::narthex_objects(&file_meta, &region_dir)
-                    {
-                        write_cache.remove(key).await;
-                    }
-                }
-                if let Err(error) = sst_layer.delete_narthex_dir(&dir).await {
+                if let Err(error) = delete_narthex_artifact(
+                    file_meta.region_id,
+                    file_meta.file_id,
+                    kind,
+                    Some(parts),
+                    &sst_layer,
+                    &cache_manager,
+                )
+                .await
+                {
                     error!(error; "Failed to delete Narthex artifact {}", file_meta.file_id());
                 }
                 if file_meta.exists_index()
@@ -749,5 +750,99 @@ mod tests {
 
         assert!(!object_store.exists(&path).await.unwrap());
         assert!(!object_store.exists(&index_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_narthex_purge_evicts_write_cache_and_preserves_unmarked() {
+        use common_base::readable_size::ReadableSize;
+
+        use crate::cache::CacheManager;
+        use crate::cache::file_cache::{IndexKey, IndexValue};
+        use crate::manifest::action::RegionMetaActionList;
+        use crate::test_util::TestEnv;
+
+        let env = PurgeTestEnv::new().await;
+        let cache_dir = create_temp_dir("narthex-purge-write-cache");
+        let write_cache = TestEnv::new()
+            .await
+            .create_write_cache_from_path(cache_dir.path().to_str().unwrap(), ReadableSize::mb(8))
+            .await;
+        let file_cache = write_cache.file_cache();
+        let cache = Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(write_cache))
+                .build(),
+        );
+        let purger = Arc::new(LocalFilePurger::new(
+            env.scheduler.clone(),
+            env.layer.clone(),
+            Some(cache),
+        ));
+        let (_, _, edit) = RegionMetaActionList::decode(include_bytes!(
+            "../../../../tests/compatibility/manifest/narthex/delta.json"
+        ))
+        .unwrap()
+        .split_region_change_and_edit();
+
+        let store = env.layer.object_store();
+        let kept_file = edit.files_to_add[0].clone();
+        let abandoned_files = [
+            edit.files_to_add[1].clone(),
+            edit.series_indexes_to_add[0].clone(),
+        ];
+
+        // Populate object storage and write cache for both kept and abandoned artifacts.
+        let mut kept_entries = Vec::new();
+        for (key, path, _) in
+            IndexKey::narthex_objects(&kept_file, &env.layer.build_region_dir(kept_file.region_id))
+        {
+            store.write(&path, vec![9u8; 16]).await.unwrap();
+            file_cache
+                .local_store()
+                .write(&file_cache.cache_file_path(key), vec![9u8; 16])
+                .await
+                .unwrap();
+            file_cache.put(key, IndexValue::new(16)).await;
+            kept_entries.push((key, path));
+        }
+
+        let mut abandoned_entries = Vec::new();
+        for file in &abandoned_files {
+            for (key, path, _) in
+                IndexKey::narthex_objects(file, &env.layer.build_region_dir(file.region_id))
+            {
+                store.write(&path, vec![7u8; 16]).await.unwrap();
+                file_cache
+                    .local_store()
+                    .write(&file_cache.cache_file_path(key), vec![7u8; 16])
+                    .await
+                    .unwrap();
+                file_cache.put(key, IndexValue::new(16)).await;
+                abandoned_entries.push((key, path));
+            }
+        }
+
+        // Dropping a handle that was not marked deleted keeps its files and write-cache entries.
+        let kept_handle = FileHandle::new(kept_file, purger.clone());
+        drop(kept_handle);
+
+        for file in abandoned_files {
+            let handle = FileHandle::new(file, purger.clone());
+            handle.mark_deleted();
+            drop(handle);
+        }
+
+        env.wait_for_purges().await;
+        file_cache.run_pending_tasks().await;
+
+        for (key, path) in kept_entries {
+            assert!(store.exists(&path).await.unwrap());
+            assert!(file_cache.contains_key(&key));
+        }
+        for (key, path) in abandoned_entries {
+            assert!(!store.exists(&path).await.unwrap());
+            assert!(!file_cache.contains_key(&key));
+        }
+        env.scheduler.stop(true).await.unwrap();
     }
 }

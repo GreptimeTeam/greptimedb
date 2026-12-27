@@ -624,17 +624,21 @@ impl FileMeta {
         }
     }
 
-    /// Resolves a Narthex artifact directory against the physical owner's region.
-    pub(crate) fn narthex_dir(&self, region_dir: &str) -> Option<String> {
-        match self.format {
+    /// Returns the Narthex artifact kind and finalized part count, or `None` for Parquet.
+    pub(crate) fn narthex_kind_and_parts(&self) -> Option<(NarthexFileKind, usize)> {
+        match &self.format {
             FileFormat::Parquet => None,
-            FileFormat::NarthexSamples(_) => {
-                Some(location::narthex_samples_dir(region_dir, self.file_id))
-            }
-            FileFormat::NarthexSeriesIndex(_) => {
-                Some(location::narthex_series_index_dir(region_dir, self.file_id))
+            FileFormat::NarthexSamples(meta) => Some((NarthexFileKind::Samples, meta.parts.len())),
+            FileFormat::NarthexSeriesIndex(meta) => {
+                Some((NarthexFileKind::SeriesIndex, meta.parts.len()))
             }
         }
+    }
+
+    /// Resolves a Narthex artifact directory against the physical owner's region.
+    pub(crate) fn narthex_dir(&self, region_dir: &str) -> Option<String> {
+        self.narthex_kind_and_parts()
+            .map(|(kind, _)| kind.dir(region_dir, self.file_id))
     }
 
     /// Returns part paths and sizes in part-ID order for the physical owner's directory.
@@ -1384,17 +1388,68 @@ pub async fn delete_files(
     Ok(())
 }
 
+/// Removes an exclusively owned Narthex artifact from the write cache and object storage.
+///
+/// Evicts numbered write-cache entries when `part_count` is known, then recursively deletes the
+/// artifact directory for `kind`. Partial uploads without finalized metadata pass `None` and
+/// still remove the directory from object storage.
+pub(crate) async fn delete_narthex_artifact(
+    region_id: RegionId,
+    file_id: FileId,
+    kind: NarthexFileKind,
+    part_count: Option<usize>,
+    access_layer: &AccessLayerRef,
+    cache_manager: &Option<CacheManagerRef>,
+) -> crate::error::Result<()> {
+    if let Some(parts) = part_count
+        && let Some(write_cache) = cache_manager.as_ref().and_then(|c| c.write_cache())
+    {
+        for part in 0..u32::try_from(parts).unwrap_or(u32::MAX) {
+            write_cache
+                .remove(IndexKey::new(region_id, file_id, kind.part_file_type(part)))
+                .await;
+        }
+    }
+    let region_dir = access_layer.build_region_dir(region_id);
+    let dir = kind.dir(&region_dir, file_id);
+    access_layer.delete_narthex_dir(&dir).await
+}
+
 #[derive(Clone, Copy)]
 enum UncommittedFile {
-    Parquet { index_version: u64, has_index: bool },
-    Narthex { kind: NarthexFileKind, parts: usize },
+    Parquet {
+        index_version: u64,
+        has_index: bool,
+    },
+    Narthex {
+        kind: NarthexFileKind,
+        parts: Option<usize>,
+    },
 }
 
 /// The type of Narthex output registered before its manifest metadata is available.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NarthexFileKind {
     Samples,
     SeriesIndex,
+}
+
+impl NarthexFileKind {
+    /// Resolves the artifact directory for `file_id` under `region_dir`.
+    pub(crate) fn dir(self, region_dir: &str, file_id: FileId) -> String {
+        match self {
+            Self::Samples => location::narthex_samples_dir(region_dir, file_id),
+            Self::SeriesIndex => location::narthex_series_index_dir(region_dir, file_id),
+        }
+    }
+
+    /// Returns the write-cache [`FileType`] for numbered part `part`.
+    pub(crate) fn part_file_type(self, part: u32) -> FileType {
+        match self {
+            Self::Samples => FileType::Samples(part),
+            Self::SeriesIndex => FileType::Series(part),
+        }
+    }
 }
 
 /// Tracks SSTs from creation until their manifest edit is committed.
@@ -1423,7 +1478,7 @@ impl SstWriteGuard for UncommittedSsts {
     ) -> crate::error::Result<()> {
         self.files.lock().unwrap().insert(
             file_id.file_id(),
-            UncommittedFile::Narthex { kind, parts: 0 },
+            UncommittedFile::Narthex { kind, parts: None },
         );
         Ok(())
     }
@@ -1467,11 +1522,11 @@ impl UncommittedSsts {
                     },
                     FileFormat::NarthexSamples(samples) => UncommittedFile::Narthex {
                         kind: NarthexFileKind::Samples,
-                        parts: samples.parts.len(),
+                        parts: Some(samples.parts.len()),
                     },
                     FileFormat::NarthexSeriesIndex(index) => UncommittedFile::Narthex {
                         kind: NarthexFileKind::SeriesIndex,
-                        parts: index.parts.len(),
+                        parts: Some(index.parts.len()),
                     },
                 },
             );
@@ -1484,7 +1539,7 @@ impl UncommittedSsts {
             self.files.lock().unwrap().insert(
                 file.file_id,
                 UncommittedFile::Narthex {
-                    parts: index.parts.len(),
+                    parts: Some(index.parts.len()),
                     kind: NarthexFileKind::SeriesIndex,
                 },
             );
@@ -1555,66 +1610,46 @@ impl UncommittedSsts {
         let mut delete_index = false;
         let mut file_ids = Vec::new();
         let mut failure = None;
-        let region_dir = self.access_layer.build_region_dir(self.region_id);
         for (id, file) in files {
-            let dir = match file {
+            match file {
                 UncommittedFile::Parquet {
                     index_version,
                     has_index,
                 } => {
                     file_ids.push((id, index_version));
                     delete_index |= has_index;
-                    continue;
                 }
                 UncommittedFile::Narthex { kind, parts } => {
-                    if let Some(cache) = self.cache_manager.as_ref().and_then(|c| c.write_cache()) {
-                        for part in 0..parts as u32 {
-                            let file_type = match kind {
-                                NarthexFileKind::Samples => FileType::Samples(part),
-                                NarthexFileKind::SeriesIndex => FileType::Series(part),
-                            };
-                            cache
-                                .remove(IndexKey::new(self.region_id, id, file_type))
-                                .await;
-                        }
+                    if matches!(kind, NarthexFileKind::SeriesIndex)
+                        && let Some(record) = self.series_index_records.lock().unwrap().remove(&id)
+                    {
+                        // A record that outlived the file it names would let a retry publish
+                        // a missing object.
+                        record.clear();
                     }
-                    match kind {
-                        NarthexFileKind::Samples => {
-                            // The samples writer may have created its sidecar before the
-                            // index metadata reached the caller, so cleanup always covers
-                            // the initial Puffin of an uncommitted samples file.
-                            let index_id =
-                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
-                            if let Err(error) = self.access_layer.delete_index(index_id).await {
-                                failure = Some(error);
-                            }
-                            location::narthex_samples_dir(&region_dir, id)
-                        }
-                        NarthexFileKind::SeriesIndex => {
-                            // A record that outlived the file it names would let a retry publish
-                            // a missing object.
-                            if let Some(record) =
-                                self.series_index_records.lock().unwrap().remove(&id)
-                            {
-                                record.clear();
-                            }
-                            // Cancellation can leave the initial Puffin before its metadata is returned.
-                            let index_id =
-                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
-                            if let Err(error) = self.access_layer.delete_index(index_id).await {
-                                failure = Some(error);
-                            }
-                            location::narthex_series_index_dir(&region_dir, id)
-                        }
+                    // Cancellation can leave the initial Puffin sidecar before its metadata
+                    // reaches the caller, so cleanup always covers version 0.
+                    let index_id = RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                    if let Err(error) = self.access_layer.delete_index(index_id).await {
+                        failure = Some(error);
+                    }
+                    if let Err(error) = delete_narthex_artifact(
+                        self.region_id,
+                        id,
+                        kind,
+                        parts,
+                        &self.access_layer,
+                        &self.cache_manager,
+                    )
+                    .await
+                    {
+                        debug!(
+                            "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
+                            self.region_id
+                        );
+                        failure = Some(error);
                     }
                 }
-            };
-            if let Err(error) = self.access_layer.delete_narthex_dir(&dir).await {
-                debug!(
-                    "Failed to clean uncommitted Narthex artifact {id} for region {}: {error}",
-                    self.region_id
-                );
-                failure = Some(error);
             }
         }
         if !file_ids.is_empty() {
@@ -2523,5 +2558,163 @@ mod tests {
         };
         assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
         assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
+    }
+
+    #[tokio::test]
+    async fn test_uncommitted_narthex_cleanup_and_disarm() {
+        use common_test_util::temp_dir::create_temp_dir;
+
+        use crate::access_layer::AccessLayer;
+        use crate::cache::CacheManager;
+        use crate::cache::file_cache::IndexValue;
+        use crate::test_util::TestEnv;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let cache_dir = create_temp_dir("uncommitted-narthex-cache");
+        let write_cache = env
+            .create_write_cache_from_path(cache_dir.path().to_str().unwrap(), ReadableSize::mb(8))
+            .await;
+        let file_cache = write_cache.file_cache();
+        let cache = Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(write_cache))
+                .build(),
+        );
+        let layer = Arc::new(AccessLayer::new(
+            "narthex_cleanup",
+            PathType::Bare,
+            store.clone(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        ));
+        let region_id = RegionId::new(42, 1);
+        let region_dir = layer.build_region_dir(region_id);
+
+        // Finalized samples and series index are evicted from write cache and object storage.
+        let samples_id = FileId::random();
+        let series_id = FileId::random();
+        let samples_dir = NarthexFileKind::Samples.dir(&region_dir, samples_id);
+        let series_dir = NarthexFileKind::SeriesIndex.dir(&region_dir, series_id);
+        let samples_parts = [
+            location::narthex_part_path(&samples_dir, 0, "samples"),
+            location::narthex_part_path(&samples_dir, 1, "samples"),
+        ];
+        let series_parts = [
+            location::narthex_part_path(&series_dir, 0, "series"),
+            location::narthex_part_path(&series_dir, 1, "series"),
+        ];
+        for (part, path) in samples_parts.iter().enumerate() {
+            store.write(path, vec![1u8; 16]).await.unwrap();
+            let key = IndexKey::new(region_id, samples_id, FileType::Samples(part as u32));
+            file_cache
+                .local_store()
+                .write(&file_cache.cache_file_path(key), vec![1u8; 16])
+                .await
+                .unwrap();
+            file_cache.put(key, IndexValue::new(16)).await;
+        }
+        for (part, path) in series_parts.iter().enumerate() {
+            store.write(path, vec![2u8; 24]).await.unwrap();
+            let key = IndexKey::new(region_id, series_id, FileType::Series(part as u32));
+            file_cache
+                .local_store()
+                .write(&file_cache.cache_file_path(key), vec![2u8; 24])
+                .await
+                .unwrap();
+            file_cache.put(key, IndexValue::new(24)).await;
+        }
+
+        // Partial uploads registered before finalization have no part count yet.
+        let partial_samples_id = FileId::random();
+        let partial_samples_dir = NarthexFileKind::Samples.dir(&region_dir, partial_samples_id);
+        let partial_samples_part = location::narthex_part_path(&partial_samples_dir, 0, "samples");
+        store
+            .write(&partial_samples_part, vec![3u8; 8])
+            .await
+            .unwrap();
+
+        let uncommitted = UncommittedSsts::new(region_id, layer.clone(), Some(cache.clone()));
+        uncommitted
+            .before_create_narthex(
+                RegionFileId::new(region_id, partial_samples_id),
+                NarthexFileKind::Samples,
+            )
+            .await
+            .unwrap();
+        uncommitted.track(&[SstInfo {
+            file_id: samples_id,
+            format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
+                parts: smallvec::smallvec![
+                    NarthexSamplePartMeta {
+                        file_size: 16,
+                        tail_size: 4,
+                    },
+                    NarthexSamplePartMeta {
+                        file_size: 16,
+                        tail_size: 4,
+                    },
+                ],
+            })),
+            ..Default::default()
+        }]);
+        uncommitted.track_series_index(&FileMeta {
+            region_id,
+            file_id: series_id,
+            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+                catalog_tail_size: 8,
+                parts: smallvec::smallvec![
+                    NarthexPartMeta { file_size: 24 },
+                    NarthexPartMeta { file_size: 24 },
+                ],
+            })),
+            ..Default::default()
+        });
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        file_cache.run_pending_tasks().await;
+
+        for (part, path) in samples_parts.iter().enumerate() {
+            assert!(!store.exists(path).await.unwrap());
+            let key = IndexKey::new(region_id, samples_id, FileType::Samples(part as u32));
+            assert!(!file_cache.contains_key(&key));
+        }
+        for (part, path) in series_parts.iter().enumerate() {
+            assert!(!store.exists(path).await.unwrap());
+            let key = IndexKey::new(region_id, series_id, FileType::Series(part as u32));
+            assert!(!file_cache.contains_key(&key));
+        }
+        assert!(!store.exists(&partial_samples_part).await.unwrap());
+        assert!(!store.exists(&partial_samples_dir).await.unwrap());
+
+        // Outputs survive cleanup once disarmed (manifest update succeeded or may have persisted).
+        let kept_id = FileId::random();
+        let kept_dir = NarthexFileKind::SeriesIndex.dir(&region_dir, kept_id);
+        let kept_part = location::narthex_part_path(&kept_dir, 0, "series");
+        store.write(&kept_part, vec![4u8; 32]).await.unwrap();
+        let kept_key = IndexKey::new(region_id, kept_id, FileType::Series(0));
+        file_cache
+            .local_store()
+            .write(&file_cache.cache_file_path(kept_key), vec![4u8; 32])
+            .await
+            .unwrap();
+        file_cache.put(kept_key, IndexValue::new(32)).await;
+
+        let kept = UncommittedSsts::new(region_id, layer.clone(), Some(cache));
+        kept.track_series_index(&FileMeta {
+            region_id,
+            file_id: kept_id,
+            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
+                catalog_tail_size: 8,
+                parts: smallvec::smallvec![NarthexPartMeta { file_size: 32 }],
+            })),
+            ..Default::default()
+        });
+        kept.disarm_cleanup();
+        kept.cleanup_for_test().await.unwrap();
+        file_cache.run_pending_tasks().await;
+
+        assert!(store.exists(&kept_part).await.unwrap());
+        assert!(file_cache.contains_key(&kept_key));
     }
 }
