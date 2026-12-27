@@ -161,7 +161,7 @@ pub(crate) fn trigger_index_background_download(
             file_id.file_id(),
             FileType::Puffin(file_id.version),
         );
-        let remote_path = path_factory.build_index_file_path(file_id.file_id);
+        let remote_path = path_factory.build_index_file_path_with_version(*file_id);
         file_cache.maybe_download_background(
             index_key,
             remote_path,
@@ -5449,5 +5449,61 @@ mod tests {
             scheduler.on_task_stopped(region_id, building_file_id);
             assert!(!scheduler.region_status.contains_key(&region_id));
         }
+    }
+
+    #[tokio::test]
+    async fn test_background_download_fetches_the_versioned_index() {
+        let local = common_test_util::temp_dir::create_temp_dir("");
+        let file_cache = Arc::new(crate::cache::file_cache::FileCache::new(
+            crate::cache::test_util::new_fs_store(local.path().to_str().unwrap()),
+            ReadableSize::mb(16),
+            None,
+            None,
+            true,
+        ));
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let path_factory = RegionFilePathFactory::new(
+            "table".to_string(),
+            store_api::region_request::PathType::Bare,
+        );
+        let index_id =
+            RegionIndexId::new(RegionFileId::new(RegionId::new(1, 1), FileId::random()), 2);
+        let v0 = vec![0u8; 64];
+        let v2 = vec![2u8; 32];
+        store
+            .write(&path_factory.build_index_file_path(index_id.file_id), v0)
+            .await
+            .unwrap();
+        store
+            .write(
+                &path_factory.build_index_file_path_with_version(index_id),
+                v2.clone(),
+            )
+            .await
+            .unwrap();
+
+        trigger_index_background_download(
+            Some(&file_cache),
+            &index_id,
+            Some(v2.len() as u64),
+            &path_factory,
+            &store,
+        );
+        let key = IndexKey::new(
+            index_id.region_id(),
+            index_id.file_id(),
+            FileType::Puffin(2),
+        );
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(reader) = file_cache.reader(key).await {
+                    break reader;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(v2, reader.read(..).await.unwrap().to_vec());
     }
 }
