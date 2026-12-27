@@ -597,15 +597,7 @@ impl ScanRegion {
             if handle.file_id() != slot.region_file_id || handle.level() != slot.level {
                 return None;
             }
-            if !file_in_range(handle, &time_range) {
-                continue;
-            }
-            let meta = handle.meta_ref();
-            let selected = match (sst_min_sequence, meta.sequence) {
-                (Some(min_sequence), Some(file_sequence)) => file_sequence > min_sequence,
-                (Some(_), None) | (None, _) => true,
-            };
-            if selected {
+            if file_matches_sst_filter(handle, &time_range, sst_min_sequence) {
                 files.push(handle.clone());
             }
         }
@@ -1296,6 +1288,19 @@ pub(crate) fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bo
     let (start, end) = file.time_range();
     let file_ts_range = TimestampRange::new_inclusive(Some(start), Some(end));
     file_ts_range.intersects(predicate)
+}
+
+fn file_matches_sst_filter(
+    file: &FileHandle,
+    time_range: &TimestampRange,
+    sst_min_sequence: Option<NonZeroU64>,
+) -> bool {
+    file_in_range(file, time_range)
+        && match (sst_min_sequence, file.meta_ref().sequence) {
+            (Some(min_sequence), Some(file_sequence)) => file_sequence > min_sequence,
+            // A missing file sequence is treated as newer than the SST pruning hint.
+            (Some(_), None) | (None, _) => true,
+        }
 }
 
 /// Whether the scan request leaves the source rows visible before predicates.
@@ -2732,18 +2737,12 @@ pub(crate) fn exact_sequence_range(
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
-        .filter(|file| file_in_range(file, &time_range))
+        .filter(|file| file_matches_sst_filter(file, &time_range, sst_min_sequence))
     {
         let meta = file.meta_ref();
-        let selected = (!request.exact_sequence_range
-            || min.is_none_or(|min| meta.sequence.is_none_or(|sequence| sequence.get() > min)))
-            && match (sst_min_sequence, meta.sequence) {
-                (Some(min_sequence), Some(file_sequence)) => file_sequence > min_sequence,
-                // A missing file sequence is treated as newer than the SST
-                // pruning hint, matching scan input construction.
-                (Some(_), None) | (None, _) => true,
-            };
-        if !selected {
+        if request.exact_sequence_range
+            && !min.is_none_or(|min| meta.sequence.is_none_or(|sequence| sequence.get() > min))
+        {
             continue;
         }
 
@@ -5329,6 +5328,137 @@ mod tests {
         .unwrap();
         assert!(skipped.files.is_empty());
         assert!(skipped.json_path_directory.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_read_scan_region_json2_directory_matches_ordinary_file_selection() {
+        use crate::sst::file::RegionFileId;
+        use store_api::storage::FileId;
+
+        let metadata = json2_scan_metadata();
+        let files = [
+            (0, 100, Some(9), true),
+            (100, 200, Some(10), true),
+            (200, 300, Some(11), true),
+            (100, 200, None, true),
+            (100, 200, Some(11), false),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (start, end, sequence, candidate))| {
+            (
+                FileMeta {
+                    region_id: metadata.region_id,
+                    file_id: FileId::random(),
+                    level: (index % 2) as _,
+                    time_range: (
+                        Timestamp::new_millisecond(start),
+                        Timestamp::new_millisecond(end),
+                    ),
+                    sequence: sequence.and_then(NonZeroU64::new),
+                    ..Default::default()
+                },
+                candidate,
+            )
+        })
+        .collect::<Vec<_>>();
+        let version = json2_scan_version(
+            &metadata,
+            files.iter().map(|(file, _)| file.clone()).collect(),
+            true,
+            false,
+        )
+        .await;
+        let directory = version.ssts.json_path_directory();
+        let column = metadata.column_by_name("j").unwrap();
+        for ordinal in 0..files.len() as u32 {
+            let slot = directory.file_slot(ordinal).unwrap();
+            let (_, candidate) = files
+                .iter()
+                .find(|(file, _)| {
+                    RegionFileId::new(file.region_id, file.file_id) == slot.region_file_id
+                })
+                .unwrap();
+            directory.seed_covered_for_test(ordinal, column);
+            if *candidate {
+                directory.seed_present_for_test(ordinal, column, &["p", "x"]);
+            }
+        }
+        let ids = |indexes: &[usize]| {
+            indexes
+                .iter()
+                .map(|&index| RegionFileId::new(metadata.region_id, files[index].0.file_id))
+                .collect::<HashSet<_>>()
+        };
+        let file_ids = |handles: &[FileHandle]| {
+            handles
+                .iter()
+                .map(FileHandle::file_id)
+                .collect::<HashSet<_>>()
+        };
+        let candidates = ids(&[0, 1, 2, 3]);
+        let env = SchedulerEnv::new().await;
+        for (time_filters, min_sequence, ordinary_ids, expected) in [
+            (vec![], None, vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3]),
+            (vec![], Some(0), vec![0, 1, 2, 3, 4], vec![0, 1, 2, 3]),
+            (vec![], Some(10), vec![2, 3, 4], vec![2, 3]),
+            (
+                vec![col("ts").gt_eq(ts_lit(100))],
+                None,
+                vec![0, 1, 2, 3, 4],
+                vec![0, 1, 2, 3],
+            ),
+            (
+                vec![col("ts").gt(ts_lit(100))],
+                None,
+                vec![1, 2, 3, 4],
+                vec![1, 2, 3],
+            ),
+            (vec![col("ts").lt(ts_lit(100))], None, vec![0], vec![0]),
+            (
+                vec![col("ts").eq(ts_lit(100))],
+                None,
+                vec![0, 1, 3, 4],
+                vec![0, 1, 3],
+            ),
+            (
+                vec![col("ts").gt_eq(ts_lit(100)), col("ts").lt(ts_lit(201))],
+                Some(10),
+                vec![2, 3, 4],
+                vec![2, 3],
+            ),
+            (vec![col("ts").gt_eq(ts_lit(301))], Some(10), vec![], vec![]),
+            (vec![], Some(u64::MAX), vec![3], vec![3]),
+        ] {
+            let request = ScanRequest {
+                filters: std::iter::once(json_get_eq("p.x", 1))
+                    .chain(time_filters)
+                    .collect(),
+                sst_min_sequence: min_sequence,
+                ..Default::default()
+            };
+            let (ordinary, sequence_range) = exact_sequence_range(&request, &version).unwrap();
+            assert!(sequence_range.is_none());
+            let ordinary = file_ids(&ordinary);
+            assert_eq!(ids(&ordinary_ids), ordinary, "request: {request:?}");
+            let expected = ids(&expected);
+            assert_eq!(
+                expected,
+                ordinary.intersection(&candidates).copied().collect(),
+                "request: {request:?}"
+            );
+            let input = ScanRegion::new(
+                version.clone(),
+                env.access_layer.clone(),
+                request.clone(),
+                CacheStrategy::Disabled,
+            )
+            .scan_input()
+            .await
+            .unwrap();
+            assert!(input.json_path_directory.is_some(), "request: {request:?}");
+            assert_eq!(expected, file_ids(&input.files), "request: {request:?}");
+        }
     }
 
     #[tokio::test]
