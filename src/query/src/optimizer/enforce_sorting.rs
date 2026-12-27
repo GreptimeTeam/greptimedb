@@ -31,6 +31,7 @@ use datafusion::physical_optimizer::enforce_sorting::{
     PlanWithCorrespondingCoalescePartitions, PlanWithCorrespondingSort, ensure_sorting,
     parallelize_sorts, replace_with_partial_sort,
 };
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -93,17 +94,22 @@ impl PhysicalOptimizerRule for EnforceSorting {
     }
 }
 
-/// Turns a sort over several partitions into a sort per partition under a
-/// [`SortPreservingMergeExec`] with the same fetch.
+/// Turns a top-k over several partitions into a top-k per partition, merged
+/// and limited to the same fetch.
 ///
 /// This rule runs before distribution is enforced. The sort pushdown drops
-/// the single-partition requirement of a sort it removes or replaces, so
-/// without the explicit merge an inner `ORDER BY .. LIMIT` under an outer
-/// sort would keep its rows per partition.
+/// the single-partition requirement of a sort it removes or replaces, so the
+/// fetch would apply per partition. The limit keeps the merge too:
+/// `EnsureRequirements` removes a [`SortPreservingMergeExec`] whose order the
+/// parent does not need, fetch included, but stops at a limit.
+/// `LimitPushdown` later folds the limit into the merge.
 fn merge_sort_partitions(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(sort) = plan.downcast_ref::<SortExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(fetch) = sort.fetch() else {
         return Ok(Transformed::no(plan));
     };
     if sort.preserve_partitioning() || sort.input().output_partitioning().partition_count() <= 1 {
@@ -113,8 +119,10 @@ fn merge_sort_partitions(
         sort.expr().clone(),
         Arc::new(sort.clone().with_preserve_partitioning(true)),
     )
-    .with_fetch(sort.fetch());
-    Ok(Transformed::yes(Arc::new(merge)))
+    .with_fetch(Some(fetch));
+    let mut limit = GlobalLimitExec::new(Arc::new(merge), 0, Some(fetch));
+    limit.set_required_ordering(Some(sort.expr().clone()));
+    Ok(Transformed::yes(Arc::new(limit)))
 }
 
 #[cfg(test)]
@@ -152,8 +160,6 @@ mod tests {
             .with_physical_optimizer_rules(rules)
             .build();
         let ctx = SessionContext::new_with_state(state);
-        ctx.register_table("a", table(vec![vec![10, 40]])).unwrap();
-        ctx.register_table("b", table(vec![vec![30, 20]])).unwrap();
         ctx.register_table("two", table(vec![vec![10, 40], vec![30, 20]]))
             .unwrap();
 
@@ -163,12 +169,12 @@ mod tests {
                 vec![20, 10],
             ),
             (
-                "SELECT v FROM (SELECT v FROM (SELECT v FROM a UNION ALL SELECT v FROM b) u ORDER BY v LIMIT 2) s ORDER BY v DESC",
-                vec![20, 10],
-            ),
-            (
                 "SELECT v FROM (SELECT v FROM two ORDER BY v DESC LIMIT 3) s ORDER BY v LIMIT 1",
                 vec![20],
+            ),
+            (
+                "SELECT CAST(sum(v) AS INT) FROM (SELECT v FROM two ORDER BY v LIMIT 2) s",
+                vec![30],
             ),
         ] {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
