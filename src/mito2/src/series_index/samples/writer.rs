@@ -1207,7 +1207,8 @@ impl SamplesWriter {
         if self.leaves.is_empty() {
             return Ok(());
         }
-        if !self.times.encoded.is_empty() {
+        let shared_bytes = self.times.encoded.len() as u32;
+        if shared_bytes > 0 {
             for block in self.leaves.iter_mut().flatten() {
                 let offset = &mut block.columns[0].payload.offset;
                 if *offset >= SharedTimes::PENDING {
@@ -1271,6 +1272,7 @@ impl SamplesWriter {
             payload_end,
             key_end,
             logical_key_end,
+            shared_bytes,
         });
         self.group_rows = 0;
         self.group_blocks = 0;

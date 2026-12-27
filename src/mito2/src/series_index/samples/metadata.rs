@@ -324,6 +324,8 @@ pub(super) struct Areas {
     pub payload_start: u64,
     /// End of the column payload area and start of the key area.
     pub payload_end: u64,
+    /// Start of the shared timestamps, which end the payload area. `None` when unknown.
+    pub shared_start: Option<u64>,
     /// The key area every block descriptor references.
     pub keys: KeyArea,
     /// Start of the metadata area, which is the end of the key area.
@@ -761,11 +763,20 @@ impl Page {
                     blocks.push(block);
                 }
                 // A query may select a block without the blocks its timestamps would overlap.
+                let shared_start = areas.shared_start.unwrap_or(end);
+                let valid_time = |block: &Block| {
+                    let time = &block.columns[0].payload;
+                    if block.shares_time() {
+                        time.offset >= shared_start
+                    } else {
+                        areas.shared_start.is_none()
+                            || time.offset + u64::from(time.stored)
+                                == block.columns[1].payload.offset
+                    }
+                };
                 require(
-                    blocks
-                        .iter()
-                        .all(|b| !b.shares_time() || b.columns[0].payload.offset >= end),
-                    "shared sample timestamps overlap other columns",
+                    end <= shared_start && blocks.iter().all(valid_time),
+                    "sample timestamps overlap other columns",
                 )?;
                 Self::Leaf(blocks)
             }
@@ -817,6 +828,9 @@ pub(crate) struct Group {
     pub payload_end: u64,
     pub key_end: u64,
     pub logical_key_end: u64,
+    /// Bytes of shared timestamps before `payload_end`. Zero if there are none, and in files
+    /// that do not record it.
+    pub shared_bytes: u32,
 }
 impl Group {
     pub fn keys(&self) -> KeyArea {
@@ -831,6 +845,8 @@ impl Group {
         Areas {
             payload_start: self.start,
             payload_end: self.payload_end,
+            shared_start: (self.shared_bytes > 0)
+                .then(|| self.payload_end - u64::from(self.shared_bytes)),
             keys: self.keys(),
             metadata_start: self.key_end,
         }
@@ -838,6 +854,9 @@ impl Group {
 
     fn encode(&self, out: &mut Vec<u8>) {
         self.root.encode(out);
+        // The reserved field of the root reference.
+        let reserved = out.len() - 4;
+        out[reserved..].copy_from_slice(&self.shared_bytes.to_le_bytes());
         put_u32(out, self.depth);
         for value in [
             self.payload_end,
@@ -949,7 +968,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         },
     };
     root.bounds.validate()?;
-    require(u32_at(60) == 0, "nonzero sample payload reserved field")?;
+    let shared_bytes = u32_at(60);
     if root.payload.encoding != 1 || root.payload.compression > 1 {
         return Err(unsupported("samples metadata codec"));
     }
@@ -965,6 +984,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
             && rows >= blocks
             && blocks > 0
             && start < payload_end
+            && u64::from(shared_bytes) < payload_end - start
             && ((payload_end < key_end && payload_end < logical_key_end)
                 || (payload_end == key_end && payload_end == logical_key_end))
             && next <= end,
@@ -980,6 +1000,7 @@ fn decode_group(entry: &[u8; GROUP_BYTES], start: u64, end: u64) -> Result<Group
         payload_end,
         key_end,
         logical_key_end,
+        shared_bytes,
     })
 }
 

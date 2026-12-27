@@ -35,6 +35,10 @@ Region manifest
 | Payload end, stored key end, logical key end | 8 each |
 | Row count, block or run count | 8 each |
 
+The reserved field of the root payload reference holds the length of the shared
+timestamps that end at the payload end. It is zero when the group has none, and
+in older files.
+
 The reader fetches `[file_size - tail_size, file_size)` in one range read per
 part. The three tail sections supply the schema, layout, and pruning bounds.
 Part copies preserve the immutable file ID and byte contents.

@@ -3632,7 +3632,50 @@ async fn shared_timestamps_cannot_refer_to_other_columns() {
     let reader = format.reader(store, handle).await.unwrap();
     let result = reader.read(request).unwrap().try_collect::<Vec<_>>().await;
     let error = result.map(|b| collect_rows(&b)).unwrap_err().to_string();
-    assert!(error.contains("shared sample timestamps"), "{error}");
+    assert!(error.contains("sample timestamps overlap"), "{error}");
+}
+
+/// The blocks of other pages are not known when a page is decoded.
+#[rstest::rstest]
+#[case(0, 1)]
+#[case(1, 0)]
+#[tokio::test]
+async fn timestamps_cannot_refer_to_blocks_of_other_pages(
+    #[case] page: usize,
+    #[case] other: usize,
+) {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat {
+        page_bytes: 1024,
+        ..Default::default()
+    };
+    let rows = scraped_rows(20, 2, 32);
+    let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let manifest = manifest(&store, &handle).await;
+    let bytes = store.read(&sample_part_path(&handle, 0)).await.unwrap();
+    let bytes = bytes.to_vec();
+    let [group]: [Group; 1] = part_groups(&bytes).try_into().unwrap();
+    let load = |page: &metadata::PageReference, depth| {
+        let start = page.payload.offset as usize;
+        let stored = &bytes[start..start + page.payload.stored as usize];
+        let decoded = page.payload.unpack(stored).unwrap();
+        Page::decode(&decoded, page, depth, group.areas(), &manifest).unwrap()
+    };
+    let Page::Internal(pages) = load(&group.root, 2) else {
+        panic!("expected several leaves")
+    };
+    let (Page::Leaf(mut blocks), Page::Leaf(others)) =
+        (load(&pages[page], 1), load(&pages[other], 1))
+    else {
+        panic!()
+    };
+    blocks[0].columns[0].payload.offset = others[0].columns[1].payload.offset;
+    let encoded = Page::Leaf(blocks).encode();
+    let error = Page::decode(&encoded, &pages[page], 1, group.areas(), &manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("sample timestamps overlap"), "{error}");
 }
 
 /// Rows of `series` series with incompressible values that use `targets` different irregular
