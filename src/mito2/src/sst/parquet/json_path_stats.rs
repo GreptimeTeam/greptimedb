@@ -52,6 +52,42 @@ const ROOT: u32 = 0;
 /// Version of the encoded payload.
 const FORMAT_VERSION: u8 = 2;
 
+/// Maximum encoded footer value, including its checksum; not a resident-memory limit.
+const MAX_ENCODED_SIZE: usize = 256 * 1024;
+// These upper bounds include commas, the largest encoded IDs/row count, and the checksum.
+const BASE_SIZE: usize = 70;
+const NODE_SIZE: usize = 35;
+const GROUP_SIZE: usize = 53;
+const ID_SIZE: usize = 11;
+
+fn charge(size: &mut usize, bytes: usize) -> bool {
+    match size.checked_add(bytes) {
+        Some(total) if total <= MAX_ENCODED_SIZE => {
+            *size = total;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn escaped_len(segment: &str) -> usize {
+    if segment.len() > MAX_ENCODED_SIZE {
+        return MAX_ENCODED_SIZE + 1;
+    }
+    let mut len = 0usize;
+    for byte in segment.bytes() {
+        len = len.saturating_add(match byte {
+            b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        });
+        if len > MAX_ENCODED_SIZE {
+            break;
+        }
+    }
+    len
+}
+
 /// Child name of the Variant metadata part.
 const VARIANT_METADATA_FIELD: &str = "metadata";
 
@@ -78,10 +114,11 @@ pub(crate) struct PathStatsBuilder {
     current: GroupPaths,
     /// Completed row groups, in file order.
     groups: Vec<EncodedGroup>,
+    encoded_size: usize,
     /// Set when the first batch has no JSON2 column, which no later batch can change.
     disabled: bool,
-    /// Set when the statistics must be dropped: the schema changed, or a root column could not be
-    /// registered.
+    /// Set when the statistics must be dropped: the schema changed, a root column could not be
+    /// registered, or the size limit was exceeded.
     dropped: bool,
 }
 
@@ -96,6 +133,7 @@ impl PathStatsBuilder {
             columns: Vec::new(),
             current: GroupPaths::default(),
             groups: Vec::new(),
+            encoded_size: BASE_SIZE,
             disabled: false,
             dropped: false,
         }
@@ -108,19 +146,41 @@ impl PathStatsBuilder {
             return;
         }
         if !self.detect(batch) {
+            if self.dropped {
+                self.drop_stats();
+            }
             return;
         }
 
         let columns = self.remainders(batch);
         let mut offset = 0;
         while offset < rows {
+            if self.current.rows == 0 && !charge(&mut self.encoded_size, GROUP_SIZE) {
+                self.drop_stats();
+                return;
+            }
             let len = (self.row_group_rows - self.current.rows).min(rows - offset);
-            self.record_slice(&columns, offset, len);
+            if !self.record_slice(&columns, offset, len) {
+                self.drop_stats();
+                return;
+            }
             offset += len;
             if self.current.rows == self.row_group_rows {
                 self.close_group();
             }
         }
+    }
+
+    fn drop_stats(&mut self) {
+        self.trie.nodes = Vec::new();
+        self.trie.children = HashMap::new();
+        self.trie.array_children = HashMap::new();
+        self.roots = BTreeMap::new();
+        self.schema = None;
+        self.columns = Vec::new();
+        self.current = GroupPaths::default();
+        self.groups = Vec::new();
+        self.dropped = true;
     }
 
     /// Returns the footer entry of the file, or nothing when the file has no describable paths.
@@ -136,6 +196,9 @@ impl PathStatsBuilder {
         }
 
         let payload = self.encode()?;
+        if payload.len() > MAX_ENCODED_SIZE {
+            return None;
+        }
         Some(KeyValue::new(
             JSON2_REMAINDER_PATHS_KEY.to_string(),
             payload,
@@ -183,7 +246,10 @@ impl PathStatsBuilder {
 
     /// Returns the trie node of the root column `name`.
     fn register_root(&mut self, name: &str) -> Option<u32> {
-        let root = self.trie.intern(ROOT, name)?;
+        if !self.roots.contains_key(name) && !charge(&mut self.encoded_size, ID_SIZE) {
+            return None;
+        }
+        let root = self.trie.intern(ROOT, name, &mut self.encoded_size)?;
         self.roots.insert(name.to_string(), root);
         Some(root)
     }
@@ -208,21 +274,28 @@ impl PathStatsBuilder {
     }
 
     /// Records rows `offset..offset + len` of `batch` into the row group being built.
-    fn record_slice(&mut self, columns: &[RootColumn], offset: usize, len: usize) {
+    fn record_slice(&mut self, columns: &[RootColumn], offset: usize, len: usize) -> bool {
         {
             let mut recorder = Recorder {
                 trie: &mut self.trie,
                 group: &mut self.current,
+                encoded_size: &mut self.encoded_size,
             };
             for column in columns {
-                match &column.variants {
+                let recorded = match &column.variants {
                     Some(variants) => recorder.record_column(column.root, variants, offset, len),
-                    None => recorder.group.mark_opaque(column.root),
+                    None => recorder
+                        .group
+                        .mark_opaque(column.root, recorder.encoded_size),
+                };
+                if !recorded {
+                    return false;
                 }
             }
         }
 
         self.current.rows += len;
+        true
     }
 
     /// Closes the row group being built.
@@ -296,15 +369,24 @@ fn unshredded_variant(structs: &StructArray) -> Option<VariantArray> {
 struct Recorder<'a> {
     trie: &'a mut PathTrie,
     group: &'a mut GroupPaths,
+    encoded_size: &'a mut usize,
 }
 
 impl Recorder<'_> {
     /// Records rows `offset..offset + len` of one root column.
-    fn record_column(&mut self, root: u32, variants: &VariantArray, offset: usize, len: usize) {
-        self.group.add(root);
+    fn record_column(
+        &mut self,
+        root: u32,
+        variants: &VariantArray,
+        offset: usize,
+        len: usize,
+    ) -> bool {
+        if !self.group.add(root, self.encoded_size) {
+            return false;
+        }
         // Nothing below a column that is already unknown can be decided by later rows.
         if self.group.is_opaque(root) {
-            return;
+            return true;
         }
 
         let metadata = variants.metadata_column();
@@ -318,48 +400,28 @@ impl Recorder<'_> {
             let metadata_bytes = binary_array_value(metadata, index);
             let value_bytes = binary_array_value(value, index);
             if metadata_bytes.is_empty() || value_bytes.is_empty() {
-                self.group.mark_opaque(root);
-                return;
+                return self.group.mark_opaque(root, self.encoded_size);
             }
             let variant = Variant::new(metadata_bytes, value_bytes);
-            // Nothing below the column can be decided once a row made it unknown.
-            if !self.record_row(root, variant) {
-                return;
+            if !self.record_children(root, variant) {
+                return false;
             }
         }
+        true
     }
 
-    /// Records the paths of one remainder value of the root column `root`.
-    ///
-    /// Returns `false` when the column became unknown, which ends the row group for it.
-    fn record_row(&mut self, root: u32, value: Variant<'_, '_>) -> bool {
-        match value {
-            Variant::Null => true,
-            value => {
-                if self.record_children(root, value) {
-                    return true;
-                }
-                self.group.mark_opaque(root);
-                false
-            }
-        }
-    }
-
-    /// Records the object fields or array elements of `value` under `parent`, reporting whether
-    /// every descendant was enumerated.
-    ///
-    /// A value whose own fields are unknown makes only its own node opaque, so its siblings stay
-    /// prunable.
+    /// Records the object fields or array elements of `value` under `parent`.
     fn record_children(&mut self, parent: u32, value: Variant<'_, '_>) -> bool {
         match value {
             Variant::Object(object) => {
                 for (segment, child) in object.iter() {
-                    let Some(node) = self.trie.intern(parent, segment) else {
+                    let Some(node) = self.trie.intern(parent, segment, self.encoded_size) else {
                         return false;
                     };
-                    self.group.add(node);
-                    if !self.record_children(node, child) {
-                        self.group.mark_opaque(node);
+                    if !self.group.add(node, self.encoded_size)
+                        || !self.record_children(node, child)
+                    {
+                        return false;
                     }
                 }
                 true
@@ -368,14 +430,15 @@ impl Recorder<'_> {
                 if list.is_empty() {
                     return true;
                 }
-                let Some(elements) = self.trie.intern_array(parent) else {
+                let Some(elements) = self.trie.intern_array(parent, self.encoded_size) else {
                     return false;
                 };
-                self.group.add(elements);
+                if !self.group.add(elements, self.encoded_size) {
+                    return false;
+                }
                 for element in list.iter() {
                     if !self.record_children(elements, element) {
-                        self.group.mark_opaque(elements);
-                        break;
+                        return false;
                     }
                 }
                 true
@@ -410,13 +473,15 @@ impl PathTrie {
 
     /// Returns the node of `segment` under `parent`, creating it on demand.
     ///
-    /// Returns `None` when the new node id does not fit a [`u32`]. The caller must treat `parent`
-    /// as opaque then.
-    fn intern(&mut self, parent: u32, segment: &str) -> Option<u32> {
+    /// Returns `None` when the node cannot be recorded within the size limit.
+    fn intern(&mut self, parent: u32, segment: &str, size: &mut usize) -> Option<u32> {
         if let Some(node) = self.children.get(&parent).and_then(|x| x.get(segment)) {
             return Some(*node);
         }
 
+        if !charge(size, NODE_SIZE.saturating_add(escaped_len(segment))) {
+            return None;
+        }
         let node = u32::try_from(self.nodes.len()).ok()?;
         self.nodes.push(Node {
             parent,
@@ -431,11 +496,14 @@ impl PathTrie {
     }
 
     /// Returns the element marker shared by every array below `parent`.
-    fn intern_array(&mut self, parent: u32) -> Option<u32> {
+    fn intern_array(&mut self, parent: u32, size: &mut usize) -> Option<u32> {
         if let Some(node) = self.array_children.get(&parent) {
             return Some(*node);
         }
 
+        if !charge(size, NODE_SIZE) {
+            return None;
+        }
         let node = u32::try_from(self.nodes.len()).ok()?;
         self.nodes.push(Node {
             parent,
@@ -469,14 +537,32 @@ struct GroupPaths {
 
 impl GroupPaths {
     /// Adds `node` to the paths of the row group.
-    fn add(&mut self, node: u32) {
-        self.nodes.insert(node);
+    fn add(&mut self, node: u32, size: &mut usize) -> bool {
+        if !self.nodes.contains(&node) {
+            if !charge(size, ID_SIZE) {
+                return false;
+            }
+            self.nodes.insert(node);
+        }
+        true
     }
 
     /// Marks the paths below `node` as not completely described.
-    fn mark_opaque(&mut self, node: u32) {
-        self.add(node);
-        self.opaque.insert(node);
+    fn mark_opaque(&mut self, node: u32, size: &mut usize) -> bool {
+        if !self.opaque.contains(&node) {
+            let cost = ID_SIZE
+                + if self.nodes.contains(&node) {
+                    0
+                } else {
+                    ID_SIZE
+                };
+            if !charge(size, cost) {
+                return false;
+            }
+            self.nodes.insert(node);
+            self.opaque.insert(node);
+        }
+        true
     }
 
     /// Returns whether the paths below `node` of the row group are not completely described.
@@ -805,13 +891,13 @@ mod tests {
     fn test_opaque_ids_sorted_for_reverse_insertions() {
         let mut builder = PathStatsBuilder::new(8);
         for node in 1..=3 {
-            builder.current.mark_opaque(node);
+            assert!(builder.current.mark_opaque(node, &mut builder.encoded_size));
         }
         builder.current.rows = 8;
         builder.close_group();
         for node in (1..=3).rev() {
-            builder.current.mark_opaque(node);
-            builder.current.mark_opaque(node);
+            assert!(builder.current.mark_opaque(node, &mut builder.encoded_size));
+            assert!(builder.current.mark_opaque(node, &mut builder.encoded_size));
         }
         builder.current.rows = 8;
         builder.close_group();
@@ -1130,46 +1216,210 @@ mod tests {
     }
 
     #[test]
-    fn test_many_keys_payload_exceeds_old_limits() {
-        let keys = (0..2000)
-            .map(|key| {
-                let subfields = ["a", "b", "c"]
-                    .iter()
-                    .map(|suffix| format!(r#""subfield_{suffix}": 1"#))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(r#""key_{key:04}": {{{subfields}}}"#)
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let json = format!("{{{keys}}}");
-        let batch = one_column(&[Some(json.as_str())]);
-        let metadata = footer(&[batch], 1);
-        let (payload, stats) = path_stats_json(&metadata);
-        let nodes = stats["nodes"].as_array().expect("nodes");
+    fn test_size_budget_boundary_and_escaping() {
+        let key_size =
+            MAX_ENCODED_SIZE - BASE_SIZE - 2 * NODE_SIZE - GROUP_SIZE - 3 * ID_SIZE - 4 - 10;
+        for (extra, accepted) in [(0, true), (1, false)] {
+            let key = format!("{}\"\\\u{0001}", "k".repeat(key_size + extra));
+            assert_eq!(escaped_len(&key), key_size + extra + 10);
+            let value = serde_json::to_string(&json!({(&key): 1})).unwrap();
+            let batch = one_column(&[Some(&value)]);
+            let mut builder = PathStatsBuilder::new(1);
+            builder.update(&batch);
+            if accepted {
+                assert_eq!(builder.encoded_size, MAX_ENCODED_SIZE);
+                let payload = builder.finish().unwrap().value.unwrap();
+                assert!(payload.len() <= MAX_ENCODED_SIZE);
+                assert_eq!(
+                    &payload[..8],
+                    format!("{:08x}", crc32fast::hash(payload[8..].as_bytes()))
+                );
+                let stats: serde_json::Value = serde_json::from_str(&payload[8..]).unwrap();
+                assert_eq!(stats["nodes"][2]["segment"], key);
+            } else {
+                assert!(builder.dropped);
+                assert!(builder.trie.nodes.is_empty());
+                assert!(builder.groups.is_empty());
+                assert!(builder.finish().is_none());
+            }
+        }
+    }
 
-        assert_eq!(2 + 2000 + 2000 * 3, nodes.len());
-        assert!(nodes.len() > 4096);
-        assert!(payload.len() > 256 * 1024);
-        assert_eq!(stats["roots"], json!([1]));
-        assert!(
-            nodes
-                .iter()
-                .any(|node| node["parent"] == 1 && node["segment"] == "key_0000")
+    #[test]
+    fn test_size_budget_repeated_paths_and_common_payload() {
+        let json = format!(
+            "{{{}}}",
+            (0..1000)
+                .map(|i| format!(r#""key_{i:04}": {{"nested": {i}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
         );
-        assert!(
-            nodes
-                .iter()
-                .any(|node| node["parent"] == 1 && node["segment"] == "key_1999")
+        let one = one_column(&[Some(&json)]);
+        let repeated = one_column(&[Some(&json), Some(&json), Some(&json), Some(&json)]);
+        let mut first = PathStatsBuilder::new(3);
+        first.update(&one);
+        let mut second = PathStatsBuilder::new(3);
+        second.update(&repeated.slice(0, 3));
+        assert_eq!(first.encoded_size, second.encoded_size);
+        let bound = second.encoded_size;
+        let payload = second.finish().unwrap().value.unwrap();
+        let first_group = payload.len();
+        assert!(first_group <= bound);
+        assert!((70_000..100_000).contains(&first_group));
+        let (payload, _) = path_stats_json(&footer(&[repeated], 3));
+        assert!(first_group < payload.len() && payload.len() <= MAX_ENCODED_SIZE);
+    }
+
+    #[test]
+    fn test_size_budget_many_groups_and_opaque_ids() {
+        let batch = one_column(&[Some(r#"{"x": 1}"#)]);
+        let mut builder = PathStatsBuilder::new(1);
+        for _ in 0..10_000 {
+            builder.update(&batch);
+            if builder.dropped {
+                break;
+            }
+        }
+        assert!(builder.dropped);
+        assert!(builder.groups.is_empty());
+        assert!(builder.trie.nodes.is_empty());
+        assert!(builder.finish().is_none());
+
+        let mut group = GroupPaths::default();
+        let mut size = MAX_ENCODED_SIZE - 2 * ID_SIZE;
+        assert!(group.mark_opaque(1, &mut size));
+        assert_eq!(size, MAX_ENCODED_SIZE);
+        assert!(group.mark_opaque(1, &mut size));
+        assert!(!group.mark_opaque(2, &mut size));
+        let mut size = usize::MAX - 1;
+        assert!(!charge(&mut size, 2));
+    }
+
+    #[test]
+    fn test_size_budget_opaque_root_drops_all_stats() {
+        let (metadata, value) = variant_parts(r#"{"a": [1]}"#);
+        let (field, array) = raw_variant_column("data", &metadata, &value);
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).unwrap();
+        let mut builder = PathStatsBuilder::new(1);
+        builder.update(&batch.slice(1, 1));
+        assert_eq!(builder.groups.len(), 1);
+        assert!(!builder.trie.array_children.is_empty());
+        builder.encoded_size = MAX_ENCODED_SIZE - GROUP_SIZE - ID_SIZE;
+        builder.update(&batch.slice(0, 1));
+        assert!(builder.dropped);
+        assert!(builder.groups.is_empty());
+        assert!(builder.trie.array_children.is_empty());
+        assert!(builder.current.nodes.is_empty());
+        assert!(builder.current.opaque.is_empty());
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_size_budget_distinct_memberships_per_group() {
+        let value = format!(
+            "{{{}}}",
+            (0..1200)
+                .map(|i| format!(r#""key_{i:04}": 1"#))
+                .collect::<Vec<_>>()
+                .join(",")
         );
-        assert_eq!(
-            stats["groups"],
-            json!([{
-                "rows": 1,
-                "nodes": (1..nodes.len() as u32).collect::<Vec<_>>(),
-                "opaque": [],
-            }])
-        );
+        let batch = one_column(&[Some(&value)]);
+        let mut builder = PathStatsBuilder::new(1);
+        builder.update(&batch);
+        let first = builder.encoded_size;
+        let members = builder.groups[0].nodes.len();
+        builder.update(&batch);
+        assert_eq!(builder.encoded_size - first, GROUP_SIZE + members * ID_SIZE);
+        let payload = build_stats(&[batch.clone(), batch.clone()], 1)
+            .unwrap()
+            .value
+            .unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&payload[8..]).unwrap();
+        assert_eq!(stats["groups"][0]["nodes"], stats["groups"][1]["nodes"]);
+        for _ in 0..100 {
+            builder.update(&batch);
+            if builder.dropped {
+                break;
+            }
+        }
+        assert!(builder.dropped);
+        assert!(builder.groups.is_empty());
+        assert!(builder.finish().is_none());
+    }
+
+    #[test]
+    fn test_size_budget_large_roots_and_wide_payloads() {
+        let mut many_roots = PathStatsBuilder::new(1);
+        let mut overflowed = false;
+        for id in 0..10_000 {
+            if many_roots.register_root(&format!("root_{id:05}")).is_none() {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed);
+        assert!(many_roots.roots.len() > 1);
+        assert!(many_roots.encoded_size <= MAX_ENCODED_SIZE);
+        let mut size = MAX_ENCODED_SIZE - NODE_SIZE;
+        let mut trie = PathTrie::new();
+        assert!(trie.intern_array(ROOT, &mut size).is_some());
+        assert!(trie.intern_array(ROOT, &mut size).is_some());
+        assert!(trie.intern_array(1, &mut size).is_none());
+        assert_eq!(trie.nodes.len(), 2);
+
+        let root = "r".repeat(MAX_ENCODED_SIZE);
+        let mut builder = PathStatsBuilder::new(1);
+        assert!(builder.register_root(&root).is_none());
+        assert_eq!(builder.trie.nodes.len(), 1);
+        assert!(builder.roots.is_empty());
+
+        let oversized_root = json2_batch(&[(&root, &[Some("{}")])]);
+        let mut builder = PathStatsBuilder::new(1);
+        builder.update(&oversized_root);
+        assert!(builder.dropped);
+        assert!(builder.trie.nodes.is_empty());
+        assert!(builder.roots.is_empty());
+
+        for keys in [20_000, 220_000] {
+            let value = format!(
+                "{{{}}}",
+                (0..keys)
+                    .map(|i| format!(r#""k{i:06}": 1"#))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let batch = one_column(&[Some(&value)]);
+            let mut builder = PathStatsBuilder::new(1);
+            builder.update(&batch);
+            assert!(builder.dropped);
+            assert!(builder.trie.nodes.is_empty());
+            assert!(builder.finish().is_none());
+        }
+    }
+
+    #[test]
+    fn test_size_budget_drops_stats_permanently_after_later_batch() {
+        let small = one_column(&[Some(r#"{"a": 1}"#)]);
+        let large_key = "x".repeat(MAX_ENCODED_SIZE);
+        let value = serde_json::to_string(&json!({(large_key): 1})).unwrap();
+        let oversized = one_column(&[Some(&value)]);
+        let mut builder = PathStatsBuilder::new(1);
+        builder.update(&small);
+        assert_eq!(builder.groups.len(), 1);
+        builder.update(&oversized);
+        assert!(builder.dropped);
+        assert!(builder.trie.nodes.is_empty());
+        assert!(builder.trie.children.is_empty());
+        assert!(builder.trie.array_children.is_empty());
+        assert!(builder.roots.is_empty());
+        assert!(builder.schema.is_none());
+        assert!(builder.columns.is_empty());
+        assert!(builder.current.nodes.is_empty());
+        assert!(builder.current.opaque.is_empty());
+        assert!(builder.groups.is_empty());
+        builder.update(&small);
+        assert!(builder.dropped);
+        assert!(builder.finish().is_none());
     }
 
     #[test]

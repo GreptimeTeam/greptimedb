@@ -4610,6 +4610,74 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_record_batch_iter_oversized_json2_stats_preserves_rows() {
+        use datatypes::arrow::array::StructArray;
+        use datatypes::arrow::buffer::NullBuffer;
+        use datatypes::json::JsonSettings;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        use crate::test_util::sst_util::new_json2_record_batch_with_settings;
+
+        let key = "x".repeat(256 * 1024);
+        let root = StructArray::new(
+            vec![Arc::new(Field::new(
+                key.as_str(),
+                ArrowDataType::Int64,
+                true,
+            ))]
+            .into(),
+            vec![Arc::new(datatypes::arrow::array::Int64Array::from(vec![1, 2])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let settings = JsonSettings::try_new(Vec::new(), Some(0)).unwrap();
+        let (metadata, batch) = new_json2_record_batch_with_settings(settings, root).unwrap();
+        let batch = with_stale_path_stats(batch, "stale");
+        let mut stats = PathStatsBuilder::new(8);
+        stats.update(&batch.slice(1, 1));
+        assert!(stats.finish().is_some());
+        let mut stats = PathStatsBuilder::new(8);
+        stats.update(&batch.slice(0, 1));
+        assert!(stats.finish().is_none());
+        let expected_fields = batch.schema().fields().clone();
+        let batches = vec![batch.slice(1, 1), batch.slice(0, 1), batch.slice(1, 1)];
+        let iter: BoxedRecordBatchIterator = Box::new(batches.clone().into_iter().map(Ok));
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+        let encoded = encoder
+            .encode_record_batch_iter(
+                iter,
+                batch.schema(),
+                1,
+                2,
+                1..=1,
+                &mut BulkPartEncodeMetrics::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let parquet_metadata = encoded.parquet_metadata().unwrap();
+        assert_eq!(encoded.metadata().num_rows, 3);
+        assert!(
+            parquet_metadata
+                .file_metadata()
+                .key_value_metadata()
+                .into_iter()
+                .flatten()
+                .all(|kv| kv.key != JSON2_REMAINDER_PATHS_KEY)
+        );
+        assert_clean_schema(&embedded_arrow_schema(parquet_metadata), &expected_fields);
+        assert_clean_schema(&encoded.schema(), &expected_fields);
+        let read = ParquetRecordBatchReaderBuilder::try_new(encoded.data().unwrap().clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let expected = concat_batches(&batch.schema(), &batches).unwrap();
+        let actual = concat_batches(&read[0].schema(), &read).unwrap();
+        assert_eq!(actual.num_rows(), expected.num_rows());
+        assert_eq!(actual.columns(), expected.columns());
+    }
+
+    #[test]
     fn test_encode_part_strips_stale_json2_path_stats_metadata() {
         let (metadata, batch) = json2_batch_with_key("a");
         let batch = with_stale_path_stats(batch, "stale-a");
