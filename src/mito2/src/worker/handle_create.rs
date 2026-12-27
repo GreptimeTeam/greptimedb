@@ -23,7 +23,7 @@ use store_api::storage::RegionId;
 
 use crate::error::{InvalidRegionOptionsSnafu, Result};
 use crate::region::opener::{RegionOpener, check_recovered_region};
-use crate::region::options::{RegionOptions, is_valid_compaction_time_window};
+use crate::region::options::is_valid_compaction_time_window;
 use crate::sst::index::handler::IndexKindProviderRef;
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
@@ -66,10 +66,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Rejected only on create, so regions created before the check still open.
-        if let Some(window) = RegionOptions::try_from_options(region_id, &request.options)?
-            .compaction
-            .time_window()
-        {
+        let options = self
+            .memtable_builder_provider
+            .parse_options(region_id, &request.options)?;
+        if let Some(window) = options.compaction.time_window() {
             ensure!(
                 is_valid_compaction_time_window(window),
                 InvalidRegionOptionsSnafu {
@@ -109,7 +109,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.partition_expr_fetcher.clone(),
         )
         .metadata_builder(builder)
-        .parse_options(request.options)?
+        .options(options)?
         .cache(Some(self.cache_manager.clone()))
         .hook(self.plugins.get())
         .with_index_registry(registry);
