@@ -601,17 +601,7 @@ pub(crate) struct PathStats {
 
 impl PathStats {
     pub(crate) fn from_metadata_for_cache(metadata: &ParquetMetaData) -> Option<Self> {
-        let payload = metadata
-            .file_metadata()
-            .key_value_metadata()?
-            .iter()
-            .find(|kv| kv.key == JSON2_REMAINDER_PATHS_KEY)?
-            .value
-            .as_deref()?;
-        if payload.len() > MAX_CACHED_PATH_STATS_PAYLOAD_BYTES {
-            return None;
-        }
-        Self::from_metadata(metadata)
+        Self::from_metadata_with_limit(metadata, Some(MAX_CACHED_PATH_STATS_PAYLOAD_BYTES))
     }
 
     /// Estimates the boxed value and its retained allocations.
@@ -648,7 +638,12 @@ impl PathStats {
     }
 
     /// Reads the statistics of a file, or nothing when the footer has no usable entry.
+    #[cfg(test)]
     pub(crate) fn from_metadata(metadata: &ParquetMetaData) -> Option<Self> {
+        Self::from_metadata_with_limit(metadata, None)
+    }
+
+    fn from_metadata_with_limit(metadata: &ParquetMetaData, limit: Option<usize>) -> Option<Self> {
         let mut entries = metadata
             .file_metadata()
             .key_value_metadata()?
@@ -656,7 +651,7 @@ impl PathStats {
             .filter(|kv| kv.key == JSON2_REMAINDER_PATHS_KEY);
         let payload = entries.next()?.value.as_deref()?;
         // A duplicated entry is ambiguous, so none of them can be trusted.
-        if entries.next().is_some() {
+        if entries.next().is_some() || limit.is_some_and(|limit| payload.len() > limit) {
             return None;
         }
         let stats = Self::decode(payload)?;
@@ -2480,6 +2475,7 @@ mod tests {
 
         // Neither of the two entries can be attributed to the file.
         assert!(PathStats::from_metadata(&metadata).is_none());
+        assert!(PathStats::from_metadata_for_cache(&metadata).is_none());
     }
 
     #[test]

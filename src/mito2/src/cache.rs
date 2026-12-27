@@ -3779,7 +3779,6 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&decoded, &weak_hit));
-        assert!(std::ptr::eq(stats, weak_hit.path_stats().unwrap()));
 
         let manager = Arc::new(
             CacheManager::builder()
@@ -3804,8 +3803,8 @@ mod tests {
         else {
             panic!("decoded metadata should be reused");
         };
+        assert!(Arc::ptr_eq(&decoded, &loaded));
         assert!(Arc::ptr_eq(&loaded, &hit));
-        assert!(std::ptr::eq(stats, hit.path_stats().unwrap()));
         manager
             .sst_decoded_meta_cache
             .as_ref()
