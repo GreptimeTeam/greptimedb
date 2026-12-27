@@ -81,7 +81,10 @@ tql eval (30, 30, '1s') range_vector_result[35s:10s] offset 5s;
 
 tql eval (35, 35, '1s') range_vector_result[4s:10s];
 
-Error: 1001(Unsupported), Native PromQL route declined this expression: subquery_has_no_child_grid
++----+-----------------------------+------+----------+
+| ts | range_vector_result[4s:10s] | host | __name__ |
++----+-----------------------------+------+----------+
++----+-----------------------------+------+----------+
 
 tql eval (0, 30, '10s') range_vector_result[20s];
 

@@ -496,8 +496,13 @@ mod tests {
         assert!(futures::poll!(&mut waiter).is_pending());
         assert!(batches.try_recv().is_err());
 
-        fail.send(error::GetLatestCacheRetryExceededSnafu { attempts: 1usize }.fail())
-            .unwrap();
+        fail.send(
+            error::UnexpectedSnafu {
+                err_msg: "injected load failure",
+            }
+            .fail(),
+        )
+        .unwrap();
         assert!(owner.await.is_err());
         assert!(futures::poll!(&mut waiter).is_pending());
         let (keys, resume) = batches.try_recv().unwrap();
@@ -567,7 +572,10 @@ mod tests {
             let loads = loads.clone();
             Box::pin(async move {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return error::GetLatestCacheRetryExceededSnafu { attempts: 1usize }.fail();
+                    return error::UnexpectedSnafu {
+                        err_msg: "injected load failure",
+                    }
+                    .fail();
                 }
                 Ok(keys.into_iter().map(|k| (k, k * 10)).collect())
             })

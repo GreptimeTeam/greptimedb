@@ -279,7 +279,7 @@ impl PartialStatAggrRule {
     /// of `matches_term` calls, with its own conjunct of `predicate`, and
     /// returns the other conjuncts. Clauses and the calls within one match in
     /// any order. `schema` is the output of the scan `filters` were pushed to.
-    pub(super) fn term_filter_rest<'a>(
+    pub(crate) fn term_filter_rest<'a>(
         filters: &[Expr],
         schema: &SchemaRef,
         chain: &[&dyn ExecutionPlan],
@@ -362,7 +362,7 @@ impl PartialStatAggrRule {
     /// chain while it is a column that a projection computes. Returns the
     /// expression and the level whose output it is evaluated on; the chain's
     /// length means the scan's output.
-    pub(super) fn source_expr<'a>(
+    pub(crate) fn source_expr<'a>(
         mut expr: &'a Arc<dyn PhysicalExpr>,
         chain: &[&'a dyn ExecutionPlan],
         mut level: usize,
@@ -384,7 +384,7 @@ impl PartialStatAggrRule {
     }
 
     /// Replaces the region scan at the bottom of a single-child chain.
-    pub(super) fn replace_scan(
+    pub(crate) fn replace_scan(
         plan: &Arc<dyn ExecutionPlan>,
         residual: Arc<dyn ExecutionPlan>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

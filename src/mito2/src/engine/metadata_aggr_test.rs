@@ -17,10 +17,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_function::aggrs::aggr_wrapper::{aggr_state_func_name, classify_builtin_stat_aggr};
 use common_function::function_registry::FUNCTION_REGISTRY;
+use common_time::Timestamp;
 use datafusion::catalog::Session;
 use datafusion::datasource::TableProvider;
+use datafusion::functions::string::lower;
 use datafusion::logical_expr::{Expr, TableType};
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, col as physical_col, lit as physical_lit,
@@ -36,19 +40,45 @@ use datafusion_common::stats::Precision;
 use datafusion_expr::{Operator, col, lit};
 use datatypes::arrow::datatypes::SchemaRef;
 use object_store::layers::mock::MockLayerBuilder;
-use store_api::region_engine::{PrepareRequest, RegionEngine, RegionScannerRef};
+use parquet::file::metadata::ParquetMetaDataReader;
+use store_api::region_engine::{
+    PrepareRequest, RegionEngine, RegionScanner, RegionScannerRef, ScanSplit, ScanSplitKind,
+    StatisticsSplit, TimeRangeRows,
+};
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
 use store_api::storage::{
-    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector,
+    ColumnStatFlags, MetadataAggrHint, RegionId, ScanRequest, TimeSeriesRowSelector, TimeTopK,
 };
 use table::table::scan::{PartialStatAggrRule, RegionScanExec};
 
+use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::{CacheManager, CacheStrategy};
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::{compact, delete_and_flush, put_and_flush};
+use crate::engine::index_build_test::async_build_mode_config;
+use crate::engine::listener::IndexBuildListener;
 use crate::manifest::action::RegionManifest;
+use crate::read::scan_region::aggr::{FileRows, FileSelection, TimeTopKRows};
+use crate::read::scan_region::{ScanInput, ScanRegion, ScanSplitPlan, StreamContext};
 use crate::sst::file::{FileHandle, RegionFileId};
+use crate::sst::parquet::file_range::PreFilterMode;
+use crate::sst::parquet::reader::ReaderMetrics;
 use crate::test_util::{self, CreateRequestBuilder, TestEnv};
+
+/// Takes the statistics split of a scanner under test.
+trait TakeStatisticsSplit {
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit>;
+}
+
+impl<T: RegionScanner + ?Sized> TakeStatisticsSplit for T {
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        match self.take_split(ScanSplitKind::Statistics)? {
+            ScanSplit::Statistics(split) => Some(split),
+            ScanSplit::TermRows(_) => unreachable!("asked for a statistics split"),
+        }
+    }
+}
 
 /// Exercises DataFusion's normal SQL physical optimizer over a real Mito scan.
 /// GreptimeDB's SQL-to-count hint is covered separately by ScanHintRule tests.
@@ -2284,7 +2314,7 @@ impl datafusion::physical_plan::DisplayAs for CountingScanner {
     }
 }
 
-impl store_api::region_engine::RegionScanner for CountingScanner {
+impl RegionScanner for CountingScanner {
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -2338,8 +2368,8 @@ impl store_api::region_engine::RegionScanner for CountingScanner {
         self.inner.set_query_load_region_id(region_id);
     }
 
-    fn take_statistics_split(&mut self) -> Option<store_api::region_engine::StatisticsSplit> {
-        self.inner.take_statistics_split()
+    fn take_split(&mut self, kind: ScanSplitKind) -> Option<ScanSplit> {
+        self.inner.take_split(kind)
     }
 
     fn snapshot_sequence(&self) -> Option<store_api::storage::SequenceNumber> {
@@ -3763,10 +3793,10 @@ async fn test_metadata_aggr_counts_term_postings() {
     use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
 
     let mut env = TestEnv::new().await;
-    let listener = Arc::new(crate::engine::listener::IndexBuildListener::default());
+    let listener = Arc::new(IndexBuildListener::default());
     let config = MitoConfig {
         experimental_metadata_aggr: true,
-        ..crate::engine::index_build_test::async_build_mode_config(true)
+        ..async_build_mode_config(true)
     };
     let engine = env
         .create_engine_with(config, None, Some(listener.clone()), None)
@@ -3795,6 +3825,9 @@ async fn test_metadata_aggr_counts_term_postings() {
             ..Default::default()
         })
         .unwrap();
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(true);
     let schema = rows_schema(&request);
     engine
         .handle_request(region_id, RegionRequest::Create(request))
@@ -3840,17 +3873,12 @@ async fn test_metadata_aggr_counts_term_postings() {
     put(8, 10).await;
 
     let udf = matches_term_udf();
-    let term = |term: &str| {
-        udf.call(vec![
-            datafusion::functions::string::lower().call(vec![col("field_0")]),
-            lit(term),
-        ])
-    };
+    let term = |term: &str| udf.call(vec![lower().call(vec![col("field_0")]), lit(term)]);
     let ts = |millis: i64| lit(ScalarValue::TimestampMillisecond(Some(millis), None));
     // The test workers build index caches without pages, so the native blob
     // is read through a cache configured like a datanode's.
     let cache = Arc::new(
-        crate::cache::CacheManager::builder()
+        CacheManager::builder()
             .index_metadata_size(1 << 20)
             .index_content_size(1 << 20)
             .index_content_page_size(64)
@@ -3864,11 +3892,11 @@ async fn test_metadata_aggr_counts_term_postings() {
             metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
             ..Default::default()
         };
-        let scanner = crate::read::scan_region::ScanRegion::new(
+        let scanner = ScanRegion::new(
             region.version(),
             region.access_layer.clone(),
             request.clone(),
-            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+            CacheStrategy::EnableAll(cache.clone()),
         )
         .with_experimental_metadata_aggr(true)
         .region_scanner()
@@ -3963,11 +3991,11 @@ async fn test_metadata_aggr_counts_term_postings() {
         metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
         ..Default::default()
     };
-    let scanner = crate::read::scan_region::ScanRegion::new(
+    let scanner = ScanRegion::new(
         region.version(),
         region.access_layer.clone(),
         request.clone(),
-        crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        CacheStrategy::EnableAll(cache.clone()),
     )
     .with_experimental_metadata_aggr(true)
     .region_scanner()
@@ -3990,44 +4018,197 @@ async fn test_metadata_aggr_counts_term_postings() {
     // the text column.
     let metadata = region.version().metadata.clone();
     let text_id = metadata.column_by_name("field_0").unwrap().column_id;
-    let input = crate::read::scan_region::ScanRegion::new(
-        region.version(),
-        region.access_layer.clone(),
-        ScanRequest {
-            filters: vec![term("error")],
-            projection: Some(vec![
-                metadata.column_index_by_name("tag_0").unwrap(),
-                metadata.column_index_by_name("ts").unwrap(),
-            ]),
-            select_term_rows: true,
-            ..Default::default()
-        },
-        crate::cache::CacheStrategy::EnableAll(cache.clone()),
-    )
-    .with_experimental_metadata_aggr(true)
-    .scan_input()
-    .await
-    .unwrap();
-    let selection = input.term_selection.unwrap();
+    let select_request = ScanRequest {
+        filters: vec![term("error")],
+        projection: Some(vec![
+            metadata.column_index_by_name("tag_0").unwrap(),
+            metadata.column_index_by_name("ts").unwrap(),
+        ]),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_input = || async {
+        ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            select_request.clone(),
+            CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+        .scan_input()
+        .await
+        .unwrap()
+    };
+    let input = scan_input().await;
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
     assert_eq!(selection.proven.files.len(), 3);
     assert!(
         !selection.proven.read_cols.column_ids().contains(&text_id),
         "{:?}",
         selection.proven.read_cols.column_ids()
     );
-    assert!(input.read_cols.column_ids().contains(&text_id));
-    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
-    else {
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
         unreachable!()
     };
-    // Planning the scan reads no postings.
-    assert_eq!(decision.decided_files(), 0);
     let mut proven_rows = 0;
     for file in decision.files() {
         proven_rows += decision.rows(file).await.unwrap().len();
     }
     assert_eq!(proven_rows, 6);
+    // The proven part has no predicate left, and its rows skip pages only
+    // with the offset index.
+    let range = selection
+        .proven
+        .prune_file(
+            &decision.files()[0],
+            PreFilterMode::All,
+            &mut ReaderMetrics::default(),
+        )
+        .await
+        .unwrap();
+    let context = range.context().unwrap();
+    assert!(
+        context
+            .reader_builder()
+            .parquet_metadata()
+            .offset_index()
+            .is_some()
+    );
+    // The rows a part reads depend on postings reads, not on the file
+    // metadata a fingerprint covers.
+    let whole = (
+        Timestamp::new_millisecond(i64::MIN),
+        Timestamp::new_millisecond(i64::MAX),
+    );
+    assert_eq!(
+        StreamContext::seq_scan_ctx(selection.proven).time_range_fingerprints(&[whole]),
+        vec![TimeRangeRows::Unknown]
+    );
+
+    // The tag index still prunes the proven rows by the other filters: "1a"
+    // sorts inside the keys of the first file but matches none of its rows.
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        ScanRequest {
+            filters: vec![term("error"), col("tag_0").eq(lit("1a"))],
+            ..select_request.clone()
+        },
+        CacheStrategy::EnableAll(cache.clone()),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let file = selection
+        .proven
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
+    let mut metrics = ReaderMetrics::default();
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut metrics)
+        .await
+        .unwrap();
+    assert!(metrics.filter_metrics.rows_inverted_filtered > 0);
+
+    // An older sst-replace can leave manifest bounds the footer contradicts
+    // next to correct rebuilt postings. The Top-K reads such a file in full
+    // rather than trust its bounds.
+    let topk_request = ScanRequest {
+        select_term_rows: false,
+        time_topk: Some(TimeTopK {
+            fetch: 1,
+            descending: true,
+        }),
+        ..select_request.clone()
+    };
+    let mut input = scan_input().await;
+    // The first flush holds more than `fetch` proven rows.
+    let file = input
+        .files
+        .iter()
+        .min_by_key(|file| file.time_range().0)
+        .unwrap()
+        .clone();
+    let topk_select = async |input: &ScanInput, file: &FileHandle| {
+        let topk = TimeTopKRows::new(input, &topk_request).unwrap();
+        FileRows::TimeTopK(Arc::new(topk)).select(file).await
+    };
+    input.files = vec![file.clone()];
+    assert!(matches!(
+        topk_select(&input, &file).await,
+        FileSelection::Read { rows: Some(_), .. }
+    ));
+    let stale_keys = FileHandle::new_with_primary_key_range(
+        file.meta_ref().clone(),
+        file.file_purger(),
+        Some((Bytes::from_static(b"stale"), Bytes::from_static(b"stale"))),
+    );
+    let mut stale_meta = file.meta_ref().clone();
+    let (start, end) = stale_meta.time_range;
+    stale_meta.time_range = (start, Timestamp::new(end.value() + 1, end.unit()));
+    let stale_time = FileHandle::new(stale_meta, file.file_purger());
+    for stale in [stale_keys, stale_time] {
+        input.files = vec![stale.clone()];
+        assert!(matches!(
+            topk_select(&input, &stale).await,
+            FileSelection::Read { rows: None, .. }
+        ));
+    }
+
+    // The decision's footer read warms the metadata cache, so the proven part
+    // still downloads a file whose footer missed it.
+    let write_cache = env
+        .create_write_cache_from_path(
+            &env.data_home().join("refill").display().to_string(),
+            ReadableSize::mb(32),
+        )
+        .await;
+    let cold = Arc::new(
+        CacheManager::builder()
+            .sst_meta_cache_size(1 << 20)
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .write_cache(Some(write_cache.clone()))
+            .build(),
+    );
+    let input = ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        select_request.clone(),
+        CacheStrategy::EnableAll(cold),
+    )
+    .with_experimental_metadata_aggr(true)
+    .scan_input()
+    .await
+    .unwrap();
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    selection
+        .proven
+        .prune_file(&file, PreFilterMode::All, &mut ReaderMetrics::default())
+        .await
+        .unwrap();
+    let key = IndexKey::new(region_id, file.file_id().file_id(), FileType::Parquet);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !write_cache.file_cache().contains_key(&key) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     // A count over a time range that covers the third file and cuts the
     // second counts the third from metadata and selects the rows of the
@@ -4049,8 +4230,9 @@ async fn test_metadata_aggr_counts_term_postings() {
         .with_experimental_metadata_aggr(true)
     };
     let input = scan_region().scan_input().await.unwrap();
-    assert!(input.term_selection.is_none());
-    let split = input.statistics_split.unwrap();
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
     assert_eq!(split.stats.exact_rows, Some(1));
     let [remaining] = split.remaining_file_indices[..] else {
         unreachable!("{:?}", split.remaining_file_indices)
@@ -4080,7 +4262,7 @@ async fn test_metadata_aggr_counts_term_postings() {
     let mut scanner = scan_region().region_scanner().await.unwrap();
     assert_eq!(scanner.name(), "UnorderedScan");
     let mut residual = scanner.take_statistics_split().unwrap().residual;
-    assert!(residual.take_term_selection().is_some());
+    assert!(residual.take_split(ScanSplitKind::TermRows).is_some());
 }
 
 /// A phrase is counted and selected from the file written with positions;
@@ -4238,10 +4420,10 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     .scan_input()
     .await
     .unwrap();
-    let selection = input.term_selection.unwrap();
-    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
-    else {
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
         unreachable!()
     };
     let mut files = decision.files().to_vec();
@@ -4253,9 +4435,9 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     assert_eq!(rows, vec![None, Some(2)]);
 }
 
-/// A file whose postings fail to read once is left to the residual part for
-/// the whole scan, even if a later read would succeed, so the parts never
-/// both read it or both skip it.
+/// A file whose postings fail to read once stays residual for the whole scan,
+/// so the parts never both read it or both skip it; the union still returns
+/// every matching row, and a proven file's text column is never fetched.
 #[tokio::test]
 async fn test_term_selection_keeps_failed_file_residual() {
     use api::v1::value::ValueData;
@@ -4333,10 +4515,10 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let listener = Arc::new(crate::engine::listener::IndexBuildListener::default());
+    let listener = Arc::new(IndexBuildListener::default());
     let config = MitoConfig {
         experimental_metadata_aggr: true,
-        ..crate::engine::index_build_test::async_build_mode_config(true)
+        ..async_build_mode_config(true)
     };
     let engine = env
         .create_engine_with(config, None, Some(listener.clone()), None)
@@ -4422,10 +4604,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .collect();
     files.sort_by_key(|file| file.time_range().0);
     let failed = files[0].file_id().file_id().to_string();
-    let term = matches_term_udf().call(vec![
-        datafusion::functions::string::lower().call(vec![col("field_0")]),
-        lit("error"),
-    ]);
+    let term = matches_term_udf().call(vec![lower().call(vec![col("field_0")]), lit("error")]);
     let metadata = region.version().metadata.clone();
     let request = ScanRequest {
         filters: vec![term],
@@ -4439,27 +4618,27 @@ async fn test_term_selection_keeps_failed_file_residual() {
     let scan_region = |request: &ScanRequest| {
         // A cold cache so every decision reads the index files.
         let cache = Arc::new(
-            crate::cache::CacheManager::builder()
+            CacheManager::builder()
                 .index_metadata_size(1 << 20)
                 .index_content_size(1 << 20)
                 .index_content_page_size(64)
                 .puffin_metadata_size(1 << 20)
                 .build(),
         );
-        crate::read::scan_region::ScanRegion::new(
+        ScanRegion::new(
             region.version(),
             region.access_layer.clone(),
             request.clone(),
-            crate::cache::CacheStrategy::EnableAll(cache),
+            CacheStrategy::EnableAll(cache),
         )
         .with_experimental_metadata_aggr(true)
     };
 
     let input = scan_region(&request).scan_input().await.unwrap();
-    let selection = input.term_selection.unwrap();
-    let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
-    else {
+    let Some(ScanSplitPlan::TermRows(selection)) = input.split else {
+        unreachable!()
+    };
+    let Some(FileRows::Proven(decision)) = &selection.proven.file_rows else {
         unreachable!()
     };
     *fail_next.lock().unwrap() = Some(failed.clone());
@@ -4514,7 +4693,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
             .collect();
         assert!(!file_reads.is_empty(), "no reads of {file_id}");
         let bytes = store.read(&file_reads[0].0).await.unwrap().to_bytes();
-        let footer = parquet::file::metadata::ParquetMetaDataReader::new()
+        let footer = ParquetMetaDataReader::new()
             .parse_and_finish(&bytes)
             .unwrap();
         let column = footer
@@ -4571,7 +4750,9 @@ async fn test_term_selection_keeps_failed_file_residual() {
     };
     let input = scan_region(&count_request).scan_input().await.unwrap();
     assert!(fail_next.lock().unwrap().is_none());
-    let split = input.statistics_split.unwrap();
+    let Some(ScanSplitPlan::Statistics(split)) = input.split else {
+        unreachable!()
+    };
     assert_eq!(split.stats.exact_rows, Some(2));
     let [uncounted] = split.uncounted_file_indices[..] else {
         unreachable!("{:?}", split.uncounted_file_indices)
@@ -4591,8 +4772,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
     };
     let input = scan_region(&count_request).scan_input().await.unwrap();
     assert!(fail_next.lock().unwrap().is_none());
-    assert!(input.statistics_split.is_none());
-    assert!(input.term_selection.is_none());
+    assert!(input.split.is_none());
 }
 
 /// A covered SST without native postings is scanned with the full filter next to
@@ -4607,11 +4787,11 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
 
     let mut env = TestEnv::new().await;
-    let listener = Arc::new(crate::engine::listener::IndexBuildListener::default());
+    let listener = Arc::new(IndexBuildListener::default());
     // Flushes build no index; only an explicit build does.
     let config = MitoConfig {
         experimental_metadata_aggr: true,
-        ..crate::engine::index_build_test::async_build_mode_config(false)
+        ..async_build_mode_config(false)
     };
     let engine = env
         .create_engine_with(config, None, Some(listener.clone()), None)
@@ -4680,19 +4860,16 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     };
     let udf = matches_term_udf();
     let request = ScanRequest {
-        filters: vec![udf.call(vec![
-            datafusion::functions::string::lower().call(vec![col("field_0")]),
-            lit("error"),
-        ])],
+        filters: vec![udf.call(vec![lower().call(vec![col("field_0")]), lit("error")])],
         metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
         ..Default::default()
     };
     let scan_region = |region: &crate::region::MitoRegionRef| {
-        crate::read::scan_region::ScanRegion::new(
+        ScanRegion::new(
             region.version(),
             region.access_layer.clone(),
             request.clone(),
-            crate::cache::CacheStrategy::Disabled,
+            CacheStrategy::Disabled,
         )
         .with_experimental_metadata_aggr(true)
     };
@@ -4726,18 +4903,18 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     );
 
     let cache = Arc::new(
-        crate::cache::CacheManager::builder()
+        CacheManager::builder()
             .index_metadata_size(1 << 20)
             .index_content_size(1 << 20)
             .index_content_page_size(64)
             .puffin_metadata_size(1 << 20)
             .build(),
     );
-    let scanner = crate::read::scan_region::ScanRegion::new(
+    let scanner = ScanRegion::new(
         region.version(),
         region.access_layer.clone(),
         request.clone(),
-        crate::cache::CacheStrategy::EnableAll(cache),
+        CacheStrategy::EnableAll(cache),
     )
     .with_experimental_metadata_aggr(true)
     .region_scanner()

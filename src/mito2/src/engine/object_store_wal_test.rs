@@ -65,6 +65,7 @@ use crate::engine::open_test::new_dummy_fetcher;
 use crate::engine::region_hook::{RegionHook, RegionHookRef};
 use crate::error::Error;
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::manager::ManifestTarget;
 use crate::manifest::storage::{checkpoint_file, delta_file, gen_path, manifest_dir};
 use crate::region::MitoRegionRef;
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
@@ -917,7 +918,7 @@ async fn test_stale_commit_on_deleted_delta_name_conflicts(
         let mut manager = held.manifest_ctx.manifest_manager.write().await;
         for _ in 0..2 {
             manager
-                .update_with_verification(nop_action(), false, true, || false)
+                .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
                 .await
                 .unwrap();
             manager.wait_for_pending_checkpoint().await;

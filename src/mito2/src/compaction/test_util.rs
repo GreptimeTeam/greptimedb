@@ -191,6 +191,7 @@ pub(crate) async fn compaction_region_with_ssts(
             options: RegionOptions::default(),
             ssts: Arc::new(ssts),
             memtable_min_sequence: None,
+            flushed_sequence: 0,
             compaction_time_window: None,
         },
         file_purger: None,

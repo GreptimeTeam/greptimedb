@@ -109,6 +109,12 @@ tql eval (35, 44, '10s') sum_over_time(subquery_offset_offgrid[5s:10s]);
 
 tql eval (35, 44, '10s') sum_over_time(subquery_offset_offgrid[5s:10s]) or vector(1);
 
+-- A non-empty operand keeps its row when the empty subquery yields none.
+tql eval (35, 44, '10s') subquery_offset_offgrid or sum_over_time(subquery_offset_offgrid[5s:10s]);
+
+-- An aggregate directly over one empty subquery window has no rows.
+tql eval (35, 44, '10s') sum(sum_over_time(subquery_offset_offgrid[5s:10s]));
+
 -- A negative offset makes the short window reach a child point.
 tql eval (35, 44, '10s') sum_over_time(subquery_offset_offgrid[5s:10s] offset -5s);
 

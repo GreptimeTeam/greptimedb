@@ -645,7 +645,7 @@ impl PeerDiscovery for MetaClient {
         Ok(util::alive_datanodes(
             &DefaultSystemTimer,
             nodes,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         ))
     }
@@ -662,7 +662,7 @@ impl PeerDiscovery for MetaClient {
         Ok(util::alive_flownodes(
             &DefaultSystemTimer,
             nodes,
-            default_distributed_time_constants().flownode_lease,
+            default_distributed_time_constants().node_lease,
             filter,
         ))
     }

@@ -253,7 +253,7 @@ impl PageReference {
         Ok(reference)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Column {
     pub role: u32,
     pub id: u32,
@@ -326,7 +326,7 @@ pub(super) struct Areas {
     pub metadata_start: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Block {
     /// Coarse `(table_id, tsid)` prefix decoded from the block's exact key.
     ///
@@ -428,6 +428,25 @@ impl BlockOrder {
 }
 
 impl Block {
+    /// A placeholder that a reader overwrites block by block.
+    pub(super) fn empty() -> Self {
+        Self {
+            id: MetricSeriesId {
+                table_id: 0,
+                tsid: 0,
+            },
+            key: KeyRef {
+                offset: 0,
+                length: 0,
+            },
+            min: 0,
+            max: 0,
+            ordinal: 0,
+            rows: 0,
+            columns: Vec::new(),
+        }
+    }
+
     /// Finds a value column using the projection's position in the validated manifest.
     pub(super) fn field_column(
         &self,

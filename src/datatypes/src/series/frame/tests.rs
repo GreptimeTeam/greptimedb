@@ -2418,6 +2418,55 @@ fn rejects_invalid_explicit_labels() {
 }
 
 #[test]
+fn decode_raw_explicit_reuses_previous_row_label_strings() {
+    let schema = test_schema(&["value"]);
+    let expected = [
+        metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
+        metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
+        metric(Some("mem"), &[("host", "a"), ("region", "east")]),
+        metric(Some("mem"), &[("host", "b"), ("region", "east")]),
+    ];
+    let frames = expected
+        .iter()
+        .enumerate()
+        .map(|(index, metric)| {
+            let key = u8::try_from(index + 1).unwrap();
+            let chunk = float_chunk(
+                &schema,
+                &[key],
+                Some(metric.clone()),
+                vec![i64::from(key)],
+                vec![Some(f64::from(key))],
+                false,
+            );
+            pack_raw_series_chunk(&schema, FrameLabelMode::Explicit, None, &chunk)
+                .unwrap()
+                .remove(0)
+        })
+        .collect::<Vec<_>>();
+    let batch = concat_batches(&frames[0].schema(), &frames).unwrap();
+    let rows = decode_batches(&schema, FrameLabelMode::Explicit, &[batch]);
+    let labels: Vec<_> = rows.iter().map(|r| r.metric.as_ref().unwrap()).collect();
+    assert!(labels.iter().copied().eq(expected.iter()));
+    let (a, b, c) = (labels[0], labels[1], labels[2]);
+    let (a_name, b_name, c_name) = (
+        a.name.as_ref().unwrap(),
+        b.name.as_ref().unwrap(),
+        c.name.as_ref().unwrap(),
+    );
+    assert!(Arc::ptr_eq(a_name, b_name));
+    assert!(Arc::ptr_eq(&a.tags()[0].name, &b.tags()[0].name));
+    assert!(Arc::ptr_eq(&b.tags()[0].value, &c.tags()[0].value));
+    assert!(!Arc::ptr_eq(b_name, c_name));
+    assert!(!Arc::ptr_eq(&b.tags()[1].name, &c.tags()[1].name));
+    assert!(!Arc::ptr_eq(&b.tags()[1].value, &c.tags()[1].value));
+    let d = labels[3];
+    assert_eq!(c.get("host"), Some("a"));
+    assert_eq!(d.get("host"), Some("b"));
+    assert!(Arc::ptr_eq(&c.tags()[0].name, &d.tags()[0].name));
+}
+
+#[test]
 fn rejects_malformed_histogram_and_payload_encodings() {
     let hist_schema = test_schema(&["hist"]);
     let valid_hist = pack_raw_series_chunk(

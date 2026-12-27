@@ -16,7 +16,6 @@
 
 pub(crate) mod aggr;
 pub(crate) mod bounds;
-pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
@@ -57,8 +56,8 @@ use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
 use store_api::region_engine::{
-    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
-    TimeRangeFingerprint, TimeRangeRows,
+    MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScanSplit, ScanSplitKind,
+    ScannerProperties, StatisticsSplit, TermRowsSplit, TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
     ColumnId, MetadataTagScan, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber,
@@ -72,13 +71,15 @@ use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
     RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
-use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
+use crate::extension::{BoxedExtensionRangeProvider, ExtensionRange};
 use crate::memtable::{MemtableRange, RangesOptions};
 use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
@@ -105,7 +106,7 @@ use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::{ReaderMetrics, TimeTopKSelection};
+use crate::sst::parquet::reader::ReaderMetrics;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 const QUERY_IGNORE_FILE_NOT_FOUND_ENV: &str = "GREPTIME_QUERY_IGNORE_FILE_NOT_FOUND";
@@ -281,7 +282,6 @@ impl Scanner {
 pub(crate) struct ScanRegion {
     /// Version of the region at scan.
     version: VersionRef,
-    /// Pinned index snapshot and its storage for candidate discovery.
     /// Access layer of the region.
     access_layer: AccessLayerRef,
     /// Scan request.
@@ -292,7 +292,6 @@ pub(crate) struct ScanRegion {
     max_concurrent_scan_files: usize,
     scan_memory_tracker: Option<QueryMemoryTracker>,
     experimental_metadata_aggr: bool,
-    /// Whether to ignore range indexes during scans.
     /// Whether to ignore inverted index.
     ignore_inverted_index: bool,
     /// Whether to ignore fulltext index.
@@ -399,6 +398,19 @@ impl ScanRegion {
         self
     }
 
+    #[cfg(feature = "enterprise")]
+    pub(crate) async fn leader_tail(
+        self,
+        upper: SequenceNumber,
+        read: crate::extension::NarthexReadRequest,
+    ) -> Result<ScanBatchStream> {
+        // Field predicates, deletes and the final limit belong after the merge
+        // with persisted samples. The original limit remains a read hint.
+        let keys_only = matches!(read, crate::extension::NarthexReadRequest::Series(_));
+        let input = self.scan_input_with_keys_only(keys_only).await?;
+        crate::read::series_scan::prepared::narthex::leader_tail(input, upper, read)
+    }
+
     pub(crate) fn set_filter_deleted(&mut self, filter_deleted: bool) {
         self.filter_deleted = filter_deleted;
     }
@@ -487,11 +499,12 @@ impl ScanRegion {
                 .any(|id| id == input.region_metadata().time_index_column().column_id);
         // Each part reads a subset of the columns of `input`.
         let skip_fixed_columns = input.skip_fixed_columns;
-        let split_selection = input
-            .statistics_split
-            .as_mut()
-            .and_then(|split| split.term_selection.as_mut());
-        for plan in input.term_selection.iter_mut().chain(split_selection) {
+        let term_rows = match &mut input.split {
+            Some(ScanSplitPlan::TermRows(plan)) => Some(plan),
+            Some(ScanSplitPlan::Statistics(split)) => split.term_selection.as_mut(),
+            None => None,
+        };
+        if let Some(plan) = term_rows {
             plan.proven.skip_fixed_columns = skip_fixed_columns;
             plan.residual.skip_fixed_columns = skip_fixed_columns;
         }
@@ -540,7 +553,11 @@ impl ScanRegion {
 
     /// Creates a scan input.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
-    pub(crate) async fn scan_input(mut self) -> Result<ScanInput> {
+    pub(crate) async fn scan_input(self) -> Result<ScanInput> {
+        self.scan_input_with_keys_only(false).await
+    }
+
+    async fn scan_input_with_keys_only(mut self, keys_only: bool) -> Result<ScanInput> {
         let metadata_tag_scan = self.request.metadata_tag_scan.clone();
         if metadata_tag_scan.is_some() {
             if self.version.options.sst_format != Some(crate::sst::FormatType::Narthex) {
@@ -603,9 +620,32 @@ impl ScanRegion {
         // covered.
         let allow_partial =
             (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
+        let time_range = self.build_time_range_predicate();
+        #[cfg(feature = "enterprise")]
+        let (extension_ranges, replace_memtables) = if !self.request.skip_sst_files
+            && let Some(provider) = self.extension_range_provider.take()
+        {
+            let format = self.version.options.sst_format.unwrap_or_default();
+            let sources = provider
+                .find_sources(
+                    format,
+                    self.version.flushed_sequence,
+                    time_range,
+                    &self.request,
+                )
+                .await?;
+            let prepared = sources.prepare(&mut self.version, &self.request)?;
+            if prepared.replaces_local_view {
+                // A denied exact read can still carry a preselected local file list.
+                // Re-select from the new version without changing the denial.
+                self.exact_selection = None;
+            }
+            (Some(prepared.ranges), prepared.replaces_local_view)
+        } else {
+            (None, false)
+        };
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
-        let time_range = self.build_time_range_predicate();
         let predicate = PredicateGroup::new(metadata, &self.request.filters)?;
 
         let read_col_ids =
@@ -648,7 +688,13 @@ impl ScanRegion {
             }
             .fail();
         }
-        let memtables = self.version.memtables.list_memtables_with_time_ranges();
+        #[cfg(not(feature = "enterprise"))]
+        let replace_memtables = false;
+        let memtables = if replace_memtables {
+            Vec::new()
+        } else {
+            self.version.memtables.list_memtables_with_time_ranges()
+        };
         // Skip empty memtables and memtables out of time range.
         let mut mem_range_builders = Vec::new();
         // Narthex may serve raw-series output, which deduplicates append rows.
@@ -669,6 +715,7 @@ impl ScanRegion {
                 )
             };
 
+        let keys_only = keys_only || metadata_tag_scan.is_some();
         for (m, partition_range) in memtables {
             // check if memtable is empty by reading stats.
             let Some((start, end)) = m.stats().time_range() else {
@@ -679,17 +726,17 @@ impl ScanRegion {
             if !memtable_range.intersects(&time_range) {
                 continue;
             }
-            let ranges_in_memtable = if metadata_tag_scan.is_some() {
-                m.ranges(None, RangesOptions::default().with_keys_only(true))?
+            let options = RangesOptions::default().with_sequence(SequenceRange::new(
+                self.request.memtable_min_sequence,
+                self.request.memtable_max_sequence,
+            ));
+            let ranges_in_memtable = if keys_only {
+                m.ranges(None, options.with_keys_only(true))?
             } else {
                 m.ranges(
                     Some(&read_col_ids),
-                    RangesOptions::default()
+                    options
                         .with_predicate(predicate.clone())
-                        .with_sequence(SequenceRange::new(
-                            self.request.memtable_min_sequence,
-                            self.request.memtable_max_sequence,
-                        ))
                         .with_pre_filter_mode(filter_mode),
                 )?
             };
@@ -700,7 +747,7 @@ impl ScanRegion {
             for range in ranges_in_memtable.ranges.into_values() {
                 let stats = range.stats().clone();
                 let container = range.captured_time_range().or(partition_range);
-                if metadata_tag_scan.is_some()
+                if keys_only
                     && let Some((start, end)) = container
                     && !TimestampRange::new_inclusive(Some(start), Some(end))
                         .intersects(&time_range)
@@ -745,8 +792,26 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        // Queries share the version's storage alias and window width; each file
+        // adds its own path, size, owner and time bounds.
+        #[cfg(feature = "enterprise")]
+        let remote_read = self.cache_strategy.remote_cache().map(|_| {
+            Arc::new(RemoteReadContext {
+                storage_name: self.version.options.storage.clone(),
+                time_window_size: self
+                    .version
+                    .compaction_time_window
+                    .map(|window| window.as_secs() as i64),
+                logical_region_id: Some(self.version.metadata.region_id),
+            })
+        });
+        #[cfg(feature = "enterprise")]
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
+            .with_remote_read(remote_read);
+        #[cfg(not(feature = "enterprise"))]
+        let input = ScanInput::builder(self.access_layer, mapper).with_time_range(Some(time_range));
+        let input = input
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
@@ -789,9 +854,7 @@ impl ScanRegion {
             .with_query_stat_counters(self.query_stat_counters)
             .with_metadata_tag_scan(metadata_tag_scan.clone());
         #[cfg(feature = "enterprise")]
-        let input = if !self.request.skip_sst_files
-            && let Some(provider) = self.extension_range_provider
-        {
+        let input = if let Some(ranges) = extension_ranges {
             if sequence_range.is_some() {
                 // Defense in depth: the engine already rejects exact
                 // sequence-range reads on follower regions with an extension
@@ -808,9 +871,7 @@ impl ScanRegion {
                 }
                 .fail();
             }
-            let ranges = provider
-                .find_extension_ranges(self.version.flushed_sequence, time_range, &self.request)
-                .await?;
+
             debug!("Find extension ranges: {ranges:?}");
             input.with_extension_ranges(ranges)
         } else {
@@ -840,7 +901,7 @@ impl ScanRegion {
                 Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
                 Some(aggr::MetadataAggr::Split(plan)) => {
                     uncounted.clone_from(&plan.uncounted_file_indices);
-                    input.statistics_split = Some(plan);
+                    input.split = Some(ScanSplitPlan::Statistics(plan));
                 }
                 Some(aggr::MetadataAggr::Uncounted(files)) => uncounted = files,
                 None => {}
@@ -855,45 +916,35 @@ impl ScanRegion {
         if let Some(reader) = proven_reader
             && !input.requires_narthex_preparation()
         {
-            match input.statistics_split.take() {
-                Some(mut split) => {
-                    // Files counted from metadata are read by neither part.
-                    let files = split
-                        .remaining_file_indices
-                        .iter()
-                        .map(|&index| input.files[index].clone())
-                        .collect();
-                    split.term_selection = input
-                        .with_sources(files, input.memtables.clone())
-                        .and_then(|remaining| {
-                            let decision = aggr::TermDecision::new(&remaining, &self.request)?
-                                .without(&uncounted)?;
-                            TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
-                        })
-                        .map(Box::new);
-                    input.statistics_split = Some(split);
-                }
-                None => {
-                    input.term_selection = aggr::TermDecision::new(&input, &self.request)
-                        .and_then(|decision| decision.without(&uncounted))
-                        .and_then(|decision| {
-                            TermSelectionPlan::new(&input, Arc::new(decision), reader)
-                        })
-                        .map(Box::new);
-                }
+            // Only the statistics split may be set here.
+            if let Some(ScanSplitPlan::Statistics(mut split)) = input.split.take() {
+                // Files counted from metadata are read by neither part.
+                let files = split
+                    .remaining_file_indices
+                    .iter()
+                    .map(|&index| input.files[index].clone())
+                    .collect();
+                split.term_selection = input
+                    .with_sources(files, input.memtables.clone())
+                    .and_then(|remaining| {
+                        let decision = aggr::TermDecision::new(&remaining, &self.request)?
+                            .without(&uncounted)?;
+                        TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
+                    })
+                    .map(Box::new);
+                input.split = Some(ScanSplitPlan::Statistics(split));
+            } else {
+                input.split = aggr::TermDecision::new(&input, &self.request)
+                    .and_then(|decision| decision.without(&uncounted))
+                    .and_then(|decision| TermSelectionPlan::new(&input, Arc::new(decision), reader))
+                    .map(|plan| ScanSplitPlan::TermRows(Box::new(plan)));
             }
         }
         if self.experimental_metadata_aggr
-            && input.term_selection.is_none()
-            && input.statistics_split.is_none()
-            && !input.requires_narthex_preparation()
+            && input.can_narrow_file_rows()
             && let Some(topk) = aggr::TimeTopKRows::new(&input, &self.request)
         {
-            // Cached ranges hold every row of their sources.
-            if let Some(analysis) = &mut input.scan_analysis {
-                analysis.fingerprint = None;
-            }
-            input.time_topk = Some(Arc::new(topk));
+            input.file_rows = Some(aggr::FileRows::TimeTopK(Arc::new(topk)));
         }
         Ok(input)
     }
@@ -1205,7 +1256,7 @@ impl ScanRegion {
 }
 
 /// Returns true if the time range of a SST `file` matches the `predicate`.
-fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
+pub(crate) fn file_in_range(file: &FileHandle, predicate: &TimestampRange) -> bool {
     if predicate == &TimestampRange::min_to_max() {
         return true;
     }
@@ -1267,19 +1318,77 @@ impl TermSelectionPlan {
         proven.read_cols = reader.read_cols;
         proven.mapper = reader.mapper;
         proven.fulltext_index_appliers = reader.fulltext_index_appliers;
-        proven.term_role = Some(aggr::TermRole::Proven(decision.clone()));
+        proven.file_rows = Some(aggr::FileRows::Proven(decision.clone()));
         let mut residual = input.with_sources(input.files.clone(), input.memtables.clone())?;
-        residual.term_role = Some(aggr::TermRole::Residual(decision));
-        // Cached ranges hold every row of their sources, but each part
-        // yields only some of them.
+        residual.file_rows = Some(aggr::FileRows::Residual(decision));
         // Neither part is a series scan, so neither keeps the distribution.
-        for part in [&mut proven, &mut residual] {
-            if let Some(analysis) = &mut part.scan_analysis {
-                analysis.fingerprint = None;
-            }
-            part.distribution = None;
-        }
+        proven.distribution = None;
+        residual.distribution = None;
         Some(Self { proven, residual })
+    }
+}
+
+/// Sources of a scan split off for an optimizer rule. See [ScanSplit].
+pub(crate) enum ScanSplitPlan {
+    Statistics(aggr::StatisticsSplitPlan),
+    TermRows(Box<TermSelectionPlan>),
+}
+
+impl ScanSplitPlan {
+    fn kind(&self) -> ScanSplitKind {
+        match self {
+            ScanSplitPlan::Statistics(_) => ScanSplitKind::Statistics,
+            ScanSplitPlan::TermRows(_) => ScanSplitKind::TermRows,
+        }
+    }
+}
+
+/// Returns the metadata statistics of `split`, prepared for a scanner with
+/// `properties`. See [RegionScanner::statistics_split_stats].
+pub(crate) fn split_stats<'a>(
+    split: &'a Option<ScanSplitPlan>,
+    properties: &ScannerProperties,
+) -> Option<&'a MetadataAggrStats> {
+    match split {
+        Some(ScanSplitPlan::Statistics(plan)) if !properties.distinguish_partition_range => {
+            Some(&plan.stats)
+        }
+        _ => None,
+    }
+}
+
+/// Takes `split`, prepared for a scanner of `input` with `properties`, if it
+/// is of `kind`. `part` builds the scanner of each part from its input. The
+/// residual of a statistics split reads the remaining files and every
+/// memtable of `input`. See [RegionScanner::take_split].
+pub(crate) fn take_split(
+    split: &mut Option<ScanSplitPlan>,
+    kind: ScanSplitKind,
+    properties: &ScannerProperties,
+    input: &ScanInput,
+    part: impl Fn(ScanInput) -> RegionScannerRef,
+) -> Option<ScanSplit> {
+    if properties.distinguish_partition_range || split.as_ref()?.kind() != kind {
+        return None;
+    }
+    match split.take()? {
+        ScanSplitPlan::Statistics(plan) => {
+            let files = plan
+                .remaining_file_indices
+                .iter()
+                .map(|&index| input.files[index].clone())
+                .collect();
+            let mut residual = input.with_sources(files, input.memtables.clone())?;
+            residual.split = plan.term_selection.map(ScanSplitPlan::TermRows);
+            Some(ScanSplit::Statistics(StatisticsSplit {
+                stats: plan.stats,
+                residual: part(residual),
+            }))
+        }
+        ScanSplitPlan::TermRows(plan) => Some(ScanSplit::TermRows(TermRowsSplit {
+            proven: part(plan.proven),
+            residual: part(plan.residual),
+        })),
     }
 }
 
@@ -1289,17 +1398,10 @@ pub struct ScanInput {
     pub(crate) metadata_aggr_stats: Option<MetadataAggrStats>,
     /// Whether the request leaves the source rows visible before predicates.
     row_preserving_request: bool,
-    /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
-    pub(crate) statistics_split: Option<StatisticsSplitPlan>,
-    /// Proven and residual inputs of a scan selecting the rows of term
-    /// filters, taken by the scanner.
-    pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
-    /// The part of a term selection this input reads, if any.
-    pub(crate) term_role: Option<aggr::TermRole>,
-    /// Rows of files that a time-index Top-K of the scan narrows.
-    pub(crate) time_topk: Option<Arc<aggr::TimeTopKRows>>,
-    /// Pinned series-index snapshot and its storage, when configured.
-    /// Whether to ignore range indexes while retaining series-index candidate discovery.
+    /// Sources split off for an optimizer rule, taken by the scanner.
+    pub(crate) split: Option<ScanSplitPlan>,
+    /// How the scan narrows the rows it reads of each file, if it does.
+    pub(crate) file_rows: Option<aggr::FileRows>,
     /// Region SST access layer.
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
@@ -1374,8 +1476,11 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Remote-cache settings of the region, absent when no shared cache exists.
     #[cfg(feature = "enterprise")]
-    extension_ranges: Vec<BoxedExtensionRange>,
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
+    #[cfg(feature = "enterprise")]
+    extension_ranges: Vec<ExtensionRange>,
 }
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
@@ -1413,10 +1518,8 @@ impl ScanInput {
         Some(Self {
             metadata_aggr_stats: None,
             row_preserving_request: self.row_preserving_request,
-            statistics_split: None,
-            term_selection: None,
-            term_role: None,
-            time_topk: None,
+            split: None,
+            file_rows: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
             mapper: self.mapper.clone(),
@@ -1453,6 +1556,8 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
+            remote_read: self.remote_read.clone(),
+            #[cfg(feature = "enterprise")]
             extension_ranges: Vec::new(),
         })
     }
@@ -1467,10 +1572,8 @@ impl ScanInput {
             input: ScanInput {
                 metadata_aggr_stats: None,
                 row_preserving_request: true,
-                statistics_split: None,
-                term_selection: None,
-                term_role: None,
-                time_topk: None,
+                split: None,
+                file_rows: None,
                 metadata_tag_scan: None,
                 access_layer,
                 read_cols: mapper.read_columns().clone(),
@@ -1507,6 +1610,8 @@ impl ScanInput {
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
                 #[cfg(feature = "enterprise")]
+                remote_read: None,
+                #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
             read_policy: ScanReadPolicy::Default,
@@ -1535,6 +1640,10 @@ impl ScanInput {
 
     /// Returns the fingerprint for partition range caching.
     pub(crate) fn scan_fingerprint(&self) -> Option<&ScanRequestFingerprint> {
+        // Cached ranges hold every row of their sources.
+        if self.file_rows.is_some() {
+            return None;
+        }
         self.scan_analysis
             .as_ref()
             .expect("ScanInput must be built")
@@ -1721,6 +1830,14 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets the shared cache a read may consult before the object store.
+    #[cfg(feature = "enterprise")]
+    #[must_use]
+    pub(crate) fn with_remote_read(mut self, remote_read: Option<Arc<RemoteReadContext>>) -> Self {
+        self.input.remote_read = remote_read;
+        self
+    }
+
     /// Ignores file not found error.
     #[must_use]
     pub(crate) fn with_ignore_file_not_found(mut self, ignore: bool) -> Self {
@@ -1890,10 +2007,7 @@ impl ScanInputBuilder {
 
     #[cfg(feature = "enterprise")]
     #[must_use]
-    pub(crate) fn with_extension_ranges(
-        mut self,
-        extension_ranges: Vec<BoxedExtensionRange>,
-    ) -> Self {
+    pub(crate) fn with_extension_ranges(mut self, extension_ranges: Vec<ExtensionRange>) -> Self {
         self.input.extension_ranges = extension_ranges;
         self
     }
@@ -1904,13 +2018,22 @@ impl ScanInput {
         self.narthex_format
     }
 
+    /// Whether the scan may read only some rows of its files: it has no
+    /// statistics split, and Narthex series preparation doesn't need every
+    /// row.
+    fn can_narrow_file_rows(&self) -> bool {
+        self.split.is_none() && !self.requires_narthex_preparation()
+    }
+
     #[cfg(feature = "enterprise")]
-    pub(crate) fn has_extension_ranges(&self) -> bool {
-        !self.extension_ranges.is_empty()
+    pub(crate) fn has_flat_extension_ranges(&self) -> bool {
+        self.extension_ranges
+            .iter()
+            .any(|range| matches!(range, ExtensionRange::Flat(_)))
     }
 
     #[cfg(not(feature = "enterprise"))]
-    pub(crate) fn has_extension_ranges(&self) -> bool {
+    pub(crate) fn has_flat_extension_ranges(&self) -> bool {
         false
     }
 
@@ -1919,9 +2042,7 @@ impl ScanInput {
             .scan_memory_tracker
             .as_ref()
             .is_some_and(|tracker| tracker.limit() > 0);
-        #[cfg(feature = "enterprise")]
-        let covered = covered && self.extension_ranges.is_empty();
-        covered
+        covered && !self.has_flat_extension_ranges()
     }
 
     /// Builds memtable ranges to scan by `index`.
@@ -2087,35 +2208,17 @@ impl ScanInput {
         predicate: Option<Predicate>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
-        let exact_rows = match &self.term_role {
-            None => None,
-            Some(aggr::TermRole::Proven(decision)) => match decision.rows(file).await {
-                Some(rows) => Some(rows),
-                None => return Ok(FileRangeBuilder::default()),
+        let (proven_rows, footer_cache_miss) = match &self.file_rows {
+            None => (None, false),
+            Some(file_rows) => match file_rows.select(file).await {
+                aggr::FileSelection::Skip => return Ok(FileRangeBuilder::default()),
+                aggr::FileSelection::Read {
+                    rows,
+                    footer_cache_miss,
+                } => (rows, footer_cache_miss),
             },
-            Some(aggr::TermRole::Residual(decision)) => {
-                if decision.rows(file).await.is_some() {
-                    return Ok(FileRangeBuilder::default());
-                }
-                None
-            }
         };
-        let time_topk = match (&self.time_topk, &exact_rows) {
-            (Some(topk), None) if !self.compaction => {
-                // A file with at most `fetch` proven rows has nothing to narrow,
-                // so it keeps read-ahead and the lazy page index.
-                topk.rows(file)
-                    .await
-                    .filter(|rows| rows.len() > topk.fetch as u64)
-                    .map(|rows| TimeTopKSelection {
-                        rows,
-                        fetch: topk.fetch,
-                        descending: topk.descending,
-                    })
-            }
-            _ => None,
-        };
-        let may_build_selective_row_selection = predicate.is_some();
+        let may_build_selective_row_selection = predicate.is_some() || proven_rows.is_some();
         let postpone_time_index_filter = time_range_covers_file(self.implied_time_range(), file);
         let reader = self
             .access_layer
@@ -2124,7 +2227,10 @@ impl ScanInput {
             .predicate(predicate)
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
-            .cache(self.cache_strategy.clone())
+            .cache(self.cache_strategy.clone());
+        #[cfg(feature = "enterprise")]
+        let reader = reader.remote_read(self.remote_read.clone());
+        let reader = reader
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
@@ -2142,8 +2248,8 @@ impl ScanInput {
             .skip_fixed_columns(
                 (self.skip_fixed_columns && !self.compaction).then(|| self.mapper.clone()),
             )
-            .exact_rows(exact_rows)
-            .time_topk(time_topk)
+            .proven_rows(proven_rows)
+            .footer_cache_miss(footer_cache_miss)
             .build_reader_input(reader_metrics)
             .await;
         let read_input = match res {
@@ -2384,7 +2490,7 @@ impl ScanInput {
             .extension_ranges
             .iter()
             .try_fold(rows, |total, range| {
-                total.checked_add(usize::try_from(range.num_rows()).ok()?)
+                total.checked_add(usize::try_from(range.info().num_rows()).ok()?)
             })?;
         Some(rows)
     }
@@ -2426,15 +2532,14 @@ impl ScanInput {
 
 #[cfg(feature = "enterprise")]
 impl ScanInput {
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn extension_ranges(&self) -> &[BoxedExtensionRange] {
+    pub(crate) fn extension_ranges(&self) -> &[ExtensionRange] {
         &self.extension_ranges
     }
 
-    /// Get a boxed [ExtensionRange] by the index in all ranges.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn extension_range(&self, i: usize) -> &BoxedExtensionRange {
-        &self.extension_ranges[i - self.num_memtables() - self.num_files()]
+    /// Looks up an extension range by its index across all sources.
+    pub(crate) fn extension_range(&self, index: usize) -> Option<&ExtensionRange> {
+        let offset = index.checked_sub(self.num_memtables() + self.num_files())?;
+        self.extension_ranges.get(offset)
     }
 }
 
@@ -2747,11 +2852,14 @@ impl StreamContext {
         // scans of the same files can bind different bounds. A series row selector picks
         // rows across the whole scan, so a file outside the range can change the rows
         // selected inside it.
+        // Which rows of a file a narrowed scan reads isn't part of the file
+        // metadata: a postings read that fails once leaves a file whole.
         if input.sequence_range.is_some()
             || input.snapshot_sequence.is_some()
             || input.compaction
             || !input.filter_deleted
             || input.series_row_selector.is_some()
+            || input.file_rows.is_some()
         {
             return unknown();
         }
@@ -2877,19 +2985,6 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
-    }
-
-    /// Returns a context that reads the memtables and only the files at
-    /// `remaining_file_indices`, keeping the current grouping of their ranges.
-    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
-        let files = remaining_file_indices
-            .iter()
-            .map(|&index| self.input.files[index].clone())
-            .collect();
-        let residual = self
-            .input
-            .with_sources(files, self.input.memtables.clone())?;
-        Some(self.with_part(residual))
     }
 
     /// Returns a context that reads `part`, keeping the current grouping of
@@ -4558,8 +4653,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_exact_sequence_selection_preserves_range_and_fallback() {
+    #[tokio::test]
+    async fn test_exact_sequence_selection_preserves_range_and_fallback() {
         let request = ScanRequest {
             exact_sequence_range: true,
             memtable_min_sequence: Some(1),
@@ -4584,6 +4679,36 @@ mod tests {
         let (files, range) = exact_sequence_range(&request, &version).unwrap();
         assert!(files.is_empty());
         assert_eq!(Some(SequenceRange::GtLtEq { min: 1, max: 2 }), range);
+
+        #[cfg(feature = "enterprise")]
+        {
+            struct Provider;
+            impl crate::extension::ExtensionRangeProvider for Provider {}
+
+            // The engine denies exactness on followers but keeps its file selection.
+            // Only an actual exact range is incompatible with extension streams.
+            let env = SchedulerEnv::new().await;
+            let scan = || {
+                let mut scan = ScanRegion::new(
+                    version.clone(),
+                    env.access_layer.clone(),
+                    request.clone(),
+                    CacheStrategy::Disabled,
+                );
+                scan.set_extension_range_provider(Box::new(Provider));
+                scan
+            };
+            assert!(matches!(
+                scan().scan_input().await,
+                Err(crate::error::Error::SequenceRangeUnsupported { .. })
+            ));
+            let input = scan()
+                .with_exact_selection((files, None))
+                .scan_input()
+                .await
+                .unwrap();
+            assert!(input.sequence_range.is_none());
+        }
 
         let skip_sst_request = ScanRequest {
             skip_sst_files: true,
