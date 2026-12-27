@@ -39,7 +39,7 @@ use crate::compaction::picker::{
     Picker, PickerOutput, coalesce_time_ranges, get_expired_ssts, uses_unselected_ranges,
 };
 use crate::compaction::run::{
-    Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
+    Ranged, SortedRun, files_overlap_inclusive, find_sorted_file_runs,
     find_sorted_runs_by_time_range, merge_primary_key_ranges, primary_key_ranges_overlap,
 };
 use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
@@ -784,7 +784,7 @@ fn candidate_runs(
     mapper: &PrimaryKeyRangeMapper,
 ) -> Vec<SortedRun<FileHandle>> {
     if files.len() < 1024 {
-        find_sorted_runs(files, |lhs, rhs| files_overlap(lhs, rhs, mapper))
+        find_sorted_file_runs(files, mapper)
     } else {
         find_sorted_runs_by_time_range(files)
     }
