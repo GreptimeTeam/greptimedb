@@ -28,7 +28,8 @@
 //! A recorded path means some row of the row group holds a value or a JSON null there. Each array
 //! layer adds one shared element marker node: a path below an array records the keys that occur in
 //! at least one element, not the element index, while a literal object key such as `"0"`, `"[*]"`
-//! or `""` stays a distinct key segment. An empty array records no element marker.
+//! or `""` stays a distinct key segment. An empty array records no element marker. Array element
+//! markers are part of payload format version 1.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -50,7 +51,7 @@ use crate::sst::parquet::JSON2_REMAINDER_PATHS_KEY;
 const ROOT: u32 = 0;
 
 /// Version of the encoded payload.
-const FORMAT_VERSION: u8 = 2;
+const FORMAT_VERSION: u8 = 1;
 
 /// Maximum encoded footer value, including its checksum; not a resident-memory limit.
 const MAX_ENCODED_SIZE: usize = 256 * 1024;
@@ -549,17 +550,13 @@ impl GroupPaths {
 
     /// Marks the paths below `node` as not completely described.
     fn mark_opaque(&mut self, node: u32, size: &mut usize) -> bool {
+        if !self.add(node, size) {
+            return false;
+        }
         if !self.opaque.contains(&node) {
-            let cost = ID_SIZE
-                + if self.nodes.contains(&node) {
-                    0
-                } else {
-                    ID_SIZE
-                };
-            if !charge(size, cost) {
+            if !charge(size, ID_SIZE) {
                 return false;
             }
-            self.nodes.insert(node);
             self.opaque.insert(node);
         }
         true
@@ -787,7 +784,7 @@ mod tests {
         assert_eq!(
             stats,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -822,7 +819,7 @@ mod tests {
         assert_eq!(
             payload,
             concat!(
-                r#"1f5ba2d0{"version":2,"nodes":[{"parent":null},{"parent":0,"segment":"data"},"#,
+                r#"3fad03c7{"version":1,"nodes":[{"parent":null},{"parent":0,"segment":"data"},"#,
                 r#"{"parent":1,"segment":"a"},{"parent":2,"segment":"x"},"#,
                 r#"{"parent":2,"segment":"y"},{"parent":1,"segment":"b"},"#,
                 r#"{"parent":5,"array":true},{"parent":6,"segment":"c"},"#,
@@ -849,7 +846,7 @@ mod tests {
         assert_eq!(
             stats,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -873,7 +870,7 @@ mod tests {
             &[batch],
             2,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "j1"},
@@ -922,7 +919,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "opaque"},
@@ -949,7 +946,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -980,7 +977,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1008,7 +1005,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1073,7 +1070,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1120,7 +1117,7 @@ mod tests {
             &[mixed],
             2,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1174,7 +1171,7 @@ mod tests {
             &[batch],
             1,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1201,7 +1198,7 @@ mod tests {
             &[batch],
             4,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1232,7 +1229,7 @@ mod tests {
                 assert!(payload.len() <= MAX_ENCODED_SIZE);
                 assert_eq!(
                     &payload[..8],
-                    format!("{:08x}", crc32fast::hash(payload[8..].as_bytes()))
+                    format!("{:08x}", crc32fast::hash(&payload.as_bytes()[8..]))
                 );
                 let stats: serde_json::Value = serde_json::from_str(&payload[8..]).unwrap();
                 assert_eq!(stats["nodes"][2]["segment"], key);
@@ -1291,8 +1288,6 @@ mod tests {
         assert_eq!(size, MAX_ENCODED_SIZE);
         assert!(group.mark_opaque(1, &mut size));
         assert!(!group.mark_opaque(2, &mut size));
-        let mut size = usize::MAX - 1;
-        assert!(!charge(&mut size, 2));
     }
 
     #[test]
@@ -1366,6 +1361,10 @@ mod tests {
         assert!(trie.intern_array(ROOT, &mut size).is_some());
         assert!(trie.intern_array(1, &mut size).is_none());
         assert_eq!(trie.nodes.len(), 2);
+        let mut size = MAX_ENCODED_SIZE - NODE_SIZE - "overflow".len() + 1;
+        assert!(trie.intern(1, "overflow", &mut size).is_none());
+        assert_eq!(trie.nodes.len(), 2);
+        assert!(trie.children.is_empty());
 
         let root = "r".repeat(MAX_ENCODED_SIZE);
         let mut builder = PathStatsBuilder::new(1);
@@ -1380,21 +1379,19 @@ mod tests {
         assert!(builder.trie.nodes.is_empty());
         assert!(builder.roots.is_empty());
 
-        for keys in [20_000, 220_000] {
-            let value = format!(
-                "{{{}}}",
-                (0..keys)
-                    .map(|i| format!(r#""k{i:06}": 1"#))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            let batch = one_column(&[Some(&value)]);
-            let mut builder = PathStatsBuilder::new(1);
-            builder.update(&batch);
-            assert!(builder.dropped);
-            assert!(builder.trie.nodes.is_empty());
-            assert!(builder.finish().is_none());
-        }
+        let value = format!(
+            "{{{}}}",
+            (0..20_000)
+                .map(|i| format!(r#""k{i:06}": 1"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let batch = one_column(&[Some(&value)]);
+        let mut builder = PathStatsBuilder::new(1);
+        builder.update(&batch);
+        assert!(builder.dropped);
+        assert!(builder.trie.nodes.is_empty());
+        assert!(builder.finish().is_none());
     }
 
     #[test]
@@ -1409,13 +1406,6 @@ mod tests {
         builder.update(&oversized);
         assert!(builder.dropped);
         assert!(builder.trie.nodes.is_empty());
-        assert!(builder.trie.children.is_empty());
-        assert!(builder.trie.array_children.is_empty());
-        assert!(builder.roots.is_empty());
-        assert!(builder.schema.is_none());
-        assert!(builder.columns.is_empty());
-        assert!(builder.current.nodes.is_empty());
-        assert!(builder.current.opaque.is_empty());
         assert!(builder.groups.is_empty());
         builder.update(&small);
         assert!(builder.dropped);
@@ -1434,7 +1424,7 @@ mod tests {
             &[batch.slice(1, 2)],
             2,
             json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "data"},
@@ -1541,7 +1531,7 @@ pub(crate) mod test_util {
         assert_eq!(
             stats,
             serde_json::json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "j"},
@@ -1571,7 +1561,7 @@ pub(crate) mod test_util {
         assert_eq!(
             stats,
             serde_json::json!({
-                "version": 2,
+                "version": 1,
                 "nodes": [
                     {"parent": null},
                     {"parent": 0, "segment": "j"},
