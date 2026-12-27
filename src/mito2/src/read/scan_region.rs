@@ -5673,6 +5673,7 @@ mod tests {
                         Timestamp::new_millisecond(end),
                     ),
                     sequence: sequence.and_then(NonZeroU64::new),
+                    json2_path_stats_trusted: true,
                     ..Default::default()
                 },
                 candidate,
