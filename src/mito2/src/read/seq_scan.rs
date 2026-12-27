@@ -968,7 +968,7 @@ pub(crate) async fn build_flat_sources(
     }
     // A delete in another row group can hide the row picked before the merge and drop the
     // older put under it. The delete has the key of that row, so both are in this partition
-    // range. Other ranges do not report deletes.
+    // range. Extension ranges do not report deletes.
     let pre_merge_last_row = stream_ctx.input.append_mode
         || (matches!(
             stream_ctx.input.series_row_selector,

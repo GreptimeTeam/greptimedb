@@ -79,6 +79,7 @@ impl TimePartition {
         &self,
         part: &'a BulkPart,
         source: &mut Option<Derivation<'a>>,
+        has_delete: bool,
     ) -> Result<()> {
         let Some(filtered) = filter_record_batch(
             part,
@@ -88,6 +89,9 @@ impl TimePartition {
         else {
             return Ok(());
         };
+        if has_delete {
+            self.memtable.mark_delete();
+        }
         if filtered.num_rows() < part.num_rows() {
             return self.memtable.write_bulk_partition(
                 filtered,
@@ -401,19 +405,17 @@ impl TimePartitions {
             time_type.create_timestamp(part.max_timestamp),
         )?;
 
-        if has_delete {
-            for partition in &matching_parts {
-                partition.memtable.mark_delete();
-            }
-        }
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
+            if has_delete {
+                matching_parts[0].memtable.mark_delete();
+            }
             return matching_parts[0].write_record_batch(part);
         }
 
         let mut source = None;
         for matching in matching_parts {
-            matching.write_record_batch_partial(&part, &mut source)?
+            matching.write_record_batch_partial(&part, &mut source, has_delete)?
         }
 
         for missing in missing_parts {
@@ -421,10 +423,7 @@ impl TimePartitions {
                 let mut inner = self.inner.lock().unwrap();
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
-            if has_delete {
-                new_part.memtable.mark_delete();
-            }
-            new_part.write_record_batch_partial(&part, &mut source)?;
+            new_part.write_record_batch_partial(&part, &mut source, has_delete)?;
         }
         Ok(())
     }
@@ -788,13 +787,12 @@ impl TimePartitions {
             }
         }
 
-        if has_delete(kvs) {
-            for part_to_write in parts_to_write.values() {
-                part_to_write.partition.memtable.mark_delete();
-            }
-        }
+        let has_delete = has_delete(kvs);
         // Writes rows to existing parts.
         for part_to_write in parts_to_write.into_values() {
+            if has_delete {
+                part_to_write.partition.memtable.mark_delete();
+            }
             for kv in part_to_write.key_values {
                 part_to_write.partition.memtable.write_one(kv)?;
             }
@@ -805,7 +803,7 @@ impl TimePartitions {
         let mut inner = self.inner.lock().unwrap();
         for (part_start, key_values) in missing_parts {
             let partition = self.get_or_create_time_partition(part_start, &mut inner)?;
-            if has_delete(kvs) {
+            if has_delete {
                 partition.memtable.mark_delete();
             }
             for kv in key_values {
