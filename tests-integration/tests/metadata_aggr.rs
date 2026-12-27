@@ -1110,6 +1110,25 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
             false,
         ),
         (
+            "SELECT host, count(*) AS c FROM {t} WHERE matches_term(lower(msg), 'disk') \
+             OR matches_term(lower(msg), 'retry') GROUP BY host ORDER BY host",
+            true,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') \
+             AND matches_term(lower(host), 'z') ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE matches_term(lower(msg), 'error') OR code = 3 \
+             ORDER BY host, ts",
+            false,
+        ),
+        (
+            "SELECT host, ts FROM {t} WHERE NOT matches_term(lower(msg), 'error') ORDER BY host, ts",
+            false,
+        ),
+        (
             "SELECT host, msg FROM {t} WHERE matches_term(lower(msg), 'error') ORDER BY host, ts",
             false,
         ),
