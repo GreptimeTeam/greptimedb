@@ -56,6 +56,7 @@ pub struct SimpleBulkMemtable {
     merge_mode: MergeMode,
     num_rows: AtomicUsize,
     possibly_flushed: AtomicBool,
+    has_delete: AtomicBool,
     series: RwLock<Series>,
 }
 
@@ -87,6 +88,7 @@ impl SimpleBulkMemtable {
             merge_mode,
             num_rows: AtomicUsize::new(0),
             possibly_flushed: AtomicBool::new(false),
+            has_delete: AtomicBool::new(false),
             series,
         }
     }
@@ -157,6 +159,10 @@ impl Memtable for SimpleBulkMemtable {
 
     fn is_possibly_flushed(&self) -> bool {
         self.possibly_flushed.load(Ordering::Relaxed)
+    }
+
+    fn mark_delete(&self) {
+        self.has_delete.store(true, Ordering::SeqCst);
     }
 
     fn write(&self, kvs: &KeyValues) -> error::Result<()> {
@@ -241,6 +247,8 @@ impl Memtable for SimpleBulkMemtable {
         let projection = Arc::new(self.build_projection(projection));
 
         let values = self.series.read().unwrap().read_to_values();
+        // Loaded after the snapshot: a delete in it was marked before its write.
+        let put_only = !self.has_delete.load(Ordering::SeqCst);
         let max_sequence = self.max_sequence.load(Ordering::Relaxed);
         let min_sequence = self.min_sequence.load(Ordering::Relaxed);
         let batch_to_record_batch = Arc::new(BatchToRecordBatchContext::new(
@@ -285,6 +293,7 @@ impl Memtable for SimpleBulkMemtable {
                         max_sequence,
                         min_sequence,
                         series_count: 1,
+                        put_only,
                     };
 
                     let builder = BatchRangeBuilder {
@@ -358,6 +367,7 @@ impl Memtable for SimpleBulkMemtable {
                 max_sequence: 0,
                 min_sequence: 0,
                 series_count: 0,
+                put_only: false,
             };
         }
         let ts_type = self.region_metadata.time_index_type();
@@ -372,6 +382,7 @@ impl Memtable for SimpleBulkMemtable {
             max_sequence: self.max_sequence.load(Ordering::Relaxed),
             min_sequence: self.min_sequence.load(Ordering::Relaxed),
             series_count: 1,
+            put_only: !self.has_delete.load(Ordering::SeqCst),
         }
     }
 
