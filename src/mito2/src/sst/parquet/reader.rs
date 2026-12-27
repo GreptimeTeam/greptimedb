@@ -29,6 +29,7 @@ use common_telemetry::{debug, error, tracing, warn};
 use datafusion::physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
+use datafusion_common::ScalarValue;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::utils::expr_to_columns;
 use datafusion_expr::{Expr, Volatility};
@@ -1523,23 +1524,31 @@ impl ParquetReaderBuilder {
 
         let file_id = self.file_handle.file_id().file_id();
         let index_result_cache = self.cache_strategy.index_result_cache();
-        let cached_minmax_key =
-            if index_result_cache.is_some() && predicate.dyn_filters().is_empty() {
-                // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
-                // building row-group pruning stats for identical predicates across queries.
-                let schema_version = self
-                    .expected_metadata
-                    .as_ref()
-                    .map(|meta| meta.schema_version)
-                    .unwrap_or_else(|| read_format.metadata().schema_version);
-                Some(PredicateKey::new_minmax(
-                    predicate.shared_exprs(),
-                    schema_version,
-                    skip_fields,
-                ))
-            } else {
-                None
-            };
+        // ScalarValue equality ignores timestamp timezones, which can affect casts and pruning.
+        let cached_minmax_key = if index_result_cache.is_some()
+            && predicate.dyn_filters().is_empty()
+            && !predicate.exprs().iter().any(|expr| {
+                expr.exists(|expr| {
+                    Ok(matches!(expr, Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)))
+                })
+                .unwrap_or(true)
+            })
+        {
+            // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
+            // building row-group pruning stats for identical predicates across queries.
+            let schema_version = self
+                .expected_metadata
+                .as_ref()
+                .map(|meta| meta.schema_version)
+                .unwrap_or_else(|| read_format.metadata().schema_version);
+            Some(PredicateKey::new_minmax(
+                predicate.shared_exprs(),
+                schema_version,
+                skip_fields,
+            ))
+        } else {
+            None
+        };
 
         if let Some(index_result_cache) = index_result_cache
             && let Some(predicate_key) = cached_minmax_key.as_ref()
@@ -2827,6 +2836,20 @@ impl PhysicalFilterContext {
     /// Returns true if the original logical expression is immutable across queries.
     pub(crate) fn is_immutable(&self) -> bool {
         self.immutable
+    }
+}
+
+fn scalar_has_timestamp_timezone(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::TimestampSecond(_, Some(_))
+        | ScalarValue::TimestampMillisecond(_, Some(_))
+        | ScalarValue::TimestampMicrosecond(_, Some(_))
+        | ScalarValue::TimestampNanosecond(_, Some(_)) => true,
+        ScalarValue::Dictionary(_, value) | ScalarValue::RunEndEncoded(_, _, value) => {
+            scalar_has_timestamp_timezone(value)
+        }
+        ScalarValue::Union(Some((_, value)), _, _) => scalar_has_timestamp_timezone(value),
+        _ => false,
     }
 }
 
@@ -5088,7 +5111,58 @@ mod tests {
             wide_metrics.minmax_cache_miss,
         );
         assert_same_row_group_selection(&wide_warm, &wide_cold);
+        assert_eq!(0, narrow_metrics.minmax_cache_hit);
+        assert_eq!(0, narrow_metrics.minmax_cache_miss);
         assert_eq!(0, wide_metrics.minmax_cache_hit);
+        assert_eq!(0, wide_metrics.minmax_cache_miss);
+    }
+
+    #[test]
+    fn test_scalar_has_timestamp_timezone() {
+        use datatypes::arrow::datatypes::{UnionFields, UnionMode};
+
+        let with_timezone = [
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMillisecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampMicrosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(Some(0), Some("UTC".into())),
+            ScalarValue::TimestampSecond(None, Some("UTC".into())),
+            ScalarValue::TimestampMillisecond(None, Some("UTC".into())),
+            ScalarValue::TimestampMicrosecond(None, Some("UTC".into())),
+            ScalarValue::TimestampNanosecond(None, Some("UTC".into())),
+        ];
+        let without_timezone = [
+            ScalarValue::TimestampSecond(Some(0), None),
+            ScalarValue::TimestampMillisecond(None, None),
+            ScalarValue::TimestampMicrosecond(Some(0), None),
+            ScalarValue::TimestampNanosecond(None, None),
+            ScalarValue::Date32(Some(0)),
+        ];
+        for value in &with_timezone {
+            assert!(scalar_has_timestamp_timezone(value));
+        }
+        for value in &without_timezone {
+            assert!(!scalar_has_timestamp_timezone(value));
+        }
+
+        let wrap = |value: ScalarValue| {
+            let union_fields =
+                UnionFields::try_new([0], [Field::new("value", value.data_type(), true)]).unwrap();
+            let union =
+                ScalarValue::Union(Some((0, Box::new(value))), union_fields, UnionMode::Dense);
+            let value_field = Arc::new(Field::new("values", union.data_type(), true));
+            let run_ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+            let run = ScalarValue::RunEndEncoded(run_ends, value_field, Box::new(union));
+            ScalarValue::Dictionary(Box::new(DataType::Int32), Box::new(run))
+        };
+        assert!(scalar_has_timestamp_timezone(&wrap(
+            with_timezone[0].clone()
+        )));
+        assert!(!scalar_has_timestamp_timezone(&wrap(
+            without_timezone[0].clone()
+        )));
+        let null_union = ScalarValue::Union(None, UnionFields::empty(), UnionMode::Dense);
+        assert!(!scalar_has_timestamp_timezone(&null_union));
     }
 
     #[test]
