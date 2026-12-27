@@ -760,6 +760,13 @@ impl Page {
                     }
                     blocks.push(block);
                 }
+                // A query may select a block without the blocks its timestamps would overlap.
+                require(
+                    blocks
+                        .iter()
+                        .all(|b| !b.shares_time() || b.columns[0].payload.offset >= end),
+                    "shared sample timestamps overlap other columns",
+                )?;
                 Self::Leaf(blocks)
             }
             (1, 2) => {

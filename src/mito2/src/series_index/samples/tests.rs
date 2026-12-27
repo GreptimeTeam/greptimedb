@@ -3599,6 +3599,42 @@ async fn damaged_shared_timestamp_references_are_errors() {
     }
 }
 
+/// Some bytes decode as sequences and as timestamps. A query for one series does not see that they
+/// belong to the block of another.
+#[tokio::test]
+async fn shared_timestamps_cannot_refer_to_other_columns() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let times = [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let sequences = [1, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2];
+    let rows = std::iter::zip(times, [1; 11])
+        .map(|(time, sequence)| (1, 0, time, sequence, 1, Some(0)))
+        .chain(std::iter::zip(times, sequences).map(|(time, seq)| (1, 1, time, seq, 1, Some(0))))
+        .collect::<Vec<_>>();
+    let handle = build_legacy(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let handle = rewrite_blocks(&store, handle, |blocks| {
+        let sequence = blocks[1].columns[1].payload;
+        let time = &mut blocks[0].columns[0].payload;
+        assert_eq!((2, 4), (time.encoding, sequence.encoding));
+        assert_eq!(
+            (time.stored, time.decoded, time.compression),
+            (sequence.stored, sequence.decoded, sequence.compression)
+        );
+        time.offset = sequence.offset;
+    })
+    .await;
+    let mut request = full_request();
+    request.selection = SampleSelection::from_sorted_ids([MetricSeriesId {
+        table_id: 1,
+        tsid: 0,
+    }]);
+    let reader = format.reader(store, handle).await.unwrap();
+    let result = reader.read(request).unwrap().try_collect::<Vec<_>>().await;
+    let error = result.map(|b| collect_rows(&b)).unwrap_err().to_string();
+    assert!(error.contains("shared sample timestamps"), "{error}");
+}
+
 /// Rows of `series` series with incompressible values that use `targets` different irregular
 /// timestamps in turn.
 fn scraped_rows(series: u64, targets: u64, points: i64) -> Vec<Sample> {
