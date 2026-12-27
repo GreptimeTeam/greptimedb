@@ -30,7 +30,7 @@
 //! at least one element, not the element index, while a literal object key such as `"0"`, `"[*]"`
 //! or `""` stays a distinct key segment. An empty array records no element marker.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 
 use datatypes::arrow::array::{Array, StructArray};
@@ -77,7 +77,7 @@ pub(crate) struct PathStatsBuilder {
     /// Row group being built.
     current: GroupPaths,
     /// Completed row groups, in file order.
-    groups: Vec<GroupPaths>,
+    groups: Vec<EncodedGroup>,
     /// Set when the first batch has no JSON2 column, which no later batch can change.
     disabled: bool,
     /// Set when the statistics must be dropped: the schema changed, or a root column could not be
@@ -133,16 +133,6 @@ impl PathStatsBuilder {
         }
         if self.groups.is_empty() {
             return None;
-        }
-
-        // A row group that never saw a described root cannot tell whether it holds paths below it.
-        let roots = self.roots.values().copied().collect::<Vec<_>>();
-        for group in &mut self.groups {
-            for root in &roots {
-                if !group.contains(*root) {
-                    group.mark_opaque(*root);
-                }
-            }
         }
 
         let payload = self.encode()?;
@@ -232,23 +222,21 @@ impl PathStatsBuilder {
             }
         }
 
-        // A described root missing from this batch leaves its rows of this group unknown.
-        if columns.len() != self.roots.len() {
-            let roots = &self.roots;
-            let current = &mut self.current;
-            for root in roots.values() {
-                if !columns.iter().any(|column| column.root == *root) {
-                    current.mark_opaque(*root);
-                }
-            }
-        }
-
         self.current.rows += len;
     }
 
     /// Closes the row group being built.
     fn close_group(&mut self) {
-        self.groups.push(mem::take(&mut self.current));
+        let group = mem::take(&mut self.current);
+        let mut nodes: Vec<_> = group.nodes.into_iter().collect();
+        let mut opaque: Vec<_> = group.opaque.into_iter().collect();
+        nodes.sort_unstable();
+        opaque.sort_unstable();
+        self.groups.push(EncodedGroup {
+            rows: group.rows as u64,
+            nodes,
+            opaque,
+        });
     }
 
     /// Encodes the payload.
@@ -263,21 +251,11 @@ impl PathStatsBuilder {
             });
         }
         let roots = self.roots.into_values().collect();
-        let groups = self
-            .groups
-            .into_iter()
-            .map(|group| EncodedGroup {
-                rows: group.rows as u64,
-                nodes: group.nodes,
-                opaque: group.opaque,
-            })
-            .collect();
-
         let encoded = EncodedStats {
             version: FORMAT_VERSION,
             nodes,
             roots,
-            groups,
+            groups: self.groups,
         };
         // The checksum prefix covers bit flips that leave a well-formed payload behind.
         let body = serde_json::to_string(&encoded).ok()?;
@@ -482,37 +460,28 @@ struct Node {
 struct GroupPaths {
     /// Rows of the row group.
     rows: usize,
-    /// Sorted ids of the nodes whose path occurs in the row group. Contains the node of every
+    /// Ids of the nodes whose path occurs in the row group. Contains the node of every
     /// recorded ancestor.
-    nodes: Vec<u32>,
-    /// Sorted subset of [`Self::nodes`] whose paths below are not completely described.
-    opaque: Vec<u32>,
+    nodes: HashSet<u32>,
+    /// Subset of [`Self::nodes`] whose paths below are not completely described.
+    opaque: HashSet<u32>,
 }
 
 impl GroupPaths {
     /// Adds `node` to the paths of the row group.
     fn add(&mut self, node: u32) {
-        if let Err(index) = self.nodes.binary_search(&node) {
-            self.nodes.insert(index, node);
-        }
+        self.nodes.insert(node);
     }
 
     /// Marks the paths below `node` as not completely described.
     fn mark_opaque(&mut self, node: u32) {
         self.add(node);
-        if let Err(index) = self.opaque.binary_search(&node) {
-            self.opaque.insert(index, node);
-        }
-    }
-
-    /// Returns whether the path of `node` occurs in the row group.
-    fn contains(&self, node: u32) -> bool {
-        self.nodes.binary_search(&node).is_ok()
+        self.opaque.insert(node);
     }
 
     /// Returns whether the paths below `node` of the row group are not completely described.
     fn is_opaque(&self, node: u32) -> bool {
-        self.opaque.binary_search(&node).is_ok()
+        self.opaque.contains(&node)
     }
 }
 
@@ -752,6 +721,37 @@ mod tests {
     }
 
     #[test]
+    fn test_group_ids_sorted_for_reverse_rows() {
+        let batch = one_column(&[
+            Some(r#"{"a": {"x": 1}}"#),
+            Some(r#"{"a": {"y": 1}}"#),
+            Some(r#"{"b": [{"c": 1}]}"#),
+            Some(r#"{"b": [{"d": 1}]}"#),
+            Some(r#"{"b": [{"d": 1}]}"#),
+            Some(r#"{"b": [{"c": 1}]}"#),
+            Some(r#"{"a": {"y": 1}}"#),
+            Some(r#"{"a": {"x": 1}}"#),
+        ]);
+        let (payload, _) = path_stats_json(&footer(std::slice::from_ref(&batch), 4));
+        assert_eq!(
+            payload,
+            concat!(
+                r#"1f5ba2d0{"version":2,"nodes":[{"parent":null},{"parent":0,"segment":"data"},"#,
+                r#"{"parent":1,"segment":"a"},{"parent":2,"segment":"x"},"#,
+                r#"{"parent":2,"segment":"y"},{"parent":1,"segment":"b"},"#,
+                r#"{"parent":5,"array":true},{"parent":6,"segment":"c"},"#,
+                r#"{"parent":6,"segment":"d"}],"roots":[1],"#,
+                r#""groups":[{"rows":4,"nodes":[1,2,3,4,5,6,7,8],"opaque":[]},"#,
+                r#"{"rows":4,"nodes":[1,2,3,4,5,6,7,8],"opaque":[]}]}"#,
+            )
+        );
+        for _ in 0..4 {
+            let (repeated, _) = path_stats_json(&footer(std::slice::from_ref(&batch), 4));
+            assert_eq!(payload, repeated);
+        }
+    }
+
+    #[test]
     fn test_single_row_group_covers_batches() {
         let batches = [
             one_column(&[Some(r#"{"a": 1}"#), Some(r#"{"b": 1}"#)]),
@@ -797,6 +797,57 @@ mod tests {
                 ],
                 "roots": [1, 2],
                 "groups": [{"rows": 2, "nodes": [1, 2, 3, 4], "opaque": []}],
+            }),
+        );
+    }
+
+    #[test]
+    fn test_opaque_ids_sorted_for_reverse_insertions() {
+        let mut builder = PathStatsBuilder::new(8);
+        for node in 1..=3 {
+            builder.current.mark_opaque(node);
+        }
+        builder.current.rows = 8;
+        builder.close_group();
+        for node in (1..=3).rev() {
+            builder.current.mark_opaque(node);
+            builder.current.mark_opaque(node);
+        }
+        builder.current.rows = 8;
+        builder.close_group();
+        for group in &builder.groups {
+            assert_eq!(group.rows, 8);
+            assert_eq!(group.nodes, [1, 2, 3]);
+            assert_eq!(group.opaque, [1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn test_empty_and_opaque_roots_accounted_for_in_each_group() {
+        let (metadata, value) = variant_parts(r#"{"x": 1}"#);
+        let (opaque_field, opaque_array) = raw_variant_column("opaque", &metadata, &value);
+        let (empty_field, empty_array) = json2_column("empty", &[None, None]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![opaque_field, empty_field])),
+            vec![opaque_array, empty_array],
+        )
+        .unwrap();
+        assert_footer_stats(
+            &[batch],
+            1,
+            json!({
+                "version": 2,
+                "nodes": [
+                    {"parent": null},
+                    {"parent": 0, "segment": "opaque"},
+                    {"parent": 0, "segment": "empty"},
+                    {"parent": 1, "segment": "x"},
+                ],
+                "roots": [2, 1],
+                "groups": [
+                    {"rows": 1, "nodes": [1, 2], "opaque": [1]},
+                    {"rows": 1, "nodes": [1, 2, 3], "opaque": []},
+                ],
             }),
         );
     }
