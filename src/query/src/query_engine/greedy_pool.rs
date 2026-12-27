@@ -15,6 +15,7 @@
 //! The first-come-first-served limit of the query memory pool.
 
 use std::fmt;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::common::resources_datafusion_err;
@@ -62,8 +63,8 @@ impl Stock {
 ///
 /// Scans and PromQL operators adjust reservations several times per series, so a single counter
 /// is written by every worker thread in the process. Here a thread charges the total in batches
-/// and keeps the rest as stock. A reservation is refused only after all stocks were returned, so
-/// they never cost a query memory.
+/// and keeps the rest as stock. All stocks are returned to the total before a reservation is
+/// refused.
 #[derive(Debug)]
 pub(crate) struct StockedGreedyPool {
     limit: usize,
@@ -72,6 +73,9 @@ pub(crate) struct StockedGreedyPool {
     /// Zero for a small limit, which is then counted like in `GreedyMemoryPool`.
     batch: usize,
     stocks: [Stock; STRIPES],
+    /// Held while stocks are returned. Without it a thread could find the stocks already empty,
+    /// but their bytes not yet given back, and refuse a reservation that fits.
+    draining: Mutex<()>,
 }
 
 impl StockedGreedyPool {
@@ -82,6 +86,7 @@ impl StockedGreedyPool {
             // A stock holds up to two batches, so all of them stay below an eighth of the limit.
             batch: (limit / (16 * STRIPES)).min(MAX_BATCH),
             stocks: std::array::from_fn(|_| Stock::default()),
+            draining: Mutex::new(()),
         }
     }
 
@@ -99,11 +104,24 @@ impl StockedGreedyPool {
             .is_ok()
     }
 
-    /// Returns all stocks to the total. False if they were empty.
-    fn drain(&self) -> bool {
+    fn drain(&self) {
         let drained = self.stocks.iter().map(|stock| stock.trim(0)).sum();
         self.charged.fetch_sub(drained, Ordering::Relaxed);
-        drained > 0
+    }
+
+    /// Charges `bytes` after returning all stocks. Repeats only while stocks that were refilled
+    /// in the meantime could cover it.
+    fn drain_and_charge(&self, bytes: usize) -> bool {
+        let _draining = self.draining.lock().unwrap();
+        loop {
+            self.drain();
+            if self.charge(bytes, self.limit) {
+                return true;
+            }
+            if self.reserved().saturating_add(bytes) > self.limit {
+                return false;
+            }
+        }
     }
 }
 
@@ -125,8 +143,14 @@ impl MemoryPool for StockedGreedyPool {
     }
 
     fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
-        if !self.stocks[thread_stripe()].take(additional) {
-            self.charged.fetch_add(additional, Ordering::Relaxed);
+        if self.stocks[thread_stripe()].take(additional) {
+            return;
+        }
+        let charged = self.charged.fetch_add(additional, Ordering::Relaxed);
+        // Over the limit nothing may be granted, not even from a stock.
+        if self.batch > 0 && charged.saturating_add(additional) > self.limit {
+            let _draining = self.draining.lock().unwrap();
+            self.drain();
         }
     }
 
@@ -147,18 +171,13 @@ impl MemoryPool for StockedGreedyPool {
         if stock.take(additional) {
             return Ok(());
         }
-        if self.batch > 0 && self.charge(additional.saturating_add(self.batch), self.stock_limit())
-        {
+        // A larger request would leave the current stock unused and add another batch to it.
+        if additional <= self.batch && self.charge(additional + self.batch, self.stock_limit()) {
             stock.put(self.batch);
             return Ok(());
         }
-        loop {
-            if self.charge(additional, self.limit) {
-                return Ok(());
-            }
-            if !self.drain() {
-                break;
-            }
+        if self.charge(additional, self.limit) || self.drain_and_charge(additional) {
+            return Ok(());
         }
         Err(resources_datafusion_err!(
             "Failed to allocate additional {} for {} with {} already allocated for this reservation - {} remain available for the total memory pool: {}",
@@ -213,6 +232,66 @@ mod tests {
         assert_eq!(LIMIT, pool.reserved());
         reservation.try_grow(1).unwrap_err();
         reservation.shrink(1);
+        reservation.try_grow(1).unwrap();
+        drop(reservation);
+        assert_eq!(0, pool.reserved());
+    }
+
+    /// All requests of a round fit, but the last ones only with the bytes held as stock.
+    #[test]
+    fn concurrent_reservations_that_fit_are_granted() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 2000;
+        const BYTES: usize = 128 << 10;
+        let pool: Arc<dyn MemoryPool> = Arc::new(StockedGreedyPool::new(LIMIT));
+        let refused = AtomicUsize::new(0);
+        let barrier = Barrier::new(THREADS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let reservation = MemoryConsumer::new("fits").register(&pool);
+                    for _ in 0..ROUNDS {
+                        // Leaves a stock behind.
+                        reservation.try_grow(1).unwrap();
+                        reservation.free();
+                        barrier.wait();
+                        barrier.wait();
+                        if reservation.try_grow(BYTES).is_err() {
+                            refused.fetch_add(1, Ordering::Relaxed);
+                        }
+                        barrier.wait();
+                        reservation.free();
+                        barrier.wait();
+                    }
+                });
+            }
+            let rest = MemoryConsumer::new("rest").register(&pool);
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                rest.grow(LIMIT - THREADS * BYTES);
+                barrier.wait();
+                barrier.wait();
+                rest.free();
+                barrier.wait();
+            }
+        });
+        assert_eq!(0, refused.load(Ordering::Relaxed));
+        assert_eq!(0, pool.reserved());
+    }
+
+    #[test]
+    fn stocks_grant_nothing_over_the_limit() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(StockedGreedyPool::new(LIMIT));
+        let reservation = MemoryConsumer::new("small").register(&pool);
+        reservation.try_grow(1).unwrap();
+        // On another thread, so that the bytes do not come from this thread's stock.
+        let forced = MemoryConsumer::new("forced").register(&pool);
+        std::thread::scope(|scope| {
+            scope.spawn(|| forced.grow(LIMIT));
+        });
+        assert_eq!(LIMIT + 1, pool.reserved());
+        reservation.try_grow(1).unwrap_err();
+        drop(forced);
         reservation.try_grow(1).unwrap();
         drop(reservation);
         assert_eq!(0, pool.reserved());
