@@ -65,11 +65,6 @@ pub(crate) enum FirstRoundOutcome {
 
 impl FirstRoundOutcome {
     /// Returns whether this outcome is compatible with `hint`.
-    ///
-    /// Only typed `NotSubmitted` evidence is compatible with a non-retryable
-    /// hint. This check does not decide eligibility or admission. Confirmed
-    /// non-submission leaves the replay attempt budget intact, but deadlines
-    /// and backoff still apply.
     pub(crate) fn is_compatible_with(self, hint: RetryHint) -> bool {
         match self {
             Self::NotSubmitted => true,
