@@ -45,7 +45,9 @@ impl State for ReconcileDatabases {
                 .schema_manager()
                 .schema_names(&ctx.persistent_ctx.catalog);
             ctx.volatile_ctx.schemas = Some(schemas);
-            ctx.volatile_ctx.scan_start_metrics = ctx.volatile_ctx.metrics.clone();
+            // Every database counted so far came from the stream being replaced, and a rescan
+            // schedules it again, so counting starts from zero.
+            ctx.volatile_ctx.metrics = Default::default();
         }
 
         let next_schema = ctx.volatile_ctx.schemas.as_mut().unwrap().try_next().await;
@@ -55,7 +57,6 @@ impl State for ReconcileDatabases {
                 // The schema stream ends at its first error, so the retry scans again from
                 // the start.
                 ctx.volatile_ctx.schemas = None;
-                ctx.volatile_ctx.metrics = ctx.volatile_ctx.scan_start_metrics.clone();
                 return Err(err);
             }
         };

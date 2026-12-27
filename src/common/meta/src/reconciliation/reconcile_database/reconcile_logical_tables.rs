@@ -58,7 +58,7 @@ impl State for ReconcileLogicalTables {
             // the start.
             ctx.volatile_ctx.tables = None;
             ctx.volatile_ctx.pending_logical_tables.clear();
-            ctx.volatile_ctx.metrics = ctx.volatile_ctx.scan_start_metrics.clone();
+            ctx.volatile_ctx.rescan = true;
         }
         result
     }
@@ -81,7 +81,11 @@ impl ReconcileLogicalTables {
                 .table_name_manager()
                 .tables(catalog, schema);
             ctx.volatile_ctx.tables = Some(tables);
-            ctx.volatile_ctx.scan_start_metrics = ctx.volatile_ctx.metrics.clone();
+            if std::mem::take(&mut ctx.volatile_ctx.rescan) {
+                ctx.volatile_ctx.metrics = ctx.volatile_ctx.scan_start_metrics.clone();
+            } else {
+                ctx.volatile_ctx.scan_start_metrics = ctx.volatile_ctx.metrics.clone();
+            }
         }
 
         let pending_logical_tables = &mut ctx.volatile_ctx.pending_logical_tables;

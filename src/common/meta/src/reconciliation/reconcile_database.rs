@@ -146,6 +146,9 @@ pub(crate) struct VolatileContext {
     /// The metrics when the current table stream was opened. A rescan restores them, as it
     /// schedules the batches counted since then again.
     scan_start_metrics: ReconcileDatabaseMetrics,
+    /// Whether a failed scan dropped the table stream and the next one is a rescan. A failure
+    /// that ends the procedure keeps the metrics of the finished tables.
+    rescan: bool,
     /// The start time of the reconciliation.
     start_time: Instant,
 }
@@ -159,6 +162,7 @@ impl Default for VolatileContext {
             tables: None,
             metrics: ReconcileDatabaseMetrics::default(),
             scan_start_metrics: ReconcileDatabaseMetrics::default(),
+            rescan: false,
             start_time: Instant::now(),
         }
     }
@@ -489,6 +493,12 @@ mod tests {
                     Ok(_) => break,
                     Err(e) => {
                         assert!(e.is_retry_later(), "{e:?}");
+                        // A failure event at this point must still count t1 when it finished.
+                        assert_eq!(
+                            procedure.context.metrics().succeeded_tables,
+                            usize::from(parallelism == 1),
+                            "parallelism: {parallelism}"
+                        );
                         errors += 1;
                     }
                 }
