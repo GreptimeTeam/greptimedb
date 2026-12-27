@@ -307,7 +307,16 @@ impl QueryEngineState {
             .insert(6, Arc::new(PromqlTsidNarrowJoin));
         // Re-enforce sorting after custom rules update scan partitioning and distribution.
         // Keep it immediately before DataFusion's default EnsureRequirements.
-        physical_optimizer.rules.insert(7, Arc::new(EnforceSorting));
+        let ensure_requirements_index = physical_optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == "EnsureRequirements")
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!("Missing EnsureRequirements rule")
+            })?;
+        physical_optimizer
+            .rules
+            .insert(ensure_requirements_index, Arc::new(EnforceSorting));
         // Add rule for windowed sort
         physical_optimizer
             .rules
