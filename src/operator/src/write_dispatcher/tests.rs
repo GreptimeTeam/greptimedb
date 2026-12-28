@@ -3785,6 +3785,39 @@ async fn test_capture_maps_peer_local_slots_to_original_attempts() {
 }
 
 #[tokio::test]
+async fn test_capture_aggregates_successful_peer_responses() {
+    let a = RegionTestServer::start().await;
+    let mut b = RegionTestServer::start().await;
+    b.peer.id = 2;
+    let dispatcher = capture_dispatcher_for_peers(&a.peer, &b.peer).await;
+    let progress = Arc::new(WriteProgress::default());
+    let captured = dispatcher
+        .capture_first_round(
+            vec![build_capture_insert_request(&[(1, 1), (2, 2), (3, 3)])],
+            Some(progress.clone()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(*a.service.request_sizes.lock().unwrap(), vec![2]);
+    assert_eq!(*b.service.request_sizes.lock().unwrap(), vec![1]);
+    assert_eq!(captured.result.unwrap().affected_rows, 6);
+    assert_eq!(captured.report.affected_rows, 6);
+    assert_eq!(progress.written(), 6);
+    let entries = captured.report.entries();
+    assert_eq!(entries.len(), 3);
+    for (entry, rows) in entries.iter().zip([1, 2, 3]) {
+        assert_eq!(
+            entry.outcome(),
+            FirstRoundOutcome::Applied {
+                affected_rows: Some(rows)
+            }
+        );
+        assert!(entry.request().is_none());
+    }
+}
+
+#[tokio::test]
 async fn test_capture_does_not_retry_with_legacy_retries_enabled() {
     let server = RegionTestServer::start().await;
     server.fail_region(2, [RetryHint::Retryable]);
