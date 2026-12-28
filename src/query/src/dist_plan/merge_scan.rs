@@ -1005,16 +1005,18 @@ impl MergeScanExec {
                 .skip(partition)
                 .step_by(target_partition)
                 .peekable();
+            let leader_read = read_preference == session::ReadPreference::Leader;
             let mut retrying = false;
             // Keep the current region pending until EOF. A new attempt must rebind
             // all remote filters to the newly selected peer and reacquire its permit.
             'regions: while let Some(&(region_index, region_id)) = pending_regions.peek() {
-                if retrying && let Some((manager, layout)) = route {
+                if retrying
+                    && leader_read
+                    && let Some((manager, layout)) = route
+                {
                     refresh_region_route(manager, layout, &table).await?;
                 }
-                let mut can_retry = !retrying
-                    && route.is_some()
-                    && read_preference == session::ReadPreference::Leader;
+                let mut can_retry = !retrying && route.is_some();
                 let region_span = tracing_context.attach(tracing::info_span!(
                     parent: &Span::current(),
                     "merge_scan_region",
@@ -1095,7 +1097,8 @@ impl MergeScanExec {
                     .await;
                 if let Err(error) = &do_get_result {
                     drop(subscriber_rollback.take());
-                    if can_retry && is_stale_region_target(error) {
+                    // Follower discovery already applies its own retry policy.
+                    if can_retry && leader_read && is_stale_region_target(error) {
                         retrying = true;
                         continue 'regions;
                     }
@@ -1192,7 +1195,10 @@ impl MergeScanExec {
 
                     if let Err(error) = &batch
                         && can_retry
-                        && is_stale_region_target(error)
+                        && ((leader_read && is_stale_region_target(error))
+                            || (!leader_read
+                                && region_query_handler
+                                    .should_retry_stream(read_preference, error)))
                     {
                         if let (Some(lease), Some(added)) =
                             (&remote_dyn_filter_registry_lease, accepted)
