@@ -1,4 +1,4 @@
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 SHOW TABLES;
 
@@ -46,7 +46,7 @@ DROP TABLE t2;
 DROP TABLE phy;
 
 -- create one with other primary keys
-CREATE TABLE phy2 (ts timestamp time index, val double, abc string, def string, primary key (abc, def)) engine=metric with ("physical_metric_table" = "");
+CREATE TABLE phy2 (ts timestamp time index, val double, abc string, def string, primary key (abc, def)) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 DESC TABLE phy2;
 
@@ -59,7 +59,7 @@ CREATE TABLE `auT`(
   `cOMmodi` STRING,
   `PERfERENdIS` STRING,
   PRIMARY KEY(`cOMmodi`, `PERfERENdIS`)
-) ENGINE = metric with ("physical_metric_table" = "");
+) ENGINE = metric with ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 DESC TABLE `auT`;
 
@@ -70,7 +70,7 @@ CREATE TABLE
   phy (ts timestamp time index, val double) engine = metric
 with
 (
-  "physical_metric_table" = "",
+  "physical_metric_table" = "", "metric_table_partitions" = "1",
   "append_mode" = "true"
 );
 
@@ -92,7 +92,7 @@ DESC TABLE t1;
 
 DROP TABLE phy;
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "index.type" = "skipping", "index.granularity" = "8192", "index.false_positive_rate" = "0.05");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1", "index.type" = "skipping", "index.granularity" = "8192", "index.false_positive_rate" = "0.05");
 
 SHOW CREATE TABLE phy;
 
@@ -106,4 +106,4 @@ DROP TABLE t1;
 
 DROP TABLE phy;
 
-CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "index.type" = "hihi", "index.granularity" = "8192", "index.false_positive_rate" = "0.01");
+CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "", "metric_table_partitions" = "1", "index.type" = "hihi", "index.granularity" = "8192", "index.false_positive_rate" = "0.01");

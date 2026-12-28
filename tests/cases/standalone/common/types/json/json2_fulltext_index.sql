@@ -114,7 +114,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(json_get(attrs, '$."nested.m
 SELECT ts FROM json2_fulltext_tantivy WHERE attrs.nested.message IS NULL ORDER BY ts;
 SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error') OR matches(json_get(attrs, '$."nested.message"'), 'error') ORDER BY ts;
 
--- Tantivy blobs are not read, so no row is pruned here.
+-- No row holds the token, so the native index prunes every row.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED

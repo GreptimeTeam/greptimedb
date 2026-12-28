@@ -133,22 +133,27 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
             "sample number count exceeds bytes",
         )?;
         let mut previous = first;
-        let mut delta = 0u64;
-        for i in 1..rows {
-            let next = unzig(c.varint()?);
-            delta = if encoding == 4 || i == 1 {
-                next
-            } else {
-                delta.wrapping_add(next)
-            };
-            previous = previous.wrapping_add(delta);
-            values.push(previous);
+        if encoding == 4 {
+            c.varints(rows - 1, |value| {
+                previous = previous.wrapping_add(unzig(value));
+                values.push(previous);
+            })?;
+        } else {
+            let mut delta = 0u64;
+            c.varints(rows - 1, |value| {
+                delta = delta.wrapping_add(unzig(value));
+                previous = previous.wrapping_add(delta);
+                values.push(previous);
+            })?;
         }
     }
     c.end()?;
     if encoding == 2 {
         require(
-            values.windows(2).all(|v| (v[0] as i64) <= v[1] as i64),
+            // Without an early exit the comparison vectorizes.
+            values
+                .windows(2)
+                .fold(true, |ordered, v| ordered & ((v[0] as i64) <= v[1] as i64)),
             "unordered sample timestamps",
         )?;
     }
@@ -156,15 +161,24 @@ pub(super) fn decode_numbers(bytes: &[u8], encoding: u16, rows: usize) -> Result
 }
 
 /// Appends a null-free block as eight consecutive byte planes in little-endian order.
-pub(crate) fn append_shuffled_float(values: &[Option<u64>], out: &mut Vec<u8>) {
-    out.reserve(values.len() * 8);
-    for byte in 0..8 {
-        out.extend(
-            values
-                .iter()
-                .flatten()
-                .map(|value| value.to_le_bytes()[byte]),
-        );
+pub(crate) fn append_shuffled_float(values: &[f64], out: &mut Vec<u8>) {
+    let start = out.len();
+    let rows = values.len();
+    out.resize(start + rows * 8, 0);
+    let planes = &mut out[start..];
+    let (groups, tail) = values.as_chunks::<8>();
+    for (i, group) in groups.iter().enumerate() {
+        // Transposing an 8x8 byte matrix is its own inverse.
+        let words = transpose_byte_planes(group.map(f64::to_bits));
+        for (byte, word) in words.iter().enumerate() {
+            let at = byte * rows + i * 8;
+            planes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for (row, value) in (rows - tail.len()..).zip(tail) {
+        for (byte, bits) in value.to_le_bytes().into_iter().enumerate() {
+            planes[byte * rows + row] = bits;
+        }
     }
 }
 

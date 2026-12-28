@@ -79,7 +79,7 @@ impl Query {
                     Expr::VectorSelector(vs) => vs,
                     Expr::MatrixSelector(ms) => &ms.vs,
                     Expr::Aggregate(aggregate) => {
-                        // promql-parser 0.10's walker omits aggregation parameters.
+                        // promql-parser's walker omits aggregation parameters.
                         if let Some(param) = &aggregate.param {
                             walk_expr(self, param)?;
                         }

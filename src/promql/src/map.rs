@@ -557,13 +557,7 @@ pub(crate) fn validate_grid_series<'a>(
             "Series operators require an evaluated grid time axis".into(),
         ));
     }
-    Series::try_new(
-        schema,
-        series.metric.clone(),
-        series.time.clone(),
-        series.fields.clone(),
-    )
-    .map_err(series_error)?;
+    series.validate(schema).map_err(series_error)?;
     Ok(time)
 }
 

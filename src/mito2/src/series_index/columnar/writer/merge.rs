@@ -22,11 +22,11 @@ use mito_codec::row_converter::sparse::sparse_key_size;
 use smallvec::SmallVec;
 
 use crate::error::Result;
-use crate::series_index::MetricSeriesId;
 use crate::series_index::columnar::codec::{Dictionary, DictionaryBuilder};
 use crate::series_index::columnar::reader::{ColumnarReader, MergeBlock};
 use crate::series_index::columnar::writer::{ColumnarWriter, SeriesBlock, SeriesStats};
 use crate::series_index::columnar::{TimeBounds, invalid};
+use crate::series_index::{DEFAULT_MERGE_FAN_IN, MetricSeriesId};
 use crate::sst::file::FileTimeRange;
 
 /// A nonempty input. Both the head and its code translations belong to this block.
@@ -43,8 +43,10 @@ impl ColumnarWriter {
     /// All inputs are series indexes. Only the first occurrence of each series ID
     /// writes labels; duplicates contribute their counts and time bounds only.
     pub(crate) async fn merge_series(&mut self, mut inputs: Vec<MergeCursor>) -> Result<()> {
+        // Reuse the buffer across rows when a wider merge exceeds its inline capacity.
+        let mut group = SmallVec::with_capacity(inputs.len());
         while !inputs.is_empty() {
-            let group = minimum_group(&inputs);
+            minimum_group(&inputs, &mut group);
             let first = group[0];
             let head = inputs[first].head;
             // Only the input that writes the row needs its key size.
@@ -65,7 +67,7 @@ impl ColumnarWriter {
                 .push(head.id.tsid, inputs[first].stats(self.time_bounds)?);
 
             // Removing exhausted inputs in reverse leaves the remaining indices valid.
-            for index in group.into_iter().rev() {
+            for &index in group.iter().rev() {
                 let input = &mut inputs[index];
                 if index != first {
                     self.block.aggregate(row, input.stats(self.time_bounds)?)?;
@@ -82,10 +84,9 @@ impl ColumnarWriter {
     }
 }
 
-/// Maintenance merges four files. A single pass finds all equal heads, without
-/// putting dictionary references into a heap or comparing equal keys twice.
-fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
-    let mut group = SmallVec::<[usize; 4]>::new();
+/// Finds all equal minimum heads in one pass without putting dictionary references in a heap.
+fn minimum_group(inputs: &[MergeCursor], group: &mut SmallVec<[usize; DEFAULT_MERGE_FAN_IN]>) {
+    group.clear();
     group.push(0);
     for (index, input) in inputs.iter().enumerate().skip(1) {
         let best = &inputs[group[0]];
@@ -96,7 +97,6 @@ fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
         }
         group.push(index);
     }
-    group
 }
 
 #[derive(Clone, Copy)]

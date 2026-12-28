@@ -21,7 +21,7 @@ use store_api::storage::RegionId;
 
 use crate::error::RegionNotFoundSnafu;
 use crate::manifest::action::{RegionTruncate, TruncateKind};
-use crate::region::RegionLeaderState;
+use crate::region::LeaderState;
 use crate::request::{DdlRequest, DiscardUnflushedResult, OptionOutputTx, TruncateResult};
 use crate::worker::RegionWorkerLoop;
 
@@ -197,7 +197,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
 
         // We are already in the worker loop so we can set the state first.
-        region.switch_state_to_writable(RegionLeaderState::Truncating);
+        region.finish_operation(LeaderState::TRUNCATING);
 
         match truncate_result.result {
             Ok(indexes) => {
@@ -205,6 +205,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region
                     .version_control
                     .truncate(truncate_result.kind.clone(), indexes);
+                // A truncate removes the index files a cached window points at.
+                if let Some(cache) = &self.series_index_cache {
+                    cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+                }
             }
             Err(e) => {
                 // Unable to truncate the region.
@@ -254,7 +258,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        region.switch_state_to_writable(RegionLeaderState::Truncating);
+        region.finish_operation(LeaderState::TRUNCATING);
 
         if let Err(e) = result.result {
             result.sender.send(Err(e));

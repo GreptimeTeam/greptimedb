@@ -35,8 +35,7 @@ use crate::region::catchup::{
 };
 use crate::region::opener::{RegionOpener, maybe_preload_caches};
 use crate::region::{
-    AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState,
-    RegionRoleState,
+    AwaitedPromotion, CatchupRegionsRef, LeaderState, MitoRegion, MitoRegionRef, RegionState,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
@@ -525,7 +524,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // the replacement may promote the new instance.
         replacement.manifest_ctx.ignore_earlier_promotions();
         // Requests waiting for the old instance are rejected as a close rejects them.
-        self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);
         // Leases apply through the shared region map, so a writable catchup keeps them from
         // promoting the registered replacement before the promotion below (including while its
@@ -810,7 +808,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
         self.maybe_flush_write_regions(HashSet::from([region_id]));
-        if region.state() == RegionRoleState::Leader(RegionLeaderState::Writable) {
+        if region.state() == RegionState::Leader(LeaderState::NORMAL) {
             self.schedule_compaction(&region).await;
         } else {
             info!(
