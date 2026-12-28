@@ -71,6 +71,15 @@ pub const PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY: &str = "fulltext_tantivy";
 pub const PUFFIN_INDEX_TYPE_FULLTEXT_INVERTED: &str = "fulltext_inverted";
 /// Puffin index type for inverted indexes.
 pub const PUFFIN_INDEX_TYPE_INVERTED: &str = "inverted";
+/// Puffin index type for HLL sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_HLL: &str = "hll";
+/// Puffin index type for KLL sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_KLL: &str = "kll";
+/// Puffin index type for MG sketches.
+#[cfg(feature = "enterprise")]
+pub const PUFFIN_INDEX_TYPE_MG: &str = "mg";
 
 /// An entry describing a SST file known by the engine's manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
