@@ -31,8 +31,6 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_catalog::{build_db_string, parse_catalog_and_schema_from_db_string};
 use common_error::ext::ErrorExt;
 use common_telemetry::warn;
-use common_time::Timezone;
-use common_time::timezone::parse_timezone;
 use headers::Header;
 use serde::Serialize;
 pub use servers_api::http::authorize::AuthScheme;
@@ -40,7 +38,7 @@ use servers_api::http::authorize::{Password, Username, decode_basic};
 use session::context::{QueryContext, QueryContextBuilder};
 use snafu::{OptionExt, ResultExt, ensure};
 
-use crate::http::header::{GREPTIME_TIMEZONE_HEADER_NAME, GreptimeDbName};
+use crate::http::header::{GreptimeDbName, timezone_from_headers};
 use crate::http::result::admin_response::AdminResponseFormat;
 use crate::http::result::error_result::ErrorResponse;
 use crate::http::splunk::is_splunk_request;
@@ -111,8 +109,7 @@ pub async fn inner_auth<B>(
             return Err(ErrorResponse::from_error(e).into_response());
         }
     };
-    // TODO(ruihang): move this out of auth module
-    let timezone = match extract_timezone(&req) {
+    let timezone = match timezone_from_headers(req.headers()) {
         Ok(timezone) => timezone,
         Err(e) => return Err(ErrorResponse::from_error(e).into_response()),
     };
@@ -481,27 +478,6 @@ pub fn extract_catalog_and_schema<B>(request: &Request<B>) -> (String, String) {
         .unwrap_or(DEFAULT_SCHEMA_NAME);
 
     parse_catalog_and_schema_from_db_string(dbname)
-}
-
-/// Returns the timezone the `x-greptime-timezone` header selects, UTC when it
-/// is absent or empty. An invalid value is an error rather than UTC: answering
-/// in another timezone would silently shift every time the client reads or
-/// writes.
-fn extract_timezone<B>(request: &Request<B>) -> Result<Timezone> {
-    let Some(header) = request.headers().get(&GREPTIME_TIMEZONE_HEADER_NAME) else {
-        return Ok(parse_timezone(None));
-    };
-    let invalid = |reason: String| {
-        InvalidParameterSnafu {
-            reason: format!("invalid {GREPTIME_TIMEZONE_HEADER_NAME} header: {reason}"),
-        }
-        .build()
-    };
-    let timezone = header.to_str().map_err(|e| invalid(e.to_string()))?;
-    if timezone.is_empty() {
-        return Ok(parse_timezone(None));
-    }
-    Timezone::from_tz_string(timezone).map_err(|e| invalid(e.output_msg()))
 }
 
 fn get_influxdb_credentials<B>(request: &Request<B>) -> Result<Option<(Username, Password)>> {
@@ -1569,6 +1545,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_inner_auth_rejects_invalid_timezone_header() {
+        use crate::http::header::GREPTIME_TIMEZONE_HEADER_NAME;
+
         let request = |timezone: http::HeaderValue| {
             Request::builder()
                 .uri("http://localhost/v1/sql")
