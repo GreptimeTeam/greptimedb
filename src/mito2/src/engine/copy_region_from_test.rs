@@ -477,6 +477,7 @@ fn collect_filename_in_dir(dir: &str) -> Vec<String> {
 async fn test_copy_region_from_installs_edit_after_downgrade() {
     use std::sync::Mutex;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use store_api::region_engine::SettableRegionRoleState;
 
@@ -489,7 +490,11 @@ async fn test_copy_region_from_installs_edit_after_downgrade() {
             // Holds the first copy until the test has downgraded the target.
             if let Some(started_tx) = started_tx.lock().unwrap().take() {
                 started_tx.send(()).unwrap();
-                resume_rx.lock().unwrap().recv().unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the test did not resume the copy");
             }
             None
         }))
@@ -537,9 +542,14 @@ async fn test_copy_region_from_installs_edit_after_downgrade() {
                 .await
         }
     });
-    tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
-        .await
-        .unwrap();
+    // Bounded so a copy that fails before the interceptor fails the test.
+    tokio::task::spawn_blocking(move || {
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the copy did not reach the interceptor")
+    })
+    .await
+    .unwrap();
     engine
         .set_region_role_state_gracefully(
             target_region_id,
