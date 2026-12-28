@@ -21,8 +21,8 @@ use api::v1::region::sync_request::ManifestInfo;
 use api::v1::region::{MetricManifestInfo, RegionRequest, SyncRequest, region_request};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
-use common_procedure::{Context as ProcedureContext, Procedure, ProcedureId, Status};
-use common_procedure_test::MockContextProvider;
+use common_procedure::{Procedure, Status};
+use common_procedure_test::new_test_procedure_context;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema};
 use store_api::metadata::ColumnMetadata;
@@ -38,7 +38,10 @@ use tokio::sync::mpsc;
 
 use crate::ddl::TableMetadata;
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
-use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
+use crate::ddl::test_util::datanode_handler::{
+    DatanodeWatcher, ListMetadataDatanodeHandler, RetryErrorDatanodeHandler,
+};
+use crate::ddl::test_util::region_metadata::build_region_metadata;
 use crate::ddl::test_util::{
     assert_column_name, create_default_schema, create_physical_table_metadata, get_raw_table_info,
     test_column_metadatas, test_create_logical_table_task, test_create_physical_table_task,
@@ -246,7 +249,7 @@ async fn test_on_prepare_with_create_if_table_exists() {
 
 #[tokio::test]
 async fn test_on_prepare_part_logical_tables_exist() {
-    let node_manager = Arc::new(MockDatanodeManager::new(()));
+    let node_manager = Arc::new(MockDatanodeManager::new(RetryErrorDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
     // Prepares physical table metadata.
     let mut create_physical_table_task = test_create_physical_table_task("phy_table");
@@ -260,12 +263,28 @@ async fn test_on_prepare_part_logical_tables_exist() {
         .await
         .unwrap();
     create_physical_table_task.set_table_id(table_id);
-    create_physical_table_metadata(
-        &ddl_context,
-        create_physical_table_task.table_info.clone(),
-        TableRouteValue::Physical(table_route),
-    )
-    .await;
+    // Start with an uncalibrated catalog, as on the first logical CREATE.
+    create_default_schema(&ddl_context).await;
+    let regions = table_route
+        .region_routes
+        .iter()
+        .map(|route| {
+            let id = route.region.id;
+            (
+                id,
+                Some(build_region_metadata(id, &test_column_metadatas(&[]))),
+            )
+        })
+        .collect();
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_physical_table_task.table_info,
+            TableRouteValue::Physical(table_route),
+            Default::default(),
+        )
+        .await
+        .unwrap();
     // Creates the logical table metadata.
     let mut task = test_create_logical_table_task("exists");
     task.set_table_id(8192);
@@ -287,7 +306,20 @@ async fn test_on_prepare_part_logical_tables_exist() {
         physical_table_id,
         ddl_context,
     );
+    let err = procedure.on_prepare().await.unwrap_err();
+    assert!(err.retry_hint().is_retryable());
+    procedure.context.node_manager = Arc::new(MockDatanodeManager::new(
+        ListMetadataDatanodeHandler::new(regions),
+    ));
     let status = procedure.on_prepare().await.unwrap();
+    // Only the new table consumes an ID across both attempts.
+    let next = procedure
+        .context
+        .table_metadata_allocator
+        .allocate_table_id(&None)
+        .await
+        .unwrap();
+    assert_eq!(next, table_id + 2);
     assert_matches!(
         status,
         Status::Executing {
@@ -301,7 +333,7 @@ async fn test_on_prepare_part_logical_tables_exist() {
 async fn test_on_create_metadata() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let datanode_handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
@@ -342,11 +374,7 @@ async fn test_on_create_metadata() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Triggers procedure to create table metadata
     let status = procedure.execute(&ctx).await.unwrap();
@@ -365,7 +393,7 @@ async fn test_on_create_metadata() {
     let table_info = get_raw_table_info(&ddl_context, table_id).await;
     assert_column_name(
         &table_info,
-        &["ts", "value", "__table_id", "__tsid", "host", "cpu"],
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
     );
     assert_eq!(
         table_info.meta.column_ids,
@@ -384,7 +412,7 @@ async fn test_on_create_metadata() {
 async fn test_on_create_metadata_part_logical_tables_exist() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let datanode_handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
@@ -436,11 +464,7 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Triggers procedure to create table metadata
     let status = procedure.execute(&ctx).await.unwrap();
@@ -454,7 +478,7 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
     let table_info = get_raw_table_info(&ddl_context, table_id).await;
     assert_column_name(
         &table_info,
-        &["ts", "value", "__table_id", "__tsid", "host", "cpu"],
+        &["ts", "value", "__table_id", "__tsid", "cpu", "host"],
     );
     assert_eq!(
         table_info.meta.column_ids,
@@ -471,7 +495,11 @@ async fn test_on_create_metadata_part_logical_tables_exist() {
 
 #[tokio::test]
 async fn test_on_create_metadata_err() {
-    let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
+    let (tx, _rx) = mpsc::channel(8);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(
+        test_column_metadatas(&["cpu", "host"]),
+    ));
+    let node_manager = Arc::new(MockDatanodeManager::new(handler));
     let ddl_context = new_ddl_context(node_manager);
     // Prepares physical table metadata.
     let mut create_physical_table_task = test_create_physical_table_task("phy_table");
@@ -509,11 +537,7 @@ async fn test_on_create_metadata_err() {
             clean_poisons: false
         }
     );
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     // Creates logical table metadata(different with the task)
     let mut task = task.clone();
@@ -532,7 +556,7 @@ async fn test_on_create_metadata_err() {
 async fn test_on_submit_create_request() {
     common_telemetry::init_default_ut_logging();
     let (tx, mut rx) = mpsc::channel(8);
-    let column_metadatas = test_column_metadatas(&["host", "cpu"]);
+    let column_metadatas = test_column_metadatas(&["cpu", "host"]);
     let handler =
         DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(column_metadatas));
     let node_manager = Arc::new(MockDatanodeManager::new(handler));
@@ -563,7 +587,10 @@ async fn test_on_submit_create_request() {
         ddl_context,
     );
     procedure.on_prepare().await.unwrap();
-    procedure.on_datanode_create_regions().await.unwrap();
+    procedure
+        .on_datanode_create_regions(&new_test_procedure_context())
+        .await
+        .unwrap();
     let mut results = Vec::new();
     for _ in 0..2 {
         let result = rx.try_recv().unwrap();
@@ -604,7 +631,9 @@ fn push_column(
 #[tokio::test]
 async fn test_on_prepare_skips_internal_partition_columns() {
     let (tx, mut rx) = mpsc::channel(8);
-    let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+    let columns = test_column_metadatas(&["extra_tag", "cpu", "host"]);
+    let handler = DatanodeWatcher::new(tx).with_handler(make_creates_request_handler(columns));
+    let node_manager = Arc::new(MockDatanodeManager::new(handler));
     let ddl_context = new_ddl_context(node_manager);
 
     // The physical table owns the engine identity column and has been repartitioned by
@@ -658,11 +687,7 @@ async fn test_on_prepare_skips_internal_partition_columns() {
         }
     );
 
-    let ctx = ProcedureContext {
-        procedure_id: ProcedureId::random(),
-        provider: Arc::new(MockContextProvider::default()),
-        event_context: None,
-    };
+    let ctx = new_test_procedure_context();
     procedure.execute(&ctx).await.unwrap();
     let status = procedure.execute(&ctx).await.unwrap();
     let table_ids = status.downcast_output_ref::<Vec<u32>>().unwrap().clone();

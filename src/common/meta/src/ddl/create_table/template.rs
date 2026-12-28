@@ -55,8 +55,8 @@ pub fn build_template_from_raw_table_info(table_info: &TableInfo) -> Result<Crea
                 .context(error::ConvertColumnDefSnafu { column: &c.name })?;
             Ok(RegionColumnDef {
                 column_def: Some(column_def),
-                // The column id will be overridden by the metric engine.
-                // So we just use the index as the column id.
+                // Logical ordinals are replaced by physical IDs at dispatch
+                // or by the metric engine on the legacy path.
                 column_id: i as u32,
             })
         })

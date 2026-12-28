@@ -42,6 +42,7 @@ impl AlterLogicalTablesProcedure {
             physical_table_info,
             region_distribution,
             &self.data.physical_columns,
+            &self.data.column_ids,
         )
         .await?;
 

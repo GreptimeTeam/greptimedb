@@ -25,6 +25,7 @@ use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::ddl::create_table::template::{
     CreateRequestBuilder, build_template, build_template_from_raw_table_info,
 };
+use crate::ddl::utils::metric_column_ids::MetricColumnIds;
 use crate::ddl::utils::region_storage_path;
 use crate::error::Result;
 use crate::peer::Peer;
@@ -57,6 +58,7 @@ impl CreateLogicalTablesProcedure {
             let request_builder = create_region_request_builder_from_raw_table_info(
                 &task.table_info,
                 physical_table_id,
+                &self.data.column_ids,
             )?;
 
             for region_number in &regions_on_this_peer {
@@ -98,10 +100,24 @@ pub fn create_region_request_builder(
 /// Builds a [CreateRequestBuilder] from a [TableInfo].
 ///
 /// Note: This function is primarily intended for creating logical tables or allocating placeholder regions.
-pub fn create_region_request_builder_from_raw_table_info(
+fn create_region_request_builder_from_raw_table_info(
     raw_table_info: &TableInfo,
     physical_table_id: TableId,
+    column_ids: &MetricColumnIds,
 ) -> Result<CreateRequestBuilder> {
-    let template = build_template_from_raw_table_info(raw_table_info)?;
+    let mut template = build_template_from_raw_table_info(raw_table_info)?;
+    if !column_ids.leader_ids.is_empty() {
+        for def in &mut template.column_defs {
+            column_ids.assign(def)?;
+        }
+        for id in &mut template.primary_key {
+            *id = template.column_defs[*id as usize].column_id;
+        }
+        template.options.insert(
+            store_api::metric_engine_consts::METRIC_ASSIGNED_COLUMN_IDS_KEY.to_string(),
+            "true".to_string(),
+        );
+    }
+
     Ok(CreateRequestBuilder::new(template, Some(physical_table_id)))
 }

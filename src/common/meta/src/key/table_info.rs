@@ -83,6 +83,10 @@ impl MetadataKey<'_, TableInfoKey> for TableInfoKey {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TableInfoValue {
     pub table_info: TableInfo,
+    /// Metric leaders whose physical mappings and assigned-ID support were
+    /// checked together. A leader change requires another check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) metric_column_id_leaders: Vec<crate::DatanodeId>,
     version: u64,
 }
 
@@ -90,6 +94,7 @@ impl TableInfoValue {
     pub fn new(table_info: TableInfo) -> Self {
         Self {
             table_info,
+            metric_column_id_leaders: vec![],
             version: 0,
         }
     }
@@ -97,6 +102,7 @@ impl TableInfoValue {
     pub fn update(&self, new_table_info: TableInfo) -> Self {
         Self {
             table_info: new_table_info,
+            metric_column_id_leaders: self.metric_column_id_leaders.clone(),
             version: self.version + 1,
         }
     }
@@ -107,10 +113,7 @@ impl TableInfoValue {
     {
         let mut new_table_info = self.table_info.clone();
         update(&mut new_table_info);
-        Self {
-            table_info: new_table_info,
-            version: self.version + 1,
-        }
+        self.update(new_table_info)
     }
 
     pub fn table_ref(&self) -> TableReference<'_> {
@@ -314,6 +317,7 @@ mod tests {
     #[test]
     fn test_value_serialization() {
         let value = TableInfoValue {
+            metric_column_id_leaders: vec![],
             table_info: new_table_info(42),
             version: 1,
         };

@@ -22,19 +22,24 @@ use store_api::metric_engine_consts::is_metric_engine_internal_column;
 
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
 use crate::error::Result;
-use crate::key::table_route::TableRouteValue;
+use crate::key::table_info::TableInfoValue;
+use crate::rpc::router::RegionRoute;
 
 impl CreateLogicalTablesProcedure {
-    pub(crate) async fn fill_physical_table_info(&mut self) -> Result<()> {
-        let physical_region_numbers = self
+    pub(crate) async fn fill_physical_table_info(
+        &mut self,
+    ) -> Result<(TableInfoValue, Vec<RegionRoute>)> {
+        let (_, route) = self
             .context
             .table_metadata_manager
             .table_route_manager()
             .get_physical_table_route(self.data.physical_table_id)
-            .await
-            .map(|(_, route)| TableRouteValue::Physical(route).region_numbers())?;
-
-        self.data.physical_region_numbers = physical_region_numbers;
+            .await?;
+        self.data.physical_region_numbers = route
+            .region_routes
+            .iter()
+            .map(|r| r.region.id.region_number())
+            .collect();
 
         // Extract partition column names from the physical table
         let physical_table_info = self
@@ -47,21 +52,14 @@ impl CreateLogicalTablesProcedure {
                 table: format!("physical table {}", self.data.physical_table_id),
             })?;
 
-        let physical_partition_columns: Vec<String> = physical_table_info
+        self.data.physical_partition_columns = physical_table_info
             .table_info
             .meta
-            .partition_key_indices
-            .iter()
-            .map(|&idx| {
-                physical_table_info.table_info.meta.schema.column_schemas()[idx]
-                    .name
-                    .clone()
-            })
+            .partition_column_names()
+            .cloned()
             .collect();
 
-        self.data.physical_partition_columns = physical_partition_columns;
-
-        Ok(())
+        Ok((physical_table_info.into_inner(), route.region_routes))
     }
 
     pub(crate) fn merge_partition_columns_into_logical_tables(&mut self) -> Result<()> {
@@ -140,9 +138,6 @@ impl CreateLogicalTablesProcedure {
                     .await?
             };
             task.set_table_id(table_id);
-
-            // sort columns in task
-            task.sort_columns();
         }
 
         Ok(())

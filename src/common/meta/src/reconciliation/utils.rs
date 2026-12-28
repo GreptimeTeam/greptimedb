@@ -26,7 +26,7 @@ use futures::future::{join_all, try_join_all};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata};
 use store_api::storage::consts::ReservedColumnId;
-use store_api::storage::{RegionId, TableId};
+use store_api::storage::{ColumnId, RegionId, TableId};
 use table::metadata::{TableInfo, TableMeta};
 use table::table_name::TableName;
 use table::table_reference::TableReference;
@@ -358,6 +358,32 @@ pub(crate) fn check_column_metadata_invariants(
     Ok(())
 }
 
+/// Preserves catalog positions for existing columns and appends new region columns.
+/// SyncColumns may have reordered stored tags to match the region primary key.
+pub(crate) fn columns_in_table_order<'a>(
+    schema: &Schema,
+    columns: &'a [ColumnMetadata],
+    by_name: &HashMap<&str, &'a ColumnMetadata>,
+) -> Vec<&'a ColumnMetadata> {
+    schema
+        .column_schemas()
+        .iter()
+        .filter_map(|c| by_name.get(c.name.as_str()).copied())
+        .chain(
+            columns
+                .iter()
+                .filter(|c| !schema.contains_column(&c.column_schema.name)),
+        )
+        .collect()
+}
+
+/// Returns the ID after the largest non-reserved column ID, or zero if there is none.
+pub(crate) fn next_user_column_id(ids: impl Iterator<Item = ColumnId>) -> ColumnId {
+    ids.filter(|id| !ReservedColumnId::is_reserved(*id))
+        .max()
+        .map_or(0, |id| id + 1)
+}
+
 /// Builds a [`TableMeta`] from the provided [`ColumnMetadata`]s, preserving schema column order
 /// from `table_meta` and taking the primary key order from the input tags.
 ///
@@ -443,23 +469,11 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         );
     }
 
-    let mut ordered_column_metadatas = Vec::with_capacity(column_metadata.len());
-    let mut existing_names = HashSet::with_capacity(column_schemas.len());
-
-    // Preserves the original table column order from `table_meta.schema`.
-    for col_schema in column_schemas {
-        if let Some(col) = column_in_column_metadata.get(col_schema.name.as_str()) {
-            ordered_column_metadatas.push(*col);
-            existing_names.insert(col_schema.name.as_str());
-        }
-    }
-
-    // Appends any newly added columns from `column_metadata`.
-    for col in column_metadata {
-        if !existing_names.contains(col.column_schema.name.as_str()) {
-            ordered_column_metadatas.push(col);
-        }
-    }
+    let ordered_column_metadatas = columns_in_table_order(
+        &table_meta.schema,
+        column_metadata,
+        &column_in_column_metadata,
+    );
 
     let mut new_raw_table_meta = table_meta.clone();
     let primary_key_indices = &mut new_raw_table_meta.primary_key_indices;
@@ -538,13 +552,7 @@ pub(crate) fn build_table_meta_from_column_metadatas(
         partition_key_indices.push(new_idx);
     }
 
-    *next_column_id = column_ids
-        .iter()
-        .filter(|id| !ReservedColumnId::is_reserved(**id))
-        .max()
-        .map(|max| max + 1)
-        .unwrap_or(*next_column_id)
-        .max(*next_column_id);
+    *next_column_id = (*next_column_id).max(next_user_column_id(column_ids.iter().copied()));
 
     new_raw_table_meta.schema = Arc::new(Schema::new_with_version(
         columns,

@@ -64,11 +64,48 @@ pub async fn create_physical_table_metadata(
     table_route: TableRouteValue,
 ) {
     create_default_schema(ddl_context).await;
+    let id = table_info.ident.table_id;
+    let metric = table_info.meta.engine == METRIC_ENGINE_NAME;
+    let routes = table_route.region_routes().unwrap();
+    let mut leaders = crate::rpc::router::find_leaders(routes)
+        .into_iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>();
+    leaders.sort_unstable();
     ddl_context
         .table_metadata_manager
         .create_table_metadata(table_info, table_route, HashMap::default())
         .await
         .unwrap();
+    // The DDL fixtures have no real datanodes. Start their metric tables
+    // with a calibrated mapping, as after a successful first logical CREATE.
+    if metric {
+        let manager = &ddl_context.table_metadata_manager;
+        let current = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let mut value = current.with_update(|table| {
+            let meta = &mut table.meta;
+            if meta.column_ids.is_empty() {
+                let mut next = 0;
+                for column in meta.schema.column_schemas() {
+                    let id = match column.name.as_str() {
+                        DATA_SCHEMA_TABLE_ID_COLUMN_NAME => ReservedColumnId::table_id(),
+                        DATA_SCHEMA_TSID_COLUMN_NAME => ReservedColumnId::tsid(),
+                        _ => {
+                            next += 1;
+                            next - 1
+                        }
+                    };
+                    meta.column_ids.push(id);
+                }
+                meta.next_column_id = next;
+            }
+        });
+        value.metric_column_id_leaders = leaders;
+        manager
+            .update_table_info_value(&current, None, value)
+            .await
+            .unwrap();
+    }
 }
 
 pub async fn put_datanode_address(ddl_context: &DdlContext, node_id: u64, addr: &str) {

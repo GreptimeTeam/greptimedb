@@ -743,7 +743,8 @@ pub(crate) fn validate_shared_column(
     proposed: &store_api::metadata::ColumnMetadata,
 ) -> crate::error::Result<()> {
     snafu::ensure!(
-        existing.column_schema.data_type == proposed.column_schema.data_type
+        (proposed.column_id == 0 || existing.column_id == proposed.column_id)
+            && existing.column_schema.data_type == proposed.column_schema.data_type
             && existing.semantic_type == proposed.semantic_type,
         crate::error::InvalidRequestSnafu {
             region_id,
@@ -797,9 +798,8 @@ impl MetricEngineInner {
 
     /// Adds columns to the physical region while holding its column-add lock.
     ///
-    /// Column ids are derived from the metadata of the physical region, so requests
-    /// on logical regions that share one physical region must not allocate ids at
-    /// the same time, otherwise two different columns could get one id.
+    /// The lock serializes validation against the installed schema with the Mito ALTER.
+    /// Legacy requests also allocate their IDs under this lock.
     async fn add_physical_columns(
         &self,
         physical_region_id: RegionId,

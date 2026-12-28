@@ -18,7 +18,6 @@ use common_telemetry::{info, warn};
 use itertools::Itertools;
 use snafu::OptionExt;
 use table::metadata::TableId;
-use table::table_name::TableName;
 
 use crate::cache_invalidator::Context;
 use crate::ddl::create_logical_tables::CreateLogicalTablesProcedure;
@@ -54,16 +53,15 @@ impl CreateLogicalTablesProcedure {
             &self.data.physical_columns,
         );
 
-        let physical_table_name = TableName::new(
-            &new_table_info.catalog_name,
-            &new_table_info.schema_name,
-            &new_table_info.name,
-        );
-
+        let physical_table_name = physical_table_info.table_name();
+        let mut value = physical_table_info.update(new_table_info);
+        value
+            .metric_column_id_leaders
+            .clone_from(&self.data.column_ids.leader_ids);
         // Update physical table's metadata and we don't need to touch per-region settings.
         self.context
             .table_metadata_manager
-            .update_table_info(&physical_table_info, None, new_table_info)
+            .update_table_info_value(&physical_table_info, None, value)
             .await?;
 
         // Invalid physical table cache
