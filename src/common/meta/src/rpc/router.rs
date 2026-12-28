@@ -197,7 +197,7 @@ pub struct RegionRoute {
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RegionOwnership {
     /// The last term issued for the region: to the migration target when the leader was marked as
-    /// downgrading, to the leader when that mark was cleared.
+    /// downgrading, to the leader when that mark was cleared or replaced by staging.
     pub owner_term: u64,
     /// The term from which the current leader has led without a break.
     pub leader_start_term: u64,
@@ -294,7 +294,13 @@ impl RegionRoute {
     }
 
     /// Sets the Leader [`Region`] to staging mode.
+    ///
+    /// If the leader is downgrading, issues a new ownership term: the last one belongs to the
+    /// migration target.
     pub fn set_leader_staging(&mut self) {
+        if self.is_leader_downgrading() {
+            self.issue_owner_term();
+        }
         self.leader_state = Some(LeaderState::Staging);
         // Reset leader_down_since as it's specific to downgrading
         self.leader_down_since = None;
