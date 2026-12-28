@@ -2120,8 +2120,6 @@ impl BatchingTask {
         engine: QueryEngineRef,
     ) -> Result<CreateTableExpr, Error> {
         let query_ctx = self.state.read().unwrap().query_ctx.clone();
-        // The sink is created from this plan's columns, so it is planned the way the flow was
-        // created: `sql_to_df_plan_for_flow` reads the route pinned on the query context.
         let plan =
             sql_to_df_plan_for_flow(query_ctx.clone(), engine.clone(), &self.config.query, true)
                 .await?;

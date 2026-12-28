@@ -5509,6 +5509,7 @@ dependencies = [
  "operator",
  "pretty_assertions",
  "prometheus",
+ "promql-parser",
  "prost 0.14.1",
  "query",
  "rand 0.9.4",

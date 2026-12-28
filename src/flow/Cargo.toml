@@ -47,6 +47,7 @@ lazy_static.workspace = true
 meta-client.workspace = true
 operator.workspace = true
 prometheus.workspace = true
+promql-parser.workspace = true
 query.workspace = true
 rand.workspace = true
 serde.workspace = true
