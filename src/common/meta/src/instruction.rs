@@ -1003,10 +1003,24 @@ impl Display for RemapManifest {
     }
 }
 
+/// Option of a region create request that makes the region the target of a private split: it rejects
+/// writes until it becomes a Leader. It is not stored in the options of the region.
+pub const PRIVATE_SPLIT_OPTION: &str = "repartition.private_split";
 /// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Base`].
 pub const SPLIT_BASE_PREFIX: &str = "split-base-";
 /// Prefix of the manifest paths that a datanode returns for [`SplitPhase::Delta`].
 pub const SPLIT_DELTA_PREFIX: &str = "split-delta-";
+
+/// Returns the phase of the split manifest at `path`, or `None` for the manifest of another remap.
+pub fn split_phase_of_manifest(path: &str) -> Option<SplitPhase> {
+    if path.starts_with(SPLIT_BASE_PREFIX) {
+        Some(SplitPhase::Base)
+    } else if path.starts_with(SPLIT_DELTA_PREFIX) {
+        Some(SplitPhase::Delta)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApplyStagingManifest {
@@ -1014,9 +1028,9 @@ pub struct ApplyStagingManifest {
     pub region_id: RegionId,
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// The region that generated the manifest.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's staging blob storage.
+    /// The path that the central region returned for `region_id`.
     pub manifest_path: String,
 }
 
@@ -1083,6 +1097,10 @@ pub enum Instruction {
 
     /// Applies staging manifests for a region.
     ApplyStagingManifests(Vec<ApplyStagingManifest>),
+    /// Imports split manifests into the targets of a private split. An older datanode would answer
+    /// [`Self::ApplyStagingManifests`] with success without importing anything, because the target
+    /// already has the requested partition expression.
+    ApplyPrivateSplitManifests(Vec<ApplyStagingManifest>),
 }
 
 /// The reply of [UpgradeRegion].
@@ -1255,7 +1273,10 @@ impl ApplyStagingManifestsReply {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct ApplyStagingManifestReply {
     pub region_id: RegionId,
-    /// Returns true if the region is ready to serve reads and writes.
+    /// Returns true if the region needs no further request for this manifest. For a private split,
+    /// the region imported it and still rejects writes, and the delta follows the base. Otherwise,
+    /// the region applied the manifest, or it already had the partition expression and the manifest
+    /// was not read.
     pub ready: bool,
     /// Indicates whether the region exists.
     pub exists: bool,
@@ -1289,6 +1310,7 @@ pub enum InstructionReply {
     SyncRegions(SyncRegionsReply),
     RemapManifest(RemapManifestReply),
     ApplyStagingManifests(ApplyStagingManifestsReply),
+    ApplyPrivateSplitManifests(ApplyStagingManifestsReply),
 }
 
 impl Display for InstructionReply {
@@ -1325,6 +1347,11 @@ impl Display for InstructionReply {
             Self::ApplyStagingManifests(reply) => write!(
                 f,
                 "InstructionReply::ApplyStagingManifests({:?})",
+                reply.replies
+            ),
+            Self::ApplyPrivateSplitManifests(reply) => write!(
+                f,
+                "InstructionReply::ApplyPrivateSplitManifests({:?})",
                 reply.replies
             ),
         }
@@ -1417,6 +1444,52 @@ mod tests {
     use store_api::storage::{FileId, FileRef};
 
     use super::*;
+
+    #[test]
+    fn test_private_split_manifest_wire() {
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/private_split/legacy_apply_reply.json"
+        );
+        let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(legacy).unwrap()
+        );
+        let InstructionReply::ApplyStagingManifests(batch) = reply else {
+            panic!("legacy success must not acknowledge a private import");
+        };
+        let private = InstructionReply::ApplyPrivateSplitManifests(batch);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert_eq!(encoded["type"], "apply_private_split_manifests");
+        assert_eq!(
+            serde_json::from_value::<InstructionReply>(encoded).unwrap(),
+            private
+        );
+
+        // An older reader must reject the request rather than dispatch ordinary apply.
+        #[derive(Deserialize)]
+        enum LegacyInstruction {
+            ApplyStagingManifests(Vec<ApplyStagingManifest>),
+        }
+
+        let requests = vec![ApplyStagingManifest {
+            region_id: RegionId::new(1024, 1),
+            central_region_id: RegionId::new(1024, 0),
+            partition_expr: "x < 10".into(),
+            manifest_path: "split-base-1".into(),
+        }];
+        let legacy = Instruction::ApplyStagingManifests(requests.clone());
+        let LegacyInstruction::ApplyStagingManifests(decoded) =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert_eq!(decoded, requests);
+        let private = Instruction::ApplyPrivateSplitManifests(requests);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert!(serde_json::from_value::<LegacyInstruction>(encoded.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<Instruction>(encoded).unwrap(),
+            private
+        );
+    }
 
     #[test]
     fn test_metadata_compaction_mailbox_wire() {

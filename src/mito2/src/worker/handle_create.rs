@@ -14,6 +14,7 @@
 
 //! Handling create request.
 
+use common_meta::instruction::PRIVATE_SPLIT_OPTION;
 use common_telemetry::info;
 use snafu::ensure;
 use store_api::logstore::LogStore;
@@ -21,9 +22,10 @@ use store_api::metadata::RegionMetadataBuilder;
 use store_api::region_request::{AffectedRows, RegionCreateRequest};
 use store_api::storage::RegionId;
 
-use crate::error::{InvalidRegionOptionsSnafu, Result};
-use crate::region::opener::{RegionOpener, check_recovered_region};
+use crate::error::{InvalidRegionOptionsSnafu, InvalidRequestSnafu, Result};
+use crate::region::opener::{RegionOpener, check_recovered_region, get_object_store};
 use crate::region::options::is_valid_compaction_time_window;
+use crate::sst::file_purger::gc_deletes_files;
 use crate::sst::index::handler::IndexKindProviderRef;
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
@@ -33,8 +35,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_create_request(
         &mut self,
         region_id: RegionId,
-        request: RegionCreateRequest,
+        mut request: RegionCreateRequest,
     ) -> Result<AffectedRows> {
+        // The option belongs to this request. It is not an option of the region.
+        let private_split = request.options.remove(PRIVATE_SPLIT_OPTION).is_some();
         // Direct SST writers receive RegionMetadata without the region options. Carry the
         // table window on the time index so all writers use the same bucket grid.
         #[cfg(feature = "enterprise")]
@@ -61,6 +65,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 &request.column_metadatas,
                 &request.primary_key,
             )?;
+            ensure!(
+                !private_split || region.state_control().is_private_split(),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Region already exists and is not the target of a private split",
+                }
+            );
 
             return Ok(0);
         }
@@ -77,6 +88,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         "compaction time window must be at least 1s, got {}",
                         humantime::format_duration(window)
                     ),
+                }
+            );
+        }
+
+        if private_split {
+            // The target shares files with the source and the other targets. Without GC, each of
+            // them would delete such a file while the others still read it.
+            let object_store = get_object_store(&options.storage, &self.object_store_manager)?;
+            let scheme = object_store.info().scheme();
+            ensure!(
+                gc_deletes_files(self.config.gc.enable, request.path_type, scheme),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "A private split requires that GC deletes the files of the region",
                 }
             );
         }
@@ -112,11 +137,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         .options(options)?
         .cache(Some(self.cache_manager.clone()))
         .hook(self.plugins.get())
+        .create_only(private_split)
         .with_index_registry(registry);
 
         opener.ensure_region_requirements(requirements)?;
 
         let region = opener.create_or_open(&self.config, &self.wal).await?;
+        if private_split {
+            region.state_control().begin_private_split()?;
+        }
 
         // A Create retried after a crash opens an existing region as a leader
         // without a role-state change, so sweep here as well.

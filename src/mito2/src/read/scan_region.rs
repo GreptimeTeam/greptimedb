@@ -2738,6 +2738,9 @@ fn pre_filter_mode(append_mode: bool, merge_mode: MergeMode) -> PreFilterMode {
 /// A foreign file without that barrier is retained as a failed-closed error so
 /// it cannot be mistaken for a local sequence domain. This check is performed
 /// even when another exact-range capability condition would return `None`.
+///
+/// A file taken over from a split source counts as local: see
+/// `FileMeta.inherits_source_sequence`.
 pub(crate) fn exact_sequence_range(
     request: &ScanRequest,
     version: &crate::region::version::Version,
@@ -2781,10 +2784,9 @@ pub(crate) fn exact_sequence_range(
             continue;
         }
 
-        if let Some(min) = min
-            && check_capability
-        {
-            if meta.region_id != version.metadata.region_id && meta.sequence.is_none() {
+        if check_capability {
+            let local_sequence = meta.uses_local_sequence(version.metadata.region_id);
+            if !local_sequence && meta.sequence.is_none() {
                 return RegionSequenceDomainBrokenSnafu {
                     region_id: version.metadata.region_id,
                     file_region_id: meta.region_id,
@@ -2792,10 +2794,7 @@ pub(crate) fn exact_sequence_range(
                 }
                 .fail();
             }
-            if meta.region_id == version.metadata.region_id
-                && !file.is_effective_target_sequence_trusted(version.metadata.region_id)
-                && meta.sequence.is_none_or(|barrier| barrier.get() > min)
-            {
+            if local_sequence && !meta.preserve_row_sequence {
                 // Match the capability helper's short-circuit behavior: once
                 // an unadmitted local file is found, later files cannot change
                 // the result or expose a foreign-domain error.
@@ -2964,7 +2963,8 @@ impl StreamContext {
                 file.region_id().as_u64(),
                 meta.index_version,
                 meta.sequence.map_or(0, |s| s.get()),
-                meta.preserve_row_sequence,
+                u8::from(meta.preserve_row_sequence)
+                    | (u8::from(meta.inherits_source_sequence) << 1),
             );
             for i in overlapping(file.time_range()) {
                 if !reads_memtable[i] {
@@ -3001,14 +3001,12 @@ impl StreamContext {
                 files.sort_unstable();
                 let mut bytes = Vec::with_capacity(header.len() + files.len() * 41);
                 bytes.extend_from_slice(&header);
-                for (file_id, source_region, index_version, sequence, preserve_row_sequence) in
-                    files
-                {
+                for (file_id, source_region, index_version, sequence, sequence_flags) in files {
                     bytes.extend_from_slice(file_id.as_bytes());
                     bytes.extend_from_slice(&source_region.to_le_bytes());
                     bytes.extend_from_slice(&index_version.to_le_bytes());
                     bytes.extend_from_slice(&sequence.to_le_bytes());
-                    bytes.push(preserve_row_sequence as u8);
+                    bytes.push(sequence_flags);
                 }
                 TimeRangeRows::Fingerprint(TimeRangeFingerprint::new(bytes))
             })
@@ -4899,14 +4897,19 @@ mod tests {
         let target_region_id = metadata.region_id;
 
         // Files at or below the cursor are excluded. Among the remaining files,
-        // marked locals are exact-capable while unmarked locals deny exactness.
-        for (sequence, marked, expected_files, expected_range) in [
+        // marked locals are exact-capable while unmarked locals deny exactness. A file taken over
+        // from a split source is treated like a local one.
+        let cases = [
             (NonZeroU64::new(5), false, false, true),
             (NonZeroU64::new(5), true, false, true),
             (NonZeroU64::new(100), false, true, false),
             (None, false, true, false),
             (None, true, true, true),
-        ] {
+        ];
+        let owners = [(target_region_id, false), (RegionId::new(1, 2), true)];
+        for ((sequence, marked, expected_files, expected_range), (owner, inherited)) in
+            itertools::iproduct!(cases, owners)
+        {
             let version = crate::region::version::VersionBuilder::new(
                 metadata.clone(),
                 mutable.new_with_part_duration(None, None),
@@ -4918,9 +4921,10 @@ mod tests {
             .add_files(
                 new_noop_file_purger(),
                 [FileMeta {
-                    region_id: target_region_id,
+                    region_id: owner,
                     sequence,
                     preserve_row_sequence: marked,
+                    inherits_source_sequence: inherited,
                     ..Default::default()
                 }]
                 .into_iter(),

@@ -1626,6 +1626,18 @@ impl MitoRegion {
         Ok(pending)
     }
 
+    /// Clears the staging directory of a private split target that a lease promoted: unlike other
+    /// regions, it does not end staging by committing staged actions.
+    pub(crate) fn finish_private_split(self: &Arc<Self>) {
+        if !self.state_control().finish_private_split() {
+            return;
+        }
+        let region = self.clone();
+        common_runtime::spawn_global(async move {
+            region.clear_ended_staging().await;
+        });
+    }
+
     /// Clears the staging directory after staging ended, unless the region was closed (it may be
     /// open again by now) or a new staging has begun.
     async fn clear_ended_staging(&self) {

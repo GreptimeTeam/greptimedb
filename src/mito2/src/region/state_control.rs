@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use common_telemetry::{error, info, warn};
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ensure};
-use store_api::region_engine::RegionRole;
+use store_api::region_engine::{RegionRole, SplitPhase};
 use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::RegionId;
 
@@ -38,6 +38,7 @@ use crate::region::{
     Admission, LeaderState, RegionAction, RegionState, SplitBase, SplitExport,
     StagingPartitionInfo, StagingReentry,
 };
+use crate::remap_manifest::split_manifest_prefix;
 
 /// Owns the state and promotion fence of one open region. Callers perform
 /// manifest I/O outside the fence and report its result to this instance.
@@ -113,6 +114,7 @@ impl RegionStateControl {
                 staging_started_at: Instant::now(),
                 staging_session_id: 0,
                 split_export: None,
+                private_split: None,
                 reload_pending: false,
                 catching_up: false,
                 stopped: false,
@@ -358,6 +360,75 @@ impl RegionStateControl {
             Admission::Proceed
         ) && !fence.stopped)
             .then_some(fence.staging_session_id)
+    }
+
+    /// Makes a region that was just created reject writes until a private split publishes it. It
+    /// accepts split manifests only in this staging session: a region that is opened again does not
+    /// know what it imported.
+    pub(crate) fn begin_private_split(&self) -> Result<()> {
+        self.begin_staging_entry()?;
+        self.finish_staging_entry(StagingPartitionInfo::from_partition_directive(
+            StagingPartitionDirective::RejectAllWrites,
+        ))?;
+        let mut fence = self.promotion_fence.lock().unwrap();
+        fence.private_split = Some(PrivateSplit {
+            staging_session_id: fence.staging_session_id,
+            last_import: None,
+        });
+        Ok(())
+    }
+
+    /// Returns whether the region is a private split target that can import manifests.
+    pub(crate) fn is_private_split(&self) -> bool {
+        let fence = self.promotion_fence.lock().unwrap();
+        self.private_split(&fence).is_some()
+    }
+
+    /// Returns whether a private split target still has to import the manifest at `path`, which
+    /// `source` exported. Fails unless `path` is the next manifest to import, or the last one that
+    /// it imported.
+    pub(crate) fn check_split_import(
+        &self,
+        phase: SplitPhase,
+        source: RegionId,
+        path: &str,
+    ) -> Result<bool> {
+        let region_id = self.region_id;
+        let fence = self.promotion_fence.lock().unwrap();
+        let split = self.private_split(&fence).context(InvalidRequestSnafu {
+            region_id,
+            reason: "Region is not the target of a private split",
+        })?;
+        match (&split.last_import, phase) {
+            (Some((last, imported)), _) if *last == phase && imported == path => Ok(false),
+            (None, SplitPhase::Base) => Ok(true),
+            (Some((SplitPhase::Base, base)), SplitPhase::Delta)
+                if base.starts_with(&split_manifest_prefix(SplitPhase::Base, source)) =>
+            {
+                Ok(true)
+            }
+            (last, _) => InvalidRequestSnafu {
+                region_id,
+                reason: format!("Cannot import {path} after {last:?}"),
+            }
+            .fail(),
+        }
+    }
+
+    /// Records an import that [Self::check_split_import] asked for, under the same manifest lock.
+    pub(crate) fn record_split_import(&self, phase: SplitPhase, path: String) {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        if let Some(split) = &mut fence.private_split {
+            split.last_import = Some((phase, path));
+        }
+    }
+
+    /// Ends a private split whose target became an ordinary leader. Returns whether there was one.
+    pub(crate) fn finish_private_split(&self) -> bool {
+        let mut fence = self.promotion_fence.lock().unwrap();
+        // A target whose lease ran out is a follower, which a later lease can still promote.
+        self.current_state().reported_role() == RegionRole::Leader
+            && fence.private_split.take().is_some()
     }
 
     /// Applies a direct role change without checking the reload or catchup fence.
@@ -818,6 +889,15 @@ impl RegionStateControl {
         self.record_leader_lease(Instant::now())
     }
 
+    /// Returns the private split of the current staging session.
+    fn private_split<'a>(&self, fence: &'a PromotionFence) -> Option<&'a PrivateSplit> {
+        fence.private_split.as_ref().filter(|split| {
+            self.current_state() == RegionState::Leader(LeaderState::STAGING)
+                && !fence.stopped
+                && split.staging_session_id == fence.staging_session_id
+        })
+    }
+
     /// Changes the state only if the region still has the expected leader state.
     fn compare_exchange_state(&self, expect: LeaderState, state: RegionState) -> Result<()> {
         let expected = RegionState::Leader(expect);
@@ -1052,6 +1132,14 @@ struct PromotionOutcome {
     replaced_state: Option<RegionState>,
 }
 
+/// State of a region that a private split created and has not published yet.
+#[derive(Debug)]
+struct PrivateSplit {
+    staging_session_id: u64,
+    /// Phase and path of the manifest that it imported last.
+    last_import: Option<(SplitPhase, String)>,
+}
+
 /// Per-instance checks for Leader leases and catchup promotions.
 #[derive(Debug)]
 struct PromotionFence {
@@ -1073,6 +1161,8 @@ struct PromotionFence {
     staging_session_id: u64,
     /// The split export in progress, with the guard that pauses compaction for it.
     split_export: Option<(Arc<SplitExport>, CompactionGuard)>,
+    /// Set while the region is an unpublished target of a private split.
+    private_split: Option<PrivateSplit>,
     /// Whether a reload must replace this instance.
     reload_pending: bool,
     /// Whether a catchup runs on this instance. Until it ends, a Leader lease does not promote

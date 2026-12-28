@@ -2135,6 +2135,9 @@ impl EngineInner {
         region: &MitoRegionRef,
         replaced_state: Option<RegionState>,
     ) {
+        if replaced_state.is_some() {
+            region.finish_private_split();
+        }
         if replaced_state.is_some_and(|state| !state.can_replay_tails())
             && region.can_replay_tails()
         {

@@ -200,7 +200,8 @@ impl SstVersion {
                         }
                         let current = f.meta_ref();
                         if current.file_id() == file.file_id()
-                            && current.dedup_marker_trusted != file.dedup_marker_trusted
+                            && (current.dedup_marker_trusted != file.dedup_marker_trusted
+                                || current.inherits_source_sequence != file.inherits_source_sequence)
                         {
                             // Adopt the committed provenance with its file bounds and partition
                             // scope while keeping the current index generation.
@@ -529,36 +530,38 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn test_file_meta_dedup_trust_update_retains_a_newer_index(
-        #[values(false, true)] trusted: bool,
+    fn test_file_meta_provenance_update_retains_a_newer_index(
+        #[values(false, true)] initial: bool,
+        #[values(
+            |file: &mut FileMeta| file.dedup_marker_trusted ^= true,
+            |file: &mut FileMeta| file.inherits_source_sequence ^= true
+        )]
+        flip: fn(&mut FileMeta),
     ) {
         let purger = new_noop_file_purger();
         let indexed = FileMeta {
             file_id: FileId::random(),
             index_version: 2,
             available_indexes: smallvec::smallvec![crate::sst::file::IndexType::InvertedIndex],
-            dedup_marker_trusted: trusted,
+            dedup_marker_trusted: initial,
+            inherits_source_sequence: initial,
             ..Default::default()
         };
         let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
         version.add_files(purger.clone(), [indexed.clone()].into_iter());
         let old_reader = version.levels()[0].files[&indexed.file_id].clone();
-        version.add_files(
-            purger,
-            [FileMeta {
-                index_version: 1,
-                dedup_marker_trusted: !trusted,
-                num_rows: 3,
-                ..indexed.clone()
-            }]
-            .into_iter(),
-        );
+        let mut update = FileMeta {
+            index_version: 1,
+            num_rows: 3,
+            ..indexed.clone()
+        };
+        flip(&mut update);
+        version.add_files(purger, [update.clone()].into_iter());
 
+        assert_eq!(&indexed, old_reader.meta_ref());
+        update.index_version = indexed.index_version;
         let current = &version.levels()[0].files[&indexed.file_id];
-        assert_eq!(trusted, old_reader.dedup_marker_trusted());
-        assert_eq!(!trusted, current.dedup_marker_trusted());
-        assert_eq!(3, current.num_rows());
-        assert_eq!(current.index_id(), old_reader.index_id());
+        assert_eq!(&update, current.meta_ref());
     }
 
     /// A slot is keyed by bare `FileId`, but a handle names one physical object. Another

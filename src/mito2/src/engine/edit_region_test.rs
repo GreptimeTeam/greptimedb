@@ -1328,6 +1328,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
     let mut edit = test_region_edit(region.region_id, file_id);
     // The caller claims the file preserves per-row sequences...
     edit.files_to_add[0].make_mut().preserve_row_sequence = true;
+    edit.files_to_add[0].make_mut().inherits_source_sequence = true;
 
     engine.edit_region(region.region_id, edit).await.unwrap();
 
@@ -1342,6 +1343,7 @@ async fn test_region_edit_clears_preserve_row_sequence() {
         .unwrap()
         .1;
     assert!(!file.meta_ref().preserve_row_sequence);
+    assert!(!file.meta_ref().inherits_source_sequence);
     assert_eq!(Some(1), file.meta_ref().sequence.map(|s| s.get()));
 }
 
@@ -3572,6 +3574,7 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
         let mut f: FileMeta = serde_json::from_value(edit[key][0].clone()).unwrap();
         f.region_id = id;
         f.sequence = None;
+        f.inherits_source_sequence = true;
         f.file_id = FileId::random();
         f
     };
@@ -3641,6 +3644,13 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid
     let reopened = engine.get_region(id).unwrap();
     let replayed = reopened.region_ctx.manifest().await;
     assert_eq!(replayed.series_indexes.len(), 4);
+    assert!(
+        replayed
+            .files
+            .values()
+            .chain(replayed.series_indexes.values())
+            .all(|file| !file.inherits_source_sequence)
+    );
     for (i, (sample, index)) in [a, b, c, d].iter().enumerate() {
         assert!(replayed.series_indexes.contains_key(&index.file_id));
         assert_eq!(

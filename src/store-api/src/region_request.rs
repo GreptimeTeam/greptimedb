@@ -2365,14 +2365,19 @@ impl EnterStagingRequest {
 /// It should typically be called **after** the staging region has been
 /// initialized by [`EnterStagingRequest`] and the new file layout has been
 /// computed, to finalize the repartition operation.
+///
+/// The target of a private split imports the manifests of [`SplitPhase`](crate::region_engine::SplitPhase)
+/// with this request, first the base and then the delta, and keeps rejecting writes after both.
+/// Those manifests are in the blob storage of the target, and `central_region_id` is the region
+/// that exported them.
 #[derive(Debug, Clone)]
 pub struct ApplyStagingManifestRequest {
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// The region that generated the manifest. It stores the manifest in its staging blob storage,
+    /// except for a private split.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's
-    /// staging blob storage.
+    /// The relative path to the manifest within the staging blob storage that holds it.
     pub manifest_path: String,
 }
 
