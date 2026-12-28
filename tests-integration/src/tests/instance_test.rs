@@ -6991,3 +6991,239 @@ async fn test_exemplar_typed_interceptor_hook() {
     )
     .await;
 }
+
+#[rstest]
+#[case::standalone(false)]
+#[case::distributed(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disallow_renaming_metric_physical_and_exemplar_tables(#[case] distributed: bool) {
+    use api::greptime_proto::io::prometheus::write::v2;
+    use api::v1::alter_table_expr::Kind;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request as GrpcRequest;
+    use api::v1::{AlterTableExpr, DdlRequest, RenameTable};
+    use axum::body::{Body, to_bytes};
+    use common_catalog::consts::metrics_native_histogram_table_name;
+    use common_query::prelude::GREPTIME_PHYSICAL_TABLE;
+    use http::Request;
+    use prost::Message;
+    use servers::prom_store::snappy_compress;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use table::requests::TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1;
+    use tower::ServiceExt;
+
+    use crate::cluster::GreptimeDbClusterBuilder;
+    use crate::standalone::GreptimeDbStandaloneBuilder;
+    use crate::test_util::build_test_prom_server_with_exemplars;
+    use crate::tests::test_util::{MockInstanceBuilder, TestContext};
+
+    let name = format!("disallow_rename_metric_{distributed}");
+    let builder = if distributed {
+        MockInstanceBuilder::Distributed(
+            GreptimeDbClusterBuilder::new(&name).await.with_datanodes(2),
+        )
+    } else {
+        MockInstanceBuilder::Standalone(GreptimeDbStandaloneBuilder::new(&name))
+    };
+    let context = TestContext::new(builder).await;
+    let frontend = context.frontend();
+    let server = build_test_prom_server_with_exemplars(frontend.clone(), true, true, None).build();
+    let app = server.build(server.make_app()).unwrap();
+
+    let build_v2_request = |labels: &[(&str, &str)],
+                            samples: Vec<v2::Sample>,
+                            histograms: Vec<v2::Histogram>,
+                            exemplars: Vec<v2::Exemplar>| {
+        let mut req = v2::Request {
+            symbols: vec![String::new()],
+            timeseries: vec![],
+        };
+        let mut labels_refs = Vec::new();
+        for (name, value) in labels {
+            labels_refs.extend([req.symbols.len() as u32, req.symbols.len() as u32 + 1]);
+            req.symbols.extend([(*name).into(), (*value).into()]);
+        }
+        req.timeseries.push(v2::TimeSeries {
+            labels_refs,
+            samples,
+            histograms,
+            exemplars,
+            ..Default::default()
+        });
+        req.encode_to_vec()
+    };
+
+    // Auto-create `greptime_physical_table`, `greptime_physical_table_metrics_native_histogram`,
+    // and `greptime_physical_table_metrics_exemplar`.
+    for body in [
+        build_v2_request(
+            &[("__name__", "rename_scalar_metric"), ("job", "api")],
+            vec![v2::Sample {
+                timestamp: 1000,
+                value: 1.0,
+                ..Default::default()
+            }],
+            vec![],
+            vec![v2::Exemplar {
+                timestamp: 1000,
+                value: 1.0,
+                labels_refs: vec![],
+            }],
+        ),
+        build_v2_request(
+            &[("__name__", "rename_hist_metric"), ("job", "api")],
+            vec![],
+            vec![v2::Histogram {
+                count: Some(v2::histogram::Count::CountInt(1)),
+                zero_count: Some(v2::histogram::ZeroCount::ZeroCountInt(1)),
+                timestamp: 2000,
+                ..Default::default()
+            }],
+            vec![],
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write?experimental_narthex=true")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(snappy_compress(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(status, http::StatusCode::NO_CONTENT, "{body:?}");
+    }
+
+    let default_hist = metrics_native_histogram_table_name(GREPTIME_PHYSICAL_TABLE);
+    let exemplar_info = get_table(&frontend, DEFAULT_EXEMPLAR).await.table_info();
+    assert_eq!(
+        exemplar_info.meta.options.data_model(),
+        Some(TABLE_DATA_MODEL_METRICS_EXEMPLAR_V1)
+    );
+    assert!(exemplar_info.is_metrics_exemplar_table());
+
+    execute_sql(
+        &frontend,
+        "CREATE TABLE custom_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH (physical_metric_table='')",
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "CREATE TABLE ordinary_tbl (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
+
+    let grpc_rename = |table_name: &str, new_table_name: &str| {
+        let frontend = frontend.clone();
+        let expr = AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::RenameTable(RenameTable {
+                new_table_name: new_table_name.to_string(),
+            })),
+        };
+        async move {
+            GrpcQueryHandler::do_query(
+                frontend.as_ref(),
+                GrpcRequest::Ddl(DdlRequest {
+                    expr: Some(DdlExpr::AlterTable(expr)),
+                }),
+                QueryContext::arc(),
+            )
+            .await
+        }
+    };
+
+    // Both SQL and gRPC reject renaming physical tables, native histogram companion, and
+    // auto-created exemplar companion tables.
+    for source in [
+        GREPTIME_PHYSICAL_TABLE,
+        default_hist.as_str(),
+        "custom_phy",
+        DEFAULT_EXEMPLAR,
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE {source} RENAME {source}_new"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL {source}: {sql_err}"
+        );
+        let grpc_err = grpc_rename(source, &format!("{source}_new"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC {source}: {grpc_err}"
+        );
+    }
+
+    // Both SQL and gRPC reject renaming an ordinary table into reserved metric names.
+    for target in [
+        GREPTIME_PHYSICAL_TABLE,
+        "other_metrics_exemplar",
+        "other_metrics_native_histogram",
+    ] {
+        let sql_err = try_execute_sql(
+            &frontend,
+            &format!("ALTER TABLE ordinary_tbl RENAME {target}"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            sql_err.status_code(),
+            StatusCode::Unsupported,
+            "SQL target {target}: {sql_err}"
+        );
+        let grpc_err = grpc_rename("ordinary_tbl", target).await.unwrap_err();
+        assert_eq!(
+            grpc_err.status_code(),
+            StatusCode::Unsupported,
+            "gRPC target {target}: {grpc_err}"
+        );
+    }
+
+    // `CREATE TABLE ... LIKE` clone of an exemplar table stays renameable (SQL and gRPC).
+    execute_sql(
+        &frontend,
+        &format!("CREATE TABLE exemplar_backup LIKE {DEFAULT_EXEMPLAR}"),
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        "ALTER TABLE exemplar_backup RENAME exemplar_backup_2",
+    )
+    .await;
+    grpc_rename("exemplar_backup_2", "exemplar_backup_3")
+        .await
+        .unwrap();
+
+    // Unstamped colliding ordinary tables remain renameable for recovery.
+    for (name, target) in [
+        ("colliding_metrics_exemplar", "colliding_exemplar_recovered"),
+        (
+            "colliding_metrics_native_histogram",
+            "colliding_hist_recovered",
+        ),
+    ] {
+        execute_sql(
+            &frontend,
+            &format!("CREATE TABLE {name} (ts TIMESTAMP TIME INDEX, val DOUBLE)"),
+        )
+        .await;
+        execute_sql(&frontend, &format!("ALTER TABLE {name} RENAME {target}")).await;
+    }
+}
