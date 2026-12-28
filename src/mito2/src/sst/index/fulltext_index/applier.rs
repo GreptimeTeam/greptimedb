@@ -299,6 +299,11 @@ impl FulltextIndexApplier {
         let mut applied = false;
 
         for (target, request) in requests.iter() {
+            // A later target cannot add rows. Keep the distinction between
+            // no usable index and an index that ruled out every row.
+            if applied && output.iter().all(|(_, ranges)| ranges.is_empty()) {
+                break;
+            }
             if request.terms.is_empty()
                 && request.likes.is_empty()
                 && request.regexes.is_empty()

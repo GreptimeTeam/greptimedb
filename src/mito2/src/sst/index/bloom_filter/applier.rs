@@ -261,6 +261,11 @@ impl BloomFilterIndexApplier {
             .collect::<Vec<_>>();
 
         for (target, predicates) in predicates {
+            // Later targets can only narrow the ranges. Keep empty groups as
+            // evidence that they were searched when caching the result.
+            if output.iter().all(|(_, ranges)| ranges.is_empty()) {
+                break;
+            }
             let (file_key, blob) = match self
                 .blob_reader(file_id, target, file_size_hint, metrics.as_deref_mut())
                 .await?
@@ -963,5 +968,38 @@ mod tests {
         )
         .await;
         assert_eq!(res, vec![(0, vec![0..4]), (1, vec![3..5])]);
+
+        // Only the second half is searched. It contains tag2, so the tag
+        // predicate rules out both groups before we open the field blob.
+        let applier = BloomFilterIndexApplierBuilder::new(
+            table_dir,
+            PathType::Bare,
+            object_store,
+            &region_metadata,
+            factory,
+        )
+        .build(&[
+            col("tag_str").eq(lit("tag1")),
+            col("field_u64").eq(lit(11u64)),
+        ])
+        .unwrap()
+        .unwrap();
+        let predicates = applier
+            .compatible_predicate_for_sst(&region_metadata)
+            .unwrap();
+        assert_eq!(predicates.len(), 2);
+        let mut metrics = BloomFilterIndexApplyMetrics::default();
+        let result = applier
+            .apply(
+                file_id,
+                None,
+                &predicates,
+                [(10, false), (5, true), (5, true)].into_iter(),
+                Some(&mut metrics),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, vec![(1, vec![]), (2, vec![])]);
+        assert_eq!(metrics.blob_cache_miss, 1);
     }
 }
