@@ -131,12 +131,13 @@ impl StockedGreedyPool {
         self.limit - self.limit / 8
     }
 
-    fn charge(&self, bytes: usize, limit: usize) -> bool {
+    /// Fails with the total that left no room for `bytes`.
+    fn charge(&self, bytes: usize, limit: usize) -> Result<(), usize> {
         self.charged
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
                 charged.checked_add(bytes).filter(|total| *total <= limit)
             })
-            .is_ok()
+            .map(|_| ())
     }
 
     /// Puts bytes that are already charged into `stock`. What it does not accept goes back to the
@@ -169,7 +170,7 @@ impl StockedGreedyPool {
     }
 
     /// Charges `bytes` with all stocks closed, so that none of the total is held by them.
-    fn close_and_charge(&self, bytes: usize) -> bool {
+    fn close_and_charge(&self, bytes: usize) -> Result<(), usize> {
         let _closing = self.closing.lock().unwrap();
         self.close_stocks();
         self.charge(bytes, self.limit)
@@ -223,19 +224,26 @@ impl MemoryPool for StockedGreedyPool {
             self.reopen(stock);
         }
         // A larger request would leave the current stock unused and add another batch to it.
-        if additional <= self.batch && self.charge(additional + self.batch, self.stock_limit()) {
+        if additional <= self.batch
+            && self
+                .charge(additional + self.batch, self.stock_limit())
+                .is_ok()
+        {
             self.fill(stock, self.batch);
             return Ok(());
         }
-        if self.charge(additional, self.limit) || self.close_and_charge(additional) {
+        if self.charge(additional, self.limit).is_ok() {
             return Ok(());
         }
+        let Err(charged) = self.close_and_charge(additional) else {
+            return Ok(());
+        };
         Err(resources_datafusion_err!(
             "Failed to allocate additional {} for {} with {} already allocated for this reservation - {} remain available for the total memory pool: {}",
             human_readable_size(additional),
             reservation.consumer().name(),
             human_readable_size(reservation.size()),
-            human_readable_size(self.limit.saturating_sub(self.reserved())),
+            human_readable_size(self.limit.saturating_sub(charged)),
             self
         ))
     }
@@ -382,7 +390,7 @@ mod tests {
         let pool = Arc::new(StockedGreedyPool::new(LIMIT));
         let dyn_pool: Arc<dyn MemoryPool> = pool.clone();
         let stock = &pool.stocks[thread_stripe()];
-        assert!(pool.charge(pool.batch, pool.stock_limit()));
+        pool.charge(pool.batch, pool.stock_limit()).unwrap();
         let forced = MemoryConsumer::new("forced").register(&dyn_pool);
         forced.grow(LIMIT);
         pool.fill(stock, pool.batch);
