@@ -3072,7 +3072,7 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
     use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
-    use parquet::file::properties::WriterProperties;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
     use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataBuilder};
@@ -3563,6 +3563,124 @@ mod tests {
         }
     }
 
+    struct PrefilterCacheFixture {
+        name: String,
+        store: ObjectStore,
+        handle: FileHandle,
+        metadata: RegionMetadataRef,
+        cache: CacheStrategy,
+    }
+
+    impl PrefilterCacheFixture {
+        async fn new(metadata: RegionMetadataRef, batch: RecordBatch, name: &str) -> Self {
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    PARQUET_METADATA_KEY.to_string(),
+                    metadata.to_json().unwrap(),
+                )]))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let store = ObjectStore::new(Memory::default()).unwrap();
+            let handle = sst_file_handle(0, 1);
+            let path = handle.file_path(name, PathType::Bare);
+            store.write(&path, bytes).await.unwrap();
+
+            let cache = CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder()
+                    .prefilter_result_cache_size(1024 * 1024)
+                    .build(),
+            ));
+            assert!(cache.has_prefilter_result_cache());
+            assert!(!cache.sst_meta_cache_enabled());
+            assert!(cache.index_result_cache().is_none());
+            assert!(!cache.has_range_result_cache());
+            assert!(cache.sst_page_cache().is_none());
+            assert!(cache.write_cache().is_none());
+
+            Self {
+                name: name.to_string(),
+                store,
+                handle,
+                metadata,
+                cache,
+            }
+        }
+
+        async fn run(&self, predicate: Predicate, cache: CacheStrategy) -> PrefilterCacheRun {
+            let builder = ParquetReaderBuilder::new(
+                self.name.clone(),
+                PathType::Bare,
+                self.handle.clone(),
+                self.store.clone(),
+            )
+            .expected_metadata(Some(self.metadata.clone()))
+            .predicate(Some(predicate))
+            .enable_predicate_prefilter(true)
+            .cache(cache)
+            .page_index_policy(PageIndexPolicy::Skip);
+            let mut metrics = ReaderMetrics::default();
+            let (context, selection) = builder
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.row_group_count(), 1);
+            assert_eq!(
+                selection.get(0),
+                Some(&RowSelection::from(vec![RowSelector::select(1)]))
+            );
+            assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+            assert_eq!(metrics.filter_metrics.minmax_cache_hit, 0);
+            assert_eq!(metrics.filter_metrics.minmax_cache_miss, 0);
+            let row_group_builder = context.reader_builder();
+            let parquet_meta = row_group_builder.parquet_metadata();
+            assert_eq!(parquet_meta.num_row_groups(), 1);
+            assert!(
+                parquet_meta
+                    .row_group(0)
+                    .columns()
+                    .iter()
+                    .all(|column| column.statistics().is_none())
+            );
+            let prefilter = row_group_builder
+                .prefilter_builder
+                .as_ref()
+                .unwrap()
+                .build(0);
+            let cache_present =
+                has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
+            let mut reader = ParquetReader::new(Arc::new(context), selection)
+                .await
+                .unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            let (filtered_rows, reads) = {
+                let fetch = reader.fetch_metrics.data.lock().unwrap();
+                (fetch.prefilter_filtered_rows, fetch.pages_to_fetch_store)
+            };
+            PrefilterCacheRun {
+                batches,
+                cache_present,
+                filtered_rows,
+                reads,
+            }
+        }
+    }
+
+    struct PrefilterCacheRun {
+        batches: Vec<RecordBatch>,
+        cache_present: bool,
+        filtered_rows: usize,
+        reads: usize,
+    }
+
     #[rstest::rstest]
     #[case(false)]
     #[case(true)]
@@ -3570,11 +3688,9 @@ mod tests {
     async fn test_parquet_prefilter_cache_distinguishes_equal_debug_in_lists(
         #[case] matching_first: bool,
     ) {
-        use datatypes::arrow::array::{StringDictionaryBuilder, StringViewArray};
-        use parquet::file::properties::EnabledStatistics;
-
         use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
         use crate::test_util::sst_util::new_primary_key;
+        use datatypes::arrow::array::{StringDictionaryBuilder, StringViewArray};
 
         let metadata = Arc::new({
             let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
@@ -3646,106 +3762,26 @@ mod tests {
             format!("{:?}", matching.exprs()[0])
         );
 
-        let props = WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::None)
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                PARQUET_METADATA_KEY.to_string(),
-                metadata.to_json().unwrap(),
-            )]))
-            .build();
-        let mut bytes = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let fixture = PrefilterCacheFixture::new(metadata, batch, "prefilter_debug_in_lists").await;
 
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let handle = sst_file_handle(0, 1);
-        let path = handle.file_path("prefilter_debug_in_lists", PathType::Bare);
-        store.write(&path, bytes).await.unwrap();
-        let cache = CacheStrategy::EnableAll(Arc::new(
-            CacheManager::builder()
-                .prefilter_result_cache_size(1024 * 1024)
-                .build(),
-        ));
-        assert!(cache.has_prefilter_result_cache());
-        assert!(!cache.sst_meta_cache_enabled());
-        assert!(cache.index_result_cache().is_none());
-        assert!(!cache.has_range_result_cache());
-        assert!(cache.sst_page_cache().is_none());
-        assert!(cache.write_cache().is_none());
-
-        let run = |predicate: Predicate, cache: CacheStrategy| {
-            let store = store.clone();
-            let handle = handle.clone();
-            let metadata = metadata.clone();
-            async move {
-                let builder = ParquetReaderBuilder::new(
-                    "prefilter_debug_in_lists".to_string(),
-                    PathType::Bare,
-                    handle,
-                    store,
-                )
-                .expected_metadata(Some(metadata))
-                .predicate(Some(predicate))
-                .enable_predicate_prefilter(true)
-                .cache(cache)
-                .page_index_policy(PageIndexPolicy::Skip);
-                let mut metrics = ReaderMetrics::default();
-                let (context, selection) = builder
-                    .build_reader_input(&mut metrics)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(selection.row_group_count(), 1);
-                assert_eq!(
-                    selection.get(0),
-                    Some(&RowSelection::from(vec![RowSelector::select(1)]))
-                );
-                assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
-                assert_eq!(metrics.filter_metrics.minmax_cache_hit, 0);
-                assert_eq!(metrics.filter_metrics.minmax_cache_miss, 0);
-                let row_group_builder = context.reader_builder();
-                let parquet_meta = row_group_builder.parquet_metadata();
-                assert_eq!(parquet_meta.num_row_groups(), 1);
-                assert!(
-                    parquet_meta
-                        .row_group(0)
-                        .columns()
-                        .iter()
-                        .all(|column| column.statistics().is_none())
-                );
-                let prefilter = row_group_builder
-                    .prefilter_builder
-                    .as_ref()
-                    .unwrap()
-                    .build(0);
-                let cache_present =
-                    has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
-                let mut reader = ParquetReader::new(Arc::new(context), selection)
-                    .await
-                    .unwrap();
-                let mut batches = Vec::new();
-                while let Some(batch) = reader.next_record_batch().await.unwrap() {
-                    batches.push(batch);
-                }
-                let fetch = reader.fetch_metrics.data.lock().unwrap();
-                (
-                    batches,
-                    cache_present,
-                    fetch.prefilter_filtered_rows,
-                    fetch.pages_to_fetch_store,
-                )
-            }
-        };
-
-        let (empty, present, filtered, reads) =
-            run(nonmatching.clone(), CacheStrategy::Disabled).await;
+        let PrefilterCacheRun {
+            batches: empty,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+        } = fixture
+            .run(nonmatching.clone(), CacheStrategy::Disabled)
+            .await;
         assert!(empty.is_empty());
         assert!(!present);
         assert_eq!(filtered, 1);
         assert!(reads > 0);
-        let (one_row, present, filtered, reads) =
-            run(matching.clone(), CacheStrategy::Disabled).await;
+        let PrefilterCacheRun {
+            batches: one_row,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+        } = fixture.run(matching.clone(), CacheStrategy::Disabled).await;
         assert_eq!(one_row.len(), 1);
         assert_eq!(one_row[0].num_rows(), 1);
         let label = one_row[0].schema().index_of("label").unwrap();
@@ -3759,12 +3795,24 @@ mod tests {
         } else {
             (nonmatching, &empty, matching, &one_row)
         };
-        let (actual, present, filtered, reads) = run(first.clone(), cache.clone()).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(first.clone(), fixture.cache.clone()).await;
         assert_eq!(&actual, first_expected);
         assert!(!present);
         assert_eq!(filtered, usize::from(!matching_first));
         assert!(reads > 0);
-        let (actual, present, filtered, reads) = run(first, cache.clone()).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(first, fixture.cache.clone()).await;
         assert_eq!(&actual, first_expected);
         assert!(present);
         assert_eq!(filtered, usize::from(!matching_first));
@@ -3772,11 +3820,22 @@ mod tests {
             assert_eq!(reads, 0);
         }
 
-        let (actual, present, filtered, _) = run(second.clone(), cache.clone()).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            ..
+        } = fixture.run(second.clone(), fixture.cache.clone()).await;
         assert_eq!(second_expected, &actual, "second cache present: {present}");
         assert!(!present);
         assert_eq!(filtered, usize::from(matching_first));
-        let (actual, present, filtered, reads) = run(second, cache).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(second, fixture.cache.clone()).await;
         assert_eq!(&actual, second_expected);
         assert!(present);
         assert_eq!(filtered, usize::from(matching_first));
@@ -3790,12 +3849,10 @@ mod tests {
     #[case(true)]
     #[tokio::test(flavor = "current_thread")]
     async fn test_prefilter_bypasses_timezone_literal_masks(#[case] utc_first: bool) {
-        use datafusion_expr::expr::Cast;
-        use datatypes::arrow::array::Date32Array;
-        use parquet::file::properties::EnabledStatistics;
-
         use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
         use crate::test_util::sst_util::new_primary_key;
+        use datafusion_expr::expr::Cast;
+        use datatypes::arrow::array::Date32Array;
 
         let metadata = Arc::new({
             let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
@@ -3859,103 +3916,33 @@ mod tests {
         let pacific = expr("America/Los_Angeles");
         assert_eq!(utc, pacific);
         let sibling = col("other").gt(lit(0_u64));
-        let props = WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::None)
-            .set_key_value_metadata(Some(vec![KeyValue::new(
-                PARQUET_METADATA_KEY.to_string(),
-                metadata.to_json().unwrap(),
-            )]))
-            .build();
-        let mut bytes = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let handle = sst_file_handle(0, 1);
-        let path = handle.file_path("prefilter_timezone", PathType::Bare);
-        store.write(&path, bytes).await.unwrap();
-        let cache = CacheStrategy::EnableAll(Arc::new(
-            CacheManager::builder()
-                .prefilter_result_cache_size(1024 * 1024)
-                .build(),
-        ));
-        assert!(cache.has_prefilter_result_cache());
-        assert!(!cache.sst_meta_cache_enabled());
-        assert!(cache.index_result_cache().is_none());
-        assert!(!cache.has_range_result_cache());
-        assert!(cache.sst_page_cache().is_none());
-        assert!(cache.write_cache().is_none());
+        let fixture = PrefilterCacheFixture::new(metadata, batch, "prefilter_timezone").await;
 
-        let run = |predicate: Predicate, strategy: CacheStrategy| {
-            let store = store.clone();
-            let handle = handle.clone();
-            let metadata = metadata.clone();
-            async move {
-                let builder = ParquetReaderBuilder::new(
-                    "prefilter_timezone".to_string(),
-                    PathType::Bare,
-                    handle,
-                    store,
-                )
-                .expected_metadata(Some(metadata))
-                .predicate(Some(predicate))
-                .cache(strategy)
-                .page_index_policy(PageIndexPolicy::Skip);
-                let mut metrics = ReaderMetrics::default();
-                let (context, selection) = builder
-                    .build_reader_input(&mut metrics)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(selection.row_group_count(), 1);
-                assert_eq!(
-                    selection.get(0),
-                    Some(&RowSelection::from(vec![RowSelector::select(1)]))
-                );
-                assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
-                let row_group_builder = context.reader_builder();
-                assert!(
-                    row_group_builder
-                        .parquet_metadata()
-                        .row_group(0)
-                        .columns()
-                        .iter()
-                        .all(|column| column.statistics().is_none())
-                );
-                let prefilter = row_group_builder
-                    .prefilter_builder
-                    .as_ref()
-                    .unwrap()
-                    .build(0);
-                let present =
-                    has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
-                let mut reader = ParquetReader::new(Arc::new(context), selection)
-                    .await
-                    .unwrap();
-                let mut batches = Vec::new();
-                while let Some(batch) = reader.next_record_batch().await.unwrap() {
-                    batches.push(batch);
-                }
-                let fetch = reader.fetch_metrics.data.lock().unwrap();
-                (
-                    batches,
-                    present,
-                    fetch.prefilter_filtered_rows,
-                    fetch.pages_to_fetch_store,
-                )
-            }
-        };
-        let (utc_rows, present, filtered, reads) =
-            run(Predicate::new(vec![utc.clone()]), CacheStrategy::Disabled).await;
+        let PrefilterCacheRun {
+            batches: utc_rows,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![utc.clone()]), CacheStrategy::Disabled)
+            .await;
         assert!(utc_rows.is_empty());
         assert!(!present);
         assert_eq!(filtered, 1);
         assert!(reads > 0);
-        let (pacific_rows, present, filtered, reads) = run(
-            Predicate::new(vec![pacific.clone()]),
-            CacheStrategy::Disabled,
-        )
-        .await;
+        let PrefilterCacheRun {
+            batches: pacific_rows,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(
+                Predicate::new(vec![pacific.clone()]),
+                CacheStrategy::Disabled,
+            )
+            .await;
         assert_eq!(pacific_rows.len(), 1);
         assert_eq!(pacific_rows[0].num_rows(), 1);
         let index = pacific_rows[0].schema().index_of("date_col").unwrap();
@@ -3990,20 +3977,39 @@ mod tests {
                 if utc_first { &pacific_rows } else { &utc_rows },
             ),
         ] {
-            let (actual, present, filtered, reads) =
-                run(Predicate::new(vec![expr]), cache.clone()).await;
+            let PrefilterCacheRun {
+                batches: actual,
+                cache_present: present,
+                filtered_rows: filtered,
+                reads,
+                ..
+            } = fixture
+                .run(Predicate::new(vec![expr]), fixture.cache.clone())
+                .await;
             assert_eq!(&actual, expected);
             assert!(!present);
             assert_eq!(filtered, usize::from(expected.is_empty()));
             assert!(reads > 0);
         }
 
-        let (actual, present, _, _) =
-            run(Predicate::new(vec![sibling.clone()]), cache.clone()).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![sibling.clone()]), fixture.cache.clone())
+            .await;
         assert_eq!(actual, pacific_rows);
         assert!(!present);
-        let (actual, present, filtered, reads) =
-            run(Predicate::new(vec![second, sibling]), cache).await;
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![second, sibling]), fixture.cache.clone())
+            .await;
         assert_eq!(&actual, if utc_first { &pacific_rows } else { &utc_rows });
         assert!(present);
         assert_eq!(filtered, usize::from(!utc_first));

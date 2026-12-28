@@ -1040,7 +1040,6 @@ async fn execute_prefilter_with_result_cache(
     build_ctx: &RowGroupBuildContext<'_>,
     entries: Vec<PrefilterEntry>,
 ) -> Result<PrefilterResult> {
-    let non_cacheable_physical = non_cacheable_physical_filters(prefilter_ctx);
     let mut hit_mask: Option<BooleanBuffer> = None;
     let mut misses = Vec::new();
     for entry in entries {
@@ -1059,7 +1058,7 @@ async fn execute_prefilter_with_result_cache(
         }
     }
 
-    if misses.is_empty() && non_cacheable_physical.is_empty() {
+    if misses.is_empty() {
         let combined_mask = hit_mask.unwrap_or_else(|| BooleanBuffer::new_set(0));
         let refined_selection =
             refined_selection_from_mask(&combined_mask, &build_ctx.row_selection);
@@ -1071,15 +1070,7 @@ async fn execute_prefilter_with_result_cache(
         });
     }
 
-    let mut uncached_entries = misses;
-    uncached_entries.extend(
-        non_cacheable_physical
-            .iter()
-            .copied()
-            .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
-    );
-    let masks =
-        build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &uncached_entries).await?;
+    let masks = build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &misses).await?;
     let read_rows = masks.rows;
     let uncached_mask = masks.commit(prefilter_ctx);
 
@@ -1098,20 +1089,6 @@ async fn execute_prefilter_with_result_cache(
         refined_selection,
         filtered_rows,
     })
-}
-
-fn non_cacheable_physical_filters(prefilter_ctx: &PrefilterContext) -> Vec<usize> {
-    prefilter_ctx
-        .physical_filters
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, filter)| {
-            if filter.is_immutable() || prefilter_ctx.dynamic_filter_is_noop(idx) {
-                return None;
-            }
-            Some(idx)
-        })
-        .collect()
 }
 
 /// Masks produced by one prefilter pass over a row group.
@@ -1412,14 +1389,17 @@ fn prefilter_cache_entries<'a>(
         .physical_filters
         .iter()
         .enumerate()
-        .filter(|(_, filter_ctx)| filter_ctx.is_immutable())
+        .filter(move |(idx, _)| !prefilter_ctx.dynamic_filter_is_noop(*idx))
         .map(|(idx, filter_ctx)| {
-            (
-                PrefilterEntryKind::Physical(idx),
+            // Only a filter immutable across queries is cacheable; the rest run as misses.
+            let exprs = if filter_ctx.is_immutable() {
                 filter_ctx
                     .cache_expr()
-                    .map(|expr| smallvec![Arc::clone(expr)]),
-            )
+                    .map(|expr| smallvec![Arc::clone(expr)])
+            } else {
+                None
+            };
+            (PrefilterEntryKind::Physical(idx), exprs)
         });
     let pk_group = prefilter_ctx.pk_filter.is_some().then(|| {
         (
@@ -3092,9 +3072,9 @@ mod tests {
             .build();
         let file_id = store_api::storage::FileId::random();
         let key_ab = PrefilterKey::new(file_id, 0, None, 1, exprs_ab.clone().unwrap());
-        let key_ba = PrefilterKey::new(file_id, 0, None, 1, exprs_b_a.unwrap());
+        let reversed_key = PrefilterKey::new(file_id, 0, None, 1, exprs_b_a.unwrap());
         cache.put_prefilter_result(key_ab, Arc::new(BooleanBuffer::new_set(1)));
-        assert!(cache.get_prefilter_result(&key_ba).is_some());
+        assert!(cache.get_prefilter_result(&reversed_key).is_some());
         let exprs = exprs_ab.unwrap();
         assert_eq!(exprs.len(), 2);
         assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_a));
