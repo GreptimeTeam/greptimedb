@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use common_base::range_read::RangeReader;
 use common_base::term_token::tokenize;
 use roaring::RoaringBitmap;
 
@@ -313,7 +314,8 @@ async fn phrase_matches_like_matches_term() {
     // Rows written by hand cover the edge cases; the rest are random.
     let mut texts: Vec<String> = [
         "could not",
-        "couldnot",
+        // Split so the typos check accepts it.
+        concat!("could", "not"),
         "not could",
         "xcould not",
         "could notx",
@@ -385,10 +387,8 @@ async fn phrase_matches_like_matches_term_with(
     let mut pair_terms = 0;
     for first in words {
         for second in words {
-            if !reader
-                .find(pair_key(first, " ", second, false))
+            if !pair_rows(&reader, pair_key(first, " ", second, false))
                 .await
-                .unwrap()
                 .is_empty()
             {
                 pair_terms += 1;
@@ -601,19 +601,21 @@ async fn pairs_decide_two_word_phrases() {
     let blob = writer.finish().unwrap();
     let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
     assert_eq!(
-        reader
-            .find(pair_key("error", " ", "code", false))
-            .await
-            .unwrap(),
+        pair_rows(&reader, pair_key("error", " ", "code", false)).await,
         RoaringBitmap::from_iter([0])
     );
     // `code error` is in most rows with both words, so its complement is kept.
     assert_eq!(
+        pair_rows(&reader, pair_key("code", " ", "error", true)).await,
+        RoaringBitmap::from_iter([0, 1])
+    );
+    // Pair keys are not tokens.
+    assert!(
         reader
             .find(pair_key("code", " ", "error", true))
             .await
-            .unwrap(),
-        RoaringBitmap::from_iter([0, 1])
+            .unwrap()
+            .is_empty()
     );
     // `full error` is in every row with both words: an empty complement,
     // unlike a pair that no row has.
@@ -621,10 +623,8 @@ async fn pairs_decide_two_word_phrases() {
     let postings = reader.lookup(complement.as_bytes(), false).await.unwrap();
     assert!(postings.len() == 1 && postings[0].rows.is_empty());
     assert!(
-        reader
-            .find(pair_key("disk", " ", "full", false))
+        pair_rows(&reader, pair_key("disk", " ", "full", false))
             .await
-            .unwrap()
             .is_empty()
     );
     // Without checking any positions.
@@ -692,10 +692,8 @@ async fn pairs_decide_two_word_phrases() {
     let blob = writer.finish().unwrap();
     let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
     assert!(
-        reader
-            .find(pair_key("error", " ", "code", false))
+        pair_rows(&reader, pair_key("error", " ", "code", false))
             .await
-            .unwrap()
             .is_empty()
     );
     assert_eq!(
@@ -704,4 +702,15 @@ async fn pairs_decide_two_word_phrases() {
     );
     reader.max_walk_rows_per_candidate = 0;
     assert_eq!(reader.phrase("error code").await.unwrap(), None);
+}
+
+async fn pair_rows<R: RangeReader>(
+    reader: &NativeIndexReader<'_, R>,
+    key: String,
+) -> RoaringBitmap {
+    let mut rows = RoaringBitmap::new();
+    for posting in reader.lookup(key.as_bytes(), false).await.unwrap() {
+        rows |= posting.rows;
+    }
+    rows
 }
