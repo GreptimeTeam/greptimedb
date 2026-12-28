@@ -349,9 +349,12 @@ impl CompactPlanCache {
                     return cached_plan.clone();
                 }
                 let formatted = one_line(plan, false).to_string();
-                if formatted.trim_end() != LOCKED_REGION_SCAN_PLAN {
-                    let post_stamp = inspect_plan_dynamic_stamp(plan);
-                    *cached.lock().unwrap() = Some((post_stamp, formatted.clone()));
+                // A filter can change during formatting. Caching the old text under
+                // the new generation would hide that update from later snapshots.
+                if formatted.trim_end() != LOCKED_REGION_SCAN_PLAN
+                    && inspect_plan_dynamic_stamp(plan) == stamp
+                {
+                    *cached.lock().unwrap() = Some((stamp, formatted.clone()));
                 }
                 formatted
             }
@@ -3094,6 +3097,7 @@ mod test {
             output_rows: datafusion::physical_plan::metrics::Count,
             dyn_filter: Arc<DynamicFilterPhysicalExpr>,
             default_fmt_calls: Arc<AtomicUsize>,
+            update_after_render: Option<Arc<dyn PhysicalExpr>>,
         }
 
         impl CountingDynamicFilterExec {
@@ -3116,6 +3120,7 @@ mod test {
                     output_rows,
                     dyn_filter,
                     default_fmt_calls: Arc::new(AtomicUsize::new(0)),
+                    update_after_render: None,
                 }
             }
         }
@@ -3126,12 +3131,20 @@ mod test {
                 _t: DisplayFormatType,
                 f: &mut std::fmt::Formatter,
             ) -> std::fmt::Result {
-                self.default_fmt_calls.fetch_add(1, Ordering::Relaxed);
+                let call = self.default_fmt_calls.fetch_add(1, Ordering::Relaxed);
                 write!(
                     f,
                     "{}: \"dyn_filters\": [\"{}\"]",
                     self.plan_name, self.dyn_filter
-                )
+                )?;
+                // Model a concurrent update after rendering the old predicate but
+                // before the cache reads the generation a second time.
+                if call == 0
+                    && let Some(next) = &self.update_after_render
+                {
+                    self.dyn_filter.update(Arc::clone(next)).unwrap();
+                }
+                Ok(())
             }
         }
 
@@ -3196,6 +3209,31 @@ mod test {
                 })
                 .collect()
         };
+
+        // A snapshot that straddles a filter update may show the old value.
+        // The next snapshot must show the new value even without another update.
+        let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_a)],
+            lit(true),
+        ));
+        let mut scan = CountingDynamicFilterExec::new(
+            REGION_SCAN_EXEC_NAME,
+            schema.arrow_schema().clone(),
+            filter,
+        );
+        scan.update_after_render =
+            Some(Arc::new(BinaryExpr::new(col_a, Operator::Gt, lit(10_i32))));
+        let cache = CompactPlanCache::for_plan(&scan);
+        let first = cache.format_compact(&scan);
+        let second = cache.format_compact(&scan);
+        assert!(first.contains("DynamicFilter [ empty ]"), "{first}");
+        assert!(
+            second.contains("DynamicFilter [ a@0 > 10 ]"),
+            "stale snapshot after update: {second}"
+        );
+        assert_eq!(cache.format_compact(&scan), second);
+        assert_eq!(scan.default_fmt_calls.load(Ordering::Relaxed), 2);
 
         // Exercise both `RegionScanExec` (`LiveExpressions` path) and generic `FilterExec`
         // (`Dynamic` tracked-expression path) nested under static parent operators.
