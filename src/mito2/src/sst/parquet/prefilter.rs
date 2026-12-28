@@ -19,6 +19,8 @@
 //! then reading the remaining columns with the refined selection.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::{BitAnd, Range};
 use std::sync::Arc;
 
@@ -28,6 +30,7 @@ use common_telemetry::debug;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion_common::ScalarValue;
+use datafusion_expr::Expr;
 use datatypes::arrow::array::{Array, BinaryArray, BooleanArray, BooleanBufferBuilder};
 use datatypes::arrow::buffer::BooleanBuffer;
 use datatypes::arrow::datatypes::SchemaRef;
@@ -56,7 +59,7 @@ use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::{FIXED_POS_COLUMN_NUM, PrimaryKeyArray, StatValues};
 use crate::sst::parquet::reader::{
     DynamicFilterSnapshot, MaybeFilter, PhysicalFilterContext, RowGroupBuildContext,
-    RowGroupReaderBuilder, SimpleFilterContext,
+    RowGroupReaderBuilder, SimpleFilterContext, expr_has_timestamp_timezone_literal,
 };
 
 pub(crate) fn matching_row_ranges_by_primary_key(
@@ -366,6 +369,7 @@ pub(crate) fn build_reader_filter_plan(
     pre_filter_mode: PreFilterMode,
     enable_predicate_prefilter: bool,
     postpone_time_index_filter: bool,
+    cache_prefilter_results: bool,
     read_format: &FlatReadFormat,
     codec: &Arc<dyn PrimaryKeyCodec>,
     parquet_metadata: &ParquetMetaData,
@@ -383,6 +387,8 @@ pub(crate) fn build_reader_filter_plan(
     let mut prefilter_physical_filters = Vec::new();
     let mut primary_key_filters = Vec::new();
     let mut pk_filter_contexts = Vec::new();
+    let mut pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>> =
+        cache_prefilter_results.then(SmallVec::new);
 
     // `SkipFields` keeps field predicates in the normal read path to avoid a
     // second read of projected field columns, while tags/timestamp can still
@@ -406,7 +412,9 @@ pub(crate) fn build_reader_filter_plan(
     for expr in predicate.exprs() {
         // Prefer cheap simple filters first. They also preserve `Matched` /
         // `Pruned` states for columns that only exist in expected metadata.
-        if let Some(filter_ctx) = SimpleFilterContext::new_opt(metadata, expected_metadata, expr) {
+        if let Some(mut filter_ctx) =
+            SimpleFilterContext::new_opt(metadata, expected_metadata, expr)
+        {
             if !enable_predicate_prefilter {
                 remaining_simple_filters.push(filter_ctx);
                 continue;
@@ -438,6 +446,9 @@ pub(crate) fn build_reader_filter_plan(
                     filter.column_name(),
                     read_format.arrow_schema(),
                 );
+                if cache_prefilter_results && cacheable_prefilter_expr(expr) {
+                    filter_ctx.set_cache_expr(expr);
+                }
                 prefilter_simple_filters.push(filter_ctx);
                 continue;
             }
@@ -445,6 +456,13 @@ pub(crate) fn build_reader_filter_plan(
             // Otherwise try to filter through encoded-PK matching.
             if need_pk_prefilter && filter_ctx.semantic_type() == SemanticType::Tag {
                 primary_key_filters.push(filter.clone());
+                if let Some(exprs) = &mut pk_cache_exprs {
+                    if cacheable_prefilter_expr(expr) {
+                        exprs.push(Arc::new(expr.clone()));
+                    } else {
+                        pk_cache_exprs = None;
+                    }
+                }
                 pk_filter_contexts.push(filter_ctx);
             } else {
                 remaining_simple_filters.push(filter_ctx);
@@ -460,10 +478,13 @@ pub(crate) fn build_reader_filter_plan(
         // returning `None` means the column is not in the projected arrow
         // schema, and dropping the predicate is safe because the upper
         // `FilterExec` re-applies it.
-        if let Some(filter) =
+        if let Some(mut filter) =
             PhysicalFilterContext::new_opt(metadata, expected_metadata, read_format, expr)
             && can_direct_prefilter(filter.semantic_type())
         {
+            if cache_prefilter_results && filter.is_immutable() && cacheable_prefilter_expr(expr) {
+                filter.set_cache_expr(expr);
+            }
             prefilter_physical_filters.push(filter);
         }
     }
@@ -489,14 +510,17 @@ pub(crate) fn build_reader_filter_plan(
         }
     }
 
-    let pk_filter_expr_strs = (!pk_filter_contexts.is_empty()).then(|| {
-        let mut expr_strs = pk_filter_contexts
-            .iter()
-            .map(|filter_ctx| filter_ctx.expr_str().to_string())
-            .collect::<Vec<_>>();
-        expr_strs.sort();
-        SmallVec::from_vec(expr_strs)
-    });
+    let pk_cache_exprs = pk_cache_exprs
+        .filter(|exprs| !exprs.is_empty())
+        .map(|mut exprs| {
+            // A hash tie may miss after reordering; equality still compares the full expressions.
+            exprs.sort_by_key(|expr| {
+                let mut hasher = DefaultHasher::new();
+                expr.hash(&mut hasher);
+                hasher.finish()
+            });
+            exprs
+        });
     let pk_filter_exprs =
         (!primary_key_filters.is_empty()).then_some(Arc::new(primary_key_filters));
     let schema_version = expected_metadata
@@ -506,7 +530,7 @@ pub(crate) fn build_reader_filter_plan(
         read_format,
         codec,
         pk_filter_exprs,
-        pk_filter_expr_strs,
+        pk_cache_exprs,
         prefilter_simple_filters.clone(),
         prefilter_physical_filters,
         schema_version,
@@ -530,6 +554,10 @@ pub(crate) fn build_reader_filter_plan(
     }
 }
 
+fn cacheable_prefilter_expr(expr: &Expr) -> bool {
+    !expr_has_timestamp_timezone_literal(expr)
+}
+
 /// Context for prefiltering a row group.
 pub(crate) struct PrefilterContext {
     /// Optional PK filter for legacy primary-key-format parquet.
@@ -547,8 +575,8 @@ pub(crate) struct PrefilterContext {
     dynamic_snapshots: Vec<Option<DynamicFilterSnapshot>>,
     /// Region schema version used in per-filter cache keys.
     schema_version: u64,
-    /// Sorted expression strings for the encoded-PK filter group.
-    pk_filter_expr_strs: Option<SmallVec<[String; 1]>>,
+    /// Sorted expressions for the encoded-PK filter group.
+    pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
     /// Arrow schema used to build narrowed prefilter projections.
     arrow_schema: SchemaRef,
     /// Simple filters already proven SQL-true by this row group's statistics.
@@ -597,7 +625,7 @@ impl PrefilterContext {
 /// is created via [PrefilterContextBuilder::build()] for each row group.
 pub(crate) struct PrefilterContextBuilder {
     pk_filters: Option<Arc<Vec<SimpleFilterEvaluator>>>,
-    pk_filter_expr_strs: Option<SmallVec<[String; 1]>>,
+    pk_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
     filters: Vec<SimpleFilterContext>,
     physical_filters: Vec<PhysicalFilterContext>,
     codec: Arc<dyn PrimaryKeyCodec>,
@@ -620,7 +648,7 @@ impl PrefilterContextBuilder {
         read_format: &FlatReadFormat,
         codec: &Arc<dyn PrimaryKeyCodec>,
         primary_key_filters: Option<Arc<Vec<SimpleFilterEvaluator>>>,
-        primary_key_filter_expr_strs: Option<SmallVec<[String; 1]>>,
+        primary_key_cache_exprs: Option<SmallVec<[Arc<Expr>; 1]>>,
         filters: Vec<SimpleFilterContext>,
         physical_filters: Vec<PhysicalFilterContext>,
         schema_version: u64,
@@ -632,9 +660,9 @@ impl PrefilterContextBuilder {
             .then_some(primary_key_filters)
             .flatten()
             .filter(|filters| !filters.is_empty());
-        let pk_filter_expr_strs = pk_filters
+        let pk_cache_exprs = pk_filters
             .is_some()
-            .then_some(primary_key_filter_expr_strs)
+            .then_some(primary_key_cache_exprs)
             .flatten();
 
         let mut prefilter_column_names = HashSet::new();
@@ -685,7 +713,7 @@ impl PrefilterContextBuilder {
 
         Some(Self {
             pk_filters,
-            pk_filter_expr_strs,
+            pk_cache_exprs,
             filters,
             physical_filters,
             codec: Arc::clone(codec),
@@ -715,7 +743,7 @@ impl PrefilterContextBuilder {
                 .map(|filter| filter.capture_dynamic_snapshot())
                 .collect(),
             schema_version: self.schema_version,
-            pk_filter_expr_strs: self.pk_filter_expr_strs.clone(),
+            pk_cache_exprs: self.pk_cache_exprs.clone(),
             arrow_schema: self.arrow_schema.clone(),
             proven_simple_filters: self
                 .proven_simple_filters
@@ -943,6 +971,11 @@ pub(crate) async fn execute_prefilter(
     reader_builder: &RowGroupReaderBuilder,
     build_ctx: &RowGroupBuildContext<'_>,
 ) -> Result<PrefilterResult> {
+    if !reader_builder.cache_strategy().has_prefilter_result_cache() {
+        return execute_prefilter_by_reading_columns(prefilter_ctx, reader_builder, build_ctx)
+            .await;
+    }
+
     let entries: Vec<_> = prefilter_cache_entries(
         prefilter_ctx,
         reader_builder,
@@ -965,7 +998,6 @@ async fn execute_prefilter_with_result_cache(
     build_ctx: &RowGroupBuildContext<'_>,
     entries: Vec<PrefilterEntry>,
 ) -> Result<PrefilterResult> {
-    let non_cacheable_physical = non_cacheable_physical_filters(prefilter_ctx);
     let mut hit_mask: Option<BooleanBuffer> = None;
     let mut misses = Vec::new();
     for entry in entries {
@@ -984,7 +1016,7 @@ async fn execute_prefilter_with_result_cache(
         }
     }
 
-    if misses.is_empty() && non_cacheable_physical.is_empty() {
+    if misses.is_empty() {
         let combined_mask = hit_mask.unwrap_or_else(|| BooleanBuffer::new_set(0));
         let refined_selection =
             refined_selection_from_mask(&combined_mask, &build_ctx.row_selection);
@@ -996,15 +1028,7 @@ async fn execute_prefilter_with_result_cache(
         });
     }
 
-    let mut uncached_entries = misses;
-    uncached_entries.extend(
-        non_cacheable_physical
-            .iter()
-            .copied()
-            .map(|idx| PrefilterEntry::without_cache(PrefilterEntryKind::Physical(idx))),
-    );
-    let masks =
-        build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &uncached_entries).await?;
+    let masks = build_prefilter_masks(prefilter_ctx, reader_builder, build_ctx, &misses).await?;
     let read_rows = masks.rows;
     let uncached_mask = masks.commit(prefilter_ctx);
 
@@ -1023,20 +1047,6 @@ async fn execute_prefilter_with_result_cache(
         refined_selection,
         filtered_rows,
     })
-}
-
-fn non_cacheable_physical_filters(prefilter_ctx: &PrefilterContext) -> Vec<usize> {
-    prefilter_ctx
-        .physical_filters
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, filter)| {
-            if filter.is_immutable() || prefilter_ctx.dynamic_filter_is_noop(idx) {
-                return None;
-            }
-            Some(idx)
-        })
-        .collect()
 }
 
 /// Masks produced by one prefilter pass over a row group.
@@ -1326,41 +1336,48 @@ fn prefilter_cache_entries<'a>(
                 .unwrap_or(false)
         })
         .map(|(idx, filter_ctx)| {
-            (
-                PrefilterEntryKind::Simple(idx),
-                smallvec![filter_ctx.expr_str().to_string()],
-            )
+            let exprs = filter_ctx
+                .cache_expr()
+                .map(|expr| smallvec![Arc::clone(expr)]);
+            (PrefilterEntryKind::Simple(idx), exprs)
         });
     let physical = prefilter_ctx
         .physical_filters
         .iter()
         .enumerate()
-        .filter(|(_, filter_ctx)| filter_ctx.is_immutable())
+        .filter(move |(idx, _)| !prefilter_ctx.dynamic_filter_is_noop(*idx))
         .map(|(idx, filter_ctx)| {
-            (
-                PrefilterEntryKind::Physical(idx),
-                smallvec![filter_ctx.expr_str().to_string()],
-            )
+            // Only a filter immutable across queries is cacheable; the rest run as misses.
+            let exprs = if filter_ctx.is_immutable() {
+                filter_ctx
+                    .cache_expr()
+                    .map(|expr| smallvec![Arc::clone(expr)])
+            } else {
+                None
+            };
+            (PrefilterEntryKind::Physical(idx), exprs)
         });
-    let pk_group = prefilter_ctx
-        .pk_filter
-        .is_some()
-        .then(|| prefilter_ctx.pk_filter_expr_strs.clone())
-        .flatten()
-        .map(|exprs| (PrefilterEntryKind::PkGroup, exprs));
+    let pk_group = prefilter_ctx.pk_filter.is_some().then(|| {
+        (
+            PrefilterEntryKind::PkGroup,
+            prefilter_ctx.pk_cache_exprs.clone(),
+        )
+    });
 
     simple
         .chain(physical)
         .chain(pk_group)
         .map(move |(kind, exprs)| PrefilterEntry {
             kind,
-            key: Some(PrefilterKey::new(
-                file_id,
-                row_group_idx,
-                row_selection.clone(),
-                schema_version,
-                exprs,
-            )),
+            key: exprs.map(|exprs| {
+                PrefilterKey::new(
+                    file_id,
+                    row_group_idx,
+                    row_selection.clone(),
+                    schema_version,
+                    exprs,
+                )
+            }),
         })
 }
 
@@ -2215,7 +2232,7 @@ mod tests {
             physical_filters: Vec::new(),
             dynamic_snapshots: Vec::new(),
             schema_version: metadata.schema_version,
-            pk_filter_expr_strs: None,
+            pk_cache_exprs: None,
             arrow_schema: metadata.schema.arrow_schema().clone(),
             proven_simple_filters: vec![true, false],
         };
@@ -2278,7 +2295,7 @@ mod tests {
                 physical_filters: vec![filter],
                 dynamic_snapshots: vec![snapshot],
                 schema_version: metadata.schema_version,
-                pk_filter_expr_strs: None,
+                pk_cache_exprs: None,
                 arrow_schema: read_format.arrow_schema().clone(),
                 proven_simple_filters: Vec::new(),
             }
@@ -2436,6 +2453,7 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &build_primary_key_codec(metadata.as_ref()),
             &stats_metadata(&[vec![1]], None),
@@ -2465,6 +2483,7 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             false,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
@@ -2485,6 +2504,7 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             true,
+            true,
             &full_read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
@@ -2501,6 +2521,7 @@ mod tests {
             ))])),
             None,
             PreFilterMode::All,
+            true,
             true,
             true,
             &full_read_format,
@@ -2533,6 +2554,7 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &projected_read_format,
             &metric_codec,
             &stats_metadata(&[vec![1]], None),
@@ -2557,6 +2579,7 @@ mod tests {
             None,
             PreFilterMode::All,
             false,
+            true,
             true,
             &projected_read_format,
             &metric_codec,
@@ -2624,6 +2647,7 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &parquet_metadata,
@@ -2640,6 +2664,7 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &parquet_metadata,
@@ -2656,6 +2681,7 @@ mod tests {
             PreFilterMode::SkipFields,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &parquet_metadata,
@@ -2672,6 +2698,7 @@ mod tests {
             PreFilterMode::All,
             false,
             false,
+            true,
             &read_format,
             &codec,
             &parquet_metadata,
@@ -2680,7 +2707,210 @@ mod tests {
     }
 
     #[test]
-    fn test_pk_filter_expr_strings_are_stable_under_expr_order() {
+    fn test_zoned_timestamp_literal_in_cast_is_not_cacheable() {
+        let zoned = Expr::Literal(
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            None,
+        );
+        let cast = Expr::Cast(datafusion_expr::expr::Cast::new(
+            Box::new(zoned),
+            DataType::Date32,
+        ));
+        assert!(!cacheable_prefilter_expr(
+            &col("field_0").between(cast, lit(0))
+        ));
+    }
+
+    #[test]
+    fn test_filter_plan_stores_cache_exprs_only_when_enabled() {
+        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata_with_encoding(
+            PrimaryKeyEncoding::Sparse,
+        ));
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            None,
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let predicate = Predicate::new(vec![
+            col("tag_0").eq(lit("a")),
+            col("field_0").gt(lit(1_u64)),
+            col("field_0").in_list(vec![lit(5_u64)], true),
+        ]);
+        for enabled in [false, true] {
+            let plan = build_reader_filter_plan(
+                Some(&predicate),
+                None,
+                PreFilterMode::All,
+                true,
+                false,
+                enabled,
+                &read_format,
+                &codec,
+                &stats_metadata(&[vec![1]], None),
+            );
+            let builder = plan.prefilter_builder.unwrap();
+            assert_eq!(builder.pk_cache_exprs.is_some(), enabled);
+            assert_eq!(builder.filters.len(), 1);
+            assert_eq!(builder.filters[0].cache_expr().is_some(), enabled);
+            assert_eq!(builder.physical_filters.len(), 1);
+            assert_eq!(builder.physical_filters[0].cache_expr().is_some(), enabled);
+            if enabled {
+                let context = builder.build(0);
+                for (planned, row_group, expected) in [
+                    (
+                        builder.filters[0].cache_expr().unwrap(),
+                        context.filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[1],
+                    ),
+                    (
+                        builder.physical_filters[0].cache_expr().unwrap(),
+                        context.physical_filters[0].cache_expr().unwrap(),
+                        &predicate.exprs()[2],
+                    ),
+                ] {
+                    assert_eq!(planned.as_ref(), expected);
+                    assert!(Arc::ptr_eq(planned, row_group));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_timezone_timestamp_tag_bypasses_the_whole_pk_group() {
+        use common_time::Timestamp;
+        use datatypes::schema::ColumnSchema;
+        use datatypes::value::ValueRef;
+        use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt};
+        use store_api::metadata::ColumnMetadata;
+        use store_api::storage::RegionId;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            for (name, data_type, semantic_type, column_id) in [
+                (
+                    "tag_0",
+                    ConcreteDataType::timestamp_second_datatype(),
+                    SemanticType::Tag,
+                    0,
+                ),
+                (
+                    "tag_1",
+                    ConcreteDataType::string_datatype(),
+                    SemanticType::Tag,
+                    1,
+                ),
+                (
+                    "field_0",
+                    ConcreteDataType::uint64_datatype(),
+                    SemanticType::Field,
+                    2,
+                ),
+                (
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    SemanticType::Timestamp,
+                    3,
+                ),
+            ] {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        data_type,
+                        semantic_type != SemanticType::Timestamp,
+                    ),
+                    semantic_type,
+                    column_id,
+                });
+            }
+            builder.primary_key(vec![0, 1]);
+            builder.build().unwrap()
+        });
+        let file_schema = crate::sst::to_flat_sst_arrow_schema(
+            &metadata,
+            &crate::sst::FlatSchemaOptions {
+                raw_pk_columns: false,
+                ..Default::default()
+            },
+        );
+        let read_format = FlatReadFormat::new(
+            metadata.clone(),
+            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
+            Some(file_schema),
+            "test",
+            false,
+        )
+        .unwrap();
+        let codec = build_primary_key_codec(metadata.as_ref());
+        let parquet_meta = stats_metadata(&[vec![1]], None);
+        let timestamp = col("tag_0").eq(Expr::Literal(
+            ScalarValue::TimestampSecond(Some(0), Some("UTC".into())),
+            None,
+        ));
+        let normal = col("tag_1").eq(lit("x"));
+        let sibling = col("field_0").gt(lit(0_u64));
+        let matcher = |predicates| {
+            let plan = build_reader_filter_plan(
+                Some(&Predicate::new(predicates)),
+                None,
+                PreFilterMode::All,
+                true,
+                false,
+                true,
+                &read_format,
+                &codec,
+                &parquet_meta,
+            );
+            plan.prefilter_builder.unwrap()
+        };
+        let regular = matcher(vec![normal.clone()]);
+        assert!(regular.pk_cache_exprs.is_some());
+        for predicates in [
+            vec![timestamp.clone(), normal.clone(), sibling.clone()],
+            vec![normal.clone(), timestamp.clone(), sibling.clone()],
+        ] {
+            let builder = matcher(predicates);
+            assert!(builder.pk_cache_exprs.is_none());
+            assert_eq!(builder.pk_filters.as_ref().unwrap().len(), 2);
+            assert_eq!(builder.filters.len(), 1);
+            assert!(builder.filters[0].cache_expr().is_some());
+            let mut context = builder.build(0);
+            assert!(context.pk_filter.is_some());
+            let encode = |timestamp| {
+                DensePrimaryKeyCodec::new(&metadata)
+                    .encode(
+                        [
+                            ValueRef::Timestamp(Timestamp::new_second(timestamp)),
+                            ValueRef::String("x"),
+                        ]
+                        .into_iter(),
+                    )
+                    .unwrap()
+            };
+            assert!(
+                context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(0))
+                    .unwrap()
+            );
+            assert!(
+                !context
+                    .pk_filter
+                    .as_mut()
+                    .unwrap()
+                    .matches(&encode(1))
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_pk_filter_exprs_are_stable_under_expr_order() {
         let metadata: RegionMetadataRef = Arc::new(sst_region_metadata_with_encoding(
             PrimaryKeyEncoding::Sparse,
         ));
@@ -2702,47 +2932,41 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
         );
         let plan_b_a = build_reader_filter_plan(
-            Some(&Predicate::new(vec![expr_b, expr_a])),
+            Some(&Predicate::new(vec![expr_b.clone(), expr_a.clone()])),
             None,
             PreFilterMode::All,
             true,
             false,
+            true,
             &read_format,
             &codec,
             &stats_metadata(&[vec![1]], None),
         );
 
-        let exprs_ab = plan_ab.prefilter_builder.unwrap().pk_filter_expr_strs;
-        let exprs_b_a = plan_b_a.prefilter_builder.unwrap().pk_filter_expr_strs;
-        assert!(exprs_ab.is_some());
+        let builder_ab = plan_ab.prefilter_builder.unwrap();
+        let builder_b_a = plan_b_a.prefilter_builder.unwrap();
+        let exprs_ab = builder_ab.pk_cache_exprs.clone();
+        let exprs_b_a = builder_b_a.pk_cache_exprs.clone();
         assert_eq!(exprs_ab, exprs_b_a);
-    }
-
-    #[test]
-    fn test_simple_and_physical_contexts_preserve_expr_strings() {
-        let metadata: RegionMetadataRef = Arc::new(sst_region_metadata());
-        let read_format = FlatReadFormat::new(
-            metadata.clone(),
-            ReadColumns::new(metadata.column_metadatas.iter().map(|c| c.column_id)),
-            None,
-            "test",
-            true,
-        )
-        .unwrap();
-
-        let simple_expr = col("tag_0").eq(lit("a"));
-        let simple = SimpleFilterContext::new_opt(&metadata, None, &simple_expr).unwrap();
-        assert_eq!(simple.expr_str(), format!("{simple_expr:?}"));
-
-        let physical_expr = col("field_0").in_list(vec![lit(1_u64), lit(2_u64)], false);
-        let physical =
-            PhysicalFilterContext::new_opt(&metadata, None, &read_format, &physical_expr).unwrap();
-        assert_eq!(physical.expr_str(), format!("{physical_expr:?}"));
+        let cache = crate::cache::CacheManager::builder()
+            .prefilter_result_cache_size(4096)
+            .build();
+        let file_id = store_api::storage::FileId::random();
+        let key_ab = PrefilterKey::new(file_id, 0, None, 1, exprs_ab.clone().unwrap());
+        let reversed_key = PrefilterKey::new(file_id, 0, None, 1, exprs_b_a.unwrap());
+        cache.put_prefilter_result(key_ab, Arc::new(BooleanBuffer::new_set(1)));
+        assert!(cache.get_prefilter_result(&reversed_key).is_some());
+        let exprs = exprs_ab.unwrap();
+        assert_eq!(exprs.len(), 2);
+        assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_a));
+        assert!(exprs.iter().any(|expr| expr.as_ref() == &expr_b));
+        assert!(builder_ab.build(0).pk_filter.is_some());
     }
 
     #[test]
