@@ -721,10 +721,10 @@ impl SamplesFormatReader for SamplesReader {
             let mut tail_block = Block::empty();
             let current_reservation = request.memory_pool.as_ref()
                 .map(|pool| MemoryConsumer::new("ColumnarSamplesBlock").register(pool));
-            // Only the consumer identity is hoisted: a reservation still belongs to one block's
-            // batch, so it is registered per block and released with that batch.
-            let buffers_consumer = request.memory_pool.as_ref()
-                .map(|_| MemoryConsumer::new("ColumnarSamplesBuffers"));
+            // Stays empty. Each block takes its own reservation from this registration and
+            // releases it with its batch.
+            let buffers_reservation = request.memory_pool.as_ref()
+                .map(|pool| MemoryConsumer::new("ColumnarSamplesBuffers").register(pool));
             // Traversal state: the last block this stream visited, whatever it selected, and
             // whether it is the block immediately before the next one in the artifact.
             let mut previous: Option<BlockOrder> = None;
@@ -871,7 +871,7 @@ impl SamplesFormatReader for SamplesReader {
                                     &manifest,
                                     &request,
                                     allow_float_put,
-                                    buffers_consumer.as_ref(),
+                                    buffers_reservation.as_ref(),
                                     &projection,
                                     &payload_projection,
                                     projected.clone(),
@@ -979,7 +979,7 @@ impl SamplesFormatReader for SamplesReader {
                                     metrics.blocks += 1;
                                     metrics.decoded_rows += u64::from(block.rows);
                                     let prepared = if protected_tail_run { None } else { prefetched.plan(block_index) };
-                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
+                                    read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_reservation.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?.map(|(batch, reservation, _)| (batch, reservation))
                                 }
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
@@ -1492,9 +1492,14 @@ async fn load_metadata_page(
     )
     .await
 }
+/// Payload slices of one block, keyed by their stored offset.
+///
+/// Refilled for every block, so it avoids the slower hash of the std map.
+type ColumnBuffers = hashbrown::HashMap<u64, bytes::Bytes>;
+
 /// Keep column loads separate from metadata for future Mito cache integration.
 fn load_column_chunk<'a>(
-    buffers: &'a HashMap<u64, bytes::Bytes>,
+    buffers: &'a ColumnBuffers,
     column: &Column,
     decoder: &'a mut codec::PayloadDecoder,
 ) -> Result<&'a [u8]> {
@@ -1555,7 +1560,7 @@ struct ReadScratch {
     /// [`Self::ranges`] after bounded gap coalescing.
     merged: Vec<Range<u64>>,
     /// This block's payload slices, keyed by their stored offset.
-    buffers: HashMap<u64, bytes::Bytes>,
+    buffers: ColumnBuffers,
     /// Projection indices in physical order.
     sorted: Vec<usize>,
     /// Projected arrays waiting for the batch's column order.
@@ -1789,7 +1794,7 @@ async fn read_block(
     manifest: &Manifest,
     request: &SamplesReadRequest,
     allow_float_put: bool,
-    buffers_consumer: Option<&MemoryConsumer>,
+    buffers_reservation: Option<&MemoryReservation>,
     projection: &[usize],
     payload_projection: &PayloadProjection<'_>,
     schema: SchemaRef,
@@ -1807,9 +1812,7 @@ async fn read_block(
     let group_time = shared_time
         .then(|| scratch.times.get(&time_payload))
         .flatten();
-    let reservation = buffers_consumer
-        .zip(request.memory_pool.as_ref())
-        .map(|(consumer, pool)| consumer.clone_with_new_id().register(pool));
+    let reservation = buffers_reservation.map(MemoryReservation::new_empty);
     // Stored buffers, decompression, typed values, selection, and Arrow output coexist.
     // Reserve before any payload I/O/allocation. The reservation survives the yield.
     let mut columns = Vec::new();
@@ -2250,7 +2253,7 @@ async fn fetch_columns(
     reader: &PartArea,
     columns: &[&Column],
     shared_time: Option<&Column>,
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    buffers: &mut ColumnBuffers,
     reservation: Option<&MemoryReservation>,
     metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
@@ -2495,7 +2498,7 @@ fn payload_reservation_bytes(
 /// block's slices are copied out first. The block's own reservation already covers them.
 fn release_read_ahead(
     prefetched: &mut PrefetchedBlocks,
-    buffers: &mut HashMap<u64, bytes::Bytes>,
+    buffers: &mut ColumnBuffers,
     metrics: &mut SamplesReadMetrics,
 ) {
     metrics.prefetch_released += u64::from(!prefetched.buffers.is_empty());
@@ -2766,7 +2769,7 @@ mod tests {
         let plan = prefetched.plan(10).unwrap();
         assert_eq!(plan.payload_bytes, 23);
         let (_, bytes) = &mut prefetched.buffers[plan.ranges][0];
-        let mut current = HashMap::from([(3, bytes.take().unwrap())]);
+        let mut current = ColumnBuffers::from([(3, bytes.take().unwrap())]);
         assert!(prefetched.take(3).is_none());
         release_read_ahead(&mut prefetched, &mut current, &mut Default::default());
         assert_eq!(prefetched.end, 11);
