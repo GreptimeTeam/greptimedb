@@ -49,8 +49,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner, ScanSplit,
-    ScanSplitKind, ScannerProperties, SendableRawSeriesStream,
+    PartitionRange, PrepareRequest, PreparedSeriesSource, QueryScanContext, RawLabelSource,
+    RegionScanner, ScanSplit, ScanSplitKind, ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
