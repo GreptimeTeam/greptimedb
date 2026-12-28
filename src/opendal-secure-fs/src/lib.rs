@@ -40,18 +40,18 @@ const LIST_BATCH_SIZE: usize = 128;
 
 /// Builds an OpenDAL filesystem service with an explicitly supplied directory handle.
 #[derive(Default)]
-pub struct SecureFs {
+pub struct SecureFsBuilder {
     dir: Option<Dir>,
 }
 
-impl SecureFs {
+impl SecureFsBuilder {
     /// Uses the caller's already open directory as the root of filesystem access.
     pub fn from_dir(dir: Dir) -> Self {
         Self { dir: Some(dir) }
     }
 }
 
-impl Builder for SecureFs {
+impl Builder for SecureFsBuilder {
     type Config = ();
 
     fn build(self) -> Result<impl Service> {
@@ -67,7 +67,7 @@ impl Builder for SecureFs {
 
 /// Builds the filesystem operator for an already shared directory handle.
 ///
-/// The path is used as the operator's root label. All operations use the handle.
+/// The directory handle controls filesystem access. `root_label` is operator metadata.
 pub fn build_operator(dir: Arc<Dir>, root_label: &str) -> Operator {
     Operator::from_parts(
         OperationContext::default(),
@@ -86,6 +86,11 @@ pub async fn is_file(dir: Arc<Dir>, path: &str) -> Result<bool> {
     .await
     .map_err(new_task_join_error)?
     .map_err(new_std_io_error)
+}
+
+/// Whether an abort error proves an opened overwrite has not been synced.
+pub fn is_unsynced_overwrite_abort(error: &Error) -> bool {
+    std::error::Error::source(error).is_some_and(|source| source.is::<UnsyncedOverwrite>())
 }
 
 fn backend_path(path: &str) -> io::Result<PathBuf> {
@@ -384,11 +389,6 @@ impl std::error::Error for UnsyncedOverwrite {
     }
 }
 
-/// Whether an abort error proves an opened overwrite has not been synced.
-pub fn is_unsynced_overwrite_abort(error: &Error) -> bool {
-    std::error::Error::source(error).is_some_and(|source| source.is::<UnsyncedOverwrite>())
-}
-
 impl SecureFsWriter {
     async fn ensure_file(&mut self) -> Result<&mut tokio::fs::File> {
         if self.file.is_none() {
@@ -423,7 +423,9 @@ impl SecureFsWriter {
 
             self.file = Some(tokio::fs::File::from_std(file.into_std()));
         }
-        Ok(self.file.as_mut().expect("file must be initialized"))
+        self.file
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorKind::Unexpected, "file must be initialized"))
     }
 }
 
@@ -614,11 +616,8 @@ fn read_list_entry(entry: DirEntry, display_prefix: &str) -> io::Result<Option<o
         Err(error) => return Err(error),
     };
     let file_name = entry.file_name();
-    // Preserve entries with non-UTF-8 names so callers can see a read failure.
+    // Keep entries visible and let path validation reject unsupported access.
     let name = file_name.to_string_lossy();
-    if !valid_component(&name) {
-        return Ok(None);
-    }
     let (path, mode) = if file_type.is_dir() {
         (format!("{display_prefix}{name}/"), EntryMode::DIR)
     } else if file_type.is_file() {

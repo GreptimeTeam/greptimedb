@@ -15,24 +15,24 @@
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use opendal_core::{BytesRange, ErrorKind, Operator};
-use opendal_secure_fs::SecureFs;
+use opendal_secure_fs::SecureFsBuilder;
 use tempfile::TempDir;
 
 fn setup() -> (TempDir, Operator) {
     let directory = tempfile::tempdir().unwrap();
     let root = Dir::open_ambient_dir(directory.path(), ambient_authority()).unwrap();
-    let operator = Operator::new(SecureFs::from_dir(root)).unwrap();
+    let operator = Operator::new(SecureFsBuilder::from_dir(root)).unwrap();
     (directory, operator)
 }
 
 #[test]
-fn building_requires_a_directory() {
-    let error = Operator::new(SecureFs::default()).unwrap_err();
+fn test_building_requires_a_directory() {
+    let error = Operator::new(SecureFsBuilder::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConfigInvalid);
 }
 
 #[tokio::test]
-async fn operators_use_the_directory_they_were_given() {
+async fn test_operators_use_the_directory_they_were_given() {
     let (_first_dir, first) = setup();
     let (_second_dir, second) = setup();
 
@@ -49,7 +49,7 @@ async fn operators_use_the_directory_they_were_given() {
 }
 
 #[tokio::test]
-async fn writes_lists_and_reads_ranges() {
+async fn test_writes_lists_and_reads_ranges() {
     let (_directory, operator) = setup();
     operator.create_dir("nested/").await.unwrap();
     let root = operator.stat("/").await.unwrap();
@@ -79,7 +79,7 @@ async fn writes_lists_and_reads_ranges() {
 }
 
 #[tokio::test]
-async fn conditional_create_preserves_existing_data() {
+async fn test_conditional_create_preserves_existing_data() {
     let (_directory, operator) = setup();
     operator
         .write_with("nested/file", "")
@@ -96,7 +96,7 @@ async fn conditional_create_preserves_existing_data() {
 }
 
 #[tokio::test]
-async fn deletes_descendants_but_preserves_root() {
+async fn test_deletes_descendants_but_preserves_root() {
     let (directory, operator) = setup();
     operator.write("nested/file", "data").await.unwrap();
     let error = operator.delete_with("/").recursive(true).await.unwrap_err();
@@ -115,7 +115,7 @@ async fn deletes_descendants_but_preserves_root() {
 }
 
 #[tokio::test]
-async fn rejects_parent_components_even_inside_the_root() {
+async fn test_rejects_parent_components_even_inside_the_root() {
     let (_directory, operator) = setup();
     operator.create_dir("nested/").await.unwrap();
     operator.write("file", "original").await.unwrap();
@@ -124,9 +124,18 @@ async fn rejects_parent_components_even_inside_the_root() {
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 }
 
+#[tokio::test]
+async fn test_rejects_nul_in_object_path() {
+    let (_directory, operator) = setup();
+    operator.write("file", "data").await.unwrap();
+
+    let error = operator.read("file\0ignored").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn unix_names_with_colons_or_whitespace_round_trip() {
+async fn test_unix_names_with_colons_or_whitespace_round_trip() {
     let (_directory, operator) = setup();
     for path in ["logs/2024-01-01T00:00:00.csv", "logs/ spaced "] {
         operator.write(path, "data").await.unwrap();
@@ -142,7 +151,7 @@ async fn unix_names_with_colons_or_whitespace_round_trip() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_object_paths_reject_alias_components() {
+async fn test_windows_object_paths_reject_alias_components() {
     let (_directory, operator) = setup();
     for path in ["file:stream", "file ", "file.", "dir\\file"] {
         let error = operator.write(path, "data").await.unwrap_err();
@@ -152,7 +161,29 @@ async fn windows_object_paths_reject_alias_components() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_names_with_leading_spaces_round_trip() {
+async fn test_windows_lists_files_with_trailing_spaces_and_periods() {
+    let (directory, operator) = setup();
+    // Windows canonicalization uses verbatim paths, which preserve trailing characters.
+    let native_root = directory.path().canonicalize().unwrap();
+    let names = ["trailing-space ", "trailing-period."];
+    for name in names {
+        std::fs::write(native_root.join(name), b"data").unwrap();
+    }
+
+    let entries = operator.list("/").await.unwrap();
+    for name in names {
+        assert!(
+            entries.iter().any(|entry| entry.path() == name),
+            "listing omitted {name:?}"
+        );
+        let error = operator.read(name).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{name:?}");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn test_windows_names_with_leading_spaces_round_trip() {
     let (_directory, operator) = setup();
     let path = " a.csv";
     operator.write(path, "data").await.unwrap();
@@ -166,7 +197,7 @@ async fn windows_names_with_leading_spaces_round_trip() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn lists_lossy_names_for_non_utf8_files() {
+async fn test_lists_lossy_names_for_non_utf8_files() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -183,7 +214,7 @@ async fn lists_lossy_names_for_non_utf8_files() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn outward_file_and_directory_links_are_denied() {
+async fn test_outward_file_and_directory_links_are_denied() {
     use std::os::unix::fs::symlink;
 
     let (root, operator) = setup();
@@ -216,7 +247,7 @@ async fn outward_file_and_directory_links_are_denied() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn recursive_delete_only_removes_entries_inside_the_root() {
+async fn test_recursive_delete_only_removes_entries_inside_the_root() {
     use std::os::unix::fs::symlink;
 
     let (root, operator) = setup();

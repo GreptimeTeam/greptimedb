@@ -10,10 +10,10 @@ trusted roots and delegates filesystem operations to this service.
 ```rust
 use cap_std::fs::Dir;
 use opendal_core::Operator;
-use opendal_secure_fs::SecureFs;
+use opendal_secure_fs::SecureFsBuilder;
 
 fn operator(root: Dir) -> opendal_core::Result<Operator> {
-    Operator::new(SecureFs::from_dir(root))
+    Operator::new(SecureFsBuilder::from_dir(root))
 }
 ```
 
@@ -31,10 +31,12 @@ OpenDAL normalizes paths before calling the service, including removing an
 initial slash from object names. A caller that rejects absolute user paths must
 check the original input before calling OpenDAL. The service accepts slash
 separated names and the OpenDAL root marker `/`. Parent directory components
-and NULs are rejected on all platforms. On Windows, backslashes, colons,
-trailing spaces, and trailing periods are also rejected. On Linux, listings
-include non-UTF-8 names with invalid bytes replaced. Reading a listed path
-fails if the replacement name does not exist.
+and NULs are rejected on all platforms. On Windows, object paths with backslashes,
+colons, trailing spaces, or trailing periods are also rejected. Directory
+listings still include entries with trailing spaces or periods. Opening those
+paths returns `PermissionDenied`. On Linux, listings include non-UTF-8 names
+with invalid bytes replaced. Reading a listed path fails if the replacement
+name does not exist.
 
 ## Operations
 
