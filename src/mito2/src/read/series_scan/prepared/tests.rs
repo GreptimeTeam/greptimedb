@@ -30,10 +30,10 @@ use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::SampleRef;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::region_engine::{
-    BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
+    BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner, RegionScannerRef,
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
-use store_api::storage::{ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
 
 use super::*;
 use crate::config::MitoConfig;
@@ -4990,6 +4990,118 @@ async fn narthex_multi_partition_streams_windows_with_one_discovery() {
         1,
         narthex_count(&verbose_metrics(scan.as_ref()), "prepare_executions")
     );
+    engine.stop().await.unwrap();
+}
+
+const REVIEW_SERIES: u64 = 64;
+
+/// Opens the two-partition shared window execution of a flushed Narthex region.
+async fn review_scan(name: &str) -> (TestEnv, MitoEngine, RegionScannerRef, RawLabelSource) {
+    let (env, engine, region) = narthex_region(name, RegionId::new(94, 0), false).await;
+    write_narthex_series(&engine, &region, REVIEW_SERIES, &[]).await;
+    assert_eq!(1, region.version().ssts.series_indexes().len());
+    let request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let mut scan = engine
+        .handle_query(region.region_id, request)
+        .await
+        .unwrap();
+    let binding = labels(scan.metadata());
+    let ranges = scan.properties().partitions[0].clone();
+    scan.prepare(
+        PrepareRequest::default()
+            .with_ranges(vec![ranges, Vec::new()])
+            .with_target_partitions(2),
+    )
+    .unwrap();
+    assert_eq!(2, scan.properties().num_partitions());
+    (env, engine, scan, binding)
+}
+
+fn raw_stream(
+    scan: &dyn RegionScanner,
+    ctx: &QueryScanContext,
+    metrics: &ExecutionPlanMetricsSet,
+    partition: usize,
+    binding: &RawLabelSource,
+) -> SendableRawSeriesStream {
+    scan.scan_series_partition(ctx, metrics, partition, binding)
+        .unwrap()
+        .expect("the narthex region streams raw series")
+}
+
+/// A claim dropped after delivering part of its multi-series range loses the rest of that range,
+/// so the surviving partition must see an incomplete execution, not a normal end of stream.
+#[tokio::test]
+async fn narthex_review_dropped_range_fails_the_survivor() {
+    let (_env, engine, scan, binding) = review_scan("review-dropped-range").await;
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+
+    let mut dropped = raw_stream(scan.as_ref(), &ctx, &metrics, 0, &binding);
+    let first = tokio::time::timeout(Duration::from_secs(30), dropped.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail")
+        .expect("must claim a series range");
+    assert!(first.is_last);
+    let windowed = plan_metric(&metrics, "narthex_prepare_window_partitions");
+    assert_eq!(1, windowed);
+    // The sibling claims before the drop; releasing the only claim would cancel the execution.
+    let mut survivor = raw_stream(scan.as_ref(), &ctx, &metrics, 1, &binding);
+    drop(first);
+    drop(dropped);
+
+    let rest = tokio::time::timeout(Duration::from_secs(30), survivor.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail")
+        .expect("the survivor must read the rest of the window");
+    drop(rest);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), survivor.try_collect::<Vec<_>>())
+        .await
+        .expect("must not hang");
+    let Err(error) = outcome else {
+        panic!("a dropped range must not end the survivor with a normal end of stream");
+    };
+    let message = error.to_string();
+    assert!(message.contains("incomplete"), "unexpected: {message}");
+    engine.stop().await.unwrap();
+}
+
+/// Every polled partition records its own first poll, an empty one included; a claim reports none
+/// only until it is polled.
+#[tokio::test]
+async fn narthex_review_polled_empty_sibling_reports_first_poll() {
+    let (_env, engine, scan, binding) = review_scan("review-first-poll").await;
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+
+    let drained = raw_stream(scan.as_ref(), &ctx, &metrics, 0, &binding);
+    let chunks = tokio::time::timeout(Duration::from_secs(30), drained.try_collect::<Vec<_>>())
+        .await
+        .expect("must not hang")
+        .expect("must not fail");
+    assert_eq!(REVIEW_SERIES as usize, chunks.len());
+
+    let mut sibling = raw_stream(scan.as_ref(), &ctx, &metrics, 1, &binding);
+    let unpolled = verbose_metrics(scan.as_ref());
+    let unpolled_sibling = unpolled[1]["metrics"]["first_poll"].as_str();
+    assert_eq!(Some("0ns"), unpolled_sibling, "not polled yet");
+    let next = tokio::time::timeout(Duration::from_secs(30), sibling.try_next())
+        .await
+        .expect("must not hang")
+        .expect("must not fail");
+    assert!(next.is_none(), "the sibling has nothing left");
+    let polled = verbose_metrics(scan.as_ref());
+    assert_ne!(Some("0ns"), polled[0]["metrics"]["first_poll"].as_str());
+    let polled_sibling = polled[1]["metrics"]["first_poll"].as_str();
+    assert_ne!(Some("0ns"), polled_sibling);
     engine.stop().await.unwrap();
 }
 
