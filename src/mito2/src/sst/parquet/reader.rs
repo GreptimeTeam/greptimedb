@@ -598,6 +598,7 @@ impl ParquetReaderBuilder {
             self.pre_filter_mode,
             self.enable_predicate_prefilter,
             self.postpone_time_index_filter,
+            self.cache_strategy.has_prefilter_result_cache(),
             &read_format,
             &codec,
             &parquet_meta,
@@ -1449,15 +1450,12 @@ impl ParquetReaderBuilder {
 
         let file_id = self.file_handle.file_id().file_id();
         let index_result_cache = self.cache_strategy.index_result_cache();
-        // ScalarValue equality ignores timestamp timezones, which can affect casts and pruning.
         let cached_minmax_key = if index_result_cache.is_some()
             && predicate.dyn_filters().is_empty()
-            && !predicate.exprs().iter().any(|expr| {
-                expr.exists(|expr| {
-                    Ok(matches!(expr, Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)))
-                })
-                .unwrap_or(true)
-            })
+            && !predicate
+                .exprs()
+                .iter()
+                .any(expr_has_timestamp_timezone_literal)
         {
             // Cache min-max pruning results keyed by predicate expressions. This avoids repeatedly
             // building row-group pruning stats for identical predicates across queries.
@@ -2171,8 +2169,8 @@ impl MaybeFilter {
 pub(crate) struct SimpleFilterContext {
     /// Filter to evaluate.
     filter: MaybeFilter,
-    /// Debug string of the original logical expression.
-    expr_str: String,
+    /// Cache identity of the original logical expression, when needed.
+    cache_expr: Option<Arc<Expr>>,
     /// Id of the column to evaluate.
     column_id: ColumnId,
     /// Semantic type of the column.
@@ -2195,7 +2193,6 @@ impl SimpleFilterContext {
                 .column_by_name(name)
                 .map(|column| column.column_schema.data_type.as_arrow_type())
         })?;
-        let expr_str = format!("{expr:?}");
         let (column_metadata, maybe_filter) = match expected_meta {
             Some(meta) => {
                 // Gets the column metadata from the expected metadata.
@@ -2258,7 +2255,7 @@ impl SimpleFilterContext {
 
         Some(Self {
             filter: maybe_filter,
-            expr_str,
+            cache_expr: None,
             column_id: column_metadata.column_id,
             semantic_type: column_metadata.semantic_type,
         })
@@ -2269,9 +2266,12 @@ impl SimpleFilterContext {
         &self.filter
     }
 
-    /// Returns the original logical expression string.
-    pub(crate) fn expr_str(&self) -> &str {
-        &self.expr_str
+    pub(crate) fn set_cache_expr(&mut self, expr: &Expr) {
+        self.cache_expr = Some(Arc::new(expr.clone()));
+    }
+
+    pub(crate) fn cache_expr(&self) -> Option<&Arc<Expr>> {
+        self.cache_expr.as_ref()
     }
 
     /// Returns the column id.
@@ -2295,8 +2295,8 @@ pub(crate) struct PhysicalFilterContext {
     filter: Option<Arc<dyn PhysicalExpr>>,
     /// Producer-owned dynamic filter to snapshot for each prefilter pass.
     dynamic: Option<Arc<DynamicFilterPhysicalExpr>>,
-    /// Debug string of the original logical expression.
-    expr_str: String,
+    /// Cache identity of the original logical expression, when needed.
+    cache_expr: Option<Arc<Expr>>,
     /// Id of the column to evaluate.
     column_id: ColumnId,
     /// Name of the column to evaluate.
@@ -2337,7 +2337,6 @@ impl PhysicalFilterContext {
         if !Self::is_prefilter_candidate(expr) {
             return None;
         }
-        let expr_str = format!("{expr:?}");
         let column_name = Self::single_column_name(expr)?;
         let column_metadata = Self::validated_column(sst_meta, expected_meta, &column_name)?;
 
@@ -2356,7 +2355,7 @@ impl PhysicalFilterContext {
         Some(Self {
             filter: Some(physical_expr),
             dynamic: None,
-            expr_str,
+            cache_expr: None,
             column_id: column_metadata.column_id,
             column_name,
             semantic_type: column_metadata.semantic_type,
@@ -2399,12 +2398,7 @@ impl PhysicalFilterContext {
         Some(Self {
             filter: None,
             dynamic: Some(Arc::clone(handle)),
-            // A stable debug string: the published expression changes between generations.
-            expr_str: format!(
-                "dynamic filter {:?} on {}",
-                handle.expression_id(),
-                column_name
-            ),
+            cache_expr: None,
             column_id: column_metadata.column_id,
             column_name,
             semantic_type: column_metadata.semantic_type,
@@ -2565,9 +2559,12 @@ impl PhysicalFilterContext {
         self.filter.as_ref()
     }
 
-    /// Returns the original logical expression string.
-    pub(crate) fn expr_str(&self) -> &str {
-        &self.expr_str
+    pub(crate) fn set_cache_expr(&mut self, expr: &Expr) {
+        self.cache_expr = Some(Arc::new(expr.clone()));
+    }
+
+    pub(crate) fn cache_expr(&self) -> Option<&Arc<Expr>> {
+        self.cache_expr.as_ref()
     }
 
     /// Returns the column id.
@@ -2608,6 +2605,21 @@ fn scalar_has_timestamp_timezone(value: &ScalarValue) -> bool {
         ScalarValue::Union(Some((_, value)), _, _) => scalar_has_timestamp_timezone(value),
         _ => false,
     }
+}
+
+/// Returns true if any literal of `expr` carries a timestamp timezone.
+///
+/// Scalar equality ignores timestamp timezones, so results cached by expression can be
+/// wrong for predicates whose value depends on one, e.g. a zoned timestamp cast to a
+/// date. Expressions that cannot be traversed are treated as if they carry one.
+pub(crate) fn expr_has_timestamp_timezone_literal(expr: &Expr) -> bool {
+    expr.exists(|expr| {
+        Ok(matches!(
+            expr,
+            Expr::Literal(value, _) if scalar_has_timestamp_timezone(value)
+        ))
+    })
+    .unwrap_or(true)
 }
 
 fn expr_is_immutable(expr: &Expr) -> bool {
@@ -3337,6 +3349,459 @@ mod tests {
         }
     }
 
+    struct PrefilterCacheFixture {
+        name: String,
+        store: ObjectStore,
+        handle: FileHandle,
+        metadata: RegionMetadataRef,
+        cache: CacheStrategy,
+    }
+
+    impl PrefilterCacheFixture {
+        async fn new(metadata: RegionMetadataRef, batch: RecordBatch, name: &str) -> Self {
+            let props = WriterProperties::builder()
+                .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+                .set_key_value_metadata(Some(vec![KeyValue::new(
+                    PARQUET_METADATA_KEY.to_string(),
+                    metadata.to_json().unwrap(),
+                )]))
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let store = ObjectStore::new(Memory::default()).unwrap();
+            let handle = sst_file_handle(0, 1);
+            let path = handle.file_path(name, PathType::Bare);
+            store.write(&path, bytes).await.unwrap();
+
+            let cache = CacheStrategy::EnableAll(Arc::new(
+                CacheManager::builder()
+                    .prefilter_result_cache_size(1024 * 1024)
+                    .build(),
+            ));
+            assert!(cache.has_prefilter_result_cache());
+            assert!(!cache.sst_meta_cache_enabled());
+            assert!(cache.index_result_cache().is_none());
+            assert!(!cache.has_range_result_cache());
+            assert!(cache.sst_page_cache().is_none());
+            assert!(cache.write_cache().is_none());
+
+            Self {
+                name: name.to_string(),
+                store,
+                handle,
+                metadata,
+                cache,
+            }
+        }
+
+        async fn run(&self, predicate: Predicate, cache: CacheStrategy) -> PrefilterCacheRun {
+            let builder = ParquetReaderBuilder::new(
+                self.name.clone(),
+                PathType::Bare,
+                self.handle.clone(),
+                self.store.clone(),
+            )
+            .expected_metadata(Some(self.metadata.clone()))
+            .predicate(Some(predicate))
+            .enable_predicate_prefilter(true)
+            .cache(cache)
+            .page_index_policy(PageIndexPolicy::Skip);
+            let mut metrics = ReaderMetrics::default();
+            let (context, selection) = builder
+                .build_reader_input(&mut metrics)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.row_group_count(), 1);
+            assert_eq!(
+                selection.get(0),
+                Some(&RowSelection::from(vec![RowSelector::select(1)]))
+            );
+            assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+            assert_eq!(metrics.filter_metrics.minmax_cache_hit, 0);
+            assert_eq!(metrics.filter_metrics.minmax_cache_miss, 0);
+            let row_group_builder = context.reader_builder();
+            let parquet_meta = row_group_builder.parquet_metadata();
+            assert_eq!(parquet_meta.num_row_groups(), 1);
+            assert!(
+                parquet_meta
+                    .row_group(0)
+                    .columns()
+                    .iter()
+                    .all(|column| column.statistics().is_none())
+            );
+            let prefilter = row_group_builder
+                .prefilter_builder
+                .as_ref()
+                .unwrap()
+                .build(0);
+            let cache_present =
+                has_cached_prefilter_result(&prefilter, row_group_builder, 0, selection.get(0));
+            let mut reader = ParquetReader::new(Arc::new(context), selection)
+                .await
+                .unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            let (filtered_rows, reads) = {
+                let fetch = reader.fetch_metrics.data.lock().unwrap();
+                (fetch.prefilter_filtered_rows, fetch.pages_to_fetch_store)
+            };
+            PrefilterCacheRun {
+                batches,
+                cache_present,
+                filtered_rows,
+                reads,
+            }
+        }
+    }
+
+    struct PrefilterCacheRun {
+        batches: Vec<RecordBatch>,
+        cache_present: bool,
+        filtered_rows: usize,
+        reads: usize,
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_parquet_prefilter_cache_distinguishes_equal_debug_in_lists(
+        #[case] matching_first: bool,
+    ) {
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+        use crate::test_util::sst_util::new_primary_key;
+        use datatypes::arrow::array::{StringDictionaryBuilder, StringViewArray};
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            builder
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "tag_0",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Tag,
+                    column_id: 0,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "label",
+                        ConcreteDataType::utf8_view_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 1,
+                })
+                .push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "ts",
+                        ConcreteDataType::timestamp_millisecond_datatype(),
+                        false,
+                    ),
+                    semantic_type: SemanticType::Timestamp,
+                    column_id: 2,
+                })
+                .primary_key(vec![0]);
+            builder.build().unwrap()
+        });
+        let mut tag = StringDictionaryBuilder::<UInt32Type>::new();
+        tag.append_value("t");
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        pk.append(new_primary_key(&["t"])).unwrap();
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                Arc::new(tag.finish()) as ArrayRef,
+                Arc::new(StringViewArray::from(vec!["a"])),
+                Arc::new(TimestampMillisecondArray::from(vec![0])),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from_value(1, 1)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 1)),
+            ],
+        )
+        .unwrap();
+
+        let separator = "\"), None), Literal(Utf8View(\"";
+        let in_list = |values: Vec<String>| {
+            Predicate::new(vec![
+                col("label").in_list(
+                    values
+                        .into_iter()
+                        .map(|value| lit(ScalarValue::Utf8View(Some(value))))
+                        .collect(),
+                    false,
+                ),
+            ])
+        };
+        let nonmatching = in_list(vec![format!("a{separator}b"), "c".to_string()]);
+        let matching = in_list(vec!["a".to_string(), format!("b{separator}c")]);
+        assert_ne!(nonmatching.exprs()[0], matching.exprs()[0]);
+        assert_eq!(
+            format!("{:?}", nonmatching.exprs()[0]),
+            format!("{:?}", matching.exprs()[0])
+        );
+
+        let fixture = PrefilterCacheFixture::new(metadata, batch, "prefilter_debug_in_lists").await;
+
+        let PrefilterCacheRun {
+            batches: empty,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+        } = fixture
+            .run(nonmatching.clone(), CacheStrategy::Disabled)
+            .await;
+        assert!(empty.is_empty());
+        assert!(!present);
+        assert_eq!(filtered, 1);
+        assert!(reads > 0);
+        let PrefilterCacheRun {
+            batches: one_row,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+        } = fixture.run(matching.clone(), CacheStrategy::Disabled).await;
+        assert_eq!(one_row.len(), 1);
+        assert_eq!(one_row[0].num_rows(), 1);
+        let label = one_row[0].schema().index_of("label").unwrap();
+        assert_eq!(one_row[0].column(label).as_string_view().value(0), "a");
+        assert!(!present);
+        assert_eq!(filtered, 0);
+        assert!(reads > 0);
+
+        let (first, first_expected, second, second_expected) = if matching_first {
+            (matching, &one_row, nonmatching, &empty)
+        } else {
+            (nonmatching, &empty, matching, &one_row)
+        };
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(first.clone(), fixture.cache.clone()).await;
+        assert_eq!(&actual, first_expected);
+        assert!(!present);
+        assert_eq!(filtered, usize::from(!matching_first));
+        assert!(reads > 0);
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(first, fixture.cache.clone()).await;
+        assert_eq!(&actual, first_expected);
+        assert!(present);
+        assert_eq!(filtered, usize::from(!matching_first));
+        if !matching_first {
+            assert_eq!(reads, 0);
+        }
+
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            ..
+        } = fixture.run(second.clone(), fixture.cache.clone()).await;
+        assert_eq!(second_expected, &actual, "second cache present: {present}");
+        assert!(!present);
+        assert_eq!(filtered, usize::from(matching_first));
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture.run(second, fixture.cache.clone()).await;
+        assert_eq!(&actual, second_expected);
+        assert!(present);
+        assert_eq!(filtered, usize::from(matching_first));
+        if matching_first {
+            assert_eq!(reads, 0);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_prefilter_bypasses_timezone_literal_masks(#[case] utc_first: bool) {
+        use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
+        use crate::test_util::sst_util::new_primary_key;
+        use datafusion_expr::expr::Cast;
+        use datatypes::arrow::array::Date32Array;
+
+        let metadata = Arc::new({
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(0, 0));
+            for (name, data_type, semantic_type, column_id) in [
+                (
+                    "date_col",
+                    ConcreteDataType::date_datatype(),
+                    SemanticType::Field,
+                    0,
+                ),
+                (
+                    "other",
+                    ConcreteDataType::uint64_datatype(),
+                    SemanticType::Field,
+                    1,
+                ),
+                (
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    SemanticType::Timestamp,
+                    2,
+                ),
+            ] {
+                builder.push_column_metadata(ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        name,
+                        data_type,
+                        semantic_type != SemanticType::Timestamp,
+                    ),
+                    semantic_type,
+                    column_id,
+                });
+            }
+            builder.build().unwrap()
+        });
+        let mut pk = BinaryDictionaryBuilder::<UInt32Type>::new();
+        pk.append(new_primary_key(&[])).unwrap();
+        let batch = RecordBatch::try_new(
+            to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default()),
+            vec![
+                Arc::new(Date32Array::from(vec![-1])) as ArrayRef,
+                Arc::new(UInt64Array::from(vec![1])),
+                Arc::new(TimestampMillisecondArray::from(vec![0])),
+                Arc::new(pk.finish()),
+                Arc::new(UInt64Array::from_value(1, 1)),
+                Arc::new(UInt8Array::from_value(OpType::Put as u8, 1)),
+            ],
+        )
+        .unwrap();
+        let expr = |timezone: &str| {
+            let timestamp = Expr::Literal(
+                ScalarValue::TimestampSecond(Some(0), Some(timezone.into())),
+                None,
+            );
+            col("date_col").between(
+                Expr::Cast(Cast::new(Box::new(timestamp), DataType::Date32)),
+                Expr::Literal(ScalarValue::Date32(Some(0)), None),
+            )
+        };
+        let utc = expr("UTC");
+        let pacific = expr("America/Los_Angeles");
+        assert_eq!(utc, pacific);
+        let sibling = col("other").gt(lit(0_u64));
+        let fixture = PrefilterCacheFixture::new(metadata, batch, "prefilter_timezone").await;
+
+        let PrefilterCacheRun {
+            batches: utc_rows,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![utc.clone()]), CacheStrategy::Disabled)
+            .await;
+        assert!(utc_rows.is_empty());
+        assert!(!present);
+        assert_eq!(filtered, 1);
+        assert!(reads > 0);
+        let PrefilterCacheRun {
+            batches: pacific_rows,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(
+                Predicate::new(vec![pacific.clone()]),
+                CacheStrategy::Disabled,
+            )
+            .await;
+        assert_eq!(pacific_rows.len(), 1);
+        assert_eq!(pacific_rows[0].num_rows(), 1);
+        let index = pacific_rows[0].schema().index_of("date_col").unwrap();
+        assert_eq!(
+            pacific_rows[0]
+                .column(index)
+                .as_primitive::<datatypes::arrow::datatypes::Date32Type>()
+                .value(0),
+            -1
+        );
+        assert!(!present);
+        assert_eq!(filtered, 0);
+        assert!(reads > 0);
+
+        let (first, second) = if utc_first {
+            (utc, pacific)
+        } else {
+            (pacific, utc)
+        };
+        for (expr, expected) in [
+            (
+                first.clone(),
+                if utc_first { &utc_rows } else { &pacific_rows },
+            ),
+            (first, if utc_first { &utc_rows } else { &pacific_rows }),
+            (
+                second.clone(),
+                if utc_first { &pacific_rows } else { &utc_rows },
+            ),
+            (
+                second.clone(),
+                if utc_first { &pacific_rows } else { &utc_rows },
+            ),
+        ] {
+            let PrefilterCacheRun {
+                batches: actual,
+                cache_present: present,
+                filtered_rows: filtered,
+                reads,
+                ..
+            } = fixture
+                .run(Predicate::new(vec![expr]), fixture.cache.clone())
+                .await;
+            assert_eq!(&actual, expected);
+            assert!(!present);
+            assert_eq!(filtered, usize::from(expected.is_empty()));
+            assert!(reads > 0);
+        }
+
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![sibling.clone()]), fixture.cache.clone())
+            .await;
+        assert_eq!(actual, pacific_rows);
+        assert!(!present);
+        let PrefilterCacheRun {
+            batches: actual,
+            cache_present: present,
+            filtered_rows: filtered,
+            reads,
+            ..
+        } = fixture
+            .run(Predicate::new(vec![second, sibling]), fixture.cache.clone())
+            .await;
+        assert_eq!(&actual, if utc_first { &pacific_rows } else { &utc_rows });
+        assert!(present);
+        assert_eq!(filtered, usize::from(!utc_first));
+        assert!(reads > 0);
+    }
+
     async fn prefilter_test_builder(
         object_store: ObjectStore,
         predicate: Predicate,
@@ -3446,6 +3911,7 @@ mod tests {
             PreFilterMode::All,
             true,
             false,
+            cache_strategy.has_prefilter_result_cache(),
             &read_format,
             &codec,
             &parquet_meta,
@@ -3552,7 +4018,7 @@ mod tests {
         ]);
         let cache = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
-                .prefilter_result_cache_size(1024)
+                .prefilter_result_cache_size(1024 * 1024)
                 .build(),
         ));
         let (reader_builder, _) =
@@ -3782,7 +4248,7 @@ mod tests {
         let handle = new_test_dynamic_filter();
         let cache = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder()
-                .prefilter_result_cache_size(1024)
+                .prefilter_result_cache_size(1024 * 1024)
                 .build(),
         ));
         // `ts >= 1` keeps the last two of the three rows, and the row group's time index
