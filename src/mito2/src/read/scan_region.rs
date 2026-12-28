@@ -1516,7 +1516,7 @@ pub(crate) struct ScanInputBuilder {
 impl ScanInput {
     fn try_apply_physical_type(&mut self, root: &str, ty: &ArrowType) {
         #[cfg(feature = "enterprise")]
-        if !self.extension_ranges.is_empty() {
+        if !self.extension_ranges().is_empty() {
             return;
         }
         if !self.explain_flat_format
