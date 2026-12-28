@@ -422,7 +422,9 @@ fn emit_counts(schema: &SchemaRef, totals: &mut Totals) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use arrow::array::{ArrayRef, StringArray};
+    use arrow::datatypes::Int64Type;
     use common_function::function_registry::FUNCTION_REGISTRY;
+    use datafusion::datasource::MemTable;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::streaming::StreamingTableExec;
@@ -445,21 +447,61 @@ mod tests {
             .provide(Default::default()))
     }
 
+    fn dictionary_batch(keys: Vec<i32>, values: Vec<&str>) -> Result<RecordBatch> {
+        let ts = Int64Array::from_iter_values(0..keys.len() as i64);
+        let dict =
+            DictionaryArray::try_new(Int32Array::from(keys), Arc::new(StringArray::from(values)))?;
+        Ok(RecordBatch::try_from_iter(vec![
+            ("host", Arc::new(dict) as ArrayRef),
+            ("ts", Arc::new(ts)),
+        ])?)
+    }
+
+    #[tokio::test]
+    async fn test_skipped_partial_dictionary_group() -> Result<()> {
+        let mut config = SessionConfig::new().with_target_partitions(2);
+        config
+            .options_mut()
+            .execution
+            .skip_partial_aggregation_probe_rows_threshold = 2;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_udf(low_cardinality_udf()?);
+
+        // Distinct keys trigger the skip probe before the repeated key arrives.
+        let prefix = dictionary_batch(vec![0, 1], vec!["a", "b"])?;
+        let value = "x".repeat(300 * 1024);
+        let tail = dictionary_batch(vec![0; 8192], vec![&value])?;
+        let table = MemTable::try_new(prefix.schema(), vec![vec![prefix, tail], vec![]])?;
+        ctx.register_table("t", Arc::new(table))?;
+        let plan = ctx
+            .sql("SELECT to_low_cardinality(host) AS k, MAX(ts) AS n FROM t GROUP BY k ORDER BY n DESC")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let plan = DictionaryGroupPhysicalRule.optimize(plan, &ConfigOptions::default())?;
+        let batches = collect(plan.clone(), ctx.task_ctx()).await?;
+        assert!(plan.exists(|node| {
+            Ok(node
+                .metrics()
+                .and_then(|m| m.sum_by_name("skipped_aggregation_rows"))
+                .is_some_and(|n| n.as_usize() == 8192))
+        })?);
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert_eq!(batches[0].column(0).as_string_view().value(0), value);
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Int64Type>().value(0),
+            8191
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_single_dictionary_group() -> Result<()> {
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         ctx.register_udf(low_cardinality_udf()?);
 
         let value = "x".repeat(300 * 1024);
-        let dict = DictionaryArray::try_new(
-            Int32Array::from(vec![0; 8192]),
-            Arc::new(StringArray::from(vec![value.as_str()])),
-        )?;
-        let batch = RecordBatch::try_from_iter(vec![
-            ("host", Arc::new(dict) as ArrayRef),
-            ("ts", Arc::new(Int64Array::from_value(1, 8192))),
-        ])?;
-        ctx.register_batch("t", batch)?;
+        ctx.register_batch("t", dictionary_batch(vec![0; 8192], vec![&value])?)?;
         for (sql, limit) in [
             (
                 "SELECT to_low_cardinality(host) AS k, count(ts) FROM t GROUP BY k",
@@ -483,7 +525,7 @@ mod tests {
             assert_eq!(batches.len(), 1);
             let result = &batches[0];
             assert_eq!(result.num_rows(), 1);
-            assert_eq!(result.column(0).as_string::<i32>().value(0), value);
+            assert_eq!(result.column(0).as_string_view().value(0), value);
             if limit.is_none() {
                 assert_eq!(result.column(1).as_ref(), &Int64Array::from(vec![8192]));
             }

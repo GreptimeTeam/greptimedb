@@ -51,8 +51,8 @@ pub fn register_string_functions(registry: &FunctionRegistry) {
     registry.register_scalar(ToLowCardinality(Signature::any(1, Volatility::Immutable)));
 }
 
-/// Request dictionary grouping when the scan can supply it. Decode the
-/// dictionary at the SQL boundary and pass ordinary strings through unchanged.
+/// Request dictionary grouping when the scan can supply it.
+/// Use views so skipped partial aggregation can share repeated UTF-8 values.
 #[derive(Debug)]
 struct ToLowCardinality(Signature);
 
@@ -68,10 +68,14 @@ impl Function for ToLowCardinality {
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        match types {
-            [DataType::Dictionary(_, value)] if value.is_string() => Ok(value.as_ref().clone()),
-            [ty] if ty.is_string() || ty == &DataType::Null => Ok(ty.clone()),
-            _ => plan_err!("to_low_cardinality expects one string argument"),
+        let ty = match types {
+            [DataType::Dictionary(_, value)] if value.is_string() => value.as_ref(),
+            [ty] if ty.is_string() || ty == &DataType::Null => ty,
+            _ => return plan_err!("to_low_cardinality expects one string argument"),
+        };
+        match ty {
+            DataType::Utf8 => Ok(DataType::Utf8View),
+            _ => Ok(ty.clone()),
         }
     }
 
@@ -105,9 +109,17 @@ mod tests {
     #[test]
     fn test_low_cardinality_decode() -> Result<()> {
         let udf = ToLowCardinality(Signature::any(1, Volatility::Immutable));
-        let values = StringArray::from(vec![None, Some("")]);
-        let keys = Int32Array::from(vec![Some(0), Some(1), None]);
+        let long = "a repeated value longer than an inline view";
+        let values = StringArray::from(vec![None, Some(""), Some(long)]);
+        let buffer = values.values().clone();
+        let keys = Int32Array::from(vec![Some(0), Some(1), None, Some(2), Some(2)]);
         let input: ArrayRef = Arc::new(DictionaryArray::try_new(keys, Arc::new(values))?);
+        let output = udf.return_type(std::slice::from_ref(input.data_type()))?;
+        assert_eq!(output, DataType::Utf8View);
+        assert_eq!(udf.return_type(&[DataType::Utf8])?, output);
+        for ty in [DataType::Utf8View, DataType::LargeUtf8, DataType::Null] {
+            assert_eq!(udf.return_type(std::slice::from_ref(&ty))?, ty);
+        }
         let result = udf
             .invoke_with_args(ScalarFunctionArgs {
                 args: vec![ColumnarValue::Array(input.clone())],
@@ -117,14 +129,16 @@ mod tests {
                     true,
                 ))],
                 number_rows: input.len(),
-                return_field: Arc::new(Field::new("key", DataType::Utf8View, true)),
+                return_field: Arc::new(Field::new("key", output, true)),
                 config_options: Arc::default(),
             })?
             .into_array(input.len())?;
+        let views = result.as_string_view();
         assert_eq!(
-            result.as_string_view().iter().collect::<Vec<_>>(),
-            [None, Some(""), None]
+            views.iter().collect::<Vec<_>>(),
+            [None, Some(""), None, Some(long), Some(long)]
         );
+        assert!(views.data_buffers()[0].ptr_eq(&buffer));
         Ok(())
     }
 }
