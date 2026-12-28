@@ -121,43 +121,9 @@ impl WindowStreamSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExecutionRoute {
-    Raw,
+enum ExecutionState {
     Batch,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ScanLimitCheck {
-    Ok,
-    TooManyFiles { actual: usize, max: usize },
-}
-
-impl ScanLimitCheck {
-    fn into_result(self) -> Result<()> {
-        match self {
-            Self::Ok => Ok(()),
-            Self::TooManyFiles { actual, max } => TooManyFilesToReadSnafu { actual, max }.fail(),
-        }
-    }
-}
-
-struct RawExecutionState {
-    ranges: Arc<Vec<PartitionRange>>,
-    streamable: bool,
-    limit: ScanLimitCheck,
-    window: Option<WindowStreamSlot>,
-}
-
-struct ExecutionState {
-    route: ExecutionRoute,
-    raw: Option<RawExecutionState>,
-}
-
-struct RawExecutionPlan {
-    ranges: Arc<Vec<PartitionRange>>,
-    streamable: bool,
-    limit: ScanLimitCheck,
+    Raw(WindowStreamSlot),
 }
 
 fn mixed_execution_error() -> Error {
@@ -264,61 +230,14 @@ impl SeriesScan {
 
     fn ensure_batch_execution(&self) -> Result<()> {
         let mut guard = self.execution.lock().unwrap();
-        match guard.as_ref().map(|state| state.route) {
-            Some(ExecutionRoute::Raw) => Err(mixed_execution_error()),
-            Some(ExecutionRoute::Batch) => Ok(()),
+        match guard.as_ref() {
+            Some(ExecutionState::Raw(_)) => Err(mixed_execution_error()),
+            Some(ExecutionState::Batch) => Ok(()),
             None => {
-                *guard = Some(ExecutionState {
-                    route: ExecutionRoute::Batch,
-                    raw: None,
-                });
+                *guard = Some(ExecutionState::Batch);
                 Ok(())
             }
         }
-    }
-
-    fn raw_execution_plan(&self, partitions: usize) -> Result<RawExecutionPlan, BoxedError> {
-        let ranges = Arc::new(
-            self.properties
-                .partitions
-                .iter()
-                .flatten()
-                .copied()
-                .collect::<Vec<_>>(),
-        );
-        let streamable = prepared::narthex::can_stream_windows(&self.stream_ctx, ranges.as_slice());
-        let limit = self.scan_limit_check();
-        if !streamable || partitions <= 1 {
-            return Ok(RawExecutionPlan {
-                ranges,
-                streamable,
-                limit,
-            });
-        }
-        let mut guard = self.execution.lock().unwrap();
-        match guard.as_ref().map(|state| state.route) {
-            Some(ExecutionRoute::Batch) => return Err(BoxedError::new(mixed_execution_error())),
-            Some(ExecutionRoute::Raw) => {}
-            None => {
-                *guard = Some(ExecutionState {
-                    route: ExecutionRoute::Raw,
-                    raw: Some(RawExecutionState {
-                        ranges: ranges.clone(),
-                        streamable,
-                        limit,
-                        window: None,
-                    }),
-                });
-            }
-        }
-        let Some(raw) = guard.as_ref().and_then(|state| state.raw.as_ref()) else {
-            return Err(BoxedError::new(mixed_execution_error()));
-        };
-        Ok(RawExecutionPlan {
-            ranges: raw.ranges.clone(),
-            streamable: raw.streamable,
-            limit: raw.limit,
-        })
     }
 
     /// Claims the next complete-series stream slot for `partition`.
@@ -327,7 +246,6 @@ impl SeriesScan {
     /// repeated partition or a canceled execution is rejected explicitly instead of replaying
     /// or silently ending another partition's stream; a new execution starts after `prepare` or
     /// `reset_state`.
-    #[allow(clippy::too_many_arguments)]
     fn window_claim(
         &self,
         ctx: &QueryScanContext,
@@ -336,54 +254,61 @@ impl SeriesScan {
         partitions: usize,
         label_source: &RawLabelSource,
         preparation: &RawScanPreparation,
-        ranges: Arc<Vec<PartitionRange>>,
-        metrics: PartitionMetrics,
-    ) -> Result<prepared::WindowClaim, BoxedError> {
+    ) -> Result<Option<(prepared::WindowClaim, PartitionMetrics)>, BoxedError> {
         let mut guard = self.execution.lock().unwrap();
-        let Some(state) = guard.as_mut() else {
-            return Err(BoxedError::new(mixed_execution_error()));
-        };
-        if state.route != ExecutionRoute::Raw {
-            return Err(BoxedError::new(mixed_execution_error()));
-        }
-        let Some(raw) = state.raw.as_mut() else {
-            return Err(BoxedError::new(mixed_execution_error()));
-        };
-        if let Some(slot) = raw.window.as_ref() {
-            if !prepared::same_labels(&slot.labels, label_source) {
-                return Err(BoxedError::new(
-                    InvalidRecordBatchSnafu {
-                        reason: "label binding changed after series preparation",
-                    }
-                    .build(),
-                ));
+        if !matches!(guard.as_ref(), Some(ExecutionState::Raw(_))) {
+            let ranges: Vec<_> = self
+                .properties
+                .partitions
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            if !prepared::narthex::can_stream_windows(&self.stream_ctx, &ranges) {
+                return Ok(None);
             }
-            if slot.is_open(partition) {
-                return Err(BoxedError::new(ScanMultiTimesSnafu { partition }.build()));
+            if matches!(guard.as_ref(), Some(ExecutionState::Batch)) {
+                return Err(BoxedError::new(mixed_execution_error()));
             }
-        } else {
             let shared = prepared::SharedWindows::new(
                 self.stream_ctx.clone(),
-                ranges.as_ref().clone(),
+                ranges,
                 label_source.clone(),
                 preparation.clone(),
                 ctx.memory_pool.clone(),
                 partitions,
             );
-            raw.window = Some(WindowStreamSlot {
+            *guard = Some(ExecutionState::Raw(WindowStreamSlot {
                 labels: label_source.clone(),
                 opened: vec![false; partitions],
                 shared,
-            });
+            }));
         }
-        let Some(slot) = raw.window.as_mut() else {
+        let Some(ExecutionState::Raw(slot)) = guard.as_mut() else {
             return Err(BoxedError::new(mixed_execution_error()));
         };
+        if !prepared::same_labels(&slot.labels, label_source) {
+            return Err(BoxedError::new(
+                InvalidRecordBatchSnafu {
+                    reason: "label binding changed after series preparation",
+                }
+                .build(),
+            ));
+        }
+        if slot.is_open(partition) {
+            return Err(BoxedError::new(ScanMultiTimesSnafu { partition }.build()));
+        }
+        let metrics = partition_metrics(
+            &self.stream_ctx,
+            ctx.explain_verbose,
+            metrics_set,
+            partition,
+        );
         let claim = slot
             .shared
-            .try_claim(metrics, metrics_set.clone(), partition)?;
+            .try_claim(metrics.clone(), metrics_set.clone(), partition)?;
         slot.opened[partition] = true;
-        Ok(claim)
+        Ok(Some((claim, metrics)))
     }
 
     /// Returns the memoized preflight, if it was computed for the same label binding.
@@ -962,10 +887,6 @@ impl SeriesScan {
 
     /// Checks resource limit for the scanner.
     pub(crate) fn check_scan_limit(&self) -> Result<()> {
-        self.scan_limit_check().into_result()
-    }
-
-    fn scan_limit_check(&self) -> ScanLimitCheck {
         // Sum the total number of files across all partitions
         let total_files: usize = self
             .properties
@@ -984,18 +905,19 @@ impl SeriesScan {
                 .observe(total_files as f64);
         }
         if self.stream_ctx.input.uses_scan_memory_limit() {
-            return ScanLimitCheck::Ok;
+            return Ok(());
         }
 
         let max_concurrent_files = self.stream_ctx.input.max_concurrent_scan_files;
         if total_files > max_concurrent_files {
-            return ScanLimitCheck::TooManyFiles {
+            return TooManyFilesToReadSnafu {
                 actual: total_files,
                 max: max_concurrent_files,
-            };
+            }
+            .fail();
         }
 
-        ScanLimitCheck::Ok
+        Ok(())
     }
 }
 
@@ -1101,13 +1023,27 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            let RawExecutionPlan {
-                ranges: all_ranges,
-                streamable,
-                limit,
-            } = self.raw_execution_plan(partitions)?;
             let schema = preparation.schema.clone();
-            if partitions == 1 && streamable {
+            if let Err(error) = self.check_scan_limit() {
+                let stream = futures::stream::once(async move { Err(BoxedError::new(error)) });
+                return Ok(Some(raw::from_stream(
+                    schema,
+                    label_source.clone(),
+                    SeriesOrdering::KeyThenTime,
+                    Box::pin(stream),
+                )));
+            }
+            let ranges: Vec<_> = if partitions == 1 {
+                self.properties
+                    .partitions
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if partitions == 1 && prepared::narthex::can_stream_windows(&self.stream_ctx, &ranges) {
                 let metrics = new_partition_metrics(
                     &self.stream_ctx,
                     ctx.explain_verbose,
@@ -1119,7 +1055,6 @@ impl RegionScanner for SeriesScan {
                 let labels = label_source.clone();
                 let raw = preparation;
                 let scan_pool = ctx.memory_pool.clone();
-                let ranges = (*all_ranges).clone();
                 let stream_metrics = metrics_set.clone();
                 let stream = try_stream! {
                     let early_windows = MetricBuilder::new(&stream_metrics)
@@ -1134,7 +1069,6 @@ impl RegionScanner for SeriesScan {
                     // Starts on the first poll, before the producer spawns, and the first chunk
                     // clears it, so no later chunk pays for a clock read.
                     let mut first_chunk_started = Some(Instant::now());
-                    limit.into_result().map_err(BoxedError::new)?;
                     let (sender, mut receiver) = mpsc::channel(1);
                     let producer = common_runtime::spawn_query(prepared::prepare_windows(
                         stream_ctx,
@@ -1181,27 +1115,17 @@ impl RegionScanner for SeriesScan {
                 );
                 return Ok(Some(stream));
             }
-            if streamable {
-                limit.into_result().map_err(BoxedError::new)?;
-                let metrics = partition_metrics(
-                    &self.stream_ctx,
-                    ctx.explain_verbose,
-                    metrics_set,
-                    partition,
-                );
-                let claim = self.window_claim(
+            if partitions > 1
+                && let Some((claim, metrics)) = self.window_claim(
                     ctx,
                     metrics_set,
                     partition,
                     partitions,
                     label_source,
                     &preparation,
-                    all_ranges,
-                    metrics.clone(),
-                )?;
+                )?
+            {
                 self.metrics_list.set(partition, metrics.clone());
-                #[cfg(test)]
-                let region_id = self.stream_ctx.input.mapper.metadata().region_id;
                 let stream_metrics = metrics_set.clone();
                 let stream = try_stream! {
                     MetricBuilder::new(&stream_metrics)
@@ -1214,8 +1138,6 @@ impl RegionScanner for SeriesScan {
                             break;
                         };
                         let mut reader = chunk.read_series(metrics.clone())?;
-                        #[cfg(test)]
-                        prepared::wait_window_chunk_gate(region_id).await;
                         while let Some(series_chunk) = reader.try_next().await? {
                             chunk.mark_delivered();
                             if first {
@@ -1236,16 +1158,12 @@ impl RegionScanner for SeriesScan {
                 );
                 return Ok(Some(stream));
             }
-            let preparation = limit
-                .into_result()
-                .map_err(BoxedError::new)
-                .map(|_| Some(preparation));
             let future = self.prepare_series_with_raw(
                 ctx,
                 metrics_set,
                 label_source,
                 partition,
-                preparation,
+                Ok(Some(preparation)),
             );
             let labels = label_source.clone();
             let stream = try_stream! {

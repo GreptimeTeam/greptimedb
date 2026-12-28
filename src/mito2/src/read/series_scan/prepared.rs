@@ -21,8 +21,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use api::v1::{OpType, SemanticType};
@@ -427,8 +426,8 @@ impl WindowSeriesChunk {
     pub(crate) fn mark_complete(&mut self) {
         if !self.completed {
             self.completed = true;
-            let mut lifecycle = self.parent.lifecycle.lock().unwrap();
-            lifecycle.unfinished_chunks = lifecycle.unfinished_chunks.saturating_sub(1);
+            let mut state = self.parent.state.lock().unwrap();
+            state.unfinished_chunks = state.unfinished_chunks.saturating_sub(1);
         }
     }
 }
@@ -436,14 +435,14 @@ impl WindowSeriesChunk {
 impl Drop for WindowSeriesChunk {
     fn drop(&mut self) {
         if !self.completed {
+            let mut state = self.parent.state.lock().unwrap();
             if !self.delivered {
-                self.parent.inner.lost_unread.store(true, Ordering::Release);
+                state.lost_unread = true;
             }
-            self.parent.inner.incomplete.store(true, Ordering::Release);
-            let mut lifecycle = self.parent.lifecycle.lock().unwrap();
-            lifecycle.unfinished_chunks = lifecycle.unfinished_chunks.saturating_sub(1);
-            if lifecycle.active == 0 {
-                lifecycle.canceled = true;
+            state.incomplete = true;
+            state.unfinished_chunks = state.unfinished_chunks.saturating_sub(1);
+            if state.active == 0 {
+                state.canceled = true;
             }
         }
     }
@@ -458,37 +457,25 @@ enum WindowTerminal {
 
 type WindowReceiver = tokio::sync::mpsc::Receiver<Arc<ColumnarPreparedSource>>;
 type WindowProducer = tokio::task::JoinHandle<Result<Arc<ColumnarPreparedSource>>>;
-type WindowFetchFuture = Shared<BoxFuture<'static, WindowFetchResult>>;
-
-#[derive(Clone)]
-enum WindowFetchOutcome {
-    Early(Arc<ColumnarPreparedSource>),
-    ReceiverClosed,
-    Final(Arc<ColumnarPreparedSource>),
-    Failed(Arc<Error>),
-    Closed,
-}
-
-#[derive(Clone)]
-struct WindowFetchResult {
-    generation: u64,
-    outcome: WindowFetchOutcome,
-}
-
-struct WindowFetch {
-    generation: u64,
-    future: WindowFetchFuture,
-}
+type WindowFetchFuture = Shared<BoxFuture<'static, ()>>;
 
 struct WindowState {
     window: Option<Arc<ColumnarPreparedSource>>,
     next_ordinal: usize,
-    receiver: Option<Arc<Mutex<Option<WindowReceiver>>>>,
+    receiver: Option<WindowReceiver>,
     producer: Option<WindowProducer>,
     producer_abort: Option<tokio::task::AbortHandle>,
     terminal: Option<WindowTerminal>,
-    generation: u64,
-    fetch: Option<WindowFetch>,
+    fetch: Option<WindowFetchFuture>,
+    pending_start: Option<WindowStart>,
+    active: usize,
+    unfinished_chunks: usize,
+    canceled: bool,
+    incomplete: bool,
+    lost_unread: bool,
+    plan: Option<WindowPlanMetrics>,
+    started: Option<Instant>,
+    first_chunk: bool,
 }
 
 struct WindowStart {
@@ -499,30 +486,13 @@ struct WindowStart {
     scan_pool: Arc<dyn MemoryPool>,
 }
 
-struct WindowLifecycle {
-    active: usize,
-    unfinished_chunks: usize,
-    canceled: bool,
-}
-
-struct SharedWindowInner {
-    state: Mutex<WindowState>,
-    plan: OnceLock<WindowPlanMetrics>,
-    started: OnceLock<Instant>,
-    first_chunk: AtomicBool,
-    incomplete: AtomicBool,
-    lost_unread: AtomicBool,
-}
-
 /// Shared discovery that hands complete, ordered series chunks to output partitions on demand.
 ///
 /// The producer starts on the first poll, not when the stream is constructed. Claiming a chunk
-/// and releasing the last claim share one synchronous lifecycle lock, so cancellation cannot race
+/// and releasing the last claim share one synchronous state lock, so cancellation cannot race
 /// with a claim and turn into a normal end of stream.
 pub(crate) struct SharedWindows {
-    inner: Arc<SharedWindowInner>,
-    lifecycle: Mutex<WindowLifecycle>,
-    pending_start: Mutex<Option<WindowStart>>,
+    state: Mutex<WindowState>,
     partitions: usize,
 }
 
@@ -541,128 +511,98 @@ fn set_terminal_if_none(state: &mut WindowState, terminal: WindowTerminal) {
     }
 }
 
-fn release_window_state(inner: &SharedWindowInner, state: &mut WindowState) -> bool {
-    let next_ordinal = state.next_ordinal;
+fn release_window_state(state: &mut WindowState) -> bool {
     let unread = state
         .window
         .as_ref()
-        .is_some_and(|window| next_ordinal < window.num_series());
-    let incomplete = inner.incomplete.load(Ordering::Acquire);
+        .is_some_and(|window| state.next_ordinal < window.num_series());
     let canceled = match state.terminal.as_ref() {
-        None => true,
-        Some(WindowTerminal::Closed) => true,
-        Some(WindowTerminal::Completed) | Some(WindowTerminal::Failed(_)) => unread || incomplete,
+        None | Some(WindowTerminal::Closed) => true,
+        Some(WindowTerminal::Completed) | Some(WindowTerminal::Failed(_)) => {
+            unread || state.incomplete
+        }
     };
-    if state.terminal.is_none() {
-        state.terminal = Some(WindowTerminal::Closed);
-    }
+    set_terminal_if_none(state, WindowTerminal::Closed);
     canceled
 }
 
-fn drop_running_state(state: &mut WindowState) {
-    if let Some(handle) = state.producer_abort.take() {
-        handle.abort();
-    }
-    state.receiver = None;
-    state.producer = None;
-    state.fetch = None;
-    state.window = None;
-    state.next_ordinal = 0;
-    state.generation = state.generation.wrapping_add(1);
-}
-
-fn cleanup_window_state(inner: &SharedWindowInner) {
-    let mut state = inner.state.lock().unwrap();
-    set_terminal_if_none(&mut state, WindowTerminal::Closed);
-    drop_running_state(&mut state);
-}
-
-fn start_window_fetch(state: &mut WindowState) -> Option<WindowFetch> {
-    let generation = state.generation.wrapping_add(1);
-    let future: BoxFuture<'static, WindowFetchResult> =
-        if let Some(receiver) = state.receiver.clone() {
-            async move {
-                let receiver_slot = receiver;
-                let receiver = receiver_slot.lock().unwrap().take();
-                let outcome = match receiver {
-                    Some(mut receiver) => {
-                        let received = receiver.recv().await;
-                        *receiver_slot.lock().unwrap() = Some(receiver);
-                        match received {
-                            Some(source) => WindowFetchOutcome::Early(source),
-                            None => WindowFetchOutcome::ReceiverClosed,
-                        }
-                    }
-                    None => WindowFetchOutcome::ReceiverClosed,
-                };
-                WindowFetchResult {
-                    generation,
-                    outcome,
-                }
-            }
-            .boxed()
-        } else {
-            let producer = state.producer.take()?;
-            async move {
-                let outcome = match producer.await {
-                    Ok(Ok(source)) => WindowFetchOutcome::Final(source),
-                    Ok(Err(error)) => WindowFetchOutcome::Failed(Arc::new(error)),
-                    Err(error) if error.is_cancelled() => WindowFetchOutcome::Closed,
-                    Err(error) => WindowFetchOutcome::Failed(Arc::new(
-                        crate::error::JoinSnafu.into_error(error),
-                    )),
-                };
-                WindowFetchResult {
-                    generation,
-                    outcome,
-                }
-            }
-            .boxed()
-        };
-    state.generation = generation;
-    Some(WindowFetch {
-        generation,
-        future: future.shared(),
-    })
-}
-
-fn install_fetch_outcome(
-    inner: &SharedWindowInner,
+fn start_window_fetch(
+    shared: &Arc<SharedWindows>,
     state: &mut WindowState,
-    outcome: WindowFetchOutcome,
-) {
-    match outcome {
-        WindowFetchOutcome::Early(source) => {
-            if let Some(plan) = inner.plan.get() {
-                plan.early_windows.add(1);
-                plan.window_max_series.set_max(source.num_series());
+) -> Option<WindowFetchFuture> {
+    let mut receiver = state.receiver.take()?;
+    let Some(producer) = state.producer.take() else {
+        state.receiver = Some(receiver);
+        return None;
+    };
+    let weak = Arc::downgrade(shared);
+    Some(
+        async move {
+            if let Some(source) = receiver.recv().await {
+                if let Some(shared) = weak.upgrade() {
+                    let fetch = {
+                        let mut state = shared.state.lock().unwrap();
+                        if state.fetch.is_some() && !state.canceled && state.terminal.is_none() {
+                            if let Some(plan) = &state.plan {
+                                plan.early_windows.add(1);
+                                plan.window_max_series.set_max(source.num_series());
+                            }
+                            state.window = Some(source);
+                            state.next_ordinal = 0;
+                            state.receiver = Some(receiver);
+                            state.producer = Some(producer);
+                            state.fetch.take()
+                        } else {
+                            None
+                        }
+                    };
+                    drop(fetch);
+                }
+            } else {
+                drop(receiver);
+                let result = producer.await;
+                if let Some(shared) = weak.upgrade() {
+                    let mut empty_source = None;
+                    let (fetch, abort) = {
+                        let mut state = shared.state.lock().unwrap();
+                        if state.fetch.is_some() && !state.canceled && state.terminal.is_none() {
+                            match result {
+                                Ok(Ok(source)) => {
+                                    if let Some(plan) = &state.plan {
+                                        plan.window_max_series.set_max(source.num_series());
+                                    }
+                                    if source.num_series() > 0 {
+                                        state.window = Some(source);
+                                        state.next_ordinal = 0;
+                                    } else {
+                                        empty_source = Some(source);
+                                    }
+                                    state.terminal = Some(WindowTerminal::Completed);
+                                }
+                                Ok(Err(error)) => {
+                                    state.terminal = Some(WindowTerminal::Failed(Arc::new(error)));
+                                }
+                                Err(error) if error.is_cancelled() => {
+                                    state.terminal = Some(WindowTerminal::Closed);
+                                }
+                                Err(error) => {
+                                    state.terminal = Some(WindowTerminal::Failed(Arc::new(
+                                        crate::error::JoinSnafu.into_error(error),
+                                    )));
+                                }
+                            }
+                            (state.fetch.take(), state.producer_abort.take())
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    drop((fetch, abort, empty_source));
+                }
             }
-            state.window = Some(source);
-            state.next_ordinal = 0;
         }
-        WindowFetchOutcome::ReceiverClosed => {
-            state.receiver = None;
-        }
-        WindowFetchOutcome::Final(source) => {
-            if let Some(plan) = inner.plan.get() {
-                plan.window_max_series.set_max(source.num_series());
-            }
-            if source.num_series() > 0 {
-                state.window = Some(source);
-                state.next_ordinal = 0;
-            }
-            state.producer_abort = None;
-            set_terminal_if_none(state, WindowTerminal::Completed);
-        }
-        WindowFetchOutcome::Failed(error) => {
-            state.producer_abort = None;
-            set_terminal_if_none(state, WindowTerminal::Failed(error));
-        }
-        WindowFetchOutcome::Closed => {
-            state.producer_abort = None;
-            set_terminal_if_none(state, WindowTerminal::Closed);
-        }
-    }
+        .boxed()
+        .shared(),
+    )
 }
 
 impl SharedWindows {
@@ -674,43 +614,33 @@ impl SharedWindows {
         scan_pool: Arc<dyn MemoryPool>,
         partitions: usize,
     ) -> Arc<Self> {
-        #[cfg(test)]
-        let region_id = context.input.region_metadata().region_id;
-        let shared = Arc::new(Self {
-            inner: Arc::new(SharedWindowInner {
-                state: Mutex::new(WindowState {
-                    window: None,
-                    next_ordinal: 0,
-                    receiver: None,
-                    producer: None,
-                    producer_abort: None,
-                    terminal: None,
-                    generation: 0,
-                    fetch: None,
+        Arc::new(Self {
+            state: Mutex::new(WindowState {
+                window: None,
+                next_ordinal: 0,
+                receiver: None,
+                producer: None,
+                producer_abort: None,
+                terminal: None,
+                fetch: None,
+                pending_start: Some(WindowStart {
+                    context,
+                    ranges,
+                    labels,
+                    raw,
+                    scan_pool,
                 }),
-                plan: OnceLock::new(),
-                started: OnceLock::new(),
-                first_chunk: AtomicBool::new(false),
-                incomplete: AtomicBool::new(false),
-                lost_unread: AtomicBool::new(false),
-            }),
-            lifecycle: Mutex::new(WindowLifecycle {
                 active: 0,
                 unfinished_chunks: 0,
                 canceled: false,
+                incomplete: false,
+                lost_unread: false,
+                plan: None,
+                started: None,
+                first_chunk: false,
             }),
-            pending_start: Mutex::new(Some(WindowStart {
-                context,
-                ranges,
-                labels,
-                raw,
-                scan_pool,
-            })),
             partitions: partitions.max(1),
-        });
-        #[cfg(test)]
-        register_window_start_shared(region_id, &shared);
-        shared
+        })
     }
 
     pub(crate) fn try_claim(
@@ -719,14 +649,14 @@ impl SharedWindows {
         metrics_set: ExecutionPlanMetricsSet,
         partition: usize,
     ) -> std::result::Result<WindowClaim, BoxedError> {
-        let mut lifecycle = self.lifecycle.lock().unwrap();
-        if lifecycle.canceled {
+        let mut state = self.state.lock().unwrap();
+        if state.canceled {
             return Err(BoxedError::new(invalid(
                 "streamed scan was canceled before its execution completed",
             )));
         }
-        lifecycle.active += 1;
-        drop(lifecycle);
+        state.active += 1;
+        drop(state);
         Ok(WindowClaim {
             shared: Arc::clone(self),
             metrics,
@@ -742,14 +672,11 @@ impl SharedWindows {
         metrics_set: &ExecutionPlanMetricsSet,
         partition: usize,
     ) {
-        let start = self.pending_start.lock().unwrap().take();
-        let Some(start) = start else {
+        let Some(start) = state.pending_start.take() else {
             return;
         };
-        self.inner.started.get_or_init(Instant::now);
-        self.inner
-            .plan
-            .get_or_init(|| WindowPlanMetrics::new(metrics_set, partition));
+        state.started = Some(Instant::now());
+        state.plan = Some(WindowPlanMetrics::new(metrics_set, partition));
         let (sender, receiver) = tokio::sync::mpsc::channel::<Arc<ColumnarPreparedSource>>(1);
         let producer = common_runtime::spawn_query(prepare_windows_source(
             start.context,
@@ -761,7 +688,7 @@ impl SharedWindows {
             Some(sender),
         ));
         state.producer_abort = Some(producer.abort_handle());
-        state.receiver = Some(Arc::new(Mutex::new(Some(receiver))));
+        state.receiver = Some(receiver);
         state.producer = Some(producer);
     }
 }
@@ -772,47 +699,41 @@ impl WindowClaim {
         &self,
     ) -> std::result::Result<Option<WindowSeriesChunk>, BoxedError> {
         let shared = &self.shared;
-        let inner = &shared.inner;
         let mut fairness_yield = true;
-        'chunks: loop {
+        loop {
             if fairness_yield {
-                let contended = { shared.lifecycle.lock().unwrap().active > 1 };
+                let contended = { shared.state.lock().unwrap().active > 1 };
                 if contended {
                     fairness_yield = false;
                     tokio::task::yield_now().await;
                 }
             }
-            let (wait, ready) = 'step: {
-                let mut state = inner.state.lock().unwrap();
+            let wait = {
+                let mut state = shared.state.lock().unwrap();
                 shared.ensure_started(&mut state, &self.metrics, &self.metrics_set, self.partition);
-                let total = state.window.as_ref().map(|window| window.num_series());
-                if let Some(total) = total {
+                if let Some(source) = &state.window {
+                    let total = source.num_series();
                     if state.next_ordinal < total {
+                        let source = Arc::clone(source);
                         let start = state.next_ordinal;
                         let chunk = total.div_ceil(shared.partitions).max(1);
                         let end = start.saturating_add(chunk).min(total);
                         state.next_ordinal = end;
-                        let Some(source) = state.window.as_ref().map(Arc::clone) else {
-                            continue 'chunks;
-                        };
-                        let parent = Arc::clone(shared);
-                        {
-                            let mut lifecycle = shared.lifecycle.lock().unwrap();
-                            lifecycle.unfinished_chunks += 1;
-                        }
-                        break 'step (
-                            None,
-                            Some(WindowSeriesChunk {
-                                source,
-                                range: start..end,
-                                parent,
-                                completed: false,
-                                delivered: false,
-                            }),
-                        );
+                        state.unfinished_chunks += 1;
+                        drop(state);
+                        return Ok(Some(WindowSeriesChunk {
+                            source,
+                            range: start..end,
+                            parent: Arc::clone(shared),
+                            completed: false,
+                            delivered: false,
+                        }));
                     }
-                    state.window = None;
+                    let exhausted = state.window.take();
                     state.next_ordinal = 0;
+                    drop(state);
+                    drop(exhausted);
+                    continue;
                 }
                 match state.terminal.as_ref() {
                     Some(WindowTerminal::Failed(error)) => {
@@ -829,7 +750,7 @@ impl WindowClaim {
                         ));
                     }
                     Some(WindowTerminal::Completed) => {
-                        if inner.lost_unread.load(Ordering::Acquire) {
+                        if state.lost_unread {
                             return Err(BoxedError::new(
                                 InvalidRecordBatchSnafu {
                                     reason: "streamed scan dropped a claimed series range before emitting it",
@@ -841,212 +762,58 @@ impl WindowClaim {
                     }
                     None => {}
                 }
-                let future = match state.fetch.as_ref() {
-                    Some(fetch) => fetch.future.clone(),
+                match state.fetch.as_ref() {
+                    Some(fetch) => fetch.clone(),
                     None => {
-                        let Some(fetch) = start_window_fetch(&mut state) else {
+                        let Some(fetch) = start_window_fetch(shared, &mut state) else {
                             set_terminal_if_none(&mut state, WindowTerminal::Closed);
-                            continue 'chunks;
+                            continue;
                         };
-                        let future = fetch.future.clone();
-                        state.fetch = Some(fetch);
-                        future
+                        state.fetch = Some(fetch.clone());
+                        fetch
                     }
-                };
-                (Some(future), None)
+                }
             };
-            if let Some(chunk) = ready {
-                return Ok(Some(chunk));
-            }
-            let Some(wait) = wait else {
-                continue 'chunks;
-            };
-            let result = wait.await;
-            let WindowFetchResult {
-                generation,
-                outcome,
-            } = result;
-            let mut state = inner.state.lock().unwrap();
-            if state
-                .fetch
-                .as_ref()
-                .is_some_and(|fetch| fetch.generation == generation)
-            {
-                state.fetch = None;
-                install_fetch_outcome(inner, &mut state, outcome);
-            }
+            wait.await;
         }
     }
 
     /// Records the first yielded chunk of the whole execution once.
     pub(crate) fn record_first_chunk(&self) {
-        let inner = &self.shared.inner;
-        if !inner.first_chunk.swap(true, Ordering::AcqRel)
-            && let (Some(started), Some(plan)) = (inner.started.get(), inner.plan.get())
-        {
-            plan.first_chunk_ns.add_duration(started.elapsed());
+        let mut state = self.shared.state.lock().unwrap();
+        if !state.first_chunk {
+            state.first_chunk = true;
+            if let (Some(started), Some(plan)) = (state.started, &state.plan) {
+                plan.first_chunk_ns.add_duration(started.elapsed());
+            }
         }
     }
 }
 
 impl Drop for WindowClaim {
     fn drop(&mut self) {
-        let shared = &self.shared;
-        let inner = &shared.inner;
-        let mut state = inner.state.lock().unwrap();
-        let mut lifecycle = shared.lifecycle.lock().unwrap();
-        lifecycle.active = lifecycle.active.saturating_sub(1);
-        if lifecycle.active > 0 {
-            return;
+        let (abort, receiver, producer, fetch, window, pending_start) = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.active = state.active.saturating_sub(1);
+            if state.active > 0 {
+                return;
+            }
+            let canceled = release_window_state(&mut state) || state.unfinished_chunks > 0;
+            state.canceled |= canceled;
+            state.next_ordinal = 0;
+            (
+                state.producer_abort.take(),
+                state.receiver.take(),
+                state.producer.take(),
+                state.fetch.take(),
+                state.window.take(),
+                state.pending_start.take(),
+            )
+        };
+        if let Some(abort) = abort {
+            abort.abort();
         }
-        let canceled = release_window_state(inner, &mut state) || lifecycle.unfinished_chunks > 0;
-        drop_running_state(&mut state);
-        lifecycle.canceled |= canceled;
-    }
-}
-
-impl Drop for SharedWindows {
-    fn drop(&mut self) {
-        cleanup_window_state(&self.inner);
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct WindowStartGate {
-    opened: tokio::sync::watch::Sender<bool>,
-    shared: Mutex<Option<std::sync::Weak<SharedWindows>>>,
-}
-
-#[cfg(test)]
-impl WindowStartGate {
-    pub(crate) fn release(&self) {
-        self.opened.send_replace(true);
-    }
-
-    pub(crate) fn shared_fetch_waiters(&self) -> Option<usize> {
-        let shared = self.shared.lock().unwrap().as_ref()?.upgrade()?;
-        let state = shared.inner.state.lock().unwrap();
-        state
-            .fetch
-            .as_ref()
-            .and_then(|fetch| fetch.future.strong_count())
-    }
-
-    async fn wait(&self) {
-        let mut receiver = self.opened.subscribe();
-        let _ = receiver.wait_for(|opened| *opened).await;
-    }
-}
-
-#[cfg(test)]
-static WINDOW_START_GATES: Mutex<Vec<(store_api::storage::RegionId, Arc<WindowStartGate>)>> =
-    Mutex::new(Vec::new());
-
-#[cfg(test)]
-pub(crate) fn arm_window_start_gate(
-    region_id: store_api::storage::RegionId,
-) -> Arc<WindowStartGate> {
-    let gate = Arc::new(WindowStartGate {
-        opened: tokio::sync::watch::channel(false).0,
-        shared: Mutex::new(None),
-    });
-    WINDOW_START_GATES
-        .lock()
-        .unwrap()
-        .push((region_id, gate.clone()));
-    gate
-}
-
-#[cfg(test)]
-fn register_window_start_shared(
-    region_id: store_api::storage::RegionId,
-    shared: &Arc<SharedWindows>,
-) {
-    let gate = WINDOW_START_GATES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(id, _)| *id == region_id)
-        .map(|(_, gate)| gate.clone());
-    if let Some(gate) = gate {
-        *gate.shared.lock().unwrap() = Some(Arc::downgrade(shared));
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn clear_window_start_gate(region_id: store_api::storage::RegionId) {
-    WINDOW_START_GATES
-        .lock()
-        .unwrap()
-        .retain(|(id, _)| *id != region_id);
-}
-
-#[cfg(test)]
-async fn wait_window_start_gate(region_id: store_api::storage::RegionId) {
-    let gate = WINDOW_START_GATES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(id, _)| *id == region_id)
-        .map(|(_, gate)| gate.clone());
-    if let Some(gate) = gate {
-        gate.wait().await;
-    }
-}
-
-#[cfg(test)]
-pub(crate) struct WindowChunkGate {
-    entered: AtomicBool,
-}
-
-#[cfg(test)]
-impl WindowChunkGate {
-    pub(crate) fn entered(&self) -> bool {
-        self.entered.load(Ordering::Acquire)
-    }
-
-    async fn wait(&self) {
-        self.entered.store(true, Ordering::Release);
-        std::future::pending::<()>().await;
-    }
-}
-
-#[cfg(test)]
-static WINDOW_CHUNK_GATES: Mutex<Vec<(store_api::storage::RegionId, Arc<WindowChunkGate>)>> =
-    Mutex::new(Vec::new());
-
-#[cfg(test)]
-pub(crate) fn arm_window_chunk_gate(
-    region_id: store_api::storage::RegionId,
-) -> Arc<WindowChunkGate> {
-    let gate = Arc::new(WindowChunkGate {
-        entered: AtomicBool::new(false),
-    });
-    WINDOW_CHUNK_GATES
-        .lock()
-        .unwrap()
-        .push((region_id, gate.clone()));
-    gate
-}
-
-#[cfg(test)]
-pub(crate) fn clear_window_chunk_gate(region_id: store_api::storage::RegionId) {
-    WINDOW_CHUNK_GATES
-        .lock()
-        .unwrap()
-        .retain(|(id, _)| *id != region_id);
-}
-
-#[cfg(test)]
-pub(crate) async fn wait_window_chunk_gate(region_id: store_api::storage::RegionId) {
-    let gate = WINDOW_CHUNK_GATES
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(id, _)| *id == region_id)
-        .map(|(_, gate)| gate.clone());
-    if let Some(gate) = gate {
-        gate.wait().await;
+        drop((receiver, producer, fetch, window, pending_start));
     }
 }
 
@@ -1059,8 +826,6 @@ async fn prepare_windows_source(
     scan_pool: Arc<dyn MemoryPool>,
     sender: Option<tokio::sync::mpsc::Sender<Arc<ColumnarPreparedSource>>>,
 ) -> Result<Arc<ColumnarPreparedSource>> {
-    #[cfg(test)]
-    wait_window_start_gate(context.input.region_metadata().region_id).await;
     metrics.on_first_poll();
     let source = PreparedData::prepare_inner(
         context,
