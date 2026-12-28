@@ -23,6 +23,8 @@ use common_base::readable_size::ReadableSize;
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_time::util::current_time_millis;
+use common_wal::config::object_store::{AckMode, ObjectStoreWalConfig};
+use common_wal::options::WAL_OPTIONS_KEY;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema as DtColumnSchema;
 use log_store::ObjectStoreLogStore;
@@ -35,7 +37,8 @@ use store_api::region_engine::{
 };
 use store_api::region_request::{
     AddColumn, AddColumnLocation, AffectedRows, AlterKind, RegionAlterRequest, RegionCloseRequest,
-    RegionFlushRequest, RegionPutRequest, RegionRequest,
+    RegionDeleteRequest, RegionDropRequest, RegionFlushRequest, RegionPutRequest, RegionRequest,
+    RegionTruncateRequest,
 };
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
@@ -52,14 +55,17 @@ use crate::engine::object_store_wal_test::{
     count_rows, create_region, fence, new_log_store, scan_rows, stored_entry_ids, wait_until,
     wal_config, wal_options,
 };
+use crate::engine::row_selector_test::scan_last_row;
 use crate::engine::staging_test::{enter_staging, first_file, submit_staging_edit};
 use crate::metrics::{WRITE_APPLY_BATCHES, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED};
 use crate::region::MitoRegionRef;
-use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
+use crate::region_write_ctx::test_hooks::{
+    WriteBarrier, arm_bulk_install_barrier, arm_conversion_barrier,
+};
 use crate::request::{BackgroundNotify, WorkerRequest, WriteRequest};
 use crate::test_util::{
-    CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, put_rows, reopen_region,
-    rows_schema,
+    CreateRequestBuilder, TestEnv, build_delete_rows_for_key, build_rows, build_rows_for_key,
+    flush_region, put_rows, reopen_region, rows_schema,
 };
 use crate::time_provider::StdTimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -79,6 +85,22 @@ async fn new_engine(
     };
     env.create_engine_with_object_store_wal(config, &wal_config())
         .await
+}
+
+/// Creates a region with a memtable that takes rows as they are. Its writes never wait for a
+/// conversion, so those whose appends have completed are always applied in one round.
+async fn create_time_series_region(engine: &MitoEngine, region_id: RegionId) -> Vec<ColumnSchema> {
+    let request = CreateRequestBuilder::new()
+        .insert_option(WAL_OPTIONS_KEY, &wal_options()[WAL_OPTIONS_KEY])
+        .insert_option("sst_format", "primary_key")
+        .insert_option("memtable.type", "time_series")
+        .build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    schema
 }
 
 /// Sends a request on its own task, which returns the affected rows.
@@ -293,6 +315,275 @@ async fn test_inflight_write_is_invisible_until_durable() {
     assert_eq!(3, region.version_control.committed_sequence());
 }
 
+/// A scan picks the last row of a file before the merge only if nothing may delete it. After a
+/// converted delete of that row it must return the older one.
+#[tokio::test]
+async fn test_last_row_after_a_converted_delete() {
+    const DAY: usize = 86_400;
+    let mut env = TestEnv::with_prefix("pipeline-converted-delete").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let put_key = |key, start, end| rows_of(&schema, build_rows_for_key(key, start, end, 1));
+    put_rows(&engine, region_id, put_key("a", 1, 3)).await;
+    put_rows(&engine, region_id, put_key("b", DAY + 1, DAY + 3)).await;
+    flush_region(&engine, region_id, None).await;
+
+    // The rows of the delete go to two time partitions.
+    let rows = [
+        build_delete_rows_for_key("a", 2, 3),
+        build_delete_rows_for_key("b", DAY + 2, DAY + 3),
+    ]
+    .concat();
+    let mut keys = schema.clone();
+    keys.retain(|column| column.semantic_type != SemanticType::Field as i32);
+    let delete = RegionRequest::Delete(RegionDeleteRequest {
+        rows: rows_of(&keys, rows),
+        hint: None,
+        partition_expr_version: None,
+    });
+    log_store.hold_creates();
+    let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+    let write = send_to_worker(&engine, &region, delete).await;
+    wait_conversion(&mut barrier).await;
+    barrier.release();
+    log_store.release_creates();
+    assert_eq!(2, wait_answered(write).await);
+
+    let table = scan_last_row(&engine, region_id, Vec::new()).await;
+    let last_rows = table.lines().filter(|line| line.contains("1970"));
+    let expected = vec![
+        "| a     | 1.0     | 1970-01-01T00:00:01 |",
+        "| b     | 1.0     | 1970-01-02T00:00:01 |",
+    ];
+    assert_eq!(expected, last_rows.collect::<Vec<_>>());
+}
+
+/// The rows still go to the memtable, but the client must not take the write as done.
+#[tokio::test]
+async fn test_lease_expires_while_a_converted_write_is_in_flight() {
+    let mut env = TestEnv::with_prefix("pipeline-lease-expires").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    engine.require_write_lease();
+    let now = Instant::now();
+    let deadline = now + WAIT;
+    engine.freeze_lease_clock(now);
+    engine
+        .set_region_role_with_lease(region_id, RegionRole::Leader, now, deadline, None)
+        .unwrap();
+
+    log_store.hold_creates();
+    let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+    let (paused, resume) = test_hooks::pause_after_round(&region);
+    let write = put_range(&engine, region_id, &schema, 0, 3);
+    assert_eq!(1, wait_paused(paused).await);
+    wait_conversion(&mut barrier).await;
+    barrier.release();
+    engine.freeze_lease_clock(deadline);
+    resume.send(()).unwrap();
+    log_store.release_creates();
+
+    wait_refused(write, StatusCode::RegionNotReady).await;
+    assert_eq!(3, count_rows(&engine, region_id).await);
+}
+
+/// In the `enqueued` mode the append completes before the write is in flight, so the worker applies
+/// the write in the call that submits it.
+#[tokio::test]
+async fn test_enqueued_write_waits_for_no_conversion() {
+    let mut env = TestEnv::with_prefix("pipeline-enqueued").await;
+    let config = MitoConfig {
+        num_workers: 1,
+        ..Default::default()
+    };
+    let wal_config = ObjectStoreWalConfig {
+        ack_mode: AckMode::Enqueued,
+        ..wal_config()
+    };
+    let (engine, _log_store) = env
+        .create_engine_with_object_store_wal(config, &wal_config)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let (_, schema) = create_region(&engine, region_id).await;
+    let region = engine.get_region(region_id).unwrap();
+    let barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+
+    let request = put_request(rows_of(&schema, build_rows(0, 3)), false);
+    let write = submit_write(&engine, region_id, request, 0).await;
+    assert_eq!(3, wait_answered(write).await);
+    assert!(!barrier.is_reached());
+    assert_eq!(3, count_rows(&engine, region_id).await);
+}
+
+/// Waits until a conversion of the region pauses.
+async fn wait_conversion(barrier: &mut WriteBarrier) {
+    tokio::time::timeout(WAIT, barrier.wait_until_reached())
+        .await
+        .expect("no conversion started")
+}
+
+/// Four writes convert at a time. The next one starts once the worker has applied a write, or
+/// has handled a round, while its own append is still pending.
+#[tokio::test]
+async fn test_free_conversion_slots_go_to_waiting_writes() {
+    for applies_front in [true, false] {
+        let mut env = TestEnv::with_prefix("pipeline-conversion-slots").await;
+        let log_store = Arc::new(MockLogStore::default());
+        let config = MitoConfig {
+            num_workers: 1,
+            ..Default::default()
+        };
+        let engine = env
+            .create_engine_with_log_store(config, log_store.clone())
+            .await;
+        let [first, fourth, last] = [1, 2, 3].map(|number| RegionId::new(1, number));
+        let (_, schema) = create_region(&engine, first).await;
+        create_region(&engine, fourth).await;
+        create_region(&engine, last).await;
+        let [mut converting, mut converting_fourth, mut waiting] =
+            [first, fourth, last].map(|region_id| {
+                let region = engine.get_region(region_id).unwrap();
+                arm_conversion_barrier(region_id, region.version_control.clone())
+            });
+
+        let put = |start, end| put_request(rows_of(&schema, build_rows(start, end)), false);
+        let (mut tickets, mut writes) = (Vec::new(), Vec::new());
+        let regions = [first, first, first, fourth, last];
+        for (i, region_id) in regions.into_iter().enumerate() {
+            tickets.push((region_id, hold_next_ticket(&log_store)));
+            writes.push(submit_write(&engine, region_id, put(i, i + 1), i + 1).await);
+        }
+        wait_conversion(&mut converting).await;
+        wait_conversion(&mut converting_fourth).await;
+        // A round without a free slot starts nothing.
+        submit_write(&engine, first, put(0, 0), 5).await;
+        let mut tickets = tickets.into_iter();
+        if applies_front {
+            let (region_id, ticket) = tickets.next().unwrap();
+            ticket.send(appended(region_id, 1)).unwrap();
+        }
+        assert!(!waiting.is_reached());
+
+        converting.release();
+        converting_fourth.release();
+        if applies_front {
+            assert_eq!(1, wait_answered(writes.remove(0)).await);
+        } else {
+            // Nothing tells the worker that a conversion ended, so it takes a round to see it.
+            let rounds = async {
+                while !waiting.is_reached() {
+                    submit_write(&engine, first, put(0, 0), 5).await;
+                }
+            };
+            tokio::time::timeout(WAIT, rounds).await.unwrap();
+        }
+        wait_conversion(&mut waiting).await;
+        waiting.release();
+        for write in &mut writes {
+            assert_eq!(Some(TryRecvError::Empty), write.try_recv().err());
+        }
+        assert_eq!(0, count_rows(&engine, last).await);
+
+        for (i, (region_id, ticket)) in tickets.enumerate() {
+            ticket.send(appended(region_id, i as u64 + 2)).unwrap();
+        }
+        for write in writes {
+            assert_eq!(1, wait_answered(write).await);
+        }
+        assert_eq!(3, count_rows(&engine, first).await);
+        assert_eq!(1, count_rows(&engine, fourth).await);
+        assert_eq!(1, count_rows(&engine, last).await);
+    }
+}
+
+/// The append completes first, so the worker waits for the conversion before it changes the
+/// region.
+#[tokio::test]
+async fn test_region_changes_wait_for_a_running_conversion() {
+    let mut env = TestEnv::with_prefix("pipeline-converting").await;
+    let (engine, log_store) = new_engine(&mut env, MitoConfig::default()).await;
+    let add_column = RegionAlterRequest {
+        kind: AlterKind::AddColumns {
+            columns: vec![AddColumn {
+                column_metadata: ColumnMetadata {
+                    column_schema: DtColumnSchema::new(
+                        "field_1",
+                        ConcreteDataType::float64_datatype(),
+                        true,
+                    ),
+                    semantic_type: SemanticType::Field,
+                    column_id: 3,
+                },
+                location: None,
+            }],
+        },
+    };
+    let requests = [
+        RegionRequest::Close(RegionCloseRequest::default()),
+        RegionRequest::Drop(RegionDropRequest {
+            fast_path: false,
+            force: false,
+            partial_drop: false,
+        }),
+        RegionRequest::Alter(add_column),
+        RegionRequest::Truncate(RegionTruncateRequest::All),
+    ]
+    .map(Some)
+    .into_iter()
+    .chain([None]);
+    for (i, request) in requests.enumerate() {
+        let region_id = RegionId::new(1, i as u32);
+        let (_, schema) = create_region(&engine, region_id).await;
+        let region = engine.get_region(region_id).unwrap();
+        let mut barrier = arm_conversion_barrier(region_id, region.version_control.clone());
+        let (write, change) = write_then_send(&engine, &log_store, region_id, &schema, 3, || {
+            if let Some(request) = request {
+                return send_request(&engine, region_id, request);
+            }
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                let state = SettableRegionRoleState::Follower;
+                engine
+                    .set_region_role_state_gracefully(region_id, state)
+                    .await
+                    .map(|_| 0)
+            })
+        })
+        .await;
+        wait_conversion(&mut barrier).await;
+        log_store.release_creates();
+        wait_until_stored(&log_store, region_id).await;
+        assert!(!write.is_finished(), "request {i}");
+        assert!(!change.is_finished(), "request {i}");
+        assert!(region.version().memtables.is_empty(), "request {i}");
+        assert_eq!(0, region.version_control.committed_sequence());
+
+        barrier.release();
+        assert_eq!(3, wait_written(write).await, "request {i}");
+        wait_written(change).await;
+        assert_eq!(3, region.version_control.committed_sequence());
+        match i {
+            0 | 1 => assert!(engine.get_region(region_id).is_none()),
+            2 | 4 => assert_eq!(3, count_rows(&engine, region_id).await),
+            _ => assert_eq!(0, count_rows(&engine, region_id).await),
+        }
+    }
+}
+
+/// Waits until the store has the append of the region.
+async fn wait_until_stored(log_store: &ObjectStoreLogStore, region_id: RegionId) {
+    let stored = async {
+        while stored_entry_ids(log_store, region_id).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, stored).await.unwrap();
+}
+
 #[tokio::test]
 async fn test_worker_submits_while_a_write_is_in_flight() {
     let mut env = TestEnv::with_prefix("pipeline-admits").await;
@@ -455,7 +746,7 @@ async fn test_completed_writes_share_a_memtable_write() {
         .create_engine_with_log_store(MitoConfig::default(), log_store.clone())
         .await;
     let region_id = RegionId::new(1, 1);
-    let (_, schema) = create_region(&engine, region_id).await;
+    let schema = create_time_series_region(&engine, region_id).await;
     let region = engine.get_region(region_id).unwrap();
 
     let put = |rows| put_request(rows_of(&schema, rows), false);
@@ -522,8 +813,8 @@ async fn test_completed_writes_keep_their_own_results() {
     let engine = env
         .create_engine_with_log_store(config, log_store.clone())
         .await;
-    let (_, schema) = create_region(&engine, region_id).await;
-    create_region(&engine, failing).await;
+    let schema = create_time_series_region(&engine, region_id).await;
+    create_time_series_region(&engine, failing).await;
     let region = engine.get_region(region_id).unwrap();
 
     let (mut tickets, mut writes) = (Vec::new(), Vec::new());
