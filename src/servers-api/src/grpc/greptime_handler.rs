@@ -665,7 +665,8 @@ mod tests {
         task.abort();
         assert!(task.await.is_err_and(|e| e.is_cancelled()));
         // `with_cancellation_handler` drops the request on another task, which
-        // records the cancelled sample. The quota it held is gone by then.
+        // records the cancelled sample. The detached task keeps the quota until
+        // it finishes.
         timeout(wait, async {
             while cancelled() == 0 {
                 tokio::task::yield_now().await;
