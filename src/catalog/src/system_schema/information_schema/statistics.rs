@@ -344,6 +344,42 @@ impl InformationSchemaStatisticsBuilder {
                             PUFFIN_INDEX_TYPE_BLOOM_FILTER,
                         );
                     }
+                    #[cfg(feature = "enterprise")]
+                    for (enabled, name, index_type, greptime_index_type) in [
+                        (
+                            matches!(column.hll_options(), Ok(Some(_))),
+                            "HLL INDEX",
+                            "HLL",
+                            "hll",
+                        ),
+                        (
+                            matches!(column.kll_options(), Ok(Some(_))),
+                            "KLL INDEX",
+                            "KLL",
+                            "kll",
+                        ),
+                        (
+                            matches!(column.mg_options(), Ok(Some(_))),
+                            "MG INDEX",
+                            "MG",
+                            "mg",
+                        ),
+                    ] {
+                        if enabled {
+                            let index_name = column_index_name(name, &column.name);
+                            self.add_statistics(
+                                &predicates,
+                                &schema_name,
+                                table_name,
+                                1,
+                                &index_name,
+                                SECONDARY_INDEX_SEQ,
+                                column,
+                                index_type,
+                                greptime_index_type,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -454,5 +490,68 @@ impl DfPartitionStream for InformationSchemaStatistics {
                     .map_err(Into::into)
             }),
         ))
+    }
+}
+
+#[cfg(all(test, feature = "enterprise"))]
+mod tests {
+    use arrow::array::AsArray;
+    use common_catalog::consts::DEFAULT_CATALOG_NAME;
+    use datafusion::prelude::{col, lit};
+    use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+    use table::test_util::MemTable;
+
+    use super::*;
+    use crate::memory::MemoryCatalogManager;
+
+    #[tokio::test]
+    async fn test_sketch_index_statistics() {
+        let value = ColumnSchema::new("val", ConcreteDataType::uint64_datatype(), false)
+            .with_hll_options(Default::default())
+            .unwrap()
+            .with_kll_options(Default::default())
+            .unwrap()
+            .with_mg_options(Default::default())
+            .unwrap();
+        let tsid = ColumnSchema::new(
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            ConcreteDataType::uint64_datatype(),
+            false,
+        )
+        .with_kll_options(Default::default())
+        .unwrap();
+        let plain = ColumnSchema::new("plain", ConcreteDataType::uint64_datatype(), false);
+        let schema = Arc::new(Schema::new(vec![value, tsid, plain]));
+        let table = MemTable::table("metrics", RecordBatch::new_empty(schema));
+        let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new_with_table(table);
+        let statistics = InformationSchemaStatistics::with_query_ctx(
+            DEFAULT_CATALOG_NAME.to_string(),
+            Arc::downgrade(&manager),
+            None,
+        );
+        let batch = statistics
+            .builder()
+            .make_statistics(Some(ScanRequest {
+                filters: vec![col(TABLE_NAME).eq(lit("metrics"))],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let strings = |name| batch.column_by_name(name).unwrap().as_string::<i32>();
+        let rows = (0..batch.num_rows())
+            .map(|i| {
+                [COLUMN_NAME, INDEX_NAME, INDEX_TYPE, GREPTIME_INDEX_TYPE]
+                    .map(|name| strings(name).value(i))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ["val", "HLL_INDEX_val", "HLL", "hll"],
+                ["val", "KLL_INDEX_val", "KLL", "kll"],
+                ["val", "MG_INDEX_val", "MG", "mg"],
+                ["__tsid", "KLL_INDEX___tsid", "KLL", "kll"],
+            ]
+        );
     }
 }

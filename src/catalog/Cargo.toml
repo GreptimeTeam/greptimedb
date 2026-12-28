@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 testing = []
-enterprise = []
+enterprise = ["datatypes/enterprise"]
 
 [lints]
 workspace = true
