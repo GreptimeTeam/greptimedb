@@ -29,6 +29,7 @@
 
 //! Implementations of `rate`, `increase` and `delta` functions in PromQL.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -186,8 +187,7 @@ impl<const IS_COUNTER: bool, const IS_RATE: bool> ExtrapolatedRate<IS_COUNTER, I
             .downcast_ref::<Float64Array>()
             .expect("validated by extract_range_dict");
         // A NULL field value means the series has no sample at that timestamp, so the padding
-        // under a null slot must not be read. Skip the per-window null scan when the whole
-        // backing array is null-free, which is the common case.
+        // under a null slot must not be read.
         let has_nulls = value_array.null_count() > 0;
         let all_values = value_array.values();
         let eval_ts = eval_ts_array.values();
@@ -215,6 +215,7 @@ impl<const IS_COUNTER: bool, const IS_RATE: bool> ExtrapolatedRate<IS_COUNTER, I
             None
         };
 
+        let mut samples = NullableWindow::default();
         for index in 0..num_windows {
             let (raw_offset, raw_length) = unpack(keys[index]);
             let offset = raw_offset as usize;
@@ -222,13 +223,7 @@ impl<const IS_COUNTER: bool, const IS_RATE: bool> ExtrapolatedRate<IS_COUNTER, I
 
             let end = offset + length;
             let (first_index, last_index, sample_count) = if has_nulls {
-                match valid_window_bounds(value_array, offset, length) {
-                    Some(bounds) => bounds,
-                    None => {
-                        result_builder.append_null();
-                        continue;
-                    }
-                }
+                samples.advance::<IS_COUNTER>(value_array, offset..end)
             } else {
                 (offset, end.saturating_sub(1), length)
             };
@@ -244,12 +239,7 @@ impl<const IS_COUNTER: bool, const IS_RATE: bool> ExtrapolatedRate<IS_COUNTER, I
             let mut result_value = last_value - first_value;
             if IS_COUNTER {
                 result_value = if has_nulls {
-                    add_counter_resets_between_samples(
-                        result_value,
-                        value_array,
-                        first_index,
-                        last_index,
-                    )
+                    samples.add_resets(result_value, all_values)
                 } else {
                     match &mut reset_index {
                         Some(reset_index) => reset_index.add_resets(result_value, offset, end),
@@ -406,50 +396,67 @@ impl<'a> CounterResetIndex<'a> {
     }
 }
 
-/// Same additions [`add_counter_resets`] performs, over the samples in `[first, last]` instead
-/// of over every slot.
-fn add_counter_resets_between_samples(
-    result: f64,
-    values: &Float64Array,
+/// Non-null samples in a sliding range. Only resets need storage, and only
+/// while both samples of the reset are in the window.
+#[derive(Default)]
+struct NullableWindow {
+    previous: Range<usize>,
     first: usize,
     last: usize,
-) -> f64 {
-    let raw_values = values.values();
-    let mut result = result;
-    let mut previous = raw_values[first];
-    for index in first + 1..=last {
-        if values.is_null(index) {
-            continue;
-        }
-        let current = raw_values[index];
-        if current < previous {
-            result += previous;
-        }
-        previous = current;
-    }
-    result
+    count: usize,
+    /// Pre-reset sample indices. A gap can separate them from the next sample.
+    resets: VecDeque<usize>,
 }
 
-/// Locates the samples inside `[offset, offset + length)`, returning the first and last
-/// non-null index together with the number of non-null slots. Returns `None` when the
-/// window holds no sample.
-fn valid_window_bounds(
-    values: &Float64Array,
-    offset: usize,
-    length: usize,
-) -> Option<(usize, usize, usize)> {
-    let mut first = None;
-    let mut last = 0;
-    let mut count = 0;
-    for index in offset..offset + length {
-        if values.is_null(index) {
-            continue;
+impl NullableWindow {
+    #[inline(always)]
+    fn advance<const IS_COUNTER: bool>(
+        &mut self,
+        values: &Float64Array,
+        window: Range<usize>,
+    ) -> (usize, usize, usize) {
+        let mut scan_from = self.previous.end;
+        if window.start < self.previous.start
+            || window.end < self.previous.end
+            || window.start >= self.previous.end
+        {
+            self.count = 0;
+            self.resets.clear();
+            scan_from = window.start;
+        } else {
+            while self.count > 0 && self.first < window.start {
+                self.count -= 1;
+                self.first += 1;
+                while self.first < self.last && values.is_null(self.first) {
+                    self.first += 1;
+                }
+            }
+            while self.resets.front().is_some_and(|&i| i < window.start) {
+                self.resets.pop_front();
+            }
         }
-        first.get_or_insert(index);
-        last = index;
-        count += 1;
+
+        for i in scan_from..window.end {
+            if values.is_null(i) {
+                continue;
+            }
+            if self.count == 0 {
+                self.first = i;
+            } else if IS_COUNTER && values.value(i) < values.value(self.last) {
+                self.resets.push_back(self.last);
+            }
+            self.last = i;
+            self.count += 1;
+        }
+        self.previous = window;
+        (self.first, self.last, self.count)
     }
-    first.map(|first| (first, last, count))
+
+    fn add_resets(&self, result: f64, values: &[f64]) -> f64 {
+        self.resets
+            .iter()
+            .fold(result, |result, &i| result + values[i])
+    }
 }
 
 fn extract_eval_timestamps(
@@ -560,12 +567,11 @@ mod test {
     }
 
     /// Evaluates `ranges` as one batch and asserts every window is bit-identical to evaluating
-    /// that window on its own, which always takes the direct per-window reduction.
-    fn assert_counter_windows_match_single(values: &[f64], ranges: &[(u32, u32)]) {
+    /// that window on its own, without any state carried over from other windows.
+    fn assert_counter_windows_match_single(values: Arc<Float64Array>, ranges: &[(u32, u32)]) {
         let timestamps = Arc::new(TimestampMillisecondArray::from_iter_values(
             (0..values.len()).map(|i| i as i64 * 30_000 + (i % 5) as i64 * 1_000),
         ));
-        let values = Arc::new(Float64Array::from(values.to_vec()));
         let evaluate = |ranges: &[(u32, u32)]| {
             let eval_ts = Arc::new(TimestampMillisecondArray::from_iter_values(
                 ranges.iter().map(|&(offset, length)| {
@@ -638,7 +644,10 @@ mod test {
             vec![1e16, 1.0, 0.0, 1.0, 2.0],
             vec![f64::INFINITY, 1.0, 0.0, 1.0, 2.0],
         ] {
-            assert_counter_windows_match_single(&values, &[(0, 4), (1, 4)]);
+            assert_counter_windows_match_single(
+                Arc::new(Float64Array::from(values)),
+                &[(0, 4), (1, 4)],
+            );
         }
     }
 
@@ -659,7 +668,41 @@ mod test {
         ranges.extend([(400, 0), (400, 1), (2, 20), (450, 30), (0, 120)]);
         ranges.extend((0..390).rev().step_by(10).map(|i| (i, 120)));
 
-        assert_counter_windows_match_single(&values, &ranges);
+        assert_counter_windows_match_single(Arc::new(Float64Array::from(values)), &ranges);
+    }
+
+    #[test]
+    fn nullable_counter_reset_leaves_with_its_preceding_sample() {
+        let values = values_with_nulls(
+            vec![
+                Some(1e16),
+                None,
+                Some(1.0),
+                None,
+                Some(0.0),
+                Some(1.0),
+                None,
+                None,
+                None,
+                Some(0.5),
+                Some(2.0),
+            ],
+            99.0,
+        );
+        // Both resets straddle gaps. Move the left edge into each gap, then
+        // slide through an all-null window before revisiting earlier samples.
+        let ranges = [
+            (0, 4),
+            (0, 6),
+            (1, 5),
+            (3, 4),
+            (6, 3),
+            (6, 4),
+            (6, 5),
+            (0, 6),
+            (1, 4),
+        ];
+        assert_counter_windows_match_single(values, &ranges);
     }
 
     /// Builds a value array whose null slots keep a distinguishable raw payload, so a
@@ -734,17 +777,20 @@ mod test {
 
     #[test]
     fn increase_corrects_counter_reset_between_samples() {
-        // The sample sequence is 5.0 -> 3.0, one reset. Reading the padding would see
-        // 5.0 -> 100.0 -> 3.0 and charge the correction against the wrong value.
+        // The first reset spans the gap. The next one is between adjacent
+        // samples and must survive the window expanding at both ends.
         let output = nullable_rate_runner::<true, false>(
-            vec![0, 1000, 2000],
-            values_with_nulls(vec![Some(5.0), None, Some(3.0)], 100.0),
-            vec![(0, 3)],
-            vec![2000],
+            vec![0, 1000, 2000, 3000, 4000],
+            values_with_nulls(
+                vec![Some(5.0), None, Some(3.0), Some(1.0), Some(2.0)],
+                100.0,
+            ),
+            vec![(0, 3), (0, 2), (1, 2), (2, 2), (1, 4)],
+            vec![2000, 1000, 2000, 3000, 4000],
             2000,
         );
 
-        assert_eq!(output, vec![Some(3.0)]);
+        assert_eq!(output, vec![Some(3.0), None, None, Some(2.0), Some(2.0)]);
     }
 
     #[test]
