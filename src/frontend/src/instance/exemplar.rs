@@ -174,7 +174,7 @@ impl Instance {
                             .map_err(BoxedError::new)
                             .context(error::ExecuteQuerySnafu)?;
                         let info = table.table_info();
-                        if is_metrics_exemplar_table_name(&info.name) {
+                        if is_exemplar_table_candidate(&info) {
                             tables.insert(info.name.clone(), table);
                         }
                     }
@@ -419,6 +419,23 @@ fn matcher_filter(matcher: &Matcher, tags: &BTreeSet<&str>) -> Expr {
     } else {
         condition
     }
+}
+
+/// Ignores unrelated suffix matches before destination authorization.
+/// Direct destinations and discovered candidates both undergo full validation
+/// before scanning.
+fn is_exemplar_table_candidate(info: &TableInfo) -> bool {
+    is_metrics_exemplar_table_name(&info.name)
+        && [
+            EXEMPLAR_METRIC_COLUMN,
+            greptime_timestamp(),
+            greptime_value(),
+            greptime_exemplar_labels(),
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+        ]
+        .into_iter()
+        .all(|name| info.meta.schema.contains_column(name))
 }
 
 fn exemplar_projection<'a>(

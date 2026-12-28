@@ -7279,13 +7279,13 @@ mod tests {
 
         for invalid_destination in [false, true] {
             let table_name = if invalid_destination {
-                "greptime_physical_table_metrics_exemplar"
+                "physical_metric_metrics_exemplar"
             } else {
                 "source"
             };
             let mut instance = test_instance_with_tables(
                 test_table(1024, table_name)?,
-                test_table(1025, "target")?,
+                test_logical_table(1025, "target")?,
             )
             .await?;
             let recorder = Arc::new(RecordingSlowQueryEventRecorder::default());
@@ -7301,17 +7301,20 @@ mod tests {
                 instance.slow_query_options.enable = enabled;
                 instance.slow_query_options.threshold = threshold;
                 let query =
-                    ExemplarQuery::parse("source".into(), "-0.001", "0.001", "public").unwrap();
+                    ExemplarQuery::parse("target".into(), "-0.001", "0.001", "public").unwrap();
                 let result = instance.query_exemplars(query, QueryContext::arc()).await;
                 if invalid_destination {
-                    assert!(result.is_err());
+                    assert_eq!(
+                        result.unwrap_err().status_code(),
+                        StatusCode::InvalidArguments
+                    );
                 } else {
                     assert!(result.unwrap().is_empty());
                 }
 
                 let queries = std::mem::take(&mut *recorder.queries.lock().unwrap());
                 let expected = if should_record {
-                    vec!["query_exemplars(source, start_ns=-1000000, end_ns=1999999)"]
+                    vec!["query_exemplars(target, start_ns=-1000000, end_ns=1999999)"]
                 } else {
                     vec![]
                 };

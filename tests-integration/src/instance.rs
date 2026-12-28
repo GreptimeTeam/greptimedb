@@ -694,7 +694,10 @@ mod tests {
                 ctx: QueryContextRef,
             ) -> servers::error::Result<()> {
                 assert_eq!(query.bounds, (0, 1_000_999_999));
-                assert!(query.expression.starts_with("metric"));
+                assert!(
+                    query.expression.starts_with("metric")
+                        || query.expression == r#"{__name__=~"metric.*"}"#
+                );
                 assert_eq!(table.catalog, ctx.current_catalog());
                 assert_eq!(table.schema, ctx.current_schema());
                 assert_eq!(table.table, DEFAULT_EXEMPLAR);
@@ -723,14 +726,14 @@ mod tests {
                 _: auth::UserInfoRef,
                 req: auth::PermissionReq,
                 targets: auth::PermissionTableTargets,
-                _current_schema: Option<&str>,
+                current_schema: Option<&str>,
             ) -> auth::error::Result<auth::PermissionResp> {
                 if !matches!(req, auth::PermissionReq::Action(auth::PROMQL_QUERY)) {
                     return Ok(auth::PermissionResp::Allow);
                 }
                 self.0.lock().unwrap().push(targets.clone());
                 let denied = match targets {
-                    auth::PermissionTableTargets::Unresolved => true,
+                    auth::PermissionTableTargets::Unresolved => current_schema != Some("other"),
                     auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|t| {
                         t.schema == "secret" && t.table == "metric"
                             || t.schema == "shared_denied" && t.table == DEFAULT_EXEMPLAR
@@ -755,18 +758,71 @@ mod tests {
             .await;
         let instance = standalone.fe_instance();
         query(instance, "CREATE DATABASE other").await;
-        for schema in ["public", "other"] {
-            create_table(instance, &format!("CREATE TABLE {schema}.{DEFAULT_EXEMPLAR} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')")).await;
+        let create_companion = |table: &str| {
+            format!(
+                "CREATE TABLE {table} (__table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL, greptime_timestamp TIMESTAMP(9) TIME INDEX, greptime_metric STRING, greptime_value DOUBLE, greptime_exemplar_labels JSON2, PRIMARY KEY (__table_id, __tsid, greptime_metric)) WITH ('append_mode'='true', 'primary_key_encoding'='sparse')"
+            )
+        };
+        for table in [DEFAULT_EXEMPLAR, "denied_metrics_exemplar"] {
+            create_table(instance, &create_companion(&format!("public.{table}"))).await;
         }
-        // Exact resolution must skip an unrelated denied table. A missing source
-        // falls back to discovery and must authorize it before scanning either schema.
         create_table(instance, "CREATE TABLE greptime_physical_table (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table'='')").await;
         create_table(instance, "CREATE TABLE metric (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('on_physical_table'='greptime_physical_table')").await;
         create_table(
             instance,
-            "CREATE TABLE denied_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+            "CREATE TABLE other.denied_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
         )
         .await;
+
+        // Exercise both the default permission fallback and an actual companion scan.
+        for has_companion in [false, true] {
+            if has_companion {
+                create_table(
+                    instance,
+                    &create_companion(&format!("other.{DEFAULT_EXEMPLAR}")),
+                )
+                .await;
+            }
+            for (expression, expected_selector) in [
+                (
+                    "metric",
+                    auth::PermissionTableTargets::resolved(vec![auth::PermissionTableTarget::new(
+                        "greptime", "other", "metric",
+                    )]),
+                ),
+                (
+                    r#"{__name__=~"metric.*"}"#,
+                    auth::PermissionTableTargets::Unresolved,
+                ),
+            ] {
+                checker.0.lock().unwrap().clear();
+                let query = Query::parse(expression.into(), "0", "1", "other").unwrap();
+                assert!(
+                    instance
+                        .query_exemplars(query, QueryContext::arc())
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    *checker.0.lock().unwrap(),
+                    vec![
+                        expected_selector,
+                        auth::PermissionTableTargets::resolved(vec![
+                            auth::PermissionTableTarget::new("greptime", "other", DEFAULT_EXEMPLAR),
+                        ]),
+                    ],
+                );
+                let tables = std::mem::take(&mut *hook.tables.lock().unwrap());
+                if has_companion {
+                    assert_eq!(tables, [format!("greptime.other.{DEFAULT_EXEMPLAR}")]);
+                } else {
+                    assert!(tables.is_empty());
+                }
+            }
+        }
+
+        // A missing public source must authorize the denied companion before either scan.
         for expression in [
             r#"metric{__schema__="other"} + absent_metric"#,
             "rate(metric{__schema__=\"public\"}[5m]) + metric{__database__=\"secret\"}",
@@ -805,6 +861,7 @@ mod tests {
                 .is_empty()
         );
         let checks = checker.0.lock().unwrap().clone();
+        assert!(!checks.contains(&auth::PermissionTableTargets::Unresolved));
         for schema in ["public", "other"] {
             for table in ["metric", DEFAULT_EXEMPLAR] {
                 assert!(checks.iter().any(|c| matches!(c, auth::PermissionTableTargets::Resolved(t) if t.iter().any(|t| t.schema == schema && t.table == table))));

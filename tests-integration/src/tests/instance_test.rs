@@ -5870,6 +5870,11 @@ async fn test_exemplar_source_tag_reconciliation() {
         error.output_msg().contains("must be a string tag"),
         "{error}"
     );
+    execute_sql(
+        frontend,
+        "CREATE TABLE app_metrics_exemplar (ts TIMESTAMP TIME INDEX, val DOUBLE)",
+    )
+    .await;
     // Missing sources retain all tags; recreated sources define the exact query's tag projection.
     execute_sql(frontend, "DROP TABLE first").await;
     let missing = frontend
@@ -6623,6 +6628,18 @@ async fn test_exemplar_concurrent_ddl_and_precreated_contract() {
                 .is_err(),
             "{definition}"
         );
+        for expression in ["concurrent", r#"{__name__=~"concurrent.*"}"#] {
+            let query = Query::parse(expression.into(), "0", "1", "public").unwrap();
+            let error = frontend
+                .query_exemplars(query, QueryContext::arc())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.status_code(),
+                StatusCode::InvalidArguments,
+                "{expression}: {definition}: {error:?}"
+            );
+        }
         let after = get_table(frontend, CUSTOM_EXEMPLAR).await.table_info();
         assert_eq!(before, after, "incompatible table must not be altered");
         let source_after = get_table(frontend, "concurrent").await.table_info();
