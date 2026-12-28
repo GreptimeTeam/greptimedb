@@ -466,6 +466,16 @@ lazy_static! {
         prometheus::register(Box::new(metrics.clone())).unwrap();
         metrics
     };
+    /// Decoded SST metadata cache size by kind of entry.
+    pub static ref SST_META_DECODED_BYTES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_bytes",
+        "weight of decoded SST metadata cache entries by kind",
+    );
+    /// Decoded SST metadata cache entries by kind.
+    pub static ref SST_META_DECODED_ENTRIES: common_cache::metrics::CacheSizeMetrics = decoded_meta_metrics(
+        "greptime_mito_sst_meta_decoded_entries",
+        "number of decoded SST metadata cache entries by kind",
+    );
     /// Download bytes counter in the write cache.
     pub static ref WRITE_CACHE_DOWNLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
         "mito_write_cache_download_bytes_total",
@@ -1129,6 +1139,14 @@ pub(crate) fn cache_page_fetch_metrics(
             .with_label_values(&[cache_type, kind])
             .inc_by(value);
     }
+}
+
+fn decoded_meta_metrics(name: &str, help: &str) -> common_cache::metrics::CacheSizeMetrics {
+    let metrics =
+        common_cache::metrics::CacheSizeMetrics::new(prometheus::Opts::new(name, help), &["kind"])
+            .unwrap();
+    prometheus::register(Box::new(metrics.clone())).unwrap();
+    metrics
 }
 
 #[cfg(test)]

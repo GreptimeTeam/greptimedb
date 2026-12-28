@@ -5332,19 +5332,19 @@ async fn build_native_fused_plan_with_provider(
 }
 
 fn find_metric_physical_scan(plan: &LogicalPlan) -> Option<datafusion::logical_expr::TableScan> {
-    match plan {
-        LogicalPlan::Extension(Extension { node }) => node
-            .as_any()
-            .downcast_ref::<FusedSeries>()
-            .and_then(|fused| match fused.inputs().first() {
-                Some(LogicalPlan::TableScan(scan)) => Some(scan.clone()),
-                _ => None,
-            }),
-        _ => plan
+    if let LogicalPlan::Extension(Extension { node }) = plan {
+        let fused = node.as_any().downcast_ref::<FusedSeries>()?;
+        if let Some(LogicalPlan::TableScan(scan)) = fused.inputs().first() {
+            return Some(scan.clone());
+        }
+        return fused
             .inputs()
             .into_iter()
-            .find_map(find_metric_physical_scan),
+            .find_map(find_metric_physical_scan);
     }
+    plan.inputs()
+        .into_iter()
+        .find_map(find_metric_physical_scan)
 }
 
 fn is_fused_series(plan: &LogicalPlan) -> bool {
@@ -16990,6 +16990,69 @@ async fn run_subquery_offset_probe(
     rows
 }
 
+#[tokio::test]
+async fn selector_alternatives_filter_instant_and_range_samples() {
+    // Only host "a" is present. At 10s its value is 2.
+    for query in [
+        r#"on_grid{host="b" or host="c"}"#,
+        r#"on_grid{host="b" or host="c"} @ 0"#,
+        r#"on_grid{host="b" or host="c"}[15s]"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s])"#,
+        r#"sum_over_time(on_grid{host="b" or host="c"}[15s] @ 0)"#,
+        r#"on_grid{host="a", missing="x" or host="b"}"#,
+    ] {
+        let rows = run_subquery_offset_probe(query, 10, 10, 1).await;
+        assert!(rows.is_empty(), "{query} returned {rows:?}");
+    }
+
+    for query in [
+        r#"on_grid{host="b" or host="a"}"#,
+        r#"on_grid{host="a" or host=~"a|b"}"#,
+        r#"on_grid{host="b" or host=~".*"}"#,
+        r#"on_grid{__field__="val", host="a" or __field__="val", host="b"}"#,
+    ] {
+        assert_eq!(
+            run_subquery_offset_probe(query, 10, 10, 1).await,
+            vec![(10_000, 2.0)],
+            "{query}"
+        );
+    }
+
+    let query = r#"on_grid{host="b" or host="a"}[15s]"#;
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(0, 1.0), (10_000, 2.0)]
+    );
+}
+
+#[tokio::test]
+async fn absent_does_not_publish_branch_local_labels() {
+    let query = r#"absent(on_grid{host="b" or host="c"})"#;
+    let plan = plan_subquery_offset_probe(query, 10, 10, 1).await.unwrap();
+    assert!(!plan.schema().has_column_with_unqualified_name("host"));
+    assert_eq!(
+        run_subquery_offset_probe(query, 10, 10, 1).await,
+        vec![(10_000, 1.0)]
+    );
+}
+
+#[tokio::test]
+async fn selector_alternatives_must_agree_on_the_scan() {
+    for query in [
+        r#"on_grid{__field__="val", host="a" or host="b"}"#,
+        r#"on_grid{__schema__="public", host="a" or host="b"}"#,
+        r#"{__name__="on_grid" or __name__="off_grid"}"#,
+    ] {
+        let error = plan_subquery_offset_probe(query, 10, 10, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::promql::error::Error::UnsupportedExpr { .. }),
+            "{query}: {error}"
+        );
+    }
+}
+
 /// Subquery windows that `subquery.sql` and `subquery_at_modifier.sql` do not pin.
 #[tokio::test]
 async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
@@ -22761,6 +22824,190 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
         "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
         plan.display_indent()
     );
+}
+
+/// The region hint reads the plan the native planner emits for a bare instant selector: a `Row`
+/// root with the planner's time predicate, and for a grouped single instant under the planner's
+/// regional `Partial` aggregate. A multi-point evaluation keeps no row selector.
+#[tokio::test]
+async fn native_instant_region_scan_hint_sets_last_row_for_the_planned_scan() {
+    use crate::dummy_catalog::DummyTableProvider;
+    use crate::optimizer::scan_hint::ScanHintRule;
+    use crate::optimizer::test_util::mock_table_provider;
+    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion_optimizer::{OptimizerContext, OptimizerRule};
+    use store_api::storage::{RegionId, TimeSeriesRowSelector};
+
+    let provider = || {
+        build_one_native_table(
+            MemoryCatalogManager::with_default_setup(),
+            vec![
+                ColumnSchema::new("k0", ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new("v0", ConcreteDataType::float64_datatype(), true),
+            ],
+            vec![0],
+            vec![2],
+            NATIVE_ENGINE,
+        )
+    };
+    let to_region = |plan: LogicalPlan, provider: Arc<DummyTableProvider>| {
+        plan.transform_down(|node| match node {
+            LogicalPlan::TableScan(mut scan) => {
+                scan.source = Arc::new(DefaultTableSource::new(provider.clone()));
+                Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+            }
+            node => Ok(Transformed::no(node)),
+        })
+        .unwrap()
+        .data
+    };
+    let hinted_request = |plan: &LogicalPlan| {
+        find_metric_physical_scan(plan)
+            .expect("scan")
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .expect("region source")
+            .table_provider
+            .downcast_ref::<DummyTableProvider>()
+            .expect("region provider")
+            .scan_request()
+    };
+    let instant_stmt = |query: &str| {
+        let mut stmt = build_eval_stmt(query);
+        stmt.end = stmt.start;
+        stmt
+    };
+    for (label, stmt, grouped, single_point) in [
+        ("instant", instant_stmt("some_metric"), false, true),
+        ("range", build_eval_stmt("some_metric"), false, false),
+        (
+            "grouped sum by instant",
+            instant_stmt("sum by (k0) (some_metric)"),
+            true,
+            true,
+        ),
+        (
+            "grouped avg without instant",
+            instant_stmt("avg without (k0) (some_metric)"),
+            true,
+            true,
+        ),
+        (
+            "grouped range",
+            build_eval_stmt("sum by (k0) (some_metric)"),
+            true,
+            false,
+        ),
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider(),
+            &stmt,
+            &build_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .expect("native plan");
+        let final_split = find_final_split(&plan);
+        assert_eq!(
+            grouped,
+            final_split.is_some(),
+            "{label}: the planner placement is preserved: {}",
+            plan.display_indent()
+        );
+        let series = match final_split {
+            Some(final_node) => {
+                let partial = partial_below(final_node)
+                    .unwrap_or_else(|| panic!("{label}: final split without a partial producer"));
+                assert!(
+                    matches!(
+                        partial.format(),
+                        promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    ),
+                    "{label}: the partial producer exports aggregate state"
+                );
+                assert!(
+                    matches!(partial.children(), [LogicalPlan::TableScan(_)]),
+                    "{label}: the partial producer reads the planned scan"
+                );
+                partial
+            }
+            None => find_fused_series(&plan).expect("fused selector"),
+        };
+        let op = if grouped {
+            let NativeExpr::Aggregate { input, op } = &series.tree().root().expr else {
+                panic!(
+                    "{label}: partial producer root is not an aggregate: {}",
+                    series.tree()
+                );
+            };
+            assert_eq!(AggregateStage::Partial, op.stage, "{label}");
+            let NativeExpr::Instant {
+                input: selector,
+                op,
+            } = &input.expr
+            else {
+                panic!(
+                    "{label}: partial aggregate does not read an instant selector: {}",
+                    series.tree()
+                );
+            };
+            assert!(
+                matches!(&selector.expr, NativeExpr::Input(_)),
+                "{label}: the instant selector reads the scan input: {}",
+                series.tree()
+            );
+            op
+        } else {
+            let NativeExpr::Instant { op, .. } = &series.tree().root().expr else {
+                panic!("{label}: not an instant selector");
+            };
+            op
+        };
+        assert_eq!(
+            if grouped {
+                promql::native::plan::InstantValue::Sample
+            } else {
+                promql::native::plan::InstantValue::Row
+            },
+            op.value,
+            "{label}"
+        );
+        assert_eq!(
+            single_point,
+            series.binding().grid.spec().len == 1,
+            "{label}"
+        );
+        if single_point {
+            let time = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+            assert_eq!(
+                vec![col("ts").gt(time(-1000)).and(col("ts").lt_eq(time(0)))],
+                find_metric_physical_scan(&plan).expect("scan").filters,
+                "{label}"
+            );
+        }
+        let region = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let rewritten = ScanHintRule
+            .rewrite(
+                to_region(plan, region.clone()),
+                &OptimizerContext::default(),
+            )
+            .unwrap()
+            .data;
+        let expected = single_point.then_some(TimeSeriesRowSelector::LastRow { after_merge: true });
+        assert_eq!(
+            expected,
+            hinted_request(&rewritten).series_row_selector,
+            "{label}"
+        );
+        assert_eq!(None, region.scan_request().series_row_selector, "{label}");
+    }
 }
 
 /// The distributed frontend state with a one-region route for the fixture's physical table, so the

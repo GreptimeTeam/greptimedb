@@ -1788,7 +1788,6 @@ impl ErrorExt for Error {
             | InvalidScanIndex { .. }
             | InvalidMeta { .. }
             | InvalidRequest { .. }
-            | PartitionExprVersionMismatch { .. }
             | FillDefault { .. }
             | ConvertColumnDataType { .. }
             | ColumnNotFound { .. }
@@ -1806,6 +1805,8 @@ impl ErrorExt for Error {
             | SerializePartitionExpr { .. }
             | InvalidSourceAndTargetRegion { .. } => StatusCode::InvalidArguments,
 
+            // A write routed by a partition rule that changed, e.g. during repartition.
+            PartitionExprVersionMismatch { .. } => StatusCode::RequestOutdated,
             IncrementalQueryStale { .. } | SnapshotFenceStale { .. } => StatusCode::RequestOutdated,
 
             SequenceRangeUnsupported { .. } => StatusCode::Unsupported,
@@ -1813,8 +1814,6 @@ impl ErrorExt for Error {
             RegionSequenceDomainBroken { .. }
             | RegionMetadataNotFound { .. }
             | Join { .. }
-            | WorkerStopped { .. }
-            | EngineStopped { .. }
             | Recv { .. }
             | DecodeWal { .. }
             | WalDistributionStopped { .. }
@@ -1860,6 +1859,8 @@ impl ErrorExt for Error {
             StaleCompactionExecution { .. } => StatusCode::Cancelled,
             RegionTruncated { .. } => StatusCode::Cancelled,
             RejectWrite { .. } | RejectWriteInStaging { .. } => StatusCode::StorageUnavailable,
+            // The engine is shutting down; the region serves again once it reopens.
+            WorkerStopped { .. } | EngineStopped { .. } => StatusCode::StorageUnavailable,
             CompactRegion { source, .. } => source.status_code(),
             EditRegion { source, .. } | EndStaging { source, .. } => source.status_code(),
             CompatReader { .. } => StatusCode::Unexpected,
@@ -1987,6 +1988,8 @@ impl ErrorExt for Error {
             } => RetryHint::RetryAfterRouteRefresh,
             ReadParquet { .. }
             | WriteParquet { .. }
+            | WorkerStopped { .. }
+            | EngineStopped { .. }
             | RejectWrite { .. }
             | Download { .. }
             | Upload { .. }
@@ -2096,7 +2099,7 @@ mod tests {
             expected_version: 2u64,
         }
         .build();
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
 
@@ -2152,6 +2155,16 @@ mod tests {
                 RegionTruncatedSnafu { region_id }.build(),
                 StatusCode::Cancelled,
                 RetryHint::NonRetryable,
+            ),
+            (
+                WorkerStoppedSnafu { id: 0u32 }.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
+            ),
+            (
+                EngineStoppedSnafu.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
             ),
         ] {
             assert_eq!(error.status_code(), status);

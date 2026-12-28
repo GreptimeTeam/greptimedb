@@ -66,8 +66,13 @@ and TSID first, then non-null labels in label-name order.
 
 ## Read path
 
-`MitoEngine::handle_query` (`engine.rs`) → `read/scan_region.rs` takes an
-immutable `Version` (`region/version.rs`) → scans memtables and Parquet SSTs
+`MitoEngine::handle_query` → `MitoEngine::read_snapshot` (`engine.rs`) pins
+the region version and samples its role under the version read lock.
+`RegionReadSnapshot::scan_region` checks the request's replica requirement
+against that role. Callers that check the role before collecting statistics
+or scanning must use the same snapshot for that operation.
+
+`read/scan_region.rs` scans memtables and Parquet SSTs
 (`sst/parquet.rs`) → merges (`read/`) and dedups by sequence → projected,
 filtered `RecordBatch` stream.
 
@@ -220,6 +225,12 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
+- Files imported by a repartition take a sequence reserved below the newer rows of the target,
+  so those rows win dedup. A new region reserves it at creation, a reused region each time it
+  enters staging, so rows it took in a staging that a restart ended are below it. Files the
+  region already has keep their sequence. A region with `preserve_row_sequence` gives imported
+  files its next sequence instead: an exact sequence scan that continues from a checkpoint
+  taken before the import must still read them.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
   its actions stay in memory (`manifest/manager.rs`) and are committed once, as the
   next version, when staging ends (`MitoRegion::end_staging_locked`).
