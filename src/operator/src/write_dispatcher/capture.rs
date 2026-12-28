@@ -40,8 +40,10 @@ use session::write_progress::WriteProgress;
 use snafu::{IntoError, ResultExt};
 use store_api::storage::RegionId;
 
-use super::{WriteAttribution, WriteDispatcher, get_peer, resolve_peers, split_request};
-use crate::write_request::{write_region_id, write_row_count};
+use crate::write_dispatcher::{
+    WriteAttribution, WriteDispatcher, get_peer, resolve_peers, split_request,
+};
+use crate::write_request;
 
 /// One original region attempt and its first-round outcome.
 ///
@@ -295,7 +297,7 @@ impl WriteDispatcher {
         let regions = envelopes
             .iter()
             .flat_map(|(_, requests)| requests)
-            .map(write_region_id)
+            .map(write_request::write_region_id)
             .collect::<Result<Vec<_>>>()?;
         let peers = resolve_peers(&self.partition_manager, &regions)
             .await
@@ -307,7 +309,7 @@ impl WriteDispatcher {
         for (header, requests) in envelopes {
             let mut indices = Vec::with_capacity(requests.len());
             for mut request in requests {
-                let region_id = write_region_id(&request)?;
+                let region_id = write_request::write_region_id(&request)?;
                 let peer = get_peer(&peers, region_id)?;
                 if is_row_write(&request) {
                     api::region::set_accept_partial_result(request.header.get_or_insert_default());
@@ -419,7 +421,7 @@ fn capture_attribution(
     progress: Option<Arc<WriteProgress>>,
 ) -> WriteAttribution {
     if is_row_write(request) {
-        WriteAttribution::new(write_row_count(request), progress)
+        WriteAttribution::new(write_request::write_row_count(request), progress)
     } else {
         WriteAttribution::default()
     }
@@ -550,7 +552,7 @@ impl FirstRoundCapture {
             .all(|&index| is_row_write(&attempts[index].request));
         let expected = indices
             .iter()
-            .map(|&index| write_row_count(&attempts[index].request))
+            .map(|&index| write_request::write_row_count(&attempts[index].request))
             .sum::<usize>();
         if !single && !(row_accounted && response.affected_rows == expected) {
             // Keep the aggregate acknowledgement without guessing per-entry progress.
@@ -574,7 +576,7 @@ impl FirstRoundCapture {
             let acknowledged = if single {
                 response.affected_rows
             } else {
-                write_row_count(&attempt.request)
+                write_request::write_row_count(&attempt.request)
             };
             self.record_applied(attempt, acknowledged);
         }
@@ -586,7 +588,7 @@ impl FirstRoundCapture {
     }
 
     fn record_applied(&mut self, attempt: &PreparedAttempt, acknowledged: usize) {
-        let expected = write_row_count(&attempt.request);
+        let expected = write_request::write_row_count(&attempt.request);
         let error = if is_row_write(&attempt.request) && acknowledged > expected {
             // A single-entry response identifies the applied write even if its count is impossible.
             Some(
@@ -647,12 +649,12 @@ impl FirstRoundCapture {
                 .all(|&slot| is_row_write(&attempts[indices[slot]].request));
             let expected = successful
                 .iter()
-                .map(|&slot| write_row_count(&attempts[indices[slot]].request))
+                .map(|&slot| write_request::write_row_count(&attempts[indices[slot]].request))
                 .sum::<usize>();
             if row_accounted && affected_rows == expected {
                 for slot in &successful {
                     let attempt = &attempts[indices[*slot]];
-                    self.record_applied(attempt, write_row_count(&attempt.request));
+                    self.record_applied(attempt, write_request::write_row_count(&attempt.request));
                 }
             } else {
                 let successful_indices = successful
