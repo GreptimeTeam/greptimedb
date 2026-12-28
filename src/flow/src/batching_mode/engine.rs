@@ -36,6 +36,7 @@ use common_time::TimeToLive;
 use datafusion_common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_expr::LogicalPlan;
 use datatypes::prelude::ConcreteDataType;
+use prometheus::IntGauge;
 use query::QueryEngineRef;
 use session::context::QueryContext;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -78,10 +79,23 @@ pub struct BatchingEngine {
     execution_factory: Option<Arc<dyn crate::BatchingExecutionFactory>>,
 }
 
-#[derive(Default)]
 struct FlowRuntimeRegistry {
     tasks: BTreeMap<FlowId, BatchingTask>,
     shutdown_txs: BTreeMap<FlowId, oneshot::Sender<()>>,
+    /// Set to the number of registered tasks. `METRIC_FLOW_TASK_COUNT` outside
+    /// tests, which replace it because the global gauge is shared across the
+    /// engines of concurrently running tests.
+    task_count: IntGauge,
+}
+
+impl Default for FlowRuntimeRegistry {
+    fn default() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            shutdown_txs: BTreeMap::new(),
+            task_count: METRIC_FLOW_TASK_COUNT.clone(),
+        }
+    }
 }
 
 impl FlowRuntimeRegistry {
@@ -95,14 +109,14 @@ impl FlowRuntimeRegistry {
             self.tasks.insert(flow_id, task),
             self.shutdown_txs.insert(flow_id, shutdown_tx),
         );
-        METRIC_FLOW_TASK_COUNT.set(self.tasks.len() as i64);
+        self.task_count.set(self.tasks.len() as i64);
         replaced
     }
 
     fn remove(&mut self, flow_id: FlowId) -> Option<(BatchingTask, Option<oneshot::Sender<()>>)> {
         let task = self.tasks.remove(&flow_id)?;
         let shutdown_tx = self.shutdown_txs.remove(&flow_id);
-        METRIC_FLOW_TASK_COUNT.set(self.tasks.len() as i64);
+        self.task_count.set(self.tasks.len() as i64);
         Some((task, shutdown_tx))
     }
 
@@ -2182,9 +2196,11 @@ GROUP BY l.number, time_window
     #[tokio::test]
     async fn test_flow_task_count_follows_registered_tasks() {
         let engine = new_test_engine().await;
+        let task_count = IntGauge::new("test_flow_task_count", "test").unwrap();
+        engine.runtime.write().await.task_count = task_count.clone();
         let (task, shutdown_tx) = new_test_task(42).await;
         engine.runtime.write().await.insert(42, task, shutdown_tx);
-        assert_eq!(1, METRIC_FLOW_TASK_COUNT.get());
+        assert_eq!(1, task_count.get());
 
         let (replacement, shutdown_tx) = new_test_task(42).await;
         let _ = engine
@@ -2192,10 +2208,10 @@ GROUP BY l.number, time_window
             .write()
             .await
             .insert(42, replacement, shutdown_tx);
-        assert_eq!(1, METRIC_FLOW_TASK_COUNT.get());
+        assert_eq!(1, task_count.get());
 
         engine.remove_flow_inner(42).await.unwrap();
-        assert_eq!(0, METRIC_FLOW_TASK_COUNT.get());
+        assert_eq!(0, task_count.get());
     }
 
     #[tokio::test]
