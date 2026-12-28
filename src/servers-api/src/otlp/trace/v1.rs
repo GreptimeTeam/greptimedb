@@ -160,37 +160,33 @@ pub struct TraceBatchSchema {
 }
 
 impl TraceBatchSchema {
-    /// Records a scalar value type and the row where the column is present.
-    fn observe_value_type(&mut self, name: &str, row_index: usize, value_type: ColumnDataType) {
-        let column = self.columns.entry(name.to_string()).or_default();
+    /// Records a dynamic column's presence, its optional value type and any binary kind.
+    fn observe_column(
+        &mut self,
+        name: &str,
+        row_index: usize,
+        value_type: Option<ColumnDataType>,
+        binary_type: Option<TraceBinaryType>,
+    ) {
+        let column = match self.columns.get_mut(name) {
+            Some(column) => column,
+            None => self.columns.entry(name.to_string()).or_default(),
+        };
         column.observe_row(row_index);
-        if !column.value_types.contains(&value_type) {
+        if let Some(value_type) = value_type
+            && !column.value_types.contains(&value_type)
+        {
             column.value_types.push(value_type);
         }
-    }
-
-    /// Records the logical kind of a binary protobuf value for one row.
-    fn observe_binary_type(&mut self, name: &str, row_index: usize, binary_type: TraceBinaryType) {
-        let column = self.columns.entry(name.to_string()).or_default();
-        column.observe_row(row_index);
-        if !column.value_types.contains(&ColumnDataType::Binary) {
-            column.value_types.push(ColumnDataType::Binary);
+        if let Some(binary_type) = binary_type {
+            if let Some((last_row_index, last_type)) = column.binary_types.last_mut()
+                && *last_row_index == row_index
+            {
+                *last_type = binary_type;
+            } else {
+                column.binary_types.push((row_index, binary_type));
+            }
         }
-        if let Some((last_row_index, last_type)) = column.binary_types.last_mut()
-            && *last_row_index == row_index
-        {
-            *last_type = binary_type;
-        } else {
-            column.binary_types.push((row_index, binary_type));
-        }
-    }
-
-    /// Records a sparse column occurrence that has no dynamic value type.
-    fn observe_present_column(&mut self, name: &str, row_index: usize) {
-        self.columns
-            .entry(name.to_string())
-            .or_default()
-            .observe_row(row_index);
     }
 
     /// Returns the distinct value types in first-seen order for a column.
@@ -416,11 +412,11 @@ fn write_span_to_row_inner(
 
     if let Some(service_name) = span.service_name {
         if let Some(batch_schema) = batch_schema.as_deref_mut() {
-            batch_schema.observe_present_column(SERVICE_NAME_COLUMN, row_index);
+            batch_schema.observe_column(SERVICE_NAME_COLUMN, row_index, None, None);
         }
         row_writer::write_tags(
             writer,
-            std::iter::once((SERVICE_NAME_COLUMN.to_string(), service_name)),
+            std::iter::once((SERVICE_NAME_COLUMN, service_name)),
             &mut row,
         )?;
     }
@@ -543,14 +539,14 @@ fn write_attributes_with_schema(
     row_index: usize,
     mut batch_schema: Option<&mut TraceBatchSchema>,
 ) -> Result<()> {
+    let mut name = String::new();
     for KeyValue { key, value, .. } in attributes {
         if skipped_attribute(prefix, &key) {
             continue;
         }
         write_attribute_with_schema(
             writer,
-            prefix,
-            &key,
+            attribute_name(&mut name, prefix, &key),
             value.and_then(|v| v.value),
             row,
             row_index,
@@ -573,14 +569,14 @@ fn write_shared_attributes_with_schema(
     row_index: usize,
     mut batch_schema: Option<&mut TraceBatchSchema>,
 ) -> Result<()> {
+    let mut name = String::new();
     for attr in attributes.get_ref() {
         if skipped_attribute(prefix, &attr.key) {
             continue;
         }
         write_attribute_with_schema(
             writer,
-            prefix,
-            &attr.key,
+            attribute_name(&mut name, prefix, &attr.key),
             attr.value.as_ref().and_then(|v| v.value.clone()),
             row,
             row_index,
@@ -591,108 +587,57 @@ fn write_shared_attributes_with_schema(
     Ok(())
 }
 
+/// Reuse the name buffer for all attributes in a set. Only new columns keep a copy.
+fn attribute_name<'a>(name: &'a mut String, prefix: &str, key: &str) -> &'a str {
+    name.clear();
+    name.reserve(prefix.len() + 1 + key.len());
+    name.push_str(prefix);
+    name.push('.');
+    name.push_str(key);
+    name
+}
+
 /// Writes one flattened attribute without coercion and optionally records its actual type.
 fn write_attribute_with_schema(
     writer: &mut TableData,
-    prefix: &str,
-    key_suffix: &str,
+    key: &str,
     value: Option<OtlpValue>,
     row: &mut Vec<Value>,
     row_index: usize,
     batch_schema: Option<&mut TraceBatchSchema>,
 ) {
-    let key = format!("{}.{}", prefix, key_suffix);
-    match value {
+    let (datatype, value, binary_type) = match value {
         Some(OtlpValue::StringValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_value_type(&key, row_index, ColumnDataType::String);
-            }
-            // Keep the raw request value here. Mixed trace types are reconciled later
-            // in the frontend once we can also see the existing table schema.
-            writer.write_field_unchecked(
-                &key,
-                ColumnDataType::String,
-                Some(ValueData::StringValue(v)),
-                row,
-            );
+            (ColumnDataType::String, ValueData::StringValue(v), None)
         }
-        Some(OtlpValue::BoolValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_value_type(&key, row_index, ColumnDataType::Boolean);
-            }
-            // Do not coerce or promote types while building the request-local rows.
-            writer.write_field_unchecked(
-                &key,
-                ColumnDataType::Boolean,
-                Some(ValueData::BoolValue(v)),
-                row,
-            );
-        }
-        Some(OtlpValue::IntValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_value_type(&key, row_index, ColumnDataType::Int64);
-            }
-            // Preserving the original value avoids order-dependent behavior inside one batch.
-            writer.write_field_unchecked(
-                &key,
-                ColumnDataType::Int64,
-                Some(ValueData::I64Value(v)),
-                row,
-            );
-        }
-        Some(OtlpValue::DoubleValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_value_type(&key, row_index, ColumnDataType::Float64);
-            }
-            writer.write_field_unchecked(
-                &key,
-                ColumnDataType::Float64,
-                Some(ValueData::F64Value(v)),
-                row,
-            );
-        }
-        Some(OtlpValue::ArrayValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_binary_type(&key, row_index, TraceBinaryType::Json);
-            }
-            writer.write_column_unchecked(
-                row_writer::build_json_column_schema(key),
-                Some(ValueData::BinaryValue(
-                    any_value_to_jsonb(OtlpValue::ArrayValue(v)).to_vec(),
-                )),
-                row,
-            );
-        }
-        Some(OtlpValue::KvlistValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_binary_type(&key, row_index, TraceBinaryType::Json);
-            }
-            writer.write_column_unchecked(
-                row_writer::build_json_column_schema(key),
-                Some(ValueData::BinaryValue(
-                    any_value_to_jsonb(OtlpValue::KvlistValue(v)).to_vec(),
-                )),
-                row,
-            );
-        }
-        Some(OtlpValue::BytesValue(v)) => {
-            if let Some(batch_schema) = batch_schema {
-                batch_schema.observe_binary_type(&key, row_index, TraceBinaryType::Binary);
-            }
-            writer.write_field_unchecked(
-                key,
-                ColumnDataType::Binary,
-                Some(ValueData::BinaryValue(v)),
-                row,
-            );
-        }
-        // `StringValueStrindex` is profiling-signal-only and references the
-        // Profiling `ProfilesDictionary.string_table`, which is unavailable to
-        // traces. Per the OTLP spec, non-Profiling receivers must treat it as a
-        // non-fatal issue and process the value as if it were absent. Like the
-        // `None` arm, no field is written for the attribute.
-        Some(OtlpValue::StringValueStrindex(_)) => {}
-        None => {}
+        Some(OtlpValue::BoolValue(v)) => (ColumnDataType::Boolean, ValueData::BoolValue(v), None),
+        Some(OtlpValue::IntValue(v)) => (ColumnDataType::Int64, ValueData::I64Value(v), None),
+        Some(OtlpValue::DoubleValue(v)) => (ColumnDataType::Float64, ValueData::F64Value(v), None),
+        Some(v @ (OtlpValue::ArrayValue(_) | OtlpValue::KvlistValue(_))) => (
+            ColumnDataType::Binary,
+            ValueData::BinaryValue(any_value_to_jsonb(v).to_vec()),
+            Some(TraceBinaryType::Json),
+        ),
+        Some(OtlpValue::BytesValue(v)) => (
+            ColumnDataType::Binary,
+            ValueData::BinaryValue(v),
+            Some(TraceBinaryType::Binary),
+        ),
+        // Profiling-only string indices have no dictionary in a trace request.
+        Some(OtlpValue::StringValueStrindex(_)) | None => return,
+    };
+
+    // Keep the first schema, but preserve each raw value and its actual type for
+    // frontend reconciliation, including later writes to the same row.
+    if let Some(batch_schema) = batch_schema {
+        batch_schema.observe_column(key, row_index, Some(datatype), binary_type);
+    }
+    if let Some(index) = writer.column_index(key) {
+        row[index].value_data = Some(value);
+    } else if binary_type == Some(TraceBinaryType::Json) {
+        writer.write_column_unchecked(row_writer::build_json_column_schema(key), Some(value), row);
+    } else {
+        writer.write_field_unchecked(key, datatype, Some(value), row);
     }
 }
 
@@ -913,6 +858,55 @@ mod tests {
             retry_column.binary_types,
             [(0, TraceBinaryType::Binary), (1, TraceBinaryType::Json)]
         );
+    }
+
+    #[test]
+    fn test_repeated_attributes_preserve_first_schema_and_last_value() {
+        let mut first = make_span("svc", "trace", "one");
+        first.span_attributes = Attributes::from(vec![
+            make_kv("long.attribute", OtlpValue::IntValue(1)),
+            make_kv("k", OtlpValue::StringValue("first".into())),
+            make_kv("k", OtlpValue::ArrayValue(ArrayValue::default())),
+            make_kv("k", OtlpValue::BytesValue(vec![1, 2])),
+        ]);
+        let mut second = make_span("svc", "trace", "two");
+        second.scope_attributes =
+            Attributes::from(vec![make_kv("k", OtlpValue::BoolValue(true))]).into();
+        second.span_attributes = Attributes::from(vec![make_kv("k", OtlpValue::DoubleValue(3.5))]);
+
+        let (table, batch) = v1_to_main_table_data_with_schema(vec![first, second]).unwrap();
+        let index = table.column_index("span_attributes.k").unwrap();
+        let scope = table.column_index("scope_attributes.k").unwrap();
+        let (schema, rows) = table.into_schema_and_rows();
+        assert_eq!(schema[index].datatype(), ColumnDataType::String);
+        assert_eq!(
+            rows[0].values[index].value_data,
+            Some(ValueData::BinaryValue(vec![1, 2]))
+        );
+        assert_eq!(
+            rows[1].values[index].value_data,
+            Some(ValueData::F64Value(3.5))
+        );
+        assert_eq!(
+            rows[1].values[scope].value_data,
+            Some(ValueData::BoolValue(true))
+        );
+        assert_eq!(
+            batch.value_types("span_attributes.k").unwrap(),
+            [
+                ColumnDataType::String,
+                ColumnDataType::Binary,
+                ColumnDataType::Float64
+            ]
+        );
+        let retry = batch.into_retry_columns();
+        assert_eq!(retry["span_attributes.k"].present_rows, [0, 1]);
+        assert_eq!(
+            retry["span_attributes.k"].binary_types,
+            [(0, TraceBinaryType::Binary)]
+        );
+        assert_eq!(retry["scope_attributes.k"].present_rows, [1]);
+        assert_eq!(retry["span_attributes.long.attribute"].present_rows, [0]);
     }
 
     #[test]
