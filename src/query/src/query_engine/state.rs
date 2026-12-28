@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -37,8 +36,7 @@ use datafusion::error::Result as DfResult;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{QueryPlanner, SessionConfig, SessionContext, SessionState};
 use datafusion::execution::memory_pool::{
-    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
-    TrackConsumersPool,
+    FairSpillPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -103,10 +101,12 @@ use crate::options::{
 use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
 use crate::promql::planner::native::native_promql_requested;
 use crate::query_engine::DefaultSerializer;
+use crate::query_engine::greedy_pool::StockedGreedyPool;
 use crate::query_engine::options::QueryOptions;
 use crate::query_engine::runtime::{
     DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider, QueryRuntimeProviderRef,
 };
+use crate::query_engine::tracked_pool::ShardedTrackConsumersPool;
 use crate::range_select::planner::RangeSelectPlanner;
 use crate::region_query::RegionQueryHandlerRef;
 
@@ -975,15 +975,15 @@ pub(crate) fn bounded_memory_pool(
     limit: usize,
     policy: QueryMemoryPoolPolicy,
 ) -> Arc<dyn MemoryPool> {
-    // `POOL_TOP_CONSUMERS` is non-zero; `MIN` keeps this panic-free.
-    let top_n = NonZeroUsize::new(POOL_TOP_CONSUMERS).unwrap_or(NonZeroUsize::MIN);
     match policy {
-        QueryMemoryPoolPolicy::Greedy => {
-            Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(limit), top_n))
-        }
-        QueryMemoryPoolPolicy::Fair => {
-            Arc::new(TrackConsumersPool::new(FairSpillPool::new(limit), top_n))
-        }
+        QueryMemoryPoolPolicy::Greedy => Arc::new(ShardedTrackConsumersPool::new(
+            StockedGreedyPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
+        QueryMemoryPoolPolicy::Fair => Arc::new(ShardedTrackConsumersPool::new(
+            FairSpillPool::new(limit),
+            POOL_TOP_CONSUMERS,
+        )),
     }
 }
 
@@ -1015,7 +1015,7 @@ pub(crate) fn bounded_memory_pool(
 /// In both policies only [`MemoryPool::try_grow`] is enforced, because that is
 /// the only place DataFusion consults the pool before allocating. The infallible
 /// [`MemoryPool::grow`] is forwarded to both pools without any check or rollback
-/// (`GreedyMemoryPool::grow` and `FairSpillPool::grow` both add unconditionally),
+/// (`StockedGreedyPool::grow` and `FairSpillPool::grow` both add unconditionally),
 /// so it is charged but never rejected: the budget bounds tracked,
 /// spill-checkable reservations, not process RSS.
 ///
@@ -2223,7 +2223,7 @@ mod tests {
 
     #[test]
     fn nested_memory_pool_with_unbounded_node_pool_enforces_only_the_flow_budget() {
-        // `query.memory_pool_size = 0` leaves the engine on DataFusion's
+        // `query.memory_pool_size = 0` leaves the engine on an
         // unbounded pool; the wrapper must then enforce nothing at node level
         // while still accounting every byte there.
         let node: Arc<dyn MemoryPool> =
@@ -2449,6 +2449,11 @@ mod tests {
             baseline + 120,
             "the granted 120 bytes are published"
         );
+        let exported = prometheus::gather()
+            .iter()
+            .find(|family| family.name() == "greptime_query_memory_pool_usage_bytes")
+            .map(|family| family.get_metric()[0].get_gauge().value());
+        assert_eq!(exported, Some((baseline + 120) as f64));
 
         reservation.try_grow(0).expect("a no-op reserves nothing");
         reservation
