@@ -68,17 +68,14 @@ FROM json2_query_respect_type_hint LIMIT 1;
 EXPLAIN SELECT j.a::STRING, json_get(j, 'a')::STRING
 FROM json2_query_respect_type_hint;
 
--- A STRING cast on a STRING-hinted path reads the path directly.
--- SQLNESS REPLACE (peers.*) REDACTED
-EXPLAIN SELECT j.b::STRING, json_get(j, 'b')::STRING
-FROM json2_query_respect_type_hint;
-
--- json_get reads strings as Utf8View, so a string CAST or arrow_cast over a
--- hinted path yields the same type as over an unhinted one.
-SELECT arrow_typeof(j.b::STRING) AS cast_type,
-       arrow_typeof(arrow_cast(j.b, 'Utf8')) AS arrow_cast_type,
-       arrow_typeof(arrow_cast(json_get(j, 'unhinted'), 'Utf8')) AS unhinted_arrow_cast_type
-FROM json2_query_respect_type_hint LIMIT 1;
+-- A string cast on a STRING-hinted path keeps the type it names, also
+-- inside an enclosing function.
+SELECT arrow_cast(j.b, 'Utf8') AS utf8_cast,
+       arrow_cast(j.b, 'LargeUtf8') AS large_utf8_cast,
+       octet_length(arrow_cast(j.b, 'LargeUtf8')) AS large_utf8_len,
+       arrow_typeof(j.b::STRING) AS cast_type
+FROM json2_query_respect_type_hint
+ORDER BY ts;
 
 -- An explicit CAST changes the expression result type.
 SELECT
