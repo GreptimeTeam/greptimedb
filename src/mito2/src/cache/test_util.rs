@@ -446,7 +446,7 @@ impl RemoteCache for InMemoryRemoteCache {
         slice: &CacheSlice,
     ) -> Option<BoxBytesStream> {
         self.read(obj, slice)
-            .map(|bytes| futures::stream::once(async move { bytes }).boxed())
+            .map(|bytes| futures::stream::once(async move { Ok(bytes) }).boxed())
     }
 
     async fn put(&self, obj: &CacheObject<'_>, slice: &CacheSlice, value: Bytes) {

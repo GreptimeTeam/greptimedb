@@ -23,6 +23,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use futures::stream::BoxStream;
 use store_api::storage::RegionId;
@@ -96,7 +97,7 @@ pub enum WriteFrame {
 pub type BoxWriteFrameStream = BoxStream<'static, WriteFrame>;
 
 /// Stream of bytes returned by [RemoteCache::get_stream].
-pub type BoxBytesStream = BoxStream<'static, Bytes>;
+pub type BoxBytesStream = BoxStream<'static, Result<Bytes, BoxedError>>;
 
 /// Optional shared cache.
 ///
@@ -119,7 +120,10 @@ pub trait RemoteCache: Send + Sync + 'static {
         prefetch: &[CacheSlice],
     ) -> Vec<Option<Bytes>>;
 
-    /// Reads one slice as a stream, for ranges too large for one response.
+    /// Reads a slice as a stream of contiguous, non-empty chunks.
+    ///
+    /// Returns `None` on a cache miss or failure to open the stream.
+    /// Chunks delivered before an error or early EOF remain valid.
     async fn get_stream(&self, obj: &CacheObject<'_>, slice: &CacheSlice)
     -> Option<BoxBytesStream>;
 
