@@ -67,6 +67,7 @@ impl Function for JsonPathMatchFunction {
 
         let size = jsons.len();
         let mut builder = BooleanBuilder::with_capacity(size);
+        let mut cache = super::JsonPathCache::default();
 
         for i in 0..size {
             let json = jsons.is_valid(i).then(|| jsons.value(i));
@@ -78,10 +79,10 @@ impl Function for JsonPathMatchFunction {
                         .is_null()
                         .map_err(|e| datafusion_common::DataFusionError::Execution(e.to_string()))?
                     {
-                        let json_path = jsonb::jsonpath::parse_json_path(path.as_bytes());
+                        let json_path = cache.parse(path);
                         match json_path {
                             Ok(json_path) => jsonb::RawJsonb::new(json)
-                                .path_match(&json_path)
+                                .path_match(json_path)
                                 .ok()
                                 .flatten(),
                             Err(_) => None,
@@ -132,6 +133,11 @@ mod tests {
             Some(r#"{"a":1,"b":[1,2,3]}"#.to_string()),
             Some(r#"null"#.to_string()),
             Some(r#"null"#.to_string()),
+            Some(r#"{"a": 1}"#.to_string()),
+            Some(r#"{"a": 2}"#.to_string()),
+            Some(r#"{"a": 1}"#.to_string()),
+            Some(r#"{"a": 1}"#.to_string()),
+            Some(r#"{"a": 1}"#.to_string()),
         ];
 
         let paths = vec![
@@ -142,6 +148,11 @@ mod tests {
             Some(r#"null"#.to_string()),
             Some("$.c > 0".to_string()),
             Some(r#"null"#.to_string()),
+            Some("$.a == 1".to_string()),
+            Some("$.a == 1".to_string()),
+            Some("$..a".to_string()),
+            Some("$..a".to_string()),
+            Some("$.a == 1".to_string()),
         ];
 
         let results = [
@@ -152,6 +163,11 @@ mod tests {
             None,
             None,
             None,
+            Some(true),
+            Some(false),
+            None,
+            None,
+            Some(true),
         ];
 
         let jsonbs = json_strings
@@ -165,17 +181,17 @@ mod tests {
                 ColumnarValue::Array(Arc::new(StringArray::from_iter(paths))),
             ],
             arg_fields: vec![],
-            number_rows: 7,
+            number_rows: results.len(),
             return_field: Arc::new(Field::new("x", DataType::Boolean, false)),
             config_options: Arc::new(Default::default()),
         };
         let result = json_path_match
             .invoke_with_args(args)
-            .and_then(|x| x.to_array(7))
+            .and_then(|x| x.to_array(results.len()))
             .unwrap();
         let vector = result.as_boolean();
 
-        assert_eq!(7, vector.len());
+        assert_eq!(results.len(), vector.len());
         for (actual, expected) in vector.iter().zip(results) {
             assert_eq!(actual, expected);
         }

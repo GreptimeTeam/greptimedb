@@ -72,14 +72,13 @@ impl Function for JsonPathExistsFunction {
                 let jsons = jsons.as_binary_view();
                 let paths = compute::cast(&paths, &DataType::Utf8View)?;
                 let paths = paths.as_string_view();
+                let mut cache = super::JsonPathCache::default();
                 for i in 0..size {
                     let json = jsons.is_valid(i).then(|| jsons.value(i));
                     let path = paths.is_valid(i).then(|| paths.value(i));
                     let result = match (json, path) {
                         (Some(json), Some(path)) => {
-                            // Get `JsonPath`.
-                            let json_path = match jsonb::jsonpath::parse_json_path(path.as_bytes())
-                            {
+                            let json_path = match cache.parse(path) {
                                 Ok(json_path) => json_path,
                                 Err(e) => {
                                     return Err(DataFusionError::Execution(format!(
@@ -87,7 +86,7 @@ impl Function for JsonPathExistsFunction {
                                     )));
                                 }
                             };
-                            jsonb::RawJsonb::new(json).path_exists(&json_path).ok()
+                            jsonb::RawJsonb::new(json).path_exists(json_path).ok()
                         }
                         _ => None,
                     };
@@ -227,5 +226,37 @@ mod tests {
         assert!(result1.is_null(0));
         assert_eq!(result2.len(), 1);
         assert!(result2.is_null(0));
+    }
+
+    #[test]
+    fn repeated_paths_skip_null_rows() {
+        let json = jsonb::parse_value(br#"{"a": 1}"#).unwrap().to_vec();
+        let rows = BinaryArray::from_iter([
+            Some(json.as_slice()),
+            None,
+            Some(json.as_slice()),
+            Some(json.as_slice()),
+            Some(json.as_slice()),
+        ]);
+        let paths = StringArray::from(vec!["$.a", "$..bad", "$.a", "$.b", "$.a"]);
+        let len = rows.len();
+        let result = JsonPathExistsFunction::default()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(Arc::new(rows)),
+                    ColumnarValue::Array(Arc::new(paths)),
+                ],
+                arg_fields: vec![],
+                number_rows: len,
+                return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
+                config_options: Arc::default(),
+            })
+            .unwrap()
+            .into_array(len)
+            .unwrap();
+        assert_eq!(
+            result.as_boolean().iter().collect::<Vec<_>>(),
+            [Some(true), None, Some(true), Some(false), Some(true)]
+        );
     }
 }
