@@ -80,7 +80,7 @@ promql-parser.workspace = true
 prost.workspace = true
 query.workspace = true
 regex.workspace = true
-rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
