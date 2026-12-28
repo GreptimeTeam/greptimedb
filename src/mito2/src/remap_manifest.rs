@@ -227,7 +227,7 @@ impl RemapManifest {
 
             let manifest = RegionManifest {
                 metadata: Arc::new(new_metadata),
-                files: HashMap::new(),
+                files: Default::default(),
                 removed_files: RemovedFilesRecord::default(),
                 flushed_entry_id: 0,
                 flushed_sequence: 0,
@@ -617,6 +617,7 @@ mod tests {
     use crate::manifest::action::RegionManifest;
     use crate::sst::FormatType;
     use crate::sst::file::{FileMeta, FileTimeRange};
+    use crate::sst::file_map::FileMap;
     use crate::wal::EntryId;
 
     /// Helper to create a basic region metadata for testing.
@@ -684,7 +685,7 @@ mod tests {
         flushed_entry_id: EntryId,
         flushed_sequence: SequenceNumber,
     ) -> RegionManifest {
-        let mut files = HashMap::new();
+        let mut files = FileMap::default();
         for _ in 0..num_files {
             let file_id = FileId::random();
             let file_meta = create_file_meta(region_id, file_id, partition_expr.clone());

@@ -227,6 +227,8 @@ macro_rules! http_tests {
                 test_prometheus_narthex_checks_resolved_destinations,
                 test_prometheus_labels_series_experimental_narthex,
                 test_prometheus_narthex_series_discovery,
+                test_prometheus_narthex_metadata_without_samples,
+                test_prometheus_narthex_partitioned_metadata,
                 test_prometheus_remote_write_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_v2_batched_interceptor_time_index_units,
                 test_prometheus_remote_write_batched_microsecond_physical_table,
@@ -2723,6 +2725,237 @@ pub async fn test_prometheus_native_promql_route(store_type: StorageType) {
             executes_fused_series(&observer.take_plan()),
             native,
             "the hinted range query executed the other route"
+        );
+    }
+
+    instance.guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_promql_aggregate_parameter_authorization() {
+    common_telemetry::init_default_ut_logging();
+
+    struct ParameterPermission;
+
+    impl auth::PermissionChecker for ParameterPermission {
+        fn check_permission(
+            &self,
+            _: auth::UserInfoRef,
+            _: auth::PermissionReq,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            Ok(auth::PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: auth::UserInfoRef,
+            req: auth::PermissionReq,
+            targets: auth::PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<auth::PermissionResp> {
+            let checked = match req {
+                auth::PermissionReq::Action(action) => action == auth::PROMQL_QUERY,
+                auth::PermissionReq::SqlStatement(statement) => {
+                    matches!(statement, sql::statements::statement::Statement::Tql(_))
+                }
+                _ => false,
+            };
+            if !checked {
+                return Ok(auth::PermissionResp::Allow);
+            }
+            let denied = match targets {
+                // Denying an unresolved target cannot show that `auth_limit_deny` was checked.
+                auth::PermissionTableTargets::Unresolved => false,
+                auth::PermissionTableTargets::Resolved(targets) => targets.iter().any(|target| {
+                    target.catalog == "greptime"
+                        && target.schema == "public"
+                        && target.table == "auth_limit_deny"
+                }),
+            };
+            Ok(if denied {
+                auth::PermissionResp::Reject
+            } else {
+                auth::PermissionResp::Allow
+            })
+        }
+    }
+
+    let observer = Arc::new(PromRouteObserver::default());
+    let checker: auth::PermissionCheckerRef = Arc::new(ParameterPermission);
+    let plugins = Plugins::default();
+    plugins.insert::<auth::PermissionCheckerRef>(checker);
+    plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(observer.clone());
+    let mut instance = native_promql_standalone(
+        "promql_aggregate_parameter_authorization",
+        StorageType::File,
+        0,
+        plugins,
+    )
+    .await;
+    let client = prom_client(&instance).await;
+
+    for sql in [
+        "CREATE TABLE auth_param_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true')",
+        "CREATE TABLE auth_limit_ok (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_limit_deny (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "CREATE TABLE auth_value (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY (host)) ENGINE=metric WITH ('on_physical_table' = 'auth_param_phy')",
+        "INSERT INTO auth_limit_ok (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_limit_deny (host, ts, val) VALUES ('limit', 0, 1), ('limit', 1000, 1)",
+        "INSERT INTO auth_value (host, ts, val) VALUES ('a', 0, 3), ('a', 1000, 3), ('b', 0, 7), ('b', 1000, 7)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+
+    async fn prom_request(client: &TestClient, endpoint: &str, query: &str) -> TestResponse {
+        let bounds = match endpoint {
+            "query" => "time=0",
+            "query_range" => "start=0&end=1&step=1s",
+            _ => unreachable!("unsupported endpoint {endpoint}"),
+        };
+        client
+            .get(&format!(
+                "/v1/prometheus/api/v1/{endpoint}?query={}&{bounds}",
+                encode(query)
+            ))
+            .header("x-greptime-hints", "query.experimental_native_promql=true")
+            .send()
+            .await
+    }
+
+    async fn assert_denied(res: TestResponse, context: &str) {
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{context}");
+        let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+        let error = body.error.as_deref().unwrap_or_default();
+        assert_eq!(body.status, "error", "{context}: {error}");
+        assert_eq!(
+            body.error_type.as_deref(),
+            Some("PermissionDenied"),
+            "{context}: {error}"
+        );
+        assert!(error.contains("not authorized"), "{context}: {error}");
+    }
+
+    let static_ok = "topk(scalar(auth_limit_ok), auth_value) * 1";
+    let static_denied = "topk(scalar(auth_limit_deny), auth_value) * 1";
+    let static_denied_regex = r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value"}) * 1"#;
+    let static_denied_queries = [
+        static_denied,
+        static_denied_regex,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_value.*"}) * 1"#,
+        r#"topk(scalar(auth_limit_deny), {__name__=~"auth_missing.*"}) * 1"#,
+    ];
+    let discovery_ok = r#"topk(scalar({__name__=~"auth_limit_ok"}), auth_value) * 1"#;
+    // The regex sits in topk's parameter, which HTTP input splitting does not reach; bounded
+    // discovery drops the denied table, so the readable match still succeeds.
+    let discovery_mixed = r#"topk(scalar({__name__=~"auth_limit_.*"}), auth_value) * 1"#;
+
+    let instant_expected = json!({
+        "resultType": "vector",
+        "result": [{"metric": {"host": "b"}, "value": [0.0, "7.0"]}]
+    });
+    let range_expected = json!({
+        "resultType": "matrix",
+        "result": [{"metric": {"host": "b"}, "values": [[0.0, "7.0"], [1.0, "7.0"]]}]
+    });
+
+    for (endpoint, expected) in [
+        ("query", &instant_expected),
+        ("query_range", &range_expected),
+    ] {
+        for query in [static_ok, discovery_ok, discovery_mixed] {
+            let res = prom_request(&client, endpoint, query).await;
+            assert_eq!(res.status(), StatusCode::OK, "{endpoint}: {query}");
+            let body = serde_json::from_str::<PrometheusJsonResponse>(&res.text().await).unwrap();
+            assert_eq!(
+                body.status, "success",
+                "{endpoint}: {query}: {:?}",
+                body.error
+            );
+            assert_eq!(
+                &serde_json::to_value(&body.data).unwrap(),
+                expected,
+                "{endpoint}: {query}"
+            );
+            assert!(
+                executes_fused_series(&observer.take_plan()),
+                "{endpoint}: {query} did not execute the native route"
+            );
+        }
+        for query in static_denied_queries {
+            let res = prom_request(&client, endpoint, query).await;
+            let context = format!("{endpoint}: {query}");
+            assert_denied(res, &context).await;
+        }
+    }
+
+    async fn sql_request(client: &TestClient, sql: &str) -> TestResponse {
+        client.post("/v1/sql").form(&[("sql", sql)]).send().await
+    }
+
+    fn tql_rows(body: &str) -> Vec<(i64, String, f64)> {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let records = &body["output"][0]["records"];
+        let columns = records["schema"]["column_schemas"].as_array().unwrap();
+        let ts = columns
+            .iter()
+            .position(|column| {
+                column["data_type"]
+                    .as_str()
+                    .is_some_and(|data_type| data_type.starts_with("Timestamp"))
+            })
+            .unwrap();
+        let host = columns
+            .iter()
+            .position(|column| column["name"].as_str() == Some("host"))
+            .unwrap();
+        let value = columns
+            .iter()
+            .position(|column| column["data_type"].as_str() == Some("Float64"))
+            .unwrap();
+        let mut rows = records["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[ts].as_i64().unwrap(),
+                    row[host].as_str().unwrap().to_string(),
+                    row[value].as_f64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        rows
+    }
+
+    let tql_expected = vec![(0, "b".to_string(), 7.0), (1000, "b".to_string(), 7.0)];
+    for query in [static_ok, discovery_ok, discovery_mixed] {
+        let sql = format!("TQL EVAL (0, 1, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+        let body = res.text().await;
+        assert_eq!(tql_rows(&body), tql_expected, "{sql}: {body}");
+    }
+
+    for query in [static_denied, static_denied_regex] {
+        let sql = format!("TQL EVAL (0, 0, '1s') {query}");
+        let res = sql_request(&client, &sql).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{sql}");
+        let body = serde_json::from_str::<ErrorResponse>(&res.text().await).unwrap();
+        assert_eq!(
+            body.code(),
+            ErrorCode::PermissionDenied as u32,
+            "{sql}: {}",
+            body.error()
+        );
+        assert!(
+            body.error().contains("not authorized"),
+            "{sql}: {}",
+            body.error()
         );
     }
 
@@ -5469,6 +5702,8 @@ worker_request_batch_size = 64
 manifest_checkpoint_distance = 10
 compress_manifest = false
 experimental_series_index_maintenance_interval = "30m"
+experimental_series_index_cache_size = "0KiB"
+experimental_series_index_coverage_bucket = "6h"
 experimental_compaction_memory_limit = "unlimited"
 experimental_compaction_on_exhausted = "wait"
 experimental_compaction_output_parallelism = 1
@@ -5876,6 +6111,13 @@ pub async fn test_prometheus_remote_write(store_type: StorageType) {
 
     let expected = "[[\"demo\"],[\"demo_metrics\"],[\"demo_metrics_with_nanos\"],[\"greptime_physical_table\"],[\"metric1\"],[\"metric2\"],[\"metric3\"],[\"mito\"],[\"multi_labels\"],[\"numbers\"],[\"phy\"],[\"phy2\"],[\"phy_ns\"]]";
     validate_data("prometheus_remote_write", &client, "show tables;", expected).await;
+    validate_data(
+        "prometheus_remote_write_default_partitions",
+        &client,
+        "select count(*) from information_schema.partitions where table_name = 'greptime_physical_table'",
+        "[[16]]",
+    )
+    .await;
 
     let table_val = "[[1000,3.0,\"z001\",\"test_host1\"],[2000,4.0,\"z001\",\"test_host1\"]]";
     validate_data(
@@ -8263,16 +8505,56 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
             assert_eq!(expected, values, "`{query}`: {native}");
         }
     }
-    // The frames the fold reads come from the segment below it, one producer per scan partition.
-    // Counting the samples each partition emitted is what shows the fold merged frames from more
-    // than one of them rather than a single partition's.
+    // A single point reaches the producer in one scan batch, so its fold runs in one partition.
+    // Giving each series a multi-point range in a separate compaction window leaves one file per
+    // series, so the scan hands the producer several partitions to fold across.
     let query = "sum(sum by (job) (nh_seg))";
+    let day_ms = 86_400_000_i64;
+    for (index, (job, host, count, sum)) in [
+        ("a", "x", 10_u64, 5.0),
+        ("a", "y", 20, 10.0),
+        ("b", "x", 30, 15.0),
+        ("b", "y", 40, 20.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let window = (index as i64 + 1) * day_ms;
+        for timestamp in [window, window + 1_800_000] {
+            write_native_histogram_sample(
+                &client,
+                &[
+                    (prom_store::METRIC_NAME_LABEL, metric),
+                    ("job", job),
+                    ("instance", host),
+                ],
+                1,
+                vec![],
+                timestamp,
+                count,
+                sum,
+            )
+            .await;
+        }
+        tests_integration::test_util::execute_sql(
+            instance.fe_instance(),
+            &format!("ADMIN FLUSH_TABLE('{metric}')"),
+        )
+        .await;
+    }
+    // The lookback reaches the first window's last point from the last window, without reaching
+    // the old single point.
+    let grid_start = 4 * 86_400 + 1_800 + 1;
+    let params = format!(
+        "start={grid_start}&end={}&step=1&lookback_delta=3d2h",
+        grid_start + 2
+    );
     observer.clear();
-    sorted_prom_query(
+    let native = sorted_prom_query(
         &client,
-        "query",
+        "query_range",
         query,
-        "time=2",
+        &params,
         "query.experimental_native_promql=true,query_parallelism=4",
     )
     .await;
@@ -8302,6 +8584,53 @@ pub async fn test_remote_write_v2_histogram_fold_above_split_native_route(store_
         non_empty >= 2,
         "`{query}`: frames came from fewer than two partitions: {partitions:?}"
     );
+    let legacy = sorted_prom_query(
+        &client,
+        "query_range",
+        query,
+        &params,
+        "query.experimental_native_promql=false",
+    )
+    .await;
+    assert_eq!(
+        native, legacy,
+        "`{query}` over the multi-point range: native and existing answers differ"
+    );
+    assert_eq!(
+        native["resultType"], "matrix",
+        "`{query}`: a range answers a matrix: {native}"
+    );
+    let results = native["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no result in {native}"));
+    assert_eq!(results.len(), 1, "`{query}` folds to one series: {native}");
+    let histograms = results[0]["histograms"]
+        .as_array()
+        .unwrap_or_else(|| panic!("`{query}`: no histograms in {native}"));
+    assert_eq!(
+        histograms.len(),
+        3,
+        "`{query}` answers all three grid points: {native}"
+    );
+    // Each grid point sees the second point of every series: 10+20+30+40 observations totalling
+    // 5+10+15+20.
+    for (index, histogram) in histograms.iter().enumerate() {
+        assert_eq!(
+            histogram[0].as_f64(),
+            Some(grid_start as f64 + index as f64),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["count"].as_str(),
+            Some("100"),
+            "`{query}`: grid point {index} in {native}"
+        );
+        assert_eq!(
+            histogram[1]["sum"].as_str(),
+            Some("50"),
+            "`{query}`: grid point {index} in {native}"
+        );
+    }
     let scalar = sorted_prom_query(
         &client,
         "query",
@@ -8772,8 +9101,8 @@ pub async fn test_remote_write_v2_histogram_multi_input_aggregate_native_route(
 
 pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
-    // The histogram answers at the end of this test are legacy ones, so the route observer is what
-    // proves the route they ran on: the engine-wide option stays off and no request carries a hint.
+    // The engine-wide option stays off, so unhinted requests take the legacy route and only the
+    // NaN loop hints the native one; the route observer proves which route each request ran on.
     let route = Arc::new(PromRouteObserver::default());
     let plugins = Plugins::default();
     plugins.insert::<PromQueryInterceptorRef<servers::error::Error>>(route.clone());
@@ -9034,29 +9363,118 @@ pub async fn test_prometheus_remote_write_v2_native_histogram(store_type: Storag
     let body = written.text().await;
     assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
 
-    let res = client
-        .get(&format!(
-            "/v1/prometheus/api/v1/query?query={}&time=3",
-            encode("histogram_quantile(0.5, remote_write_v2_nan_quantile)")
-        ))
+    // The same NaN observation on a custom-bound histogram: custom bound [1] gives buckets of
+    // 1 and 8 observations, so the rank 9.5 belongs to the +Inf bucket, whose lower bound answers 1
+    // before the kernel checks the rank.
+    let custom_request = remote_write_v2::request_with_labels_and_histograms(
+        vec![
+            (
+                prom_store::METRIC_NAME_LABEL,
+                "remote_write_v2_custom_nan_quantile",
+            ),
+            ("job", "api"),
+        ],
+        vec![Histogram {
+            count: Some(Count::CountInt(10)),
+            sum: f64::NAN,
+            schema: common_query::native_histogram::CUSTOM_BUCKETS_SCHEMA,
+            custom_values: vec![1.0],
+            positive_spans: vec![BucketSpan {
+                offset: 0,
+                length: 2,
+            }],
+            // Increments: the two buckets hold 1 and then 8 observations.
+            positive_deltas: vec![1, 7],
+            reset_hint: 2,
+            timestamp: 3_000,
+            ..Default::default()
+        }],
+    );
+    let custom_payload = prom_store::snappy_compress(&custom_request.encode_to_vec()).unwrap();
+    let custom_written = client
+        .post("/v1/prometheus/write")
+        .header("Content-Encoding", "snappy")
+        .header(
+            "Content-Type",
+            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+        )
+        .body(custom_payload)
         .send()
         .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body: Value = res.json().await;
-    assert_eq!(body["data"]["resultType"], "vector", "{body}");
-    assert_eq!(
-        body["data"]["result"][0]["value"][1], "32.0",
-        "the NaN walk leaves the top bucket: {body}"
-    );
-    assert_eq!(
-        body["infos"],
-        json!(["input to histogram_quantile has NaN observations, result is skewed higher"]),
-        "{body}"
-    );
-    assert!(
-        !executes_fused_series(&route.take_plan()),
-        "`histogram_quantile` did not run on the legacy route"
-    );
+    let status = custom_written.status();
+    let body = custom_written.text().await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "write rejected: {body}");
+
+    for (query, expected, info) in [
+        (
+            "histogram_quantile(0.5, remote_write_v2_nan_quantile)",
+            "32.0",
+            Some("input to histogram_quantile has NaN observations, result is skewed higher"),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_nan_quantile)",
+            "NaN",
+            Some("input to histogram_quantile has NaN observations, result is NaN"),
+        ),
+        (
+            "histogram_fraction(0, 2, remote_write_v2_nan_quantile)",
+            "0.9",
+            Some(
+                "input to histogram_fraction has NaN observations, which are excluded from all fractions",
+            ),
+        ),
+        (
+            "histogram_quantile(0.95, remote_write_v2_custom_nan_quantile)",
+            "1.0",
+            None,
+        ),
+    ] {
+        let mut answers = Vec::new();
+        for native in [false, true] {
+            let mut request = client.get(&format!(
+                "/v1/prometheus/api/v1/query?query={}&time=3",
+                encode(query)
+            ));
+            if native {
+                request =
+                    request.header("x-greptime-hints", "query.experimental_native_promql=true");
+            }
+            let res = request.send().await;
+            assert_eq!(res.status(), StatusCode::OK, "{query}: native={native}");
+            let body: Value = res.json().await;
+            assert_eq!(body["data"]["resultType"], "vector", "{query}: {body}");
+            assert_eq!(
+                body["data"]["result"][0]["value"][1], expected,
+                "{query}: native={native}: {body}"
+            );
+            match info {
+                Some(info) => assert_eq!(
+                    body["infos"],
+                    json!([info]),
+                    "{query}: native={native}: {body}"
+                ),
+                None => assert!(
+                    body.get("infos").is_none(),
+                    "{query}: native={native}: finite custom-bound result has no NaN note: {body}"
+                ),
+            }
+            assert_eq!(
+                executes_fused_series(&route.take_plan()),
+                native,
+                "{query}: native={native} ran on the other route"
+            );
+            let mut data = body["data"].clone();
+            data["result"][0]["metric"]
+                .as_object_mut()
+                .unwrap()
+                .remove("__name__");
+            answers.push(data);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{query}: the routes answer different vector data"
+        );
+    }
 
     for flushed in [false, true] {
         if flushed {
@@ -9942,6 +10360,14 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
         body
     );
     route.take_promql_executions();
+    let filtered_names_path = r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#;
+    let (status, body) = get(&client, filtered_names_path).await;
+    assert_no_promql("filtered name label values");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
 
     // Reading the same rows out of Narthex SST files rather than the memtable
     // answers identically.
@@ -9954,12 +10380,31 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     assert_no_promql("series GET after flush");
     assert_eq!(StatusCode::OK, status, "{body}");
     assert_eq!(all_series, series_of(&body), "{body}");
+    let (status, body) = get(&client, filtered_names_path).await;
+    assert_no_promql("filtered name label values after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["nx_builder","nx_metric"]}"#,
+        body
+    );
+    let (status, body) = get(
+        &client,
+        "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&start=0&end=10000&experimental_narthex=true",
+    )
+    .await;
+    assert_no_promql("pod label values after flush");
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(r#"{"status":"success","data":["pod_a","pod_b"]}"#, body);
 
-    // Axum's bool extractor rejects an invalid value rather than ignoring it.
+    // Axum's bool extractor and the native metadata parser reject invalid
+    // values and unsupported selector shapes rather than ignoring them.
     for path in [
         "/v1/prometheus/api/v1/labels?match[]=nx_metric&experimental_narthex=invalid",
         "/v1/prometheus/api/v1/series?match[]=nx_metric&experimental_narthex=invalid",
         "/v1/prometheus/api/v1/label/pod/values?match[]=nx_metric&experimental_narthex=invalid",
+        r#"/v1/prometheus/api/v1/labels?match[]={job=~".*"}&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]={__field__="x"}&start=0&end=10000&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_metric%20offset%205s&start=0&end=10000&experimental_narthex=true"#,
     ] {
         let (status, body) = get(&client, path).await;
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
@@ -10325,40 +10770,140 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     later.sort();
     let no_values = r#"{"status":"success","data":[]}"#;
     let all_labels = r#"{"status":"success","data":["__name__","job","pod","zone"]}"#;
+    let demo_labels = r#"{"status":"success","data":["__name__","job","pod"]}"#;
     let all_job_values = r#"{"status":"success","data":["demo","other"]}"#;
+    let demo_requests = vec![req_a.clone(), req_b.clone()];
+    let demo_pods = r#"{"status":"success","data":["pod_a","pod_b"]}"#;
+    let recent_pods = r#"{"status":"success","data":["pod_a"]}"#;
+    let recent_names = r#"{"status":"success","data":["nx_requests"]}"#;
+    let window_names = r#"{"status":"success","data":["nx_errors","nx_requests"]}"#;
+
+    fn prom_data_values(body: &str) -> Vec<String> {
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(Some("success"), value["status"].as_str(), "{body}");
+        assert!(value.get("error").is_none(), "{body}");
+        serde_json::from_value::<Vec<String>>(value["data"].clone()).unwrap()
+    }
+
+    fn assert_values_between(body: &str, required: &str, superset: &str, path: &str) {
+        let actual = prom_data_values(body);
+        let required = prom_data_values(required);
+        let superset = prom_data_values(superset);
+        assert!(
+            required.iter().all(|value| actual.contains(value)),
+            "{path}: missing required values: {body}"
+        );
+        assert!(
+            actual.iter().all(|value| superset.contains(value)),
+            "{path}: values outside the window superset: {body}"
+        );
+        let mut sorted = actual.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted, actual,
+            "{path}: unsorted or duplicate values: {body}"
+        );
+    }
+
+    fn assert_rows_between(
+        actual: &[BTreeMap<String, String>],
+        required: &[BTreeMap<String, String>],
+        superset: &[BTreeMap<String, String>],
+        path: &str,
+    ) {
+        assert!(
+            required.iter().all(|row| actual.contains(row)),
+            "{path}: missing required rows: {actual:?}"
+        );
+        assert!(
+            actual.iter().all(|row| superset.contains(row)),
+            "{path}: rows outside the window superset: {actual:?}"
+        );
+    }
 
     let check_discovery = async |client: &TestClient| {
-        for (path, expected) in [
+        for (path, required, superset) in [
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                &all_series,
                 &all_series,
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
                 &recent,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                &recent,
+                &all_series,
             ),
             (
                 r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=3&experimental_narthex=true"#,
                 &later,
+                &all_series,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                &recent,
+                &demo_requests,
             ),
         ] {
             let (status, body) = get(client, path).await;
             assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(expected, &series_of(&body), "{path}: {body}");
+            assert_rows_between(&series_of(&body), required, superset, path);
         }
-        for (path, expected) in [
+        for (path, required, superset) in [
             (
                 r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                all_labels,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                demo_labels,
+                all_labels,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&end=3&experimental_narthex=true"#,
+                demo_labels,
                 all_labels,
             ),
             (
                 r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
                 all_job_values,
+                all_job_values,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_pods,
+                demo_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_requests{job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_pods,
+                demo_pods,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=3&experimental_narthex=true"#,
+                recent_names,
+                window_names,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+                window_names,
+                window_names,
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod="pod_b"}&start=0&end=10&experimental_narthex=true"#,
+                recent_names,
+                recent_names,
             ),
         ] {
             let (status, body) = get(client, path).await;
             assert_eq!(StatusCode::OK, status, "{path}: {body}");
-            assert_eq!(expected, body, "{path}: {body}");
+            assert_values_between(&body, required, superset, path);
         }
         for path in [
             r#"/v1/prometheus/api/v1/labels?match[]={__name__="nx_requests",__name__!="nx_requests",job="demo"}&start=0&end=10&experimental_narthex=true"#,
@@ -10379,6 +10924,16 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     check_discovery(&client).await;
     flush_table(&client, "nx_requests").await;
     check_discovery(&client).await;
+
+    validate_data(
+        "narthex sql distinct pod",
+        &client,
+        "SELECT DISTINCT pod FROM nx_requests WHERE job = 'demo' \
+         AND greptime_timestamp >= '1970-01-01T00:00:00Z'::TIMESTAMP(3) \
+         AND greptime_timestamp <= '1970-01-01T00:00:03Z'::TIMESTAMP(3)",
+        r#"[["pod_a"]]"#,
+    )
+    .await;
 
     // ON special labels only expose authorized Narthex metrics, fields and schemas.
     for (path, expected) in [
@@ -10651,6 +11206,644 @@ pub async fn test_prometheus_narthex_series_discovery(store_type: StorageType) {
     );
 
     instance.guard.remove_all().await;
+}
+
+fn narthex_parts(root: &std::path::Path, extension: &str) -> Vec<std::path::PathBuf> {
+    fn visit(dir: &std::path::Path, extension: &str, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, extension, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    visit(root, extension, &mut parts);
+    parts.sort();
+    parts
+}
+
+fn hide_narthex_parts(
+    parts: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+    parts
+        .iter()
+        .map(|path| {
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap();
+            let hidden = path.with_extension(format!("{extension}.hidden"));
+            std::fs::rename(path, &hidden).unwrap();
+            (path.clone(), hidden)
+        })
+        .collect()
+}
+
+fn restore_narthex_parts(hidden: &[(std::path::PathBuf, std::path::PathBuf)]) {
+    for (path, hidden) in hidden {
+        std::fs::rename(hidden, path).unwrap();
+    }
+}
+
+async fn assert_prom_metadata_error(client: &TestClient, path: &str) {
+    let (status, body) = get(client, path).await;
+    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        status != StatusCode::OK || value["status"] == "error",
+        "{path}: expected an error, got {status}: {body}"
+    );
+    assert!(
+        value.get("data").is_none() || value["data"].is_null(),
+        "{path}: error must not carry partial data: {body}"
+    );
+}
+
+/// Verifies native Narthex metadata answers from catalog and `.series` files
+/// even when `.samples` are unavailable.
+pub async fn test_prometheus_narthex_metadata_without_samples(store_type: StorageType) {
+    if store_type != StorageType::File {
+        return;
+    }
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_metadata_without_samples",
+    )
+    .with_default_store_type(StorageType::File)
+    .with_mito_config(mito2::config::MitoConfig {
+        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+        min_compaction_interval: Duration::from_secs(3600),
+        schedule_compaction_after_edit: false,
+        ..Default::default()
+    })
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+    // The test hides one series index, so every metric must share a region.
+    let response = execute_sql(
+        &client,
+        "CREATE TABLE nx_phy (greptime_timestamp TIMESTAMP TIME INDEX, greptime_value DOUBLE) \
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', metric_table_partitions='1')",
+    )
+    .await;
+    assert!(response.status().is_success(), "{}", response.text().await);
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                2500,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "demo"), ("zone", "zone_a")],
+                3.0,
+                2000,
+            ),
+            prom_series("nx_zero", &[], 4.0, 2500),
+        ],
+    )
+    .await;
+    let (status, ddl) = get(&client, "/v1/sql?sql=SHOW CREATE TABLE nx_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(ddl.contains("sst_format = 'narthex'"), "{ddl}");
+    flush_table(&client, "nx_requests").await;
+
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_c")],
+                5.0,
+                5000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "other"), ("zone", "zone_b")],
+                6.0,
+                6000,
+            ),
+        ],
+    )
+    .await;
+    flush_table(&client, "nx_requests").await;
+
+    let data_root = std::path::Path::new(&instance.opts.storage.data_home).join("data");
+    let samples = narthex_parts(&data_root, "samples");
+    let series_indexes = narthex_parts(&data_root, "series");
+    assert!(
+        !samples.is_empty(),
+        "expected flushed samples under {data_root:?}"
+    );
+    assert!(
+        series_indexes.len() >= 2,
+        "expected a series index per flush under {data_root:?}: {series_indexes:?}"
+    );
+
+    // An essential unreadable index fails metadata requests instead of
+    // falling back to samples or returning the readable half.
+    let hidden_series = hide_narthex_parts(&series_indexes[..1]);
+    for path in [
+        r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+        r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    ] {
+        assert_prom_metadata_error(&client, path).await;
+    }
+    restore_narthex_parts(&hidden_series);
+
+    let req_a = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let req_c = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_c"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "demo"),
+        ("zone", "zone_a"),
+    ]);
+    let err_other = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "other"),
+        ("zone", "zone_b"),
+    ]);
+    let zero = label_map(&[("__name__", "nx_zero")]);
+    let mut all_demo = vec![req_a.clone(), req_b.clone(), req_c.clone(), err_a.clone()];
+    all_demo.sort();
+
+    let hidden_samples = hide_narthex_parts(&samples);
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(all_demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![err_other], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=2&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    let narrowed = series_of(&body);
+    assert!(narrowed.contains(&req_a), "{body}");
+    assert!(narrowed.contains(&err_a), "{body}");
+    assert!(
+        narrowed
+            .iter()
+            .all(|labels| labels.get("job").map(String::as_str) == Some("demo")),
+        "{body}"
+    );
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_zero&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![zero], series_of(&body), "{body}");
+
+    for (path, expected) in [
+        (
+            "/v1/prometheus/api/v1/labels?experimental_narthex=true",
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]=nx_zero&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["demo","other"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a","pod_b","pod_c"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors","nx_requests"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="other"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors"]}"#,
+        ),
+        (
+            "/v1/prometheus/api/v1/label/__name__/values?experimental_narthex=true",
+            r#"{"status":"success","data":["nx_errors","nx_requests","nx_zero"]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    // Metadata combining live `.series` rows with newly written memtable-only
+    // distinct series must keep exact tag and table-ID filters.
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=nx_phy&experimental_narthex=true",
+        vec![
+            prom_series("nx_mem", &[("job", "demo"), ("pod", "pod_a")], 7.0, 8000),
+            prom_series(
+                "nx_requests",
+                &[("job", "demo"), ("pod", "pod_mem")],
+                8.0,
+                8000,
+            ),
+            prom_series(
+                "nx_errors",
+                &[("job", "mem"), ("zone", "zone_mem")],
+                9.0,
+                8000,
+            ),
+        ],
+    )
+    .await;
+
+    let mem_a = label_map(&[("__name__", "nx_mem"), ("job", "demo"), ("pod", "pod_a")]);
+    let req_mem = label_map(&[
+        ("__name__", "nx_requests"),
+        ("job", "demo"),
+        ("pod", "pod_mem"),
+    ]);
+    let err_mem = label_map(&[
+        ("__name__", "nx_errors"),
+        ("job", "mem"),
+        ("zone", "zone_mem"),
+    ]);
+    let mut mixed_demo = all_demo.clone();
+    mixed_demo.extend([mem_a.clone(), req_mem.clone()]);
+    mixed_demo.sort();
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(mixed_demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        &client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=2&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    let mixed_narrowed = series_of(&body);
+    assert!(mixed_narrowed.contains(&req_a), "{body}");
+    assert!(mixed_narrowed.contains(&err_a), "{body}");
+    assert!(
+        mixed_narrowed
+            .iter()
+            .all(|labels| labels.get("job").map(String::as_str) == Some("demo")),
+        "{body}"
+    );
+
+    for (path, expected_series) in [
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            vec![req_mem.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            vec![err_mem.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="demo",pod="pod_a"}&start=0&end=10&experimental_narthex=true"#,
+            vec![req_a.clone()],
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_mem{job="demo",pod="pod_a"}&start=0&end=10&experimental_narthex=true"#,
+            vec![mem_a.clone()],
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected_series, series_of(&body), "{path}: {body}");
+    }
+
+    for (path, expected) in [
+        (
+            r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["__name__","job","pod","zone"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/job/values?start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["demo","mem","other"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/pod/values?match[]={job="demo"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["pod_a","pod_b","pod_c","pod_mem"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/zone/values?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["zone_mem"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_requests"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":["nx_errors"]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]={job="mem",pod="pod_mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_mem{job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+        (
+            r#"/v1/prometheus/api/v1/series?match[]=nx_requests{job="mem"}&start=0&end=10&experimental_narthex=true"#,
+            r#"{"status":"success","data":[]}"#,
+        ),
+    ] {
+        let (status, body) = get(&client, path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        assert_eq!(expected, body, "{path}: {body}");
+    }
+
+    let res = execute_sql(&client, "SELECT greptime_value FROM nx_requests").await;
+    let status = res.status();
+    let body = res.text().await;
+    assert!(
+        status != StatusCode::OK || body.contains("\"error\""),
+        "SQL reads must still require samples: {status}: {body}"
+    );
+    let res = client
+        .get("/v1/prometheus/api/v1/query?query=nx_requests&time=2&experimental_narthex=true")
+        .send()
+        .await;
+    let status = res.status();
+    let body = res.text().await;
+    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    assert!(
+        status != StatusCode::OK || value["status"] == "error",
+        "PromQL reads must still require samples: {status}: {body}"
+    );
+
+    restore_narthex_parts(&hidden_samples);
+    instance.guard.remove_all().await;
+}
+
+async fn setup_narthex_partitioned_metadata(instance: &Instance, client: &TestClient) {
+    tests_integration::test_util::create_legacy_narthex_table(
+        instance,
+        "CREATE TABLE nx_part_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, \
+         job STRING, pod STRING, greptime_value DOUBLE, PRIMARY KEY(host, job, pod)) \
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        session::context::QueryContext::arc(),
+    )
+    .await;
+    let (status, ddl) = get(client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
+    assert_eq!(StatusCode::OK, status, "{ddl}");
+    assert!(
+        ddl.contains("sst_format = 'narthex'") && ddl.contains("PARTITION ON COLUMNS"),
+        "{ddl}"
+    );
+
+    prom_write(
+        client,
+        "/v1/prometheus/write?physical_table=nx_part_phy&experimental_narthex=true",
+        vec![
+            prom_series(
+                "nx_part_requests",
+                &[("host", "a"), ("job", "demo"), ("pod", "pod_a")],
+                1.0,
+                1000,
+            ),
+            prom_series(
+                "nx_part_requests",
+                &[("host", "z"), ("job", "demo"), ("pod", "pod_b")],
+                2.0,
+                2000,
+            ),
+            prom_series(
+                "nx_part_errors",
+                &[("host", "a"), ("job", "other"), ("pod", "pod_c")],
+                3.0,
+                1000,
+            ),
+        ],
+    )
+    .await;
+}
+
+async fn check_narthex_partitioned_metadata(client: &TestClient) {
+    let req_a = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "a"),
+        ("job", "demo"),
+        ("pod", "pod_a"),
+    ]);
+    let req_b = label_map(&[
+        ("__name__", "nx_part_requests"),
+        ("host", "z"),
+        ("job", "demo"),
+        ("pod", "pod_b"),
+    ]);
+    let err_a = label_map(&[
+        ("__name__", "nx_part_errors"),
+        ("host", "a"),
+        ("job", "other"),
+        ("pod", "pod_c"),
+    ]);
+    let mut demo = vec![req_a, req_b.clone()];
+    demo.sort();
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(demo, series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]=nx_part_requests{pod="pod_b"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![req_b], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/series?match[]={job="other"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(vec![err_a], series_of(&body), "{body}");
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/labels?match[]={job="demo"}&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["__name__","host","job","pod"]}"#, body,
+        "{body}"
+    );
+
+    let (status, body) = get(
+        client,
+        r#"/v1/prometheus/api/v1/label/pod/values?match[]=nx_part_requests&start=0&end=10000&experimental_narthex=true"#,
+    )
+    .await;
+    assert_eq!(StatusCode::OK, status, "{body}");
+    assert_eq!(
+        r#"{"status":"success","data":["pod_a","pod_b"]}"#, body,
+        "{body}"
+    );
+}
+
+pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageType) {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_narthex_partitioned_metadata",
+    )
+    .with_default_store_type(store_type)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+
+    setup_narthex_partitioned_metadata(instance.fe_instance(), &client).await;
+    check_narthex_partitioned_metadata(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+    check_narthex_partitioned_metadata(&client).await;
+    instance.guard.remove_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_narthex_partitioned_metadata_cluster() {
+    common_telemetry::init_default_ut_logging();
+    let mut instance = MockInstanceImpl::Distributed(
+        tests_integration::cluster::GreptimeDbClusterBuilder::new(
+            "prom_narthex_partitioned_metadata_cluster",
+        )
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await,
+    );
+    let server = build_test_prom_server(instance.frontend(), false, None).build();
+    let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
+
+    setup_narthex_partitioned_metadata(&instance.frontend(), &client).await;
+    check_narthex_partitioned_metadata(&client).await;
+    flush_table(&client, "nx_part_phy").await;
+
+    {
+        let MockInstanceImpl::Distributed(cluster) = &instance else {
+            unreachable!();
+        };
+        let data_roots = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| std::path::Path::new(&opts.storage.data_home).join("data"))
+            .collect::<Vec<_>>();
+        assert_eq!(2, data_roots.len(), "{data_roots:?}");
+        assert_ne!(data_roots[0], data_roots[1], "{data_roots:?}");
+        let samples = data_roots
+            .iter()
+            .map(|root| {
+                let series = narthex_parts(root, "series");
+                let samples = narthex_parts(root, "samples");
+                assert!(
+                    !series.is_empty(),
+                    "{root:?} has no .series files: {series:?}"
+                );
+                assert!(
+                    !samples.is_empty(),
+                    "{root:?} has no .samples files: {samples:?}"
+                );
+                samples
+            })
+            .collect::<Vec<_>>();
+
+        let datanode_ids = cluster
+            .datanode_options
+            .iter()
+            .map(|opts| opts.node_id.unwrap())
+            .collect::<Vec<_>>();
+        let requests = |datanode_id| {
+            cluster
+                .datanode_rpc_stats(datanode_id)
+                .expect("real datanode grpc stats")
+                .requests()
+        };
+        let before = datanode_ids
+            .iter()
+            .map(|datanode_id| requests(*datanode_id))
+            .collect::<Vec<_>>();
+
+        let hidden_samples = samples
+            .into_iter()
+            .map(|samples| hide_narthex_parts(&samples))
+            .collect::<Vec<_>>();
+        check_narthex_partitioned_metadata(&client).await;
+        for hidden in &hidden_samples {
+            restore_narthex_parts(hidden);
+        }
+
+        for (datanode_id, before) in datanode_ids.iter().zip(before) {
+            let after = requests(*datanode_id);
+            assert!(
+                after > before,
+                "datanode {datanode_id} served no metadata DoGet with samples hidden: before {before}, after {after}"
+            );
+        }
+    }
+
+    instance.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -10991,6 +12184,10 @@ async fn test_prometheus_name_regex_permission_filtering() {
         for (path, expected) in [
             (
                 r#"/v1/prometheus/api/v1/label/__name__/values?match[]={__name__=~"nx_.*"}&start=1&end=10&experimental_narthex=true"#,
+                json!({"status": "success", "data": ["nx_errors", "nx_latency"]}),
+            ),
+            (
+                r#"/v1/prometheus/api/v1/label/__name__/values?match[]={job="demo"}&start=1&end=10&experimental_narthex=true"#,
                 json!({"status": "success", "data": ["nx_errors", "nx_latency"]}),
             ),
             (

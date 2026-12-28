@@ -274,7 +274,7 @@ async fn test_partition_expr_version_cache() {
 
 #[tokio::test]
 async fn test_logical_split_rows_rejects_physical_only_partition_column() {
-    for missing_column in ["b", "__tsid"] {
+    for missing_column in ["b", "__tsid_extra"] {
         let kv_backend = Arc::new(common_meta::kv_backend::memory::MemoryKvBackend::new());
         let table_metadata_manager = TableMetadataManager::new(kv_backend.clone());
         let table_route_cache = test_new_table_route_cache(kv_backend.clone());

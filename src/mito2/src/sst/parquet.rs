@@ -46,8 +46,8 @@ use crate::sst::parquet::parallel_writer::EncodeRuntime;
 pub mod file_range;
 pub mod flat_format;
 pub mod format;
-pub(crate) mod helper;
 pub(crate) mod json_align;
+pub(crate) mod json_leaf;
 pub mod metadata;
 pub mod parallel_writer;
 pub mod prefilter;
@@ -576,7 +576,6 @@ mod tests {
     use common_base::readable_size::ReadableSize;
     use common_function::function::FunctionRef;
     use common_function::function_factory::ScalarFunctionFactory;
-    use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
     use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
@@ -1043,19 +1042,17 @@ mod tests {
 
         // Every byte block touched by the four row groups is retained. Blocks
         // are shared across row groups, while file identity remains isolated.
-        let pages = cache.parquet_page_cache().unwrap();
+        let pages = cache.sst_page_cache().unwrap();
         for i in 0..4 {
             for range in get_ranges(i) {
-                for page in range.start / crate::cache::parquet_page::PAGE_SIZE
-                    ..=(range.end - 1) / crate::cache::parquet_page::PAGE_SIZE
-                {
-                    assert!(pages.contains(handle.file_id(), page).await);
+                for page in range.start / pages.page_size()..=(range.end - 1) / pages.page_size() {
+                    assert!(pages.contains_parquet_page(handle.file_id(), page).await);
                 }
             }
         }
         let other =
             crate::sst::file::RegionFileId::new(handle.file_id().region_id(), FileId::random());
-        assert!(!pages.contains(other, 0).await);
+        assert!(!pages.contains_parquet_page(other, 0).await);
     }
 
     #[tokio::test]
@@ -1670,6 +1667,7 @@ mod tests {
         object_store: ObjectStore,
         value_bytes: usize,
         tracker: Option<QueryMemoryTracker>,
+        proven_rows: Option<crate::sst::parquet::reader::ProvenRows>,
     ) -> smallvec::SmallVec<[file_range::FileRange; 2]> {
         use crate::read::range::FileRangeBuilder;
 
@@ -1716,6 +1714,7 @@ mod tests {
             ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
                 .memory_tracker(tracker)
                 .cache(CacheStrategy::Disabled)
+                .proven_rows(proven_rows)
                 .build_reader_input(&mut ReaderMetrics::default())
                 .await
                 .unwrap()
@@ -1743,7 +1742,7 @@ mod tests {
             .unwrap();
         let mut env = TestEnv::new().await.with_mock_layer(layer);
         let object_store = env.init_object_store_manager();
-        let ranges = read_ahead_test_ranges(object_store, 2048, None).await;
+        let ranges = read_ahead_test_ranges(object_store, 2048, None, None).await;
         assert_eq!(ranges.len(), 4);
 
         // A new read-ahead keeps one row group ahead, so a scan that stops early
@@ -1793,6 +1792,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_time_topk_selection_stays_charged_while_read() {
+        use crate::sst::parquet::reader::{ProvenRows, TimeTopKSelection};
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
+            .optional_percent(50)
+            .build();
+        // Every other row is proven, so each row group of 64 has 32 candidates
+        // for the latest one.
+        let proven = ProvenRows::TimeTopK(TimeTopKSelection {
+            rows: Arc::new((0..256).step_by(2).collect()),
+            fetch: 1,
+            descending: true,
+        });
+        let ranges = read_ahead_test_ranges(store, 8, Some(tracker.clone()), Some(proven)).await;
+
+        let mut reader = ranges[0].flat_reader(None, None).await.unwrap().unwrap();
+        assert!(tracker.optional_current() > 0);
+        let mut rows = 0;
+        while let Some(batch) = reader.next_batch().await.unwrap() {
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 1);
+        assert!(tracker.optional_current() > 0);
+        drop(reader);
+        assert_eq!(tracker.optional_current(), 0);
+    }
+
+    #[tokio::test]
     async fn test_read_ahead_uses_its_own_memory_share() {
         use crate::read::read_ahead::ReadAhead;
 
@@ -1801,7 +1830,7 @@ mod tests {
         let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
             .optional_percent(50)
             .build();
-        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone())).await;
+        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone()), None).await;
 
         // Required work holding its whole share doesn't stop reading ahead.
         let required = tracker.reserve(tracker.limit()).unwrap();
@@ -4250,7 +4279,7 @@ mod tests {
         let footer = reader.metadata().await.unwrap();
         for key in [
             "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-v1-2",
+            "greptime-fulltext-index-native-v1-2",
         ] {
             assert!(
                 footer
@@ -4280,13 +4309,6 @@ mod tests {
         let cache = create_test_cache();
 
         // Helper functions to create fulltext function expressions
-        let matches_func = || {
-            Arc::new(
-                ScalarFunctionFactory::from(Arc::new(MatchesFunction::default()) as FunctionRef)
-                    .provide(Default::default()),
-            )
-        };
-
         let matches_term_func = || {
             Arc::new(
                 ScalarFunctionFactory::from(
@@ -4344,11 +4366,14 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Filter by text_tantivy field using matches (tantivy backend)
-        // Expected: RG 2 and RG 3 (rows 100-200) which have "lazy" in query
+        // Test 2: Native postings prune the tantivy-backend column. This is the
+        // form `matches(text_tantivy, 'lazy')` is planned into.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
-            args: vec![col("text_tantivy"), "lazy".lit()],
-            func: matches_func(),
+            args: vec![
+                datafusion::functions::string::expr_fn::lower(col("text_tantivy")),
+                "lazy".lit(),
+            ],
+            func: matches_term_func(),
         })];
 
         let fulltext_applier = FulltextIndexApplierBuilder::new(
@@ -4381,14 +4406,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Verify selection contains RG 2 and RG 3 (text_tantivy="lazy dog")
+        // RG 2 and RG 3 hold "lazy dog".
+        assert!(fulltext_applier.is_some());
         assert_eq!(selection.row_group_count(), 2);
         assert_eq!(50, selection.get(2).unwrap().row_count());
         assert_eq!(50, selection.get(3).unwrap().row_count());
-
-        // Verify filtering metrics
-        assert_eq!(metrics.filter_metrics.rg_total, 4);
-        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }

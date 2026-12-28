@@ -20,6 +20,7 @@ use common_telemetry::debug;
 use common_telemetry::tracing::warn;
 use datatypes::schema::Schema;
 use store_api::metadata::ColumnMetadata;
+use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use table::metadata::TableInfo;
 
 /// Generate the new physical table info.
@@ -68,6 +69,23 @@ pub(crate) fn build_new_physical_table_info(
         table_info.meta.schema.version(),
     ));
     table_info
+}
+
+/// Appends region-owned identity columns without making declared Parquet tags nullable.
+pub(crate) fn append_metric_internal_columns(
+    table_info: &mut TableInfo,
+    physical_columns: &[ColumnMetadata],
+) {
+    let meta = &mut table_info.meta;
+    let mut columns = meta.schema.column_schemas().to_vec();
+    for column in physical_columns {
+        let name = &column.column_schema.name;
+        if is_metric_engine_internal_column(name) && !meta.schema.contains_column(name) {
+            meta.primary_key_indices.push(columns.len());
+            columns.push(column.column_schema.clone());
+        }
+    }
+    meta.schema = Arc::new(Schema::new_with_version(columns, meta.schema.version()));
 }
 
 /// Updates the column IDs in the table info based on the provided column metadata.

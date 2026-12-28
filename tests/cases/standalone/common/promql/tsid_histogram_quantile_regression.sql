@@ -5,7 +5,7 @@
 CREATE TABLE tsid_no_aggr_physical (
   ts TIMESTAMP(3) TIME INDEX,
   val DOUBLE,
-) ENGINE = metric WITH ("physical_metric_table" = "");
+) ENGINE = metric WITH ("physical_metric_table" = "", "metric_table_partitions" = "1");
 
 CREATE TABLE tsid_no_aggr_metric (
   job STRING NULL,

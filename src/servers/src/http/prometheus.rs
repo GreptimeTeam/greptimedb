@@ -60,6 +60,7 @@ use promql_parser::parser::{
 };
 use query::parser::{
     DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement, lookback_or_default,
+    parse_promql_duration,
 };
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
@@ -462,10 +463,25 @@ pub async fn metadata_query(
 pub struct InstantQuery {
     query: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     time: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     experimental_narthex: Option<bool>,
+}
+
+fn resolve_lookback(
+    params_lookback: Option<String>,
+    params_lookback_delta: Option<String>,
+    form_lookback: Option<String>,
+    form_lookback_delta: Option<String>,
+) -> String {
+    lookback_or_default(
+        params_lookback
+            .or(form_lookback)
+            .or(params_lookback_delta)
+            .or(form_lookback_delta),
+    )
 }
 
 /// Helper macro which try to evaluate the expression and return its results.
@@ -511,6 +527,13 @@ pub async fn instant_query(
     Extension(mut query_ctx): Extension<QueryContext>,
     OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
+    let timeout = match parse_query_timeout(first_non_empty(
+        params.timeout.as_deref(),
+        form_params.timeout.as_deref(),
+    )) {
+        Ok(timeout) => timeout,
+        Err(response) => return response,
+    };
     // Extract time from query string, or use current server time if not specified.
     let time = params
         .time
@@ -521,7 +544,12 @@ pub async fn instant_query(
         start: time.clone(),
         end: time,
         step: "1s".to_string(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
     request_native_promql(
@@ -549,7 +577,50 @@ pub async fn instant_query(
         @output_msg ParsedPromQuery::parse(prom_query, &query_ctx),
         StatusCode::InvalidArguments
     );
-    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Instant).await
+    with_query_timeout(
+        timeout,
+        evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Instant),
+    )
+    .await
+}
+
+/// Parses the `timeout` parameter of a PromQL query, as Prometheus does.
+/// The caller passes `None` for an empty value, which Prometheus treats as unset.
+fn parse_query_timeout(
+    timeout: Option<&str>,
+) -> std::result::Result<Option<std::time::Duration>, PrometheusJsonResponse> {
+    let Some(timeout) = timeout else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| {
+        PrometheusJsonResponse::error(
+            StatusCode::InvalidArguments,
+            format!("invalid parameter \"timeout\": {reason}"),
+        )
+    };
+    let timeout = parse_promql_duration(timeout).map_err(invalid)?;
+    // Prometheus rejects it too: the deadline would already have passed.
+    if timeout.is_zero() {
+        return Err(invalid("timeout must be positive".to_string()));
+    }
+    Ok(Some(timeout))
+}
+
+/// Cancels the query once the `timeout` parameter elapses. The request
+/// timeout (`x-greptime-timeout` or the server's HTTP timeout) still bounds the
+/// whole request, so the smaller of the two applies.
+async fn with_query_timeout(
+    timeout: Option<std::time::Duration>,
+    response: impl Future<Output = PrometheusJsonResponse>,
+) -> PrometheusJsonResponse {
+    let Some(timeout) = timeout else {
+        return response.await;
+    };
+    tokio::time::timeout(timeout, response)
+        .await
+        .unwrap_or_else(|_| {
+            PrometheusJsonResponse::error(StatusCode::Cancelled, "query timed out".to_string())
+        })
 }
 
 /// Applies `experimental_narthex` as the query's native PromQL option; native
@@ -600,6 +671,7 @@ pub struct RangeQuery {
     end: Option<String>,
     step: Option<String>,
     lookback: Option<String>,
+    lookback_delta: Option<String>,
     timeout: Option<String>,
     db: Option<String>,
     nocache: Option<String>,
@@ -618,12 +690,24 @@ pub async fn range_query(
     Extension(mut query_ctx): Extension<QueryContext>,
     OptionalForm(form_params): OptionalForm<RangeQuery>,
 ) -> PrometheusJsonResponse {
+    let timeout = match parse_query_timeout(first_non_empty(
+        params.timeout.as_deref(),
+        form_params.timeout.as_deref(),
+    )) {
+        Ok(timeout) => timeout,
+        Err(response) => return response,
+    };
     let prom_query = PromQuery {
         query: params.query.or(form_params.query).unwrap_or_default(),
         start: params.start.or(form_params.start).unwrap_or_default(),
         end: params.end.or(form_params.end).unwrap_or_default(),
         step: params.step.or(form_params.step).unwrap_or_default(),
-        lookback: lookback_or_default(params.lookback.or(form_params.lookback)),
+        lookback: resolve_lookback(
+            params.lookback,
+            params.lookback_delta,
+            form_params.lookback,
+            form_params.lookback_delta,
+        ),
         alias: None,
     };
 
@@ -684,7 +768,11 @@ pub async fn range_query(
         _ => {}
     }
 
-    evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Range).await
+    with_query_timeout(
+        timeout,
+        evaluate_promql_query(&handler, prom_query, query_ctx, QueryEndpoint::Range),
+    )
+    .await
 }
 
 /// Executes a single range query and returns response
@@ -1860,8 +1948,13 @@ fn collect_static_promql_targets(
     unresolved_selectors: &mut usize,
 ) -> Result<()> {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. })
-        | PromqlExpr::Unary(UnaryExpr { expr })
+        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            if let Some(param) = param {
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+            }
+        }
+        PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
         | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
             collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
@@ -1876,8 +1969,20 @@ fn collect_static_promql_targets(
         PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
             collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
         }
-        PromqlExpr::Call(Call { args, .. }) => {
-            for expr in &args.args {
+        PromqlExpr::Call(Call { func, args }) => {
+            let default_info =
+                func.name == "info" && sql::util::reads_default_info_metric(&args.args);
+            if default_info {
+                targets.push(PermissionTableTarget::new(
+                    query_ctx.current_catalog(),
+                    query_ctx.current_schema(),
+                    sql::util::DEFAULT_INFO_METRIC,
+                ));
+            }
+            for (index, expr) in args.args.iter().enumerate() {
+                if default_info && index == 1 {
+                    continue;
+                }
                 collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
             }
         }
@@ -3089,6 +3194,9 @@ mod tests {
         should_error: bool,
     }
 
+    /// A query [`TestPrometheusHandler`] executes until it is cancelled.
+    const HANGING_QUERY: &str = "hanging";
+
     struct TestPrometheusHandler {
         catalog_manager: CatalogManagerRef,
         /// Whether the query engine plans statements on the fused-series route.
@@ -3156,6 +3264,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
+            if query.query().query == HANGING_QUERY {
+                struct Execution<'a>(&'a Mutex<Vec<String>>);
+                impl Drop for Execution<'_> {
+                    fn drop(&mut self) {
+                        self.0.lock().unwrap().push("cancelled".into());
+                    }
+                }
+                let _execution = Execution(&self.queries);
+                return futures::future::pending().await;
+            }
             if self.series_hosts.is_empty() {
                 return Ok(Output::new_with_record_batches(RecordBatches::empty()));
             }
@@ -3649,6 +3767,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_promql_timeout_parameter_cancels_query() {
+        let new_handler = || {
+            Arc::new(TestPrometheusHandler {
+                fused_series_planner: false,
+                catalog_manager: MemoryCatalogManager::new(),
+                deny_operation: false,
+                denied_table: None,
+                metric_names: Vec::new(),
+                label_metric_names: Vec::new(),
+                label_lookups: Mutex::new(Vec::new()),
+                queries: Mutex::new(Vec::new()),
+                permission_batches: Mutex::new(Vec::new()),
+                ordered_outputs: Mutex::new(Vec::new()),
+                nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
+            })
+        };
+        // `url` and `form` are the `timeout` values in the URL and in the POST form.
+        let instant =
+            |handler: Arc<TestPrometheusHandler>, url: Option<&str>, form: Option<&str>| {
+                let state: PrometheusHandlerRef = handler;
+                instant_query(
+                    None,
+                    State(state),
+                    Query(InstantQuery {
+                        query: Some(HANGING_QUERY.into()),
+                        time: Some("100".into()),
+                        timeout: url.map(Into::into),
+                        ..Default::default()
+                    }),
+                    Extension(QueryContext::with(
+                        DEFAULT_CATALOG_NAME,
+                        DEFAULT_SCHEMA_NAME,
+                    )),
+                    OptionalForm(InstantQuery {
+                        timeout: form.map(Into::into),
+                        ..Default::default()
+                    }),
+                )
+            };
+        let range = |handler: Arc<TestPrometheusHandler>, url: Option<&str>, form: Option<&str>| {
+            let state: PrometheusHandlerRef = handler;
+            range_query(
+                None,
+                State(state),
+                Query(RangeQuery {
+                    timeout: url.map(Into::into),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                OptionalForm(RangeQuery {
+                    query: Some(HANGING_QUERY.into()),
+                    start: Some("0".into()),
+                    end: Some("100".into()),
+                    step: Some("10".into()),
+                    timeout: form.map(Into::into),
+                    ..Default::default()
+                }),
+            )
+        };
+        async fn wait(
+            response: impl Future<Output = PrometheusJsonResponse>,
+        ) -> PrometheusJsonResponse {
+            tokio::time::timeout(std::time::Duration::from_secs(5), response)
+                .await
+                .expect("the timeout parameter must bound the query")
+        }
+
+        // Prometheus accepts a duration string or a number of seconds. An empty
+        // URL value is unset, so the form value applies.
+        for (url, form) in [
+            (Some("10ms"), None),
+            (Some("0.01"), None),
+            (None, Some("10ms")),
+            (Some(""), Some("10ms")),
+        ] {
+            let handler = new_handler();
+            let response = wait(instant(handler.clone(), url, form)).await;
+            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
+            assert_eq!(
+                *handler.queries.lock().unwrap(),
+                [HANGING_QUERY, "cancelled"]
+            );
+
+            let handler = new_handler();
+            let response = wait(range(handler.clone(), url, form)).await;
+            assert_eq!(response.status_code, Some(StatusCode::Cancelled));
+            assert_eq!(
+                *handler.queries.lock().unwrap(),
+                [HANGING_QUERY, "cancelled"]
+            );
+        }
+
+        // Like Prometheus: a timeout must be positive and fit int64 nanoseconds.
+        for timeout in ["soon", "0", "0s", "-1", "300y", "10000000000"] {
+            let handler = new_handler();
+            let response = wait(instant(handler.clone(), Some(timeout), None)).await;
+            assert_eq!(
+                response.status_code,
+                Some(StatusCode::InvalidArguments),
+                "{timeout}"
+            );
+            let response = wait(range(handler.clone(), Some(timeout), None)).await;
+            assert_eq!(
+                response.status_code,
+                Some(StatusCode::InvalidArguments),
+                "{timeout}"
+            );
+            assert!(handler.queries.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn range_query_honors_nocache_from_the_url_and_from_the_post_form() {
         let handler = Arc::new(TestPrometheusHandler {
             fused_series_planner: false,
@@ -3707,13 +3941,16 @@ mod tests {
     }
 
     /// Minimal handler for the label metadata tests: records the native PromQL
-    /// option each request hands to the permission check and to query execution.
+    /// option each request hands to the permission check and to query execution,
+    /// as well as the resolved lookback of each executed query.
     struct NarthexProbe {
         catalog_manager: CatalogManagerRef,
         /// Option seen by `check_query_permission`, once per request.
         checked: Mutex<Vec<Option<String>>>,
         /// Option seen by each executed query.
         executed: Mutex<Vec<Option<String>>>,
+        /// Lookback seen by each executed query.
+        lookbacks: Mutex<Vec<String>>,
     }
 
     impl NarthexProbe {
@@ -3722,6 +3959,7 @@ mod tests {
                 catalog_manager,
                 checked: Mutex::new(Vec::new()),
                 executed: Mutex::new(Vec::new()),
+                lookbacks: Mutex::new(Vec::new()),
             })
         }
     }
@@ -3734,7 +3972,7 @@ mod tests {
 
         async fn do_query_parsed(
             &self,
-            _: ParsedPromQuery,
+            query: ParsedPromQuery,
             query_ctx: QueryContextRef,
         ) -> Result<Output> {
             self.executed.lock().unwrap().push(
@@ -3742,6 +3980,10 @@ mod tests {
                     .extension(NATIVE_PROMQL_EXTENSION_KEY)
                     .map(str::to_string),
             );
+            self.lookbacks
+                .lock()
+                .unwrap()
+                .push(query.query().lookback.clone());
             let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
                 "value",
                 ConcreteDataType::float64_datatype(),
@@ -4150,6 +4392,26 @@ mod tests {
             response.into_response().status()
         );
         assert!(handler.queries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn instant_query_checks_aggregate_parameter_static_targets() {
+        let mut denied = recording_handler(&["cpu_user"], false);
+        Arc::get_mut(&mut denied).unwrap().denied_table = Some("denied");
+        let query = r#"topk(scalar(topk(scalar(denied), allowed)), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(denied, query, None).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
+
+        let handler = recording_handler(&["cpu_user"], false);
+        let query = r#"topk(scalar(allowed), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(handler, query, None).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(1, queries.len(), "{query}: {queries:?}");
     }
 
     #[tokio::test]
@@ -5074,6 +5336,20 @@ mod tests {
                 name: "topk preserves metric name",
                 promql: "topk(1, cpu_usage)",
                 expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "topk parameter selector preserves input metric name",
+                promql: "topk(scalar(limit_metric), cpu_usage)",
+                expected_metric: Some("cpu_usage"),
+                expected_type: ValueType::Vector,
+                should_error: false,
+            },
+            TestCase {
+                name: "quantile parameter selector drops metric name",
+                promql: "quantile(scalar(limit_metric), cpu_usage)",
+                expected_metric: None,
                 expected_type: ValueType::Vector,
                 should_error: false,
             },
@@ -6240,6 +6516,106 @@ mod tests {
     }
 
     #[test]
+    fn test_static_promql_targets_include_aggregate_parameters() {
+        let ctx = Arc::new(QueryContext::with("greptime", "public"));
+        for (promql, mut expected, expected_unresolved) in [
+            (
+                "topk(scalar(limit_metric), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                "quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)",
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "inner_limit"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar(private_limit{__schema__="private"}), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "private", "private_limit"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                0,
+            ),
+            (
+                r#"topk(scalar({__name__=~"limit.*"}), requests)"#,
+                vec![PermissionTableTarget::new("greptime", "public", "requests")],
+                1,
+            ),
+            (
+                r#"quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "requests"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric)), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                    PermissionTableTarget::new("greptime", "public", "target_info"),
+                ],
+                1,
+            ),
+            (
+                r#"quantile(scalar(info(limit_metric, {__name__="build_info", version="v1"})), {__name__=~"cpu.*"})"#,
+                vec![
+                    PermissionTableTarget::new("greptime", "public", "build_info"),
+                    PermissionTableTarget::new("greptime", "public", "limit_metric"),
+                ],
+                1,
+            ),
+        ] {
+            let expr = promql_parser::parser::parse(promql).unwrap();
+            let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+                static_promql_targets(&expr, &ctx).unwrap()
+            else {
+                panic!("expected resolved targets for {promql}");
+            };
+            targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            expected.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+            assert_eq!(expected_unresolved, unresolved_selectors, "{promql}");
+            assert_eq!(expected, targets, "{promql}");
+        }
+    }
+
+    #[test]
+    fn test_static_promql_targets_info_default_uses_current_schema() {
+        let expr = promql_parser::parser::parse(r#"info(limit_metric, {version="v1"})"#).unwrap();
+        let ctx = Arc::new(QueryContext::with("greptime", "private"));
+        let (PermissionTableTargets::Resolved(mut targets), unresolved_selectors) =
+            static_promql_targets(&expr, &ctx).unwrap()
+        else {
+            panic!("expected resolved targets");
+        };
+        targets.sort_unstable_by(|left, right| left.table.cmp(&right.table));
+        assert_eq!(0, unresolved_selectors);
+        assert_eq!(
+            vec![
+                PermissionTableTarget::new("greptime", "private", "limit_metric"),
+                PermissionTableTarget::new("greptime", "private", "target_info"),
+            ],
+            targets
+        );
+    }
+
+    #[test]
     fn test_record_batches_to_labels_name_accepts_native_histogram_value() {
         let schema = Arc::new(Schema::new(vec![
             ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
@@ -6533,6 +6909,109 @@ mod tests {
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn query_endpoints_accept_lookback_delta() {
+        let probe = NarthexProbe::new(MemoryCatalogManager::new());
+        let state: PrometheusHandlerRef = probe.clone();
+        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        // Instant query with lookback_delta in URL query string.
+        let instant_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            instant_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(InstantQuery::default()),
+        )
+        .await;
+
+        // Range query with lookback_delta in URL query string.
+        let range_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=30m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        range_query(
+            None,
+            State(state.clone()),
+            range_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(RangeQuery::default()),
+        )
+        .await;
+
+        // Explicit lookback takes precedence over lookback_delta when both are supplied.
+        let both_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback=2h&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        instant_query(
+            None,
+            State(state.clone()),
+            both_params,
+            Extension(query_ctx.clone()),
+            OptionalForm(InstantQuery::default()),
+        )
+        .await;
+
+        // Form-encoded lookback_delta works when URL query does not specify lookback.
+        let form_params = Query::<RangeQuery>::try_from_uri(
+            &"/api/v1/query_range?query=up&start=0&end=60&step=15s&lookback_delta=45m"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap()
+        .0;
+        range_query(
+            None,
+            State(state.clone()),
+            Query(RangeQuery::default()),
+            Extension(query_ctx.clone()),
+            OptionalForm(form_params),
+        )
+        .await;
+
+        // Form-encoded lookback still takes precedence over URL lookback_delta.
+        let url_delta_params = Query::<InstantQuery>::try_from_uri(
+            &"/api/v1/query?query=up&time=0&lookback_delta=1h"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let form_lookback_params =
+            Query::<InstantQuery>::try_from_uri(&"/api/v1/query?lookback=15m".parse().unwrap())
+                .unwrap()
+                .0;
+        instant_query(
+            None,
+            State(state),
+            url_delta_params,
+            Extension(query_ctx),
+            OptionalForm(form_lookback_params),
+        )
+        .await;
+
+        assert_eq!(
+            *probe.lookbacks.lock().unwrap(),
+            vec![
+                "1h".to_string(),
+                "30m".to_string(),
+                "2h".to_string(),
+                "45m".to_string(),
+                "15m".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

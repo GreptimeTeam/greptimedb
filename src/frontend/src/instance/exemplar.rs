@@ -52,7 +52,11 @@ use table::metadata::TableInfo;
 use crate::instance::Instance;
 
 type Labels = BTreeMap<String, String>;
+// Group exemplars by the public series labels. Physical series that share a label
+// set are one Prometheus series, so their observations merge into a single entry.
 // Retain NaN payloads and signed zero as distinct observations, using their stored bits.
+// Prometheus treats exemplars with equal labels, timestamp and value as duplicates,
+// so observations from different physical series deduplicate within the merged series.
 type Observations = BTreeMap<Labels, BTreeMap<(i64, u64, Labels), Observation>>;
 
 impl Instance {
@@ -205,8 +209,8 @@ impl Instance {
             }
             Ok(observations
                 .into_iter()
-                .map(|(series_labels, observations)| Series {
-                    series_labels,
+                .map(|(labels, observations)| Series {
+                    series_labels: labels,
                     exemplars: observations.into_values().collect(),
                 })
                 .collect())
@@ -400,8 +404,6 @@ fn exemplar_projection<'a>(
         greptime_timestamp(),
         greptime_value(),
         greptime_exemplar_labels(),
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-        DATA_SCHEMA_TSID_COLUMN_NAME,
     ]
     .into_iter()
     .chain(tags.iter().copied())
@@ -431,12 +433,6 @@ fn collect(
     let value = Helper::try_into_vector(batch.column(index(greptime_value())?))
         .map_err(BoxedError::new)
         .context(error::ExecuteQuerySnafu)?;
-    let table_id = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
-    let tsid = Helper::try_into_vector(batch.column(index(DATA_SCHEMA_TSID_COLUMN_NAME)?))
-        .map_err(BoxedError::new)
-        .context(error::ExecuteQuerySnafu)?;
     let value_type = |vector: &VectorRef| {
         let mut data_type = vector.data_type();
         // Storage may dictionary-encode tags; Vector::get returns their decoded values.
@@ -448,9 +444,7 @@ fn collect(
     ensure!(
         value_type(&metric).is_string()
             && value_type(&time).is_timestamp()
-            && value_type(&value) == ConcreteDataType::float64_datatype()
-            && value_type(&table_id) == ConcreteDataType::uint32_datatype()
-            && value_type(&tsid) == ConcreteDataType::uint64_datatype(),
+            && value_type(&value) == ConcreteDataType::float64_datatype(),
         error::UnexpectedResultSnafu {
             reason: "exemplar scan returned incompatible column types",
         }
@@ -492,19 +486,7 @@ fn collect(
             skipped += 1;
             continue;
         };
-        let (Value::UInt32(table_id), Value::UInt64(tsid)) = (table_id.get(row), tsid.get(row))
-        else {
-            skipped += 1;
-            continue;
-        };
-        let mut series = BTreeMap::from([
-            (METRIC_NAME.to_string(), metric.into_string()),
-            (
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-                table_id.to_string(),
-            ),
-            (DATA_SCHEMA_TSID_COLUMN_NAME.to_string(), tsid.to_string()),
-        ]);
+        let mut series = Labels::from([(METRIC_NAME.to_string(), metric.into_string())]);
         for (name, values) in &tags {
             if let Value::String(value) = values.get(row) {
                 series.insert((*name).to_string(), value.into_string());
@@ -574,7 +556,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_exemplar_projection_prunes_tags_and_preserves_source_ids() {
+    fn test_exemplar_projection_prunes_tags_and_merges_matching_series() {
         let labels = StructArray::from(vec![(
             Arc::new(Field::new("trace_id", DataType::Utf8, false)),
             Arc::new(StringArray::from(vec!["trace"; 4])) as ArrayRef,
@@ -651,8 +633,6 @@ mod tests {
                 greptime_timestamp(),
                 greptime_value(),
                 greptime_exemplar_labels(),
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                DATA_SCHEMA_TSID_COLUMN_NAME,
                 "job",
             ]
             .map(column)
@@ -663,9 +643,9 @@ mod tests {
         assert_eq!(full_projection, expected_full);
         assert_eq!(full_tags, ["job", "unrelated_tag"]);
         let (no_tag_projection, no_tags) = exemplar_projection(&info, Some(&BTreeSet::new()));
-        assert_eq!(no_tag_projection, projection[..6]);
+        assert_eq!(no_tag_projection, projection[..4]);
         assert!(no_tags.is_empty());
-        let projected = batch.try_project(&[2, 4, 5, 6, 0, 1, 3]).unwrap();
+        let projected = batch.try_project(&[2, 4, 5, 6, 3]).unwrap();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let mut reservation = MemoryConsumer::new("projection test").register(&pool);
         let mut full = Observations::new();
@@ -678,26 +658,37 @@ mod tests {
             collect(projected, &tags, &mut narrow, &mut reservation).unwrap(),
             0
         );
-        assert_eq!(full.len(), 3);
-        assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 3);
+        // The two physical series with `job=""` share one public label set, so their
+        // observations merge into a single series keyed by labels alone. Rows that
+        // repeat the same timestamp, value and exemplar labels across the two sources
+        // are duplicates and collapse into one observation.
+        assert_eq!(full.len(), 2);
+        assert_eq!(full.values().map(BTreeMap::len).sum::<usize>(), 2);
         assert_eq!(full, narrow);
-        for table_id in ["1", "2"] {
-            assert!(narrow.keys().any(|labels| {
-                labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == table_id
-                    && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == u64::MAX.to_string()
-                    && labels.get("job").is_some_and(String::is_empty)
-            }));
-        }
-        assert!(narrow.keys().any(|labels| {
-            labels[DATA_SCHEMA_TABLE_ID_COLUMN_NAME] == "2"
-                && labels[DATA_SCHEMA_TSID_COLUMN_NAME] == "2"
-                && !labels.contains_key("job")
-        }));
+        let merged = narrow
+            .iter()
+            .find(|(labels, _)| labels.get("job").is_some_and(String::is_empty))
+            .expect("merged series with empty job");
+        assert_eq!(merged.1.len(), 1);
+        assert!(merged.1.contains_key(&(
+            1,
+            1.0f64.to_bits(),
+            Labels::from([("trace_id".to_string(), "trace".to_string())]),
+        )));
+        assert!(
+            narrow
+                .iter()
+                .any(|(labels, items)| { !labels.contains_key("job") && items.len() == 1 })
+        );
         assert!(
             narrow
                 .keys()
                 .all(|labels| !labels.contains_key("unrelated_tag"))
         );
+        assert!(narrow.keys().all(|labels| {
+            !labels.contains_key(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                && !labels.contains_key(DATA_SCHEMA_TSID_COLUMN_NAME)
+        }));
     }
 
     #[test]

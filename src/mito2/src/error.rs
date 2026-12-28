@@ -36,7 +36,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::time::error::Elapsed;
 
 use crate::cache::file_cache::FileType;
-use crate::region::RegionRoleState;
+use crate::region::RegionState;
 use crate::schedule::remote_job_scheduler::JobId;
 use crate::worker::WorkerId;
 
@@ -931,7 +931,7 @@ pub enum Error {
     ))]
     UpdateManifest {
         region_id: RegionId,
-        state: RegionRoleState,
+        state: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -939,8 +939,8 @@ pub enum Error {
     #[snafu(display("Region {} is in {:?} state, expect: {:?}", region_id, state, expect))]
     RegionState {
         region_id: RegionId,
-        state: RegionRoleState,
-        expect: RegionRoleState,
+        state: RegionState,
+        expect: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1349,13 +1349,6 @@ pub enum Error {
         column_name: String,
     },
 
-    #[snafu(display("Failed to create fulltext index creator"))]
-    CreateFulltextCreator {
-        source: index::fulltext_index::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to cast vector of {from} to {to}"))]
     CastVector {
         #[snafu(implicit)]
@@ -1574,6 +1567,14 @@ pub enum Error {
     },
 
     #[cfg(feature = "enterprise")]
+    #[snafu(display("Leader read view for region {region_id} is stale"))]
+    StaleLeaderView {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[cfg(feature = "enterprise")]
     #[snafu(display("Failed to scan external range"))]
     ScanExternalRange {
         source: BoxedError,
@@ -1675,7 +1676,7 @@ pub enum Error {
     ))]
     FlushableRegionState {
         region_id: RegionId,
-        state: RegionRoleState,
+        state: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1787,7 +1788,6 @@ impl ErrorExt for Error {
             | InvalidScanIndex { .. }
             | InvalidMeta { .. }
             | InvalidRequest { .. }
-            | PartitionExprVersionMismatch { .. }
             | FillDefault { .. }
             | ConvertColumnDataType { .. }
             | ColumnNotFound { .. }
@@ -1805,6 +1805,8 @@ impl ErrorExt for Error {
             | SerializePartitionExpr { .. }
             | InvalidSourceAndTargetRegion { .. } => StatusCode::InvalidArguments,
 
+            // A write routed by a partition rule that changed, e.g. during repartition.
+            PartitionExprVersionMismatch { .. } => StatusCode::RequestOutdated,
             IncrementalQueryStale { .. } | SnapshotFenceStale { .. } => StatusCode::RequestOutdated,
 
             SequenceRangeUnsupported { .. } => StatusCode::Unsupported,
@@ -1812,8 +1814,6 @@ impl ErrorExt for Error {
             RegionSequenceDomainBroken { .. }
             | RegionMetadataNotFound { .. }
             | Join { .. }
-            | WorkerStopped { .. }
-            | EngineStopped { .. }
             | Recv { .. }
             | DecodeWal { .. }
             | WalDistributionStopped { .. }
@@ -1859,6 +1859,8 @@ impl ErrorExt for Error {
             StaleCompactionExecution { .. } => StatusCode::Cancelled,
             RegionTruncated { .. } => StatusCode::Cancelled,
             RejectWrite { .. } | RejectWriteInStaging { .. } => StatusCode::StorageUnavailable,
+            // The engine is shutting down; the region serves again once it reopens.
+            WorkerStopped { .. } | EngineStopped { .. } => StatusCode::StorageUnavailable,
             CompactRegion { source, .. } => source.status_code(),
             EditRegion { source, .. } | EndStaging { source, .. } => source.status_code(),
             CompatReader { .. } => StatusCode::Unexpected,
@@ -1905,7 +1907,6 @@ impl ErrorExt for Error {
 
             IndexOptions { source, .. } => source.status_code(),
             CompressionOptions { source, .. } => source.status_code(),
-            CreateFulltextCreator { source, .. } => source.status_code(),
             CastVector { source, .. } => source.status_code(),
             FulltextPushText { source, .. }
             | FulltextFinish { source, .. }
@@ -1952,6 +1953,8 @@ impl ErrorExt for Error {
 
             #[cfg(feature = "enterprise")]
             ScanExternalRange { source, .. } => source.status_code(),
+            #[cfg(feature = "enterprise")]
+            StaleLeaderView { .. } => StatusCode::RegionNotReady,
 
             InconsistentTimestampLength { .. } => StatusCode::InvalidArguments,
 
@@ -1980,11 +1983,13 @@ impl ErrorExt for Error {
             | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. }
             | RegionState {
-                state: RegionRoleState::Follower,
+                state: crate::region::RegionState::Follower,
                 ..
             } => RetryHint::RetryAfterRouteRefresh,
             ReadParquet { .. }
             | WriteParquet { .. }
+            | WorkerStopped { .. }
+            | EngineStopped { .. }
             | RejectWrite { .. }
             | Download { .. }
             | Upload { .. }
@@ -2057,8 +2062,7 @@ impl ErrorExt for Error {
             | PuffinBuildReader { source, .. }
             | PuffinPurgeStager { source, .. } => source.retry_hint(),
 
-            CreateFulltextCreator { source, .. }
-            | FulltextPushText { source, .. }
+            FulltextPushText { source, .. }
             | FulltextFinish { source, .. }
             | ApplyFulltextIndex { source, .. } => source.retry_hint(),
 
@@ -2072,6 +2076,8 @@ impl ErrorExt for Error {
 
             #[cfg(feature = "enterprise")]
             ScanExternalRange { source, .. } => source.retry_hint(),
+            #[cfg(feature = "enterprise")]
+            StaleLeaderView { .. } => RetryHint::RetryAfterRouteRefresh,
 
             _ => RetryHint::NonRetryable,
         }
@@ -2083,7 +2089,7 @@ mod tests {
     use snafu::IntoError;
 
     use super::*;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
 
     #[test]
     fn test_partition_version_mismatch_retry_hint() {
@@ -2093,17 +2099,17 @@ mod tests {
             expected_version: 2u64,
         }
         .build();
-        assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
         assert_eq!(error.retry_hint(), RetryHint::RetryAfterRouteRefresh);
     }
 
     #[test]
     fn test_region_state_retry_hint() {
         let region_id = RegionId::new(1, 1);
-        let writable = RegionRoleState::Leader(RegionLeaderState::Writable);
+        let writable = RegionState::Leader(LeaderState::NORMAL);
         let follower_error = RegionStateSnafu {
             region_id,
-            state: RegionRoleState::Follower,
+            state: RegionState::Follower,
             expect: writable,
         }
         .build();
@@ -2115,7 +2121,7 @@ mod tests {
         let leader_error = RegionStateSnafu {
             region_id,
             state: writable,
-            expect: RegionRoleState::Follower,
+            expect: RegionState::Follower,
         }
         .build();
         assert_eq!(leader_error.retry_hint(), RetryHint::Retryable);
@@ -2149,6 +2155,16 @@ mod tests {
                 RegionTruncatedSnafu { region_id }.build(),
                 StatusCode::Cancelled,
                 RetryHint::NonRetryable,
+            ),
+            (
+                WorkerStoppedSnafu { id: 0u32 }.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
+            ),
+            (
+                EngineStoppedSnafu.build(),
+                StatusCode::StorageUnavailable,
+                RetryHint::Retryable,
             ),
         ] {
             assert_eq!(error.status_code(), status);

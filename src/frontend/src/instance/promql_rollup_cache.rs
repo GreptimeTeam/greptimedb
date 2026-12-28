@@ -64,7 +64,8 @@ impl Instance {
         let Some(cache) = self.promql_rollup_cache.as_ref() else {
             return Ok(RangeOutcome::Bypassed);
         };
-        if rollup_cache_bypassed(query_ctx) {
+        // The cache stores tabular rows, including on a miss that fills a partial range.
+        if query_ctx.promql_series_frame() || rollup_cache_bypassed(query_ctx) {
             return Ok(RangeOutcome::Bypassed);
         }
         // An instant query is one point, and an entry holds the span of a grid a read covered.

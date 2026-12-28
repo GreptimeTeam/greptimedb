@@ -159,7 +159,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(a
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: matches_term(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
@@ -191,7 +191,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(a
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: matches_term(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
@@ -252,7 +252,7 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_bloom WHERE matches_term(a
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: matches_term(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":7,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":1,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":7,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":7} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
@@ -332,6 +332,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
 +-------------------------+
 
 SELECT ts FROM json2_fulltext_tantivy WHERE matches(ordinary, 'error') ORDER BY ts;
@@ -340,6 +341,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(ordinary, 'error') ORDER BY 
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
 +-------------------------+
 
 -- Combine fulltext predicates with inverted/skipping equality predicates.
@@ -383,8 +385,10 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
 | 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
 +-------------------------+
 
+-- No row holds the token, so the native index prunes every row.
 -- SQLNESS REPLACE "metrics_per_partition":.*("rows_fulltext_filtered":\d+).*metrics= "metrics_per_partition":{$1} metrics=
 -- SQLNESS REPLACE "metrics_per_partition":\s*\[.*metrics= "metrics_per_partition":REDACTED metrics=
 -- SQLNESS REPLACE (metrics=\{.*\}) metrics=REDACTED
@@ -410,9 +414,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_tantivy WHERE matches(attr
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: matches(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
+| 1_| 0_|_FilterExec: matches_term(lower(json_get(attrs@1, $.nested.message, NULL)), absenttoken), projection=[ts@0] metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(lower(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL))), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -442,9 +446,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_tantivy WHERE matches(attr
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: matches(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
+| 1_| 0_|_FilterExec: matches_term(lower(json_get(attrs@1, $.nested.message, NULL)), absenttoken), projection=[ts@0] metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(lower(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL))), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":6,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":0,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":6,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":6} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -475,6 +479,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
 | 1970-01-01T00:00:00.007 |
 +-------------------------+
 
@@ -503,9 +508,9 @@ EXPLAIN ANALYZE VERBOSE SELECT ts FROM json2_fulltext_tantivy WHERE matches(attr
 | 0_| 0_|_CooperativeExec metrics=REDACTED_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
-| 1_| 0_|_FilterExec: matches(json_get(attrs@1, $.nested.message, NULL), absenttoken), projection=[ts@0] metrics=REDACTED_|
-|_|_|_CooperativeExec metrics=REDACTED_|
-|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL)), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":7,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":1,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":7,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":7} metrics=REDACTED |
+| 1_| 0_|_FilterExec: matches_term(lower(json_get(attrs@1, $.nested.message, NULL)), absenttoken), projection=[ts@0] metrics=REDACTED_|
+|_|_|_RepartitionExec: partitioning=REDACTED
+|_|_|_UnorderedScan: region=REDACTED, {"partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["ts", "attrs"], "filters": ["matches_term(lower(json_get(attrs, Utf8(\"$.nested.message\"), Utf8View(NULL))), Utf8View(\"absenttoken\"))"], "time_range": "TimestampRange{{[#,#)}}", "file_summary": {"files":1,"rows":7,"row_groups":1,"size":REDACTED,"index_size":REDACTED}, "max_part_range":REDACTED, "json_target_types": {"attrs":{"nested":{"message":"String"}}}, "files": [{"file_id":"REDACTED","level":1,"time_range_start":"REDACTED","time_range_end":"REDACTED","rows":7,"size":REDACTED,"index_size":REDACTED}], "flat_format":REDACTED, "metrics_per_partition":{"rows_fulltext_filtered":7} metrics=REDACTED |
 |_|_|_|
 |_|_| Total rows: REDACTED_|
 +-+-+-+
@@ -520,6 +525,7 @@ SELECT ts FROM json2_fulltext_tantivy WHERE matches(attrs.nested.message, 'error
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
 | 1970-01-01T00:00:00.007 |
 +-------------------------+
 
@@ -647,6 +653,7 @@ SELECT ts FROM json2_fulltext_chinese_tantivy WHERE matches(j.text, 'ERROR') ORD
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
 +-------------------------+
 
 SELECT ts FROM json2_fulltext_chinese_tantivy WHERE matches(ordinary, 'ERROR') ORDER BY ts;
@@ -655,6 +662,7 @@ SELECT ts FROM json2_fulltext_chinese_tantivy WHERE matches(ordinary, 'ERROR') O
 | ts                      |
 +-------------------------+
 | 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
 +-------------------------+
 
 SELECT ts FROM json2_fulltext_chinese_tantivy WHERE matches_term(lower(j.text), 'error') ORDER BY ts;

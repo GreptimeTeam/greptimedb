@@ -27,6 +27,8 @@ mod batch_catchup_test;
 #[cfg(test)]
 mod batch_open_test;
 #[cfg(test)]
+mod bound_edit_toctou_test;
+#[cfg(test)]
 mod bulk_insert_validation_test;
 #[cfg(test)]
 mod bump_committed_sequence_test;
@@ -73,6 +75,8 @@ mod projection_test;
 #[cfg(test)]
 mod prune_test;
 pub mod region_hook;
+#[cfg(all(test, feature = "enterprise"))]
+mod remote_cache_test;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
@@ -139,6 +143,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -159,7 +164,9 @@ use store_api::region_request::{
 };
 use store_api::sketch::SketchReader;
 use store_api::sst_entry::{self, ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
-use store_api::storage::{FileId, FileRefsManifest, RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{
+    FileId, FileRefsManifest, RegionId, ReplicaRequirement, ScanRequest, SequenceNumber,
+};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 use crate::access_layer::RegionFilePathFactory;
@@ -188,7 +195,8 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::version::VersionControlData;
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
@@ -343,7 +351,6 @@ impl MitoEngine {
             );
         Ok(MitoIndexSnapshot::new(
             version.metadata.clone(),
-            version.options.sst_format.unwrap_or_default(),
             version.ssts.clone(),
             manager,
         ))
@@ -674,10 +681,25 @@ impl MitoEngine {
         request: ScanRequest,
         filter_deleted: bool,
     ) -> Result<ScanBatchStream> {
-        let mut scan_region = self.scan_region(region_id, request)?;
-        scan_region.set_filter_deleted(filter_deleted);
-        scan_region.keep_fixed_columns();
-        scan_region.scanner().await?.scan_batch()
+        self.read_snapshot(region_id)?
+            .scan_batch(request, filter_deleted)
+            .await
+    }
+
+    /// Pins one region instance, its version and the role observed for that version.
+    pub fn read_snapshot(&self, region_id: RegionId) -> Result<RegionReadSnapshot<'_>> {
+        let query_start = Instant::now();
+        let region = self.inner.find_region(region_id)?;
+        let (version_data, state) = region
+            .version_control
+            .current_with_state(&region.manifest_ctx);
+        Ok(RegionReadSnapshot {
+            engine: &self.inner,
+            region,
+            version_data,
+            state,
+            query_start,
+        })
     }
 
     /// Returns a scanner to scan for `request`.
@@ -692,7 +714,7 @@ impl MitoEngine {
     /// Scans a region.
     #[tracing::instrument(skip_all, fields(region_id = %region_id))]
     fn scan_region(&self, region_id: RegionId, request: ScanRequest) -> Result<ScanRegion> {
-        self.inner.scan_region(region_id, request)
+        self.read_snapshot(region_id)?.scan_region(request)
     }
 
     /// Edit region's metadata by [RegionEdit] directly. Use with care.
@@ -711,7 +733,7 @@ impl MitoEngine {
     /// containing only visible files leaves the manifest and write-load counter unchanged.
     ///
     /// A stale routing version returns `PartitionExprVersionMismatch` with status
-    /// `InvalidArguments` and the `RetryAfterRouteRefresh` hint.
+    /// `RequestOutdated` and the `RetryAfterRouteRefresh` hint.
     pub async fn ingest_ssts(
         &self,
         region_id: RegionId,
@@ -754,6 +776,56 @@ impl MitoEngine {
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let Some(index) = series_index else {
+            let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+            ensure!(
+                samples.region_id == region_id,
+                invalid(format!(
+                    "File {} belongs to region {}",
+                    samples.file_id, samples.region_id
+                ))
+            );
+            ensure!(
+                matches!(samples.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex samples file",
+                    samples.file_id
+                ))
+            );
+            ensure!(
+                samples.time_range.0 <= samples.time_range.1,
+                invalid(format!(
+                    "File {} has reversed time range {:?}",
+                    samples.file_id, samples.time_range
+                ))
+            );
+            let edit = RegionEdit {
+                files_to_add: vec![samples.into()],
+                ..Default::default()
+            };
+            return self
+                .ingest_edit(region_id, edit, partition_expr_version)
+                .await;
+        };
+        // A pair carries the same pairing rules as a group: the index must be an index, its range
+        // must contain the samples, and no file id may repeat.
+        self.ingest_narthex_group(region_id, vec![samples], index, partition_expr_version)
             .await
     }
 
@@ -968,27 +1040,7 @@ impl MitoEngine {
         &self,
         region_id: RegionId,
     ) -> Result<(Vec<MemtableStats>, Vec<FileMeta>)> {
-        let region = self
-            .find_region(region_id)
-            .context(RegionNotFoundSnafu { region_id })?;
-
-        let version = region.version();
-        version.ensure_no_pending_tails()?;
-        let memtable_stats = version
-            .memtables
-            .list_memtables()
-            .iter()
-            .map(|x| x.stats())
-            .collect::<Vec<_>>();
-
-        let sst_stats = version
-            .ssts
-            .levels()
-            .iter()
-            .flat_map(|level| level.files().map(|x| x.meta_ref()))
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok((memtable_stats, sst_stats))
+        self.read_snapshot(region_id)?.memtable_and_sst_stats()
     }
 
     /// Lists all SSTs from the manifest of all regions in the engine.
@@ -1176,6 +1228,80 @@ impl MitoEngine {
         Ok(entries)
     }
 
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield Ok(batch);
+            }
+        })
+    }
+
     /// Lists region info entries of all regions in the engine.
     pub async fn all_region_infos(&self) -> Vec<RegionInfoEntry> {
         let node_id = self.inner.workers.file_ref_manager().node_id();
@@ -1251,6 +1377,200 @@ fn is_valid_region_edit(edit: &RegionEdit) -> bool {
             }
         )
         && edit.wal_recovery == WalRecoveryEdit::default()
+}
+
+/// A region version and its observed role. Consumers can check the role and
+/// use the same version without looking up the region again.
+pub struct RegionReadSnapshot<'a> {
+    engine: &'a EngineInner,
+    region: MitoRegionRef,
+    version_data: VersionControlData,
+    state: RegionState,
+    query_start: Instant,
+}
+
+impl RegionReadSnapshot<'_> {
+    /// Returns the role observed when the version was pinned.
+    pub fn role(&self) -> RegionRole {
+        self.state.reported_role()
+    }
+
+    /// Collects memtable and SST statistics from the pinned version.
+    pub fn memtable_and_sst_stats(&self) -> Result<(Vec<MemtableStats>, Vec<FileMeta>)> {
+        let version = &self.version_data.version;
+        version.ensure_no_pending_tails()?;
+        let memtable_stats = version
+            .memtables
+            .list_memtables()
+            .iter()
+            .map(|x| x.stats())
+            .collect::<Vec<_>>();
+
+        let sst_stats = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files().map(|x| x.meta_ref()))
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok((memtable_stats, sst_stats))
+    }
+
+    /// Scans the pinned version with the fixed columns retained.
+    pub async fn scan_batch(
+        self,
+        request: ScanRequest,
+        filter_deleted: bool,
+    ) -> Result<ScanBatchStream> {
+        let mut scan_region = self.scan_region(request)?;
+        scan_region.set_filter_deleted(filter_deleted);
+        scan_region.keep_fixed_columns();
+        scan_region.scanner().await?.scan_batch()
+    }
+
+    #[tracing::instrument(skip_all, fields(region_id = %self.region.region_id))]
+    fn scan_region(self, mut request: ScanRequest) -> Result<ScanRegion> {
+        let Self {
+            engine,
+            region,
+            version_data,
+            state,
+            query_start,
+        } = self;
+        let region_id = region.region_id;
+        if request.replica_requirement == ReplicaRequirement::Leader
+            && state == RegionState::Follower
+        {
+            return crate::error::RegionStateSnafu {
+                region_id,
+                state,
+                expect: RegionState::Leader(LeaderState::NORMAL),
+            }
+            .fail();
+        }
+        let version = version_data.version;
+        version.ensure_no_pending_tails()?;
+
+        if request.snapshot_on_scan && request.memtable_max_sequence.is_none() {
+            request.memtable_max_sequence = Some(version_data.committed_sequence);
+        }
+
+        // Select the files and decide the exact capability from the same version
+        // snapshot. Keep them together so the reader cannot recompute either
+        // side from a different file set.
+        let exact_selection = if request.exact_sequence_range {
+            match exact_sequence_range(&request, &version) {
+                Ok((files, sequence_range)) => Some((files, sequence_range)),
+                Err(err) => {
+                    debug!(
+                        "Scan region {} exact sequence range denied: min={:?}, max={:?}, denial_reason=foreign_file_missing_barrier",
+                        region_id, request.memtable_min_sequence, request.memtable_max_sequence,
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let exact_sequence_range = exact_selection
+            .as_ref()
+            .and_then(|(_, sequence_range)| *sequence_range);
+
+        // An extension range provider may contribute ranges on a follower
+        // region, and extension streams are returned without a row-level
+        // sequence filter (`scan_flat_extension_range`), so exactness cannot
+        // be proven when one is attached. Treat the capability as missing so
+        // the request fails closed below instead of emitting out-of-range
+        // rows. See the injection point in `ScanRegion::scan_input`.
+        #[cfg(feature = "enterprise")]
+        let provider_factory = engine
+            .extension_range_provider_factory
+            .as_ref()
+            .filter(|_| state == RegionState::Follower);
+        #[cfg(feature = "enterprise")]
+        let extension_provider_blocks_exact =
+            provider_factory.is_some() && exact_sequence_range.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let extension_provider_blocks_exact = false;
+        let exact_sequence_range = if extension_provider_blocks_exact {
+            None
+        } else {
+            exact_sequence_range
+        };
+        let exact_selection = exact_selection.map(|(files, _)| (files, exact_sequence_range));
+        let exact_denial_reason = if !request.exact_sequence_range {
+            "not_requested"
+        } else if request.skip_sst_files {
+            "sst_files_skipped"
+        } else if request.memtable_min_sequence.is_none() {
+            "missing_lower_bound"
+        } else if request.memtable_max_sequence.is_none() {
+            "missing_upper_bound"
+        } else if !version.options.preserve_row_sequence {
+            "preserve_row_sequence_disabled"
+        } else if extension_provider_blocks_exact {
+            "extension_provider"
+        } else if exact_sequence_range.is_none() {
+            "selected_file_barrier_not_admitted"
+        } else {
+            "none"
+        };
+
+        debug!(
+            "Scan region {} exact sequence range: requested={}, min={:?}, max={:?}, committed={}, flushed={}, available={}, selected_files={}, denial_reason={}",
+            region_id,
+            request.exact_sequence_range,
+            request.memtable_min_sequence,
+            request.memtable_max_sequence,
+            version_data.committed_sequence,
+            version.flushed_sequence,
+            exact_sequence_range.is_some(),
+            exact_selection.as_ref().map_or(0, |(files, _)| files.len()),
+            exact_denial_reason,
+        );
+        validate_sequence_fences(
+            &request,
+            &version,
+            region_id,
+            exact_sequence_range.is_some(),
+            extension_provider_blocks_exact,
+        )?;
+
+        // Get cache.
+        let cache_manager = engine.workers.cache_manager();
+
+        let scan_region = ScanRegion::new(
+            version,
+            region.access_layer.clone(),
+            request,
+            CacheStrategy::EnableAll(cache_manager),
+        )
+        .with_query_stat_counters(region.region_stats.query_stat_counters())
+        .with_max_concurrent_scan_files(engine.config.max_concurrent_scan_files)
+        .with_scan_memory_tracker(engine.scan_memory_tracker.clone())
+        .with_experimental_metadata_aggr(engine.config.experimental_metadata_aggr)
+        .with_ignore_inverted_index(engine.config.inverted_index.apply_on_query.disabled())
+        .with_ignore_fulltext_index(engine.config.fulltext_index.apply_on_query.disabled())
+        .with_ignore_bloom_filter(engine.config.bloom_filter_index.apply_on_query.disabled())
+        .with_start_time(query_start);
+        let scan_region = if let Some(selection) = exact_selection {
+            scan_region.with_exact_selection(selection)
+        } else {
+            scan_region
+        };
+
+        #[cfg(feature = "enterprise")]
+        let scan_region = if let Some(factory) = provider_factory {
+            let mut scan_region = scan_region;
+            scan_region
+                .set_extension_range_provider(factory.create_extension_range_provider(region));
+            scan_region
+        } else {
+            scan_region
+        };
+
+        Ok(scan_region)
+    }
 }
 
 /// Inner struct of [MitoEngine].
@@ -1748,126 +2068,6 @@ impl EngineInner {
             .map(|r| r.find_committed_sequence())
     }
 
-    /// Handles the scan `request` and returns a [ScanRegion].
-    #[tracing::instrument(skip_all, fields(region_id = %region_id))]
-    fn scan_region(&self, region_id: RegionId, mut request: ScanRequest) -> Result<ScanRegion> {
-        let query_start = Instant::now();
-        // Reading a region doesn't need to go through the region worker thread.
-        let region = self.find_region(region_id)?;
-        let version_data = region.version_control.current();
-        let version = version_data.version;
-        version.ensure_no_pending_tails()?;
-
-        if request.snapshot_on_scan && request.memtable_max_sequence.is_none() {
-            request.memtable_max_sequence = Some(version_data.committed_sequence);
-        }
-
-        // Select the files and decide the exact capability from the same version
-        // snapshot. Keep them together so the reader cannot recompute either
-        // side from a different file set.
-        let exact_selection = if request.exact_sequence_range {
-            match exact_sequence_range(&request, &version) {
-                Ok((files, sequence_range)) => Some((files, sequence_range)),
-                Err(err) => {
-                    debug!(
-                        "Scan region {} exact sequence range denied: min={:?}, max={:?}, denial_reason=foreign_file_missing_barrier",
-                        region_id, request.memtable_min_sequence, request.memtable_max_sequence,
-                    );
-                    return Err(err);
-                }
-            }
-        } else {
-            None
-        };
-        let exact_sequence_range = exact_selection
-            .as_ref()
-            .and_then(|(_, sequence_range)| *sequence_range);
-
-        // An extension range provider may contribute ranges on a follower
-        // region, and extension streams are returned without a row-level
-        // sequence filter (`scan_flat_extension_range`), so exactness cannot
-        // be proven when one is attached. Treat the capability as missing so
-        // the request fails closed below instead of emitting out-of-range
-        // rows. See the injection point in `ScanRegion::scan_input`.
-        #[cfg(feature = "enterprise")]
-        let extension_provider_blocks_exact = region.is_follower()
-            && self.extension_range_provider_factory.is_some()
-            && exact_sequence_range.is_some();
-        #[cfg(not(feature = "enterprise"))]
-        let extension_provider_blocks_exact = false;
-        let exact_sequence_range = if extension_provider_blocks_exact {
-            None
-        } else {
-            exact_sequence_range
-        };
-        let exact_selection = exact_selection.map(|(files, _)| (files, exact_sequence_range));
-        let exact_denial_reason = if !request.exact_sequence_range {
-            "not_requested"
-        } else if request.skip_sst_files {
-            "sst_files_skipped"
-        } else if request.memtable_min_sequence.is_none() {
-            "missing_lower_bound"
-        } else if request.memtable_max_sequence.is_none() {
-            "missing_upper_bound"
-        } else if !version.options.preserve_row_sequence {
-            "preserve_row_sequence_disabled"
-        } else if extension_provider_blocks_exact {
-            "extension_provider"
-        } else if exact_sequence_range.is_none() {
-            "selected_file_barrier_not_admitted"
-        } else {
-            "none"
-        };
-
-        debug!(
-            "Scan region {} exact sequence range: requested={}, min={:?}, max={:?}, committed={}, flushed={}, available={}, selected_files={}, denial_reason={}",
-            region_id,
-            request.exact_sequence_range,
-            request.memtable_min_sequence,
-            request.memtable_max_sequence,
-            version_data.committed_sequence,
-            version.flushed_sequence,
-            exact_sequence_range.is_some(),
-            exact_selection.as_ref().map_or(0, |(files, _)| files.len()),
-            exact_denial_reason,
-        );
-        validate_sequence_fences(
-            &request,
-            &version,
-            region_id,
-            exact_sequence_range.is_some(),
-            extension_provider_blocks_exact,
-        )?;
-
-        // Get cache.
-        let cache_manager = self.workers.cache_manager();
-
-        let scan_region = ScanRegion::new(
-            version,
-            region.access_layer.clone(),
-            request,
-            CacheStrategy::EnableAll(cache_manager),
-        )
-        .with_query_stat_counters(region.region_stats.query_stat_counters())
-        .with_max_concurrent_scan_files(self.config.max_concurrent_scan_files)
-        .with_scan_memory_tracker(self.scan_memory_tracker.clone())
-        .with_experimental_metadata_aggr(self.config.experimental_metadata_aggr)
-        .with_ignore_inverted_index(self.config.inverted_index.apply_on_query.disabled())
-        .with_ignore_fulltext_index(self.config.fulltext_index.apply_on_query.disabled())
-        .with_ignore_bloom_filter(self.config.bloom_filter_index.apply_on_query.disabled())
-        .with_start_time(query_start);
-        let scan_region = if let Some(selection) = exact_selection {
-            scan_region.with_exact_selection(selection)
-        } else {
-            scan_region
-        };
-
-        #[cfg(feature = "enterprise")]
-        let scan_region = self.maybe_fill_extension_range_provider(scan_region, region);
-
-        Ok(scan_region)
-    }
-
     async fn scan_bounds(
         &self,
         region_id: RegionId,
@@ -1892,21 +2092,6 @@ impl EngineInner {
             request,
         )
         .await
-    }
-
-    #[cfg(feature = "enterprise")]
-    fn maybe_fill_extension_range_provider(
-        &self,
-        mut scan_region: ScanRegion,
-        region: MitoRegionRef,
-    ) -> ScanRegion {
-        if region.is_follower()
-            && let Some(factory) = self.extension_range_provider_factory.as_ref()
-        {
-            scan_region
-                .set_extension_range_provider(factory.create_extension_range_provider(region));
-        }
-        scan_region
     }
 
     /// Converts the [`RegionRole`]. Unlike lease and catchup promotions, a conversion to Leader
@@ -1934,9 +2119,9 @@ impl EngineInner {
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionRoleState>,
+        previous: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionRoleState::can_replay_tails) {
+        if previous.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
@@ -1964,7 +2149,7 @@ impl EngineInner {
     /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
     /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
     /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
+    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
         if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
             self.workers.notify_writable(region);
         }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
@@ -36,7 +36,6 @@ use datafusion_pg_catalog::pg_catalog::{
     PG_CATALOG_TABLES, PgCatalogSchemaProvider, PgCatalogStaticTables, PgCatalogTable,
 };
 use futures::{Stream, TryStreamExt};
-use itertools::Itertools;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::ScanRequest;
@@ -350,12 +349,9 @@ async fn has_visible_table(
     visibility: &RowVisibility,
 ) -> Result<bool> {
     let mut tables = manager.tables(catalog, schema, None);
-    let mut seen = HashSet::new();
     while let Some(table) = tables.try_next().await? {
         let info = table.table_info();
-        if seen.insert(info.name.clone())
-            && visibility.is_visible(MetadataObject::table(catalog, schema, &info))?
-        {
+        if visibility.is_visible(MetadataObject::table(catalog, schema, &info))? {
             return Ok(true);
         }
     }
@@ -369,8 +365,7 @@ async fn visible_table_names(
     visibility: &RowVisibility,
 ) -> Result<Vec<String>> {
     if visibility.caller_context().is_none() {
-        let names = manager.table_names(catalog, schema, None).await?;
-        return Ok(names.into_iter().unique().collect());
+        return manager.table_names(catalog, schema, None).await;
     }
 
     let mut names = Vec::new();
@@ -389,13 +384,9 @@ async fn visit_visible_tables(
     mut visit: impl FnMut(&TableInfo),
 ) -> Result<()> {
     let mut tables = manager.tables(catalog, schema, None);
-    let mut seen = HashSet::new();
     while let Some(table) = tables.try_next().await? {
         let info = table.table_info();
-        // Computed system tables precede and shadow physical tables of the same name.
-        if seen.insert(info.name.clone())
-            && visibility.is_visible(MetadataObject::table(catalog, schema, &info))?
-        {
+        if visibility.is_visible(MetadataObject::table(catalog, schema, &info))? {
             visit(&info);
         }
     }
@@ -789,6 +780,8 @@ impl SystemTable for DFTableProviderAsSystemTable {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use arrow::compute::concat_batches;
     use common_catalog::consts::{
         DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME, INFORMATION_SCHEMA_NAME,
@@ -1290,6 +1283,81 @@ mod tests {
                 .all(|&name| name == PG_CLASS)
         );
         assert!(strings(&columns, "column_name").contains(&"relname"));
+    }
+
+    #[tokio::test]
+    async fn test_shadowed_physical_numbers_uses_computed_overlay() {
+        use table::table::numbers::NUMBERS_TABLE_NAME;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            backend,
+            Arc::new(registry),
+        )
+        .build();
+        let metadata = manager.table_metadata_manager_ref();
+        metadata
+            .catalog_manager()
+            .create(CatalogNameKey::new(DEFAULT_CATALOG_NAME), false)
+            .await
+            .unwrap();
+        metadata
+            .schema_manager()
+            .create(
+                SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let mut info = test_create_table_task(NUMBERS_TABLE_NAME, 1032).table_info;
+        let mut columns = info.meta.schema.column_schemas().to_vec();
+        columns[2].name = "numbers_value".into();
+        info.meta.schema = Arc::new(Schema::new(columns));
+        metadata
+            .create_table_metadata(info, TableRouteValue::physical(vec![]), Default::default())
+            .await
+            .unwrap();
+
+        let weak = Arc::downgrade(&manager);
+        let provider = PGCatalogProvider::new(DEFAULT_CATALOG_NAME.into(), weak);
+        for restricted in [false, true] {
+            if restricted {
+                manager.set_metadata_visibility_provider(Arc::new(TestVisibility));
+            }
+            let read_listing = async |name| {
+                if restricted {
+                    scan(&manager, "admin", name).await
+                } else {
+                    read(&provider.table(name).unwrap(), None).await
+                }
+            };
+            let tables = read_listing(PG_TABLES).await;
+            let classes = read_listing(PG_CLASS).await;
+            for (batch, field) in [(&tables, "tablename"), (&classes, "relname")] {
+                assert_eq!(
+                    strings(batch, field)
+                        .into_iter()
+                        .filter(|&name| name == NUMBERS_TABLE_NAME)
+                        .count(),
+                    1,
+                    "{field}, restricted={restricted}"
+                );
+            }
+            let oid = ids(&classes, "oid")[named_row(&classes, "relname", NUMBERS_TABLE_NAME)];
+            let attributes = read_listing(PG_ATTRIBUTE).await;
+            let names = column::<StringArray>(&attributes, "attname").unwrap();
+            let numbers_attributes: Vec<_> = ids(&attributes, "attrelid")
+                .iter()
+                .enumerate()
+                .filter(|&(_, &relid)| relid == oid)
+                .map(|(row, _)| names.value(row))
+                .collect();
+            assert_eq!(numbers_attributes, ["number"]);
+            assert!(!strings(&attributes, "attname").contains(&"numbers_value"));
+        }
     }
 
     #[tokio::test]

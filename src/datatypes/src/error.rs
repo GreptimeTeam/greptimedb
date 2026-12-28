@@ -343,9 +343,10 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Type {data_type} can't be held by a native JSON type"))]
+    #[snafu(display("Type {data_type} at {path} can't be held by a native JSON type"))]
     UnsupportedJsonNativeType {
         data_type: ConcreteDataType,
+        path: String,
         #[snafu(implicit)]
         location: Location,
     },

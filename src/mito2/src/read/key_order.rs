@@ -159,6 +159,7 @@ mod tests {
             indices: smallvec![],
             row_group_indices: indices.collect(),
             num_rows: 1,
+            num_rows_unknown: false,
         }
     }
 

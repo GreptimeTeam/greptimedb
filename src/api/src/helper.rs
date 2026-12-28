@@ -981,6 +981,34 @@ pub fn encode_json_value(value: JsonValue) -> v1::JsonValue {
     helper(value.into_variant())
 }
 
+/// Decodes a JSON value without the native type that [pb_value_to_value_ref] attaches to it.
+pub fn decode_json_variant(value: &v1::JsonValue) -> JsonVariantRef<'_> {
+    let Some(value) = &value.value else {
+        return JsonVariantRef::Null;
+    };
+    match value {
+        json_value::Value::Boolean(x) => (*x).into(),
+        json_value::Value::Int(x) => (*x).into(),
+        json_value::Value::Uint(x) => (*x).into(),
+        json_value::Value::Float(x) => (*x).into(),
+        json_value::Value::Str(x) => x.as_str().into(),
+        json_value::Value::Array(array) => {
+            JsonVariantRef::Array(array.items.iter().map(decode_json_variant).collect())
+        }
+        json_value::Value::Object(object) => JsonVariantRef::Object(
+            object
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let value = entry.value.as_ref()?;
+                    Some((entry.key.as_str(), decode_json_variant(value)))
+                })
+                .collect(),
+        ),
+        json_value::Value::Variant(x) => x.as_slice().into(),
+    }
+}
+
 fn decode_json_value(value: &v1::JsonValue) -> JsonValueRef<'_> {
     let (variant, json_type) = decode_json_value_parts(value);
     JsonValueRef::new_with_type(variant, json_type)
@@ -1247,6 +1275,8 @@ pub fn to_pb_time_ranges(time_ranges: &[(Timestamp, Timestamp)]) -> Result<v1::T
 mod tests {
     use std::sync::Arc;
 
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_time::interval::IntervalUnit;
     use datatypes::scalars::ScalarVector;
     use datatypes::types::json_type::JsonObjectType;
@@ -1396,6 +1426,31 @@ mod tests {
                 datatype
             );
         }
+    }
+
+    #[test]
+    fn test_native_json_unsupported_inner_type_path() {
+        let (datatype, extension) = ColumnDataTypeWrapper::struct_datatype(vec![(
+            "items".to_string(),
+            ColumnDataTypeWrapper::list_datatype(ColumnDataTypeWrapper::date_datatype()),
+        )])
+        .into_parts();
+        let wrapper = ColumnDataTypeWrapper::new(
+            ColumnDataType::Json,
+            Some(ColumnDataTypeExtension {
+                type_ext: Some(TypeExt::JsonNativeType(Box::new(JsonNativeTypeExtension {
+                    datatype: datatype.into(),
+                    datatype_extension: extension.map(Box::new),
+                }))),
+            }),
+        );
+
+        let err = ConcreteDataType::try_from(wrapper).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(
+            err.output_msg(),
+            r#"Type Date at $["items"][] can't be held by a native JSON type"#
+        );
     }
 
     #[test]

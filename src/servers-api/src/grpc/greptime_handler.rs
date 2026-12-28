@@ -44,13 +44,14 @@ use snafu::{OptionExt, ResultExt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 
 use crate::error::{
-    AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
+    AuthSnafu, InvalidQuerySnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
 };
+use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::flight::PutRecordBatchRequestStream;
+use crate::grpc::memory_limit::RequestCharge;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
 use crate::query_handler::grpc::ServerGrpcQueryHandlerRef;
@@ -83,12 +84,18 @@ impl GreptimeRequestHandler {
         }
     }
 
+    /// Returns whether requests execute on their own task instead of inline in the caller.
+    pub(crate) fn spawns_requests(&self) -> bool {
+        self.runtime.is_some()
+    }
+
     #[tracing::instrument(skip_all, fields(protocol = "grpc", request_type = get_request_type(&request)))]
     pub(crate) async fn handle_request(
         &self,
         request: GreptimeRequest,
         hints: Vec<(String, String)>,
         channel: Channel,
+        charge: Option<RequestCharge>,
     ) -> Result<Output> {
         let header = request.header.as_ref();
         let hints = crate::hint_headers::validate_public_hints(hints)?;
@@ -98,7 +105,7 @@ impl GreptimeRequestHandler {
         })?;
         self.auth_and_bind_schema(request.header.as_ref(), &query, &query_ctx)
             .await?;
-        self.handle_request_with_query_ctx(query, query_ctx).await
+        self.execute_request(query, query_ctx, charge).await
     }
 
     pub(crate) async fn auth_and_bind_schema(
@@ -168,21 +175,32 @@ impl GreptimeRequestHandler {
         query: QueryRequest,
         query_ctx: QueryContextRef,
     ) -> impl Future<Output = Result<Output>> + Send + 'static {
+        self.execute_request(query, query_ctx, None)
+    }
+
+    fn execute_request(
+        &self,
+        query: QueryRequest,
+        query_ctx: QueryContextRef,
+        charge: Option<RequestCharge>,
+    ) -> impl Future<Output = Result<Output>> + Send + 'static {
         let handler = self.handler.clone();
         let runtime = self.runtime.clone();
         // SQL can contain writes or DDL; only explicit read-query variants are cancellable.
-        let cancel_on_drop = matches!(
-            &query,
+        let policy = match &query {
             QueryRequest::Query(ApiQueryRequest {
                 query: Some(Query::LogicalPlan(_) | Query::PromRangeQuery(_)),
-            })
-        );
+            }) => TaskDropPolicy::Abort,
+            _ => TaskDropPolicy::Detach,
+        };
         let request_type = request_type(&query).to_string();
         let timer = RequestTimer::new(query_ctx.clone(), request_type);
         let tracing_context = TracingContext::from_current_span();
 
         async move {
             let result_future = async move {
+                // The write can outlive a cancelled RPC. Its quota follows the task.
+                let _charge = charge;
                 handler
                 .do_query(query, query_ctx)
                 .trace(tracing_context.attach(tracing::info_span!(
@@ -202,17 +220,7 @@ impl GreptimeRequestHandler {
             };
 
             let result = match runtime {
-                Some(runtime) => {
-                    let task = runtime.spawn(result_future);
-                    let result = if cancel_on_drop {
-                        AbortOnDropHandle::new(task).await
-                    } else {
-                        // Writes must outlive the RPC to avoid cancellation between state updates.
-                        // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
-                        task.await
-                    };
-                    result.context(JoinTaskSnafu).flatten()
-                }
+                Some(runtime) => await_request_task(runtime.spawn(result_future), policy).await,
                 None => match AssertUnwindSafe(result_future).catch_unwind().await {
                     Ok(result) => result,
                     Err(payload) => {
@@ -414,6 +422,7 @@ impl Drop for RequestTimer {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::error::Error as StdError;
     use std::result::Result as StdResult;
     use std::time::Duration;
@@ -423,6 +432,7 @@ mod tests {
     use common_error::ext::BoxedError;
     use common_error::{GREPTIME_DB_HEADER_ERROR_CODE, GREPTIME_DB_HEADER_ERROR_RETRY_HINT};
     use common_time::Timezone;
+    use futures::future::BoxFuture;
     use futures::stream::{self, BoxStream};
     use query::options::FLOW_SCHEDULED_TIME_MILLIS;
     use session::context::QueryContext;
@@ -433,11 +443,13 @@ mod tests {
     use snafu::ResultExt;
     use tokio::sync::Notify;
     use tokio::time::timeout;
+    use tokio_util::task::AbortOnDropHandle;
     use tonic::Code;
 
     use super::*;
     use crate::error::{ExecuteGrpcRequestSnafu, InvalidParameterSnafu};
     use crate::query_handler::grpc::GrpcQueryHandler;
+    use crate::request_memory_limiter::ServerMemoryLimiter;
 
     struct BlockingQueryHandler {
         started: Arc<Notify>,
@@ -576,6 +588,138 @@ mod tests {
                 check_request_cancellation(request.clone(), query_ctx.clone(), runtime, cancels)
                     .await?;
             }
+        }
+        Ok(())
+    }
+
+    type TestResult<T> = StdResult<T, Box<dyn StdError + Send + Sync>>;
+    type WriteRpc = BoxFuture<'static, StdResult<axum::response::Response, Infallible>>;
+
+    /// Returns a write RPC whose query blocks, with the limiter that charges it.
+    fn blocking_write_rpc(
+        method: &str,
+        compressed: bool,
+        schema: &str,
+        runtime: Option<Runtime>,
+    ) -> TestResult<(ServerMemoryLimiter, Arc<BlockingQueryHandler>, WriteRpc)> {
+        use api::v1::greptime_database_server::GreptimeDatabaseServer;
+        use axum::body::Body;
+        use common_memory_manager::OnExhaustedPolicy;
+        use prost::Message;
+        use tonic::codec::CompressionEncoding;
+        use tower::{Layer, ServiceExt};
+
+        use crate::grpc::database::DatabaseService;
+        use crate::grpc::memory_limit::MemoryLimiterExtensionLayer;
+
+        let limiter = ServerMemoryLimiter::new(2048, OnExhaustedPolicy::Fail);
+        let work = Arc::new(BlockingQueryHandler {
+            started: Arc::new(Notify::new()),
+            finished: Arc::new(Notify::new()),
+            resume: Arc::new(Notify::new()),
+            completed: Arc::new(Notify::new()),
+        });
+        let handler =
+            GreptimeRequestHandler::new(work.clone(), None, runtime, FlightCompression::default());
+        let service = GreptimeDatabaseServer::new(DatabaseService::new(handler))
+            .accept_compressed(CompressionEncoding::Zstd);
+        let service = MemoryLimiterExtensionLayer::new(limiter.clone(), 2048).layer(service);
+        let mut payload = GreptimeRequest {
+            header: Some(RequestHeader {
+                schema: schema.to_string(),
+                ..Default::default()
+            }),
+            request: Some(QueryRequest::RowInserts(Default::default())),
+        }
+        .encode_to_vec();
+        let mut request = http::Request::post(format!("/greptime.v1.GreptimeDatabase/{method}"))
+            .header("content-type", "application/grpc");
+        if compressed {
+            request = request.header("grpc-encoding", "zstd");
+            payload = zstd::encode_all(payload.as_slice(), 1)?;
+        }
+        let mut frame = vec![u8::from(compressed)];
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend(payload);
+        let rpc = Box::pin(service.oneshot(request.body(Body::from(frame))?));
+        Ok((limiter, work, rpc))
+    }
+
+    async fn check_detached_charge(method: &str, compressed: bool, schema: &str) -> TestResult<()> {
+        let db = QueryContext::with(DEFAULT_CATALOG_NAME, schema).get_db_string();
+        let req_type = request_type(&QueryRequest::RowInserts(Default::default()));
+        let cancelled = || timer_sample_count(&db, req_type, StatusCode::Cancelled);
+        let (limiter, work, rpc) = blocking_write_rpc(
+            method,
+            compressed,
+            schema,
+            Some(common_runtime::query_runtime()),
+        )?;
+        let task = AbortOnDropHandle::new(tokio::spawn(rpc));
+        let wait = Duration::from_secs(5);
+        timeout(wait, work.started.notified()).await?;
+        // The limiter rounds a small plain message to 1 KiB. A compressed
+        // request uses its 2 KiB decode reservation exactly once.
+        let charged = if compressed { 2048 } else { 1024 };
+        assert_eq!(limiter.used_bytes(), charged);
+        task.abort();
+        assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        // `with_cancellation_handler` drops the request on another task, which
+        // records the cancelled sample. The detached task keeps the quota until
+        // it finishes.
+        timeout(wait, async {
+            while cancelled() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let while_detached = limiter.used_bytes();
+        work.resume.notify_one();
+        timeout(wait, work.completed.notified()).await?;
+        timeout(wait, async {
+            while limiter.used_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(while_detached, charged);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cancel_unary_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("Handle", false, "cancel_unary").await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_stream_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("HandleRequests", false, "cancel_stream").await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_zstd_unary_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("Handle", true, "cancel_zstd_unary").await
+    }
+
+    #[tokio::test]
+    async fn test_cancel_zstd_stream_keeps_write_charge() -> TestResult<()> {
+        check_detached_charge("HandleRequests", true, "cancel_zstd_stream").await
+    }
+
+    #[tokio::test]
+    async fn test_drop_inline_unary_releases_charge() -> TestResult<()> {
+        for (compressed, charged) in [(false, 1024), (true, 2048)] {
+            let (limiter, work, mut rpc) =
+                blocking_write_rpc("Handle", compressed, "drop_inline_unary", None)?;
+            tokio::select! {
+                _ = &mut rpc => return Err("the write must block".into()),
+                started = timeout(Duration::from_secs(5), work.started.notified()) => started?,
+            }
+            assert_eq!(limiter.used_bytes(), charged);
+            drop(rpc);
+            // No await in between: the quota returns with the RPC, before the
+            // task that runs the request is polled again.
+            assert_eq!(limiter.used_bytes(), 0);
         }
         Ok(())
     }
@@ -1201,7 +1345,7 @@ mod tests {
             })),
         };
         handler
-            .handle_request(req, vec![], Channel::Grpc)
+            .handle_request(req, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1236,7 +1380,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(explicit_public, vec![], Channel::Grpc)
+                .handle_request(explicit_public, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1251,7 +1395,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(malformed, vec![], Channel::Grpc)
+                .handle_request(malformed, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1266,7 +1410,7 @@ mod tests {
         };
         let status = Status::from(
             handler
-                .handle_request(bad_creds, vec![], Channel::Grpc)
+                .handle_request(bad_creds, vec![], Channel::Grpc, None)
                 .await
                 .unwrap_err(),
         );
@@ -1283,7 +1427,7 @@ mod tests {
             };
             let status = Status::from(
                 handler
-                    .handle_request(req, vec![], Channel::Grpc)
+                    .handle_request(req, vec![], Channel::Grpc, None)
                     .await
                     .unwrap_err(),
             );
@@ -1296,7 +1440,7 @@ mod tests {
             request: Some(QueryRequest::Inserts(InsertRequests::default())),
         };
         handler
-            .handle_request(allowed_inserts, vec![], Channel::Grpc)
+            .handle_request(allowed_inserts, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1326,7 +1470,7 @@ mod tests {
             })),
         };
         open_handler
-            .handle_request(open_req, vec![], Channel::Grpc)
+            .handle_request(open_req, vec![], Channel::Grpc, None)
             .await
             .unwrap();
         assert_eq!(
