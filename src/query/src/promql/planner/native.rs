@@ -170,15 +170,11 @@ pub(crate) fn native_raw_plan_bounds_region_reads(plan: &Arc<dyn ExecutionPlan>)
 /// One prepared occurrence of a selector.
 #[derive(Clone)]
 struct PreparedInput {
-    /// The scan or source that feeds the input.
     scan: LogicalPlan,
     /// The raw-series layout.
     schema: Arc<SeriesSchema>,
-    /// The metric name the input is bound to.
     metric: Option<Arc<str>>,
-    /// The time index column.
     time: String,
-    /// The tag columns.
     tags: Vec<String>,
     /// The table is split into regions along a partition column.
     partitioned: bool,
@@ -1814,6 +1810,8 @@ impl PromPlanner {
             );
         }
 
+        // 2. Input preparation: one input per selector occurrence, plus its row filters and the
+        // layouts of the empty inputs.
         let Some(PreparedInputs {
             mut inputs,
             logical_ids_differ,
@@ -2672,8 +2670,8 @@ impl PromPlanner {
                 if let Some(reason) = alternatives.merge_refusal() {
                     return Ok(declined(reason));
                 }
-                // A nameless selector enumerates the schema's logical metric tables, one scan each,
-                // unioned into one input.
+                // A nameless selector enumerates the schema's logical metric tables. Compatible
+                // metrics on one physical table share a scan, and the groups union into one input.
                 let prepared_input = if discovers_metric_name(selector) {
                     let Some((matchers, metrics)) =
                         self.discover_metric_tables(&alternatives).await?
