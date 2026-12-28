@@ -765,24 +765,21 @@ impl ParquetReaderBuilder {
         // are enabled, wait for the data ranges rather than racing them to storage.
         let refill = cache_miss && !selection.is_empty();
         #[cfg(feature = "enterprise")]
-        let deferred_refill = if refill
+        let local_refill = if refill
             && remote_read.is_some()
             && let CacheStrategy::EnableAll(manager) = &self.cache_strategy
             && manager.remote_cache().is_some()
-            && let Some(disk) = manager.write_cache()
+            && manager.write_cache().is_some()
         {
-            Some(Arc::new(DeferredRefill {
-                cache: disk.file_cache(),
-                file: self.file_handle.clone(),
-                path: file_path.clone(),
-                store: self.object_store.clone(),
+            Some(Arc::new(ParquetRefill {
+                pin: self.file_handle.clone(),
                 queued: false.into(),
             }))
         } else {
             None
         };
         #[cfg(feature = "enterprise")]
-        let refill = refill && deferred_refill.is_none();
+        let refill = refill && local_refill.is_none();
         if refill {
             use crate::cache::file_cache::{FileType, IndexKey};
             let index_key = IndexKey::new(
@@ -866,7 +863,7 @@ impl ParquetReaderBuilder {
         };
         let reader_builder = RowGroupReaderBuilder {
             #[cfg(feature = "enterprise")]
-            deferred_refill,
+            local_refill,
             #[cfg(feature = "enterprise")]
             remote_read,
             memory_tracker: self.memory_tracker.clone(),
@@ -1964,35 +1961,9 @@ impl ReaderMetrics {
 /// The first batch that misses both caches triggers a single best-effort download
 /// across all row groups and read-ahead fetches for this file scan.
 #[cfg(feature = "enterprise")]
-pub(super) struct DeferredRefill {
-    cache: crate::cache::file_cache::FileCacheRef,
-    file: FileHandle,
-    path: String,
-    store: ObjectStore,
-    queued: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(feature = "enterprise")]
-impl DeferredRefill {
-    pub(super) fn queue_once(&self) {
-        use crate::cache::file_cache::{FileType, IndexKey};
-
-        if self.queued.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let key = IndexKey::new(
-            self.file.region_id(),
-            self.file.file_id().file_id(),
-            FileType::Parquet,
-        );
-        self.cache.queue_download(
-            key,
-            self.path.clone(),
-            self.store.clone(),
-            self.file.meta_ref().file_size,
-            Some(self.file.clone()),
-        );
-    }
+pub(super) struct ParquetRefill {
+    pub(super) pin: FileHandle,
+    pub(super) queued: std::sync::atomic::AtomicBool,
 }
 
 /// Builder to build a parquet record batch stream for a row group.
@@ -2029,7 +2000,7 @@ pub(crate) struct RowGroupReaderBuilder {
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
     #[cfg(feature = "enterprise")]
-    deferred_refill: Option<Arc<DeferredRefill>>,
+    local_refill: Option<Arc<ParquetRefill>>,
     /// Remote-cache settings of the scan that opened this file.
     #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
@@ -2249,12 +2220,25 @@ impl RowGroupReaderBuilder {
             row_selection,
             projection,
         )?;
-        let charge = PrefetchedRanges::charge_of(
-            &ranges,
-            self.cache_strategy
-                .sst_page_cache()
-                .map(|cache| cache.page_size()),
-        );
+        let page_size = self
+            .cache_strategy
+            .sst_page_cache()
+            .map(|cache| cache.page_size());
+        let charge = PrefetchedRanges::charge_of(&ranges, page_size);
+        #[cfg(feature = "enterprise")]
+        let remote = self.remote_read_target();
+        // A partial hit can split an otherwise merged read into separately pooled buffers.
+        #[cfg(feature = "enterprise")]
+        let charge = if remote.is_some() && page_size.is_none() {
+            charge.max(
+                ranges
+                    .iter()
+                    .map(|r| super::row_group::align_to_pooled_buf_size(r.end - r.start))
+                    .sum(),
+            )
+        } else {
+            charge
+        };
         if charge > max_len {
             return None;
         }
@@ -2272,8 +2256,7 @@ impl RowGroupReaderBuilder {
         )
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
-        let fetcher =
-            fetcher.with_remote_read(self.remote_read_target(), self.deferred_refill.clone());
+        let fetcher = fetcher.with_remote_read(remote, self.local_refill.clone());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2430,7 +2413,7 @@ impl RowGroupReaderBuilder {
         .with_file_size(self.file_handle.meta_ref().file_size);
         #[cfg(feature = "enterprise")]
         let range_fetcher =
-            range_fetcher.with_remote_read(self.remote_read_target(), self.deferred_refill.clone());
+            range_fetcher.with_remote_read(self.remote_read_target(), self.local_refill.clone());
         let range_fetcher = range_fetcher
             .with_memory_tracker(self.memory_tracker.clone())
             .with_prefetched(prefetched);
@@ -3775,7 +3758,7 @@ mod tests {
                 #[cfg(feature = "enterprise")]
                 remote_read: None,
                 #[cfg(feature = "enterprise")]
-                deferred_refill: None,
+                local_refill: None,
             },
             metadata,
         )

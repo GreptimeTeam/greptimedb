@@ -226,11 +226,16 @@ impl ParquetFetchMetrics {
 /// - unaligned_size: actual total size without alignment
 // See https://github.com/apache/opendal/blob/v0.54.0/core/src/types/read/reader.rs#L166-L192
 pub(crate) fn compute_total_range_size(ranges: &[Range<u64>]) -> (u64, u64) {
+    compute_total_range_size_with_gap(ranges, byte_range::MERGE_GAP)
+}
+
+/// Account for the same gaps the object-store reader is allowed to merge.
+pub(super) fn compute_total_range_size_with_gap(ranges: &[Range<u64>], gap: usize) -> (u64, u64) {
     if ranges.is_empty() {
         return (0, 0);
     }
 
-    let gap = byte_range::MERGE_GAP as u64;
+    let gap = gap as u64;
     let mut sorted_ranges = ranges.to_vec();
     sorted_ranges.sort_unstable_by_key(|a| a.start);
 
@@ -263,7 +268,7 @@ pub(crate) fn compute_total_range_size(ranges: &[Range<u64>]) -> (u64, u64) {
 // See:
 // - https://github.com/apache/opendal/blob/v0.54.0/core/src/services/fs/backend.rs#L178
 // - https://github.com/apache/opendal/blob/v0.54.0/core/src/services/fs/reader.rs#L36-L46
-fn align_to_pooled_buf_size(size: u64) -> u64 {
+pub(super) fn align_to_pooled_buf_size(size: u64) -> u64 {
     const POOLED_BUF_SIZE: u64 = 2 * 1024 * 1024;
     size.div_ceil(POOLED_BUF_SIZE) * POOLED_BUF_SIZE
 }
