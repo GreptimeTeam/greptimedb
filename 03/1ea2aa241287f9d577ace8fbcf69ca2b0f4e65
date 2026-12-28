@@ -1,0 +1,21 @@
+.github/workflows/general-logs.yml
+  s_2eb14a32105e6c::t_e630532a09bba6 11,13-14
+tests/perf/test_ci_runner_scripts.py
+  s_2eb14a32105e6c::t_722223058b2f73 711
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "031ea2aa241287f9d577ace8fbcf69ca2b0f4e65",
+  "prompts": {},
+  "sessions": {
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+.github/workflows/agent-observability.yml
+  s_2eb14a32105e6c::t_1f0d8d8be3b950 513-515,571
+.github/workflows/general-logs.yml
+  s_2eb14a32105e6c::t_a0bc5f56d3564e 248
+.github/workflows/tracesbench.yml
+  s_2eb14a32105e6c::t_5a1ba032e6fe8f 543
+.github/workflows/vmbench-long-range.yml
+  s_2eb14a32105e6c::t_0debda13bf1591 509
+tests/perf/test_ci_runner_scripts.py
+  s_2eb14a32105e6c::t_bae56b957f4c62 660-669,682
+tests/perf/test_o11ybench_storage.py
+  s_2eb14a32105e6c::t_18998ffdf8e1a8 19,23,32-37,168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "275859d9f606961f8658012368fda708fda4e5c9",
+  "prompts": {},
+  "sessions": {
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

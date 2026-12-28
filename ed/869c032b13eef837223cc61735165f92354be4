@@ -1,0 +1,31 @@
+.github/scripts/agent-observability-fixtures.sh
+  s_2c3efe342bdd67::t_2b11b6d6337725 1-67
+.github/workflows/agent-observability.yml
+  s_2eb14a32105e6c::t_9f5f228d7ddee1 25-28,147-157,473-485,542-543,547
+tests/perf/test_ci_runner_scripts.py
+  s_2eb14a32105e6c::t_e1648c5b97c090 496-512
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ed869c032b13eef837223cc61735165f92354be4",
+  "prompts": {},
+  "sessions": {
+    "s_2c3efe342bdd67": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a284-df38-7710-b748-28efa0897beb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

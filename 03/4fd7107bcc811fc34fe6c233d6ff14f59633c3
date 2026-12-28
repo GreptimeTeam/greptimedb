@@ -1,0 +1,43 @@
+.github/scripts/agent-observability-summary.py
+  s_2eb14a32105e6c::t_c73df4507c07db 23,97-101,119-122,230
+.github/scripts/o11ybench-storage.py
+  s_2eb14a32105e6c::t_24c80c49fd05e5 23,170-171,174-176,186-194,207,215-216,221-231,261-262,271-274
+.github/workflows/agent-observability.yml
+  s_2eb14a32105e6c::t_a50e3301775298 25-30,141,147-148,184-185,191-204,206-207,209,217-218,245,315,328-329,384-385,391-392,481-497,501-517
+.github/workflows/general-logs.yml
+  s_2eb14a32105e6c::t_07203d07543619 1,5-16,18-50,53-59,61-112,114-168,170-265,267-297
+.github/workflows/tracesbench.yml
+  s_2eb14a32105e6c::t_6cf67a67240f07 25-28,124,168-171,261-264,467-469,549-557,559-564,567-578
+.github/workflows/vmbench-long-range.yml
+  s_2eb14a32105e6c::t_9e233565ada798 25-36,127,190-193,235-243,252-255,405-409,442,446-460,473-474,480,496-500
+tests/perf/test_agent_observability_summary.py
+  s_2c3efe342bdd67::t_7f33b7b05d77d7 66-79
+tests/perf/test_ci_runner_scripts.py
+  s_2eb14a32105e6c::t_27a4a4569938a4 131,618-718
+tests/perf/test_o11ybench_storage.py
+  s_2eb14a32105e6c::t_da7d8d5c8cd57e 113-115,122,124,140-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "034fd7107bcc811fc34fe6c233d6ff14f59633c3",
+  "prompts": {},
+  "sessions": {
+    "s_2c3efe342bdd67": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a284-df38-7710-b748-28efa0897beb",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    },
+    "s_2eb14a32105e6c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2994e-ec98-7e91-8fed-37805abbc76b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}

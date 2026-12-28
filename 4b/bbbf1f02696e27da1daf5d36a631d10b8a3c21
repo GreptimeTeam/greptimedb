@@ -1,0 +1,14 @@
+.github/workflows/logbench-lite.yml
+  h_623774b620da8e 1-64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4bbbbf1f02696e27da1daf5d36a631d10b8a3c21",
+  "prompts": {},
+  "humans": {
+    "h_623774b620da8e": {
+      "author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
