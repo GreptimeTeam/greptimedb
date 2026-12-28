@@ -120,11 +120,10 @@ impl FromStr for ReadableSize {
             return Err(format!("ASCII string is expected, but got {:?}", s));
         }
 
-        // size: digits and '.' as decimal separator
+        // The numeric part can include a decimal point and a signed exponent.
         let size_len = size_str
-            .to_string()
-            .chars()
-            .take_while(|c| char::is_ascii_digit(c) || ['.', 'e', 'E', '-', '+'].contains(c))
+            .bytes()
+            .take_while(|&b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'-' | b'+'))
             .count();
 
         // unit: alphabetic characters
@@ -144,6 +143,14 @@ impl FromStr for ReadableSize {
                 ));
             }
         };
+
+        // Whole byte counts above 2^53 can lose precision in f64. Keep the
+        // existing fallback for other forms accepted in persisted table options.
+        if let Ok(n) = size.parse::<u64>()
+            && let Some(bytes) = n.checked_mul(unit)
+        {
+            return Ok(Self(bytes));
+        }
 
         match size.parse::<f64>() {
             Ok(n) => Ok(ReadableSize((n * unit as f64) as u64)),
@@ -289,6 +296,12 @@ mod tests {
             ("23", 23),
             ("1", 1),
             ("1024B", KIB),
+            ("+9007199254740993B", 9_007_199_254_740_993),
+            ("18446744073709551614B", u64::MAX - 1),
+            ("18446744073709551615B", u64::MAX),
+            // Legacy table options retain their previous conversion behavior.
+            ("-1", 0),
+            ("16384PiB", u64::MAX),
             // units with binary prefixes
             (" 0.5 PiB", PIB / 2),
             ("1PiB", PIB),
