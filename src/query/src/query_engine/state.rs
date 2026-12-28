@@ -960,6 +960,10 @@ impl DfQueryPlanner {
 
 /// Number of top memory consumers reported in OOM errors of bounded pools.
 const POOL_TOP_CONSUMERS: usize = 5;
+/// Consumer shards of the pool every query shares.
+const NODE_POOL_SHARDS: usize = 4096;
+/// Consumer shards of a scoped pool. Kept small, as one is built per scoped query.
+const SCOPED_POOL_SHARDS: usize = 64;
 
 /// Builds a bounded memory pool of `limit` bytes that honours `policy` and
 /// reports the top consumers in exhaustion errors.
@@ -984,14 +988,24 @@ pub(crate) fn bounded_memory_pool(
     limit: usize,
     policy: QueryMemoryPoolPolicy,
 ) -> Arc<dyn MemoryPool> {
+    tracked_memory_pool(limit, policy, SCOPED_POOL_SHARDS)
+}
+
+fn tracked_memory_pool(
+    limit: usize,
+    policy: QueryMemoryPoolPolicy,
+    shards: usize,
+) -> Arc<dyn MemoryPool> {
     match policy {
         QueryMemoryPoolPolicy::Greedy => Arc::new(ShardedTrackConsumersPool::new(
             StockedGreedyPool::new(limit),
             POOL_TOP_CONSUMERS,
+            shards,
         )),
         QueryMemoryPoolPolicy::Fair => Arc::new(ShardedTrackConsumersPool::new(
             FairSpillPool::new(limit),
             POOL_TOP_CONSUMERS,
+            shards,
         )),
     }
 }
@@ -1117,7 +1131,7 @@ impl MemoryPool for NestedMemoryPool {
 /// This wrapper intercepts all memory pool operations and updates
 /// Prometheus metrics for monitoring query memory usage and rejections.
 ///
-/// The inner pool is a [`bounded_memory_pool`], so it preserves top-consumer
+/// The inner pool tracks its consumers, so it preserves top-consumer
 /// error context on rejection.
 #[derive(Debug)]
 pub(super) struct MetricsMemoryPool {
@@ -1129,7 +1143,7 @@ impl MetricsMemoryPool {
     /// allocation policy.
     pub(super) fn new(limit: usize, policy: QueryMemoryPoolPolicy) -> Self {
         Self {
-            inner: bounded_memory_pool(limit, policy),
+            inner: tracked_memory_pool(limit, policy, NODE_POOL_SHARDS),
         }
     }
 }

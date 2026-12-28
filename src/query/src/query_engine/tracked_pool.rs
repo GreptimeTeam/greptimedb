@@ -14,18 +14,16 @@
 
 //! Consumer tracking for the bounded query memory pool.
 
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard};
 
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, human_readable_size,
 };
-
-const SHARDS: usize = 64;
+use parking_lot::{Mutex, MutexGuard};
 
 struct TrackedConsumer {
+    id: usize,
     name: String,
     can_spill: bool,
     reserved: usize,
@@ -35,38 +33,45 @@ struct TrackedConsumer {
 /// Aligned so that neighbouring locks do not share a cache line.
 #[derive(Default)]
 #[repr(align(128))]
-struct Shard(Mutex<HashMap<usize, TrackedConsumer>>);
+struct Shard(Mutex<Vec<TrackedConsumer>>);
 
 /// Names the largest consumers when `inner` refuses a reservation.
 ///
 /// Does what DataFusion's `TrackConsumersPool` does, whose single lock is taken by every
 /// registration, growth and shrink in the process. Scans and PromQL operators make several of
-/// those per block, so the consumers are spread over [`SHARDS`] locks by ID here.
+/// those per block, so the consumers are spread over several locks by ID here. IDs are sequential:
+/// with more shards than live consumers, few consumers share a lock.
 pub(crate) struct ShardedTrackConsumersPool<I> {
     inner: I,
     top: usize,
-    shards: [Shard; SHARDS],
+    shards: Box<[Shard]>,
 }
 
 impl<I: MemoryPool> ShardedTrackConsumersPool<I> {
-    pub(crate) fn new(inner: I, top: usize) -> Self {
+    pub(crate) fn new(inner: I, top: usize, shards: usize) -> Self {
         Self {
             inner,
             top,
-            shards: std::array::from_fn(|_| Shard::default()),
+            shards: (0..shards).map(|_| Shard::default()).collect(),
         }
     }
 
-    fn shard(&self, consumer: &MemoryConsumer) -> MutexGuard<'_, HashMap<usize, TrackedConsumer>> {
-        self.shards[consumer.id() % SHARDS].0.lock().unwrap()
+    fn shard(&self, consumer: &MemoryConsumer) -> MutexGuard<'_, Vec<TrackedConsumer>> {
+        self.shards[consumer.id() % self.shards.len()].0.lock()
+    }
+
+    fn update(&self, consumer: &MemoryConsumer, update: impl FnOnce(&mut TrackedConsumer)) {
+        let mut shard = self.shard(consumer);
+        if let Some(tracked) = shard.iter_mut().find(|tracked| tracked.id == consumer.id()) {
+            update(tracked);
+        }
     }
 
     fn track_grow(&self, reservation: &MemoryReservation, additional: usize) {
-        let consumer = reservation.consumer();
-        if let Some(tracked) = self.shard(consumer).get_mut(&consumer.id()) {
+        self.update(reservation.consumer(), |tracked| {
             tracked.reserved += additional;
             tracked.peak = tracked.peak.max(tracked.reserved);
-        }
+        });
     }
 
     /// Reads one shard at a time, so the listed sizes are not a snapshot of a single moment: bytes
@@ -74,11 +79,11 @@ impl<I: MemoryPool> ShardedTrackConsumersPool<I> {
     fn report_top(&self) -> String {
         let mut consumers = Vec::new();
         for shard in &self.shards {
-            let shard = shard.0.lock().unwrap();
-            consumers.extend(shard.iter().map(|(id, tracked)| {
+            let shard = shard.0.lock();
+            consumers.extend(shard.iter().map(|tracked| {
                 (
                     tracked.reserved,
-                    *id,
+                    tracked.id,
                     tracked.name.clone(),
                     tracked.can_spill,
                     tracked.peak,
@@ -127,17 +132,19 @@ impl<I: MemoryPool> MemoryPool for ShardedTrackConsumersPool<I> {
     fn register(&self, consumer: &MemoryConsumer) {
         self.inner.register(consumer);
         let tracked = TrackedConsumer {
+            id: consumer.id(),
             name: consumer.name().to_string(),
             can_spill: consumer.can_spill(),
             reserved: 0,
             peak: 0,
         };
-        self.shard(consumer).insert(consumer.id(), tracked);
+        self.shard(consumer).push(tracked);
     }
 
     fn unregister(&self, consumer: &MemoryConsumer) {
         self.inner.unregister(consumer);
-        self.shard(consumer).remove(&consumer.id());
+        self.shard(consumer)
+            .retain(|tracked| tracked.id != consumer.id());
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
@@ -147,10 +154,9 @@ impl<I: MemoryPool> MemoryPool for ShardedTrackConsumersPool<I> {
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.inner.shrink(reservation, shrink);
-        let consumer = reservation.consumer();
-        if let Some(tracked) = self.shard(consumer).get_mut(&consumer.id()) {
+        self.update(reservation.consumer(), |tracked| {
             tracked.reserved = tracked.reserved.saturating_sub(shrink);
-        }
+        });
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DfResult<()> {
@@ -220,12 +226,16 @@ mod tests {
             expected.contains("a(can spill: false) consumed 350"),
             "{expected}"
         );
-        assert_eq!(
-            expected,
-            refusal(Arc::new(ShardedTrackConsumersPool::new(
-                StockedGreedyPool::new(1000),
-                3
-            )))
-        );
+        // With 2 shards, several consumers share one.
+        for shards in [2, 64] {
+            assert_eq!(
+                expected,
+                refusal(Arc::new(ShardedTrackConsumersPool::new(
+                    StockedGreedyPool::new(1000),
+                    3,
+                    shards
+                )))
+            );
+        }
     }
 }
