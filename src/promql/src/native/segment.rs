@@ -43,9 +43,9 @@ use crate::extension_plan::{
 use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
-    BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    fused_output_tags, map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
-    samples_side,
+    AggregateStage, BoundInput, Grouping, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode,
+    NativeTree, NativeType, fused_output_tags, map_writes_only_fresh_ordinary_labels,
+    pointwise_input, reads_across_series, samples_side,
 };
 use crate::vector_match::MatchingLabels;
 
@@ -82,7 +82,29 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
 pub struct RegionalPlacement {
     frontend: Option<NativeTree>,
     cuts: Vec<(usize, NativeNode)>,
+    state_cuts: Vec<RegionalStateCut>,
     regional_pair: bool,
+}
+
+/// An aggregate subtree whose `Partial` half runs where its input is read and whose `Final` half
+/// folds the state that producer exports.
+///
+/// The subtree stays a frontend node: the `Final` above the exchange folds every contribution of a
+/// group before the parent reads it, so the parent sees `node`'s own output as an evaluated frame -
+/// the aggregate's answer, not the state - and a per-series sibling can be cut in the same tree.
+pub struct RegionalStateCut {
+    /// The selector occurrence the producer reads.
+    pub source: usize,
+    /// The subtree as the statement wrote it, whose output the frame publishes.
+    pub node: NativeNode,
+    /// The half that folds the rows its producer reads into aggregate state.
+    pub partial: NativeTree,
+    /// The half that folds that state, publishing `node`'s output.
+    pub final_tree: NativeTree,
+    /// Whether the regions run `partial`: their scan holds every series whole, so a `Partial`
+    /// folds every contribution of a group. Otherwise both halves run above the source that
+    /// reconciles the series' fragments, where the `Partial` reads whole series again.
+    pub region_local: bool,
 }
 
 /// What one selector occurrence proved for regional placement.
@@ -388,33 +410,63 @@ fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNod
 ///
 /// A subquery window over a per-series prefix joins the prefix when a region may run the window, so
 /// a chain of them cuts at the node whose output grid has the fewest grid points per series.
+///
+/// An aggregate subtree over one source is cut as a state boundary instead: a `Partial` fold runs
+/// where its series are read and the frontend `Final` folds its state, so a fold shared with a
+/// per-series operand stays one stage of the statement rather than an execution of its own. A route
+/// that does not prove every series whole keeps the same boundary, but runs both halves above the
+/// source that reconciles a series' fragments: the region's scan alone cannot fold a series it holds
+/// only part of. A fold the split refuses keeps the node the statement compiled, so the subtrees
+/// below it may still be cut.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
     source_tags: &[Vec<String>],
     allow_candidates: bool,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
+    #[allow(clippy::too_many_arguments)]
     fn fold(
         node: &NativeNode,
         pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
+        state_cuts: &mut Vec<RegionalStateCut>,
         allow_candidates: bool,
+        allow_state_cuts: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, pair_node, routes, source_tags, cuts, allow_candidates)
+            fold_within_stack(
+                node,
+                pair_node,
+                routes,
+                source_tags,
+                cuts,
+                state_cuts,
+                allow_candidates,
+                allow_state_cuts,
+            )
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fold_within_stack(
         node: &NativeNode,
         pair_node: Option<&NativeNode>,
         routes: &[SelectorRoute],
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
+        state_cuts: &mut Vec<RegionalStateCut>,
         allow_candidates: bool,
+        allow_state_cuts: bool,
     ) -> (NativeNode, Placement) {
+        if allow_state_cuts && let Some(cut) = fold_state(node, routes) {
+            // The frontend folds this subtree's state, so the statement above reads its evaluated
+            // answer: nothing above this node can run in a region.
+            let frame = frame_input(cut.source, &node.output);
+            state_cuts.push(cut);
+            return (frame, Placement::NotRegionLocal);
+        }
         let child_candidates = allow_candidates
             && !matches!(
                 &node.expr,
@@ -432,7 +484,9 @@ pub fn regional_placement(
                     routes,
                     source_tags,
                     cuts,
+                    state_cuts,
                     child_candidates,
+                    allow_state_cuts,
                 )
             })
             .collect::<Vec<_>>();
@@ -621,6 +675,12 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
+    let mut state_cuts = Vec::new();
+    // A tree over one source is split at its statement root, so a state boundary only adds one
+    // where a fold sits under a composition some other operand shares.
+    let mut sources = Vec::new();
+    collect_segment_inputs(tree.root(), &mut sources);
+    let allow_state_cuts = sources.len() > 1;
     let pair_node = regional_match_node(tree.root(), source_tags);
     let (root, placement) = fold(
         tree.root(),
@@ -628,13 +688,18 @@ pub fn regional_placement(
         routes,
         source_tags,
         &mut cuts,
+        &mut state_cuts,
         allow_candidates,
+        allow_state_cuts,
     );
     let root = match placement {
+        // The `Final` of a state boundary keeps every node above it in the frontend.
+        _ if !state_cuts.is_empty() => root,
         Placement::Evaluated(prefix) if prefix.boundary == 0 => {
             return Ok(Some(RegionalPlacement {
                 frontend: None,
                 cuts,
+                state_cuts,
                 regional_pair: false,
             }));
         }
@@ -648,6 +713,7 @@ pub fn regional_placement(
             return Ok(Some(RegionalPlacement {
                 frontend: None,
                 cuts,
+                state_cuts,
                 regional_pair: true,
             }));
         }
@@ -663,8 +729,62 @@ pub fn regional_placement(
     Ok(Some(RegionalPlacement {
         frontend: Some(frontend),
         cuts,
+        state_cuts,
         regional_pair: false,
     }))
+}
+
+/// The selector occurrence a node folds across series, when it folds one subtree over one source.
+fn fold_source(node: &NativeNode) -> Option<usize> {
+    if !exportable(node)
+        || !node.any(&|candidate| {
+            matches!(&candidate.expr, NativeExpr::Aggregate { op, .. }
+                if op.stage == AggregateStage::Complete)
+        })
+    {
+        return None;
+    }
+    let mut sources = Vec::new();
+    collect_segment_inputs(node, &mut sources);
+    let [source] = sources.as_slice() else {
+        return None;
+    };
+    Some(*source)
+}
+
+/// The state boundary `node`'s fold becomes, reading the routes of the one selector occurrence it
+/// folds.
+///
+/// The split's own admission decides the shape: it refuses a fold that is not `Complete`, a
+/// `quantile`, an aggregate above an aggregate, and a prefix that is not one series at a time. Such
+/// a fold keeps the node the statement compiled, so the subtrees below it may still be cut.
+///
+/// A fold grouping by the metric name is refused: a bare scan answers the name as the binding's
+/// metric rather than as a column, so the group label could not be carried by the exported state.
+fn fold_state(node: &NativeNode, routes: &[SelectorRoute]) -> Option<RegionalStateCut> {
+    let source = fold_source(node)?;
+    let trees = match crate::native::split::split(node) {
+        Ok(Some(split)) => split.into_trees().ok()?,
+        _ => return None,
+    };
+    let NativeExpr::Aggregate { op, .. } = &trees.partial.root().expr else {
+        return None;
+    };
+    if op.stage != AggregateStage::Partial || !native_tree_supported(&trees.partial) {
+        return None;
+    }
+    if matches!(&op.group, Grouping::By(labels)
+        if labels.iter().any(|label| label.as_ref() == METRIC_NAME))
+    {
+        return None;
+    }
+    Some(RegionalStateCut {
+        source,
+        node: node.clone(),
+        partial: trees.partial,
+        final_tree: trees.final_tree,
+        region_local: routes.get(source).is_some_and(|route| route.whole_series),
+    })
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
@@ -865,6 +985,12 @@ fn rewrite_inner_segment(node: &NativeNode, sources: &[usize]) -> NativeNode {
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
         rewrite_inner_segment_within_stack(node, sources)
     })
+}
+
+/// Rewrites `node` so the one selector occurrence it reads is its input 0, the index a producer
+/// bound to a single source numbers its input.
+pub fn reindex_single_source(node: &NativeNode, source: usize) -> NativeNode {
+    rewrite_inner_segment(node, &[source])
 }
 
 fn rewrite_inner_segment_within_stack(node: &NativeNode, sources: &[usize]) -> NativeNode {
@@ -1466,9 +1592,26 @@ impl RegionalPlacement {
         self.regional_pair
     }
 
-    /// Whether the frontend consumes a regional producer for this source.
+    /// Whether a regional producer reads this source, so the scans its region runs are the ones
+    /// the caller materializes for it.
     pub fn cuts_source(&self, index: usize) -> bool {
-        self.frontend.is_some() && self.cuts.iter().any(|(source, _)| *source == index)
+        self.frontend.is_some()
+            && self
+                .cuts
+                .iter()
+                .map(|(source, _)| *source)
+                .chain(
+                    self.state_cuts
+                        .iter()
+                        .filter(|cut| cut.region_local)
+                        .map(|cut| cut.source),
+                )
+                .any(|source| source == index)
+    }
+
+    /// The aggregate subtrees the frontend folds from the state their producers exported.
+    pub fn state_cuts(&self) -> &[RegionalStateCut] {
+        &self.state_cuts
     }
 
     /// Replaces each cut by a frame in its original source slot. Returns `Ok(None)` when a cut
@@ -2152,6 +2295,7 @@ mod tests {
         let mismatch = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
             cuts: Vec::new(),
+            state_cuts: Vec::new(),
             regional_pair: false,
         };
         let error = mismatch
@@ -2165,6 +2309,7 @@ mod tests {
         let out_of_range = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
             cuts: vec![(1, selection(raw_input_node(1), evaluated(&grid)))],
+            state_cuts: Vec::new(),
             regional_pair: false,
         };
         let error = out_of_range
@@ -2207,6 +2352,7 @@ mod tests {
                 (0, selection(raw_input_node(0), evaluated(&grid))),
                 (1, scalar_node(&grid)),
             ],
+            state_cuts: Vec::new(),
             regional_pair: false,
         };
         let error = placement
