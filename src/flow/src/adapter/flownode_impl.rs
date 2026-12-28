@@ -49,7 +49,7 @@ use crate::error::{
     NoAvailableFrontendSnafu, SyncCheckTaskSnafu, UnsupportedSnafu,
 };
 use crate::flow_admin::{AdminArg, FlowAdminRegistryRef, FlowAdminRequest};
-use crate::metrics::{METRIC_FLOW_ROWS, METRIC_FLOW_TASK_COUNT};
+use crate::metrics::METRIC_FLOW_ROWS;
 use crate::utils::StateReportHandler;
 use crate::{CreateFlowArgs, Error, FlowId};
 
@@ -776,7 +776,6 @@ impl common_meta::node_manager::Flownode for FlownodeEngine {
                     .map_err(BoxedError::new)
                     .with_context(|_| CreateFlowSnafu { sql: sql.clone() })
                     .map_err(to_meta_err(snafu::location!()))?;
-                METRIC_FLOW_TASK_COUNT.inc();
                 Ok(FlowResponse {
                     affected_flows: ret
                         .map(|id| greptime_proto::v1::FlowId { id: id as u32 })
@@ -791,7 +790,6 @@ impl common_meta::node_manager::Flownode for FlownodeEngine {
                 self.remove_flow(flow_id.id as u64)
                     .await
                     .map_err(to_meta_err(snafu::location!()))?;
-                METRIC_FLOW_TASK_COUNT.dec();
                 Ok(Default::default())
             }
             Some(flow_request::Body::Flush(FlushFlow {

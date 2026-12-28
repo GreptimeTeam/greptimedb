@@ -98,6 +98,12 @@ pub(crate) fn json_index_target(
     expr: &Expr,
     enabled: impl Fn(&JsonTypeHint) -> bool,
 ) -> Result<Option<(IndexTarget, ConcreteDataType)>> {
+    // A string cast over a string read keeps the values, so it matches the
+    // path's index; the executed expression keeps the cast and its type.
+    let (expr, string_cast) = match expr {
+        Expr::Cast(cast) if cast.field.data_type().is_string() => (cast.expr.as_ref(), true),
+        expr => (expr, false),
+    };
     let Expr::ScalarFunction(func) = expr else {
         return Ok(None);
     };
@@ -143,6 +149,9 @@ pub(crate) fn json_index_target(
     else {
         return Ok(None);
     };
+    if string_cast && !hint.data_type.is_string() {
+        return Ok(None);
+    }
 
     if let Some(type_arg) = func.args.get(2) {
         let Expr::Literal(value, _) = type_arg else {
