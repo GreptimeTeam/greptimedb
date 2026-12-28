@@ -23708,6 +23708,118 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
     }
 }
 
+/// A discovered selector answers one frame per metric it names, so a region cannot rank it as a
+/// candidate: the regions evaluate the selector prefix and the statement ranks their frames.
+///
+/// The candidate the dist planner moves below a merge scan stands on a bare scan of one named
+/// metric. A `topk` over a discovered selector that was admitted as a candidate published a `Union`
+/// of per-metric producers instead, which no pairing proof matches: the analyzed plan left a
+/// row-wise merge scan under the ranking and physical planning refused that node.
+///
+/// A `rate` drops the metric name, so the two discovered metrics can agree on every remaining
+/// label: its frames are collected into canonical label sets before the ranking reads them, while a
+/// selector that keeps the name ranks the per-metric producers directly.
+#[tokio::test]
+async fn native_discovered_selector_ranking_stays_in_the_frontend() {
+    for (query, canonical_boundary) in [
+        (r#"topk(1, {__name__=~"alpha_total|beta_total"})"#, false),
+        (
+            r#"sum(topk(1, {__name__=~"alpha_total|beta_total"}))"#,
+            false,
+        ),
+        (
+            r#"topk(1, rate({__name__=~"alpha_total|beta_total"}[5m]))"#,
+            true,
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+        let state =
+            dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let config = state.session_state().config_options().clone();
+        let analyzed = state
+            .session_state()
+            .analyzer()
+            .rules
+            .iter()
+            .find(|rule| rule.name() == "DistPlannerAnalyzer")
+            .expect("the distributed planner is a rule of this state")
+            .analyze(plan, &config)
+            .unwrap();
+        let analyzed_display = analyzed.display_indent().to_string();
+        for fused in fused_stages(&analyzed) {
+            assert!(
+                !promql::native::plan::isolated_candidate_ranking(fused.tree().root()),
+                "`{query}`: no region ranks a whole discovered selector: {analyzed_display}"
+            );
+        }
+        // The ranking reads the frames the producers above the regions publish, and the two
+        // discovered metrics reach those producers as one cut. A window that drops the name has its
+        // frames collected into canonical label sets first, so its ranking reads that collection
+        // over the cut.
+        let ranks_a_frame = |fused: &FusedSeries| {
+            fused.tree().root().any(&|node| {
+                matches!(&node.expr, NativeExpr::Vector { op: BoundVectorOp::TopK { .. }, input }
+                    if matches!(input.expr, NativeExpr::Input(_)))
+            })
+        };
+        let ranking = fused_stages(&analyzed)
+            .into_iter()
+            .find(|fused| ranks_a_frame(fused))
+            .unwrap_or_else(|| {
+                panic!("`{query}`: the ranking stays on the frontend: {analyzed_display}")
+            });
+        let producers = if canonical_boundary {
+            let [child] = ranking.children() else {
+                panic!("`{query}`: the ranking reads one canonical merge: {analyzed_display}");
+            };
+            let LogicalPlan::Extension(extension) = child else {
+                panic!("`{query}`: the ranking reads a canonical merge: {analyzed_display}");
+            };
+            let merge = extension
+                .node
+                .as_any()
+                .downcast_ref::<FusedSeries>()
+                .unwrap_or_else(|| {
+                    panic!("`{query}`: the canonical merge is a fused stage: {analyzed_display}")
+                });
+            assert!(
+                merge.is_canonical_producer(),
+                "`{query}`: the window's frames are collected into canonical label sets: {analyzed_display}"
+            );
+            let [producers] = merge.children() else {
+                panic!(
+                    "`{query}`: the canonical merge reads the two per-metric producers: {analyzed_display}"
+                );
+            };
+            producers
+        } else {
+            let [producers] = ranking.children() else {
+                panic!("`{query}`: the ranking reads one cut of producers: {analyzed_display}");
+            };
+            producers
+        };
+        assert!(
+            matches!(producers, LogicalPlan::Union(_)),
+            "`{query}`: each discovered metric keeps its own producer: {analyzed_display}"
+        );
+        let (merges, _) = merge_scans_and_redeclarations(&analyzed);
+        assert_eq!(
+            2, merges,
+            "`{query}`: each discovered metric reads its own region: {analyzed_display}"
+        );
+    }
+}
+
 /// The whole-series route proof covers physical partition columns that are not tags: a tag one
 /// discovered metric lacks (read as NULL) and the hidden `__table_id`, `__tsid` keys. Each
 /// metric-bound `Partial` still runs on the regions and reads its own bare scan.

@@ -2971,6 +2971,8 @@ mod tests {
             let NativeExpr::Vector { op, .. } = &candidate.tree().root().expr else {
                 unreachable!("topk_candidates matched a ranking");
             };
+            // A statement over one source reads the one frame its cut replaces, so its own ranking
+            // is the candidate's one consumer.
             let global = match (&root.expr, under_sum) {
                 (NativeExpr::Aggregate { input, .. }, true) => &input.expr,
                 (expr, false) => expr,
@@ -2985,6 +2987,234 @@ mod tests {
                 "{query}: the matching global ranking reads the candidate frame: {display}"
             );
         }
+    }
+
+    /// A ranking composed with another operand runs on the region that reads its own source,
+    /// whichever side of the composition it is written on, and the frontend keeps one ranking over
+    /// the frames it publishes.
+    ///
+    /// The candidate's frame is ranked by a stage of its own: that stage is the candidate's one
+    /// consumer, the pairing the dist planner proves before it moves a candidate below a merge
+    /// scan. A route that does not prove the series whole, or an input the ranking cannot carry,
+    /// keeps the ranking in the frontend and nothing in a region.
+    #[tokio::test]
+    async fn test_native_topk_candidate_ranks_a_composed_statement_on_the_regions() {
+        use promql::native::plan::{AggregateStage, NativeExpr};
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        for (query, on_left) in [
+            (
+                "topk(5, rate(some_metric[5m])) / \
+                 on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))",
+                true,
+            ),
+            (
+                "sum by(tag_0)(rate(other_metric[5m])) / \
+                 on(tag_0) group_right() topk(5, rate(some_metric[5m]))",
+                false,
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            // The other operand keeps the placement it would have alone: its fold exports
+            // `Partial` state from the region that reads it, and the frontend folds the `Final`.
+            let statement = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let other = statement
+                .children()
+                .iter()
+                .find(|child| {
+                    !fused_series_nodes(*child).into_iter().any(|fused| {
+                        matches!(&fused.tree().root().expr,
+                            NativeExpr::Vector { input, .. }
+                                if matches!(input.expr, NativeExpr::Input(_)))
+                    })
+                })
+                .unwrap_or_else(|| {
+                    panic!("{query}: the match reads the other side's frame: {display}")
+                });
+            let (final_node, partial) = side_state_split(other, query, "the other side", &display);
+            assert!(
+                fused_stage(final_node, AggregateStage::Final),
+                "{query}: the other side answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: the other side exports `Partial` state from its region: {display}"
+            );
+            let analyzed = analyzed_plan(plan);
+            let (candidate, stage) = regional_candidate(&analyzed).unwrap_or_else(|| {
+                panic!(
+                    "{query}: the region ranks one candidate: {}",
+                    analyzed.display_indent()
+                )
+            });
+            // The region ranks the window it reads, not the window alone.
+            assert!(
+                matches!(
+                    &candidate.tree().root().expr,
+                    NativeExpr::Vector { input, .. }
+                        if matches!(&input.expr, NativeExpr::Window { input, .. }
+                            if matches!(input.expr, NativeExpr::Input(_)))
+                ),
+                "{query}: the region ranks its own window: {}",
+                candidate.tree()
+            );
+            // The stage is the candidate's one consumer, and it keeps the candidate's ranking.
+            assert!(
+                matches!(
+                    &stage.tree().root().expr,
+                    NativeExpr::Vector { op: global, input }
+                        if matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0)
+                            && matches!(&candidate.tree().root().expr,
+                                NativeExpr::Vector { op, .. } if op == global)
+                ),
+                "{query}: the frontend keeps the statement's ranking: {display}"
+            );
+            // The statement's own tree reads that frame instead of ranking it again, on the side
+            // the query wrote.
+            let root = fused_series_nodes(&analyzed)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
+                panic!("{query}: the statement's operands are one match: {display}");
+            };
+            let ranked = if on_left { left } else { right };
+            assert!(
+                !root
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(&node.expr, NativeExpr::Vector { .. })),
+                "{query}: the ranking runs in its own stage: {display}"
+            );
+            let NativeExpr::Input(bound) = &ranked.expr else {
+                panic!("{query}: the match reads the ranked frame: {display}");
+            };
+            let producing = root
+                .children()
+                .get(bound.source_index)
+                .unwrap_or_else(|| panic!("{query}: the ranked frame is a root child: {display}"));
+            let consumed = fused_series_nodes(producing).into_iter().next();
+            assert!(
+                consumed.is_some_and(|fused| std::ptr::eq(fused, stage)),
+                "{query}: the ranking stage is the operand the query ranked: {display}"
+            );
+        }
+        for query in [
+            "topk(5, rate(ts_routed_metric[5m])) / \
+             on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))",
+            r#"topk(5, label_join(some_metric, "l", "-", "tag_0")) / on(tag_0) group_left() sum by(tag_0)(rate(other_metric[5m]))"#,
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let analyzed = analyzed_plan(plan);
+            assert!(
+                regional_candidate(&analyzed).is_none(),
+                "{query}: no ranking runs below a merge scan: {}",
+                analyzed.display_indent()
+            );
+        }
+    }
+
+    /// `plan` with the distributed analyzer applied, which is where a candidate becomes a region's
+    /// work: only the pairing proof moves one below its merge scan.
+    fn analyzed_plan(plan: LogicalPlan) -> LogicalPlan {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .expect("the distributed analyzer accepts the plan")
+    }
+
+    /// The candidate a plan runs in a region, and the ranking stage that consumes its frame: the
+    /// stage's only child is the merge scan the candidate is the input of.
+    fn regional_candidate(
+        plan: &LogicalPlan,
+    ) -> Option<(
+        &promql::extension_plan::FusedSeries,
+        &promql::extension_plan::FusedSeries,
+    )> {
+        use promql::native::plan::{BoundVectorOp, NativeExpr};
+
+        let stage = fused_series_nodes(plan).into_iter().find(|fused| {
+            matches!(&fused.tree().root().expr,
+                NativeExpr::Vector { op: BoundVectorOp::TopK { .. }, input }
+                    if matches!(input.expr, NativeExpr::Input(_)))
+                && matches!(fused.children(), [LogicalPlan::Extension(extension)]
+                    if extension.node.as_any().is::<crate::dist_plan::MergeScanLogicalPlan>())
+        })?;
+        let [LogicalPlan::Extension(merge)] = stage.children() else {
+            return None;
+        };
+        let merge = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()?;
+        let candidate = fused_series_nodes(merge.input())
+            .into_iter()
+            .find(|fused| {
+                matches!(&fused.tree().root().expr,
+                    NativeExpr::Vector { input, .. } if !matches!(input.expr, NativeExpr::Input(_)))
+            })?;
+        Some((candidate, stage))
+    }
+
+    /// A selector that matches no metric table answers nothing, and the rest of the statement still
+    /// places: the proven side evaluates its window where its samples are read, and the empty side
+    /// folds in the frontend over the typed empty input.
+    ///
+    /// A typed empty input reads no rows, so it has no source to run a `Partial` above. A state
+    /// boundary taken for it cannot be built, which used to drop every cut of the statement with
+    /// it and leave the window above the regions.
+    #[tokio::test]
+    async fn test_native_match_with_a_typed_empty_side_keeps_the_window_on_the_regions() {
+        use promql::native::plan::NativeExpr;
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        let query = "rate(some_metric[5m]) * on(tag_0) group_left() max by(tag_0)(missing_metric)";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+        let window = fused_series_nodes(&plan).into_iter().find(|fused| {
+            matches!(
+                &fused.tree().root().expr,
+                NativeExpr::Window { input, op }
+                    if matches!(input.expr, NativeExpr::Input(_))
+                        && std::mem::discriminant(&op.function)
+                            == std::mem::discriminant(&promql::range_eval::RangeFunction::Rate)
+            )
+        });
+        let window =
+            window.unwrap_or_else(|| panic!("{query}: the region evaluates the window: {display}"));
+        assert!(
+            matches!(window.children(), [LogicalPlan::TableScan(_)]),
+            "{query}: the window reads the bare scan: {display}"
+        );
+        assert!(
+            logical_plan_nodes(&plan)
+                .into_iter()
+                .any(|node| matches!(node, LogicalPlan::EmptyRelation(_))),
+            "{query}: the empty side reads the empty relation: {display}"
+        );
+        assert!(
+            fused_series_nodes(&plan)
+                .into_iter()
+                .all(|fused| !fused.reads_aggregate_state()),
+            "{query}: no side exports aggregate state: {display}"
+        );
     }
 
     fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {

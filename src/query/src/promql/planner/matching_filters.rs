@@ -96,20 +96,13 @@ pub(super) fn propagate(
 /// instead of the join.
 ///
 /// `expr` is the matched layer itself: the binary expression whose operands hold the statement's
-/// two selector occurrences. The native planner knows that layer while it collects the statement's
-/// selectors, so this proof reads one layer and never re-walks the statement. A layer above it does
-/// not change the answer: a copy leaves this layer's own result unchanged, and every layer above
-/// answers from that result.
+/// two selector occurrences.
 ///
 /// `left_source_tags` and `right_source_tags` are the tag columns of the two scans.
 ///
 /// Only a grouped match whose one side is provably unique per matching key is copied: the native
 /// plan adds scan filters and never a rewrite the caller could re-plan, so the one side has to be
 /// an aggregate whose output labels are exactly the matching key.
-///
-/// The copy itself follows [`propagate`]: only labels that are matching keys, string tag columns of
-/// both operands and carried by both operands may cross, matchers that hold for every value are not
-/// copied, and a fill modifier or an unreadable operand refuses the whole layer.
 pub(super) fn native_scan_matchers(
     expr: &Expr,
     left_source_tags: &[String],

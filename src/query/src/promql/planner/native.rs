@@ -2121,7 +2121,10 @@ impl PromPlanner {
                         query_engine_state,
                     )
                     .await?;
-                let candidates = single_bare_scan && subquery_root.is_none();
+                // A candidate proves its own eligibility from the route of the source it ranks; a
+                // canonical merge and a subquery root are the statement shapes that keep the
+                // ranking in the frontend.
+                let candidates = !canonical_merge && subquery_root.is_none();
                 // A route that proves nothing still leaves the subtrees that need no proof: a
                 // fold cut as a state boundary above the source that reconciles its series.
                 regional_placement(&tree, &routes, &runtime_source_tags, candidates)
@@ -3275,16 +3278,25 @@ impl PromPlanner {
         let mut routes = vec![SelectorRoute::default(); prepared.len()];
         let mut tables: HashMap<_, (bool, Option<ColocationRoute>)> = HashMap::new();
         for (index, input) in prepared.iter().enumerate() {
-            let (table_name, bare_scan) = match &input.scan {
+            if is_typed_empty_input(&input.scan) {
+                routes[index] = SelectorRoute {
+                    typed_empty: true,
+                    ..Default::default()
+                };
+                continue;
+            }
+            // A bare scan of one named metric is the one producer a ranking candidate can stand
+            // on: a source below this one answers one frame per metric it discovered.
+            let (table_name, bare_scan, named_bare_scan) = match &input.scan {
                 LogicalPlan::TableScan(table) if input.metric.is_some() => {
-                    (&table.table_name, &input.scan)
+                    (&table.table_name, &input.scan, true)
                 }
                 _ => {
                     let Some(bare_scan @ LogicalPlan::TableScan(table)) = routing_scan(index)
                     else {
                         continue;
                     };
-                    (&table.table_name, bare_scan)
+                    (&table.table_name, bare_scan, false)
                 }
             };
             let (proved, colocation) = if let Some(cached) = tables.get(table_name).cloned() {
@@ -3309,6 +3321,8 @@ impl PromPlanner {
                             .filter(|tag| *tag != METRIC_NAME),
                     ),
                     colocation: allow_colocation.then_some(colocation).flatten(),
+                    typed_empty: false,
+                    named_bare_scan,
                 };
             }
         }
@@ -5347,6 +5361,7 @@ mod tests {
             let routes = [SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                named_bare_scan: true,
                 ..Default::default()
             }];
             let placement = regional_placement(&tree, &routes, &[], true)
