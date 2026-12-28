@@ -1354,12 +1354,19 @@ impl IndexBuildTask {
         // Only the native fulltext creator skips targets, and queries read a native
         // target only from a native blob. A legacy Tantivy or a Bloom generation of the
         // target is unusable, so the rebuild records the skip instead of keeping it.
+        // So is a native generation without positions for a target that asks for
+        // them, which the region would keep reporting as stale.
         if kind == IndexKind::Fulltext {
+            let needs_positions = matches!(
+                column::fulltext_target_options(&self.target_region_metadata, target),
+                Ok(Some(options)) if options.positions
+            );
             return source.indexes.iter().any(|index| {
                 index.column_id == column_id
                     && index.json_path.as_deref() == json_path
                     && index.created_indexes.contains(&index_type)
                     && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+                    && (index.fulltext_positions || !needs_positions)
             });
         }
         let has_descriptors = source
@@ -4635,6 +4642,47 @@ mod tests {
             0,
         );
         assert!(task.check_rebuild_indexer(&indexer).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_drops_generation_without_configured_positions() {
+        use datatypes::schema::FulltextBackend;
+
+        let env = SchedulerEnv::new().await;
+        let hint = datatypes::json::JsonTypeHint {
+            fulltext_index: Some(FulltextOptions {
+                enable: true,
+                backend: FulltextBackend::Tantivy,
+                positions: true,
+                ..Default::default()
+            }),
+            ..json_hint("a")
+        };
+        let (mut task, _, _rx) = json_rebuild_task(&env, vec![hint], IndexBuildType::Manual).await;
+        let indexer = Indexer {
+            skipped: vec![(
+                IndexKind::Fulltext,
+                IndexTarget::new_json_path(0, vec!["a".into()]).unwrap(),
+            )],
+            ..Default::default()
+        };
+        for (positions, preserved) in [(false, false), (true, true)] {
+            task.source = IndexBuildSource::new(
+                FileMeta {
+                    indexes: vec![ColumnIndexMetadata {
+                        column_id: 0,
+                        json_path: Some(vec!["a".into()]),
+                        created_indexes: smallvec![IndexType::FulltextIndex],
+                        fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+                        fulltext_positions: positions,
+                    }],
+                    available_indexes: smallvec![IndexType::FulltextIndex],
+                    ..Default::default()
+                },
+                0,
+            );
+            assert_eq!(task.check_rebuild_indexer(&indexer).is_err(), preserved);
+        }
     }
 
     #[tokio::test]
