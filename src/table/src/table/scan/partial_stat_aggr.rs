@@ -34,9 +34,10 @@ use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, Tre
 use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_execution::TaskContext;
-use datafusion_expr::{AggregateUDF, Expr};
+use datafusion_expr::{AggregateUDF, Expr, Operator};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::NotExpr;
+use datafusion_physical_expr::utils::split_disjunction;
 use datafusion_physical_expr::{
     EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr, split_conjunction,
 };
@@ -56,7 +57,7 @@ use futures::{StreamExt, stream};
 use store_api::region_engine::{ExactValueStat, MetadataAggrStats};
 use store_api::storage::{ColumnId, StatAggrKind};
 
-use crate::table::scan::RegionScanExec;
+use crate::table::scan::{RegionScanExec, TermSelectionRule};
 
 /// Appends one synthesized partial-aggregate state batch from metadata to the
 /// partial states produced by a wrapped residual scan.
@@ -262,54 +263,59 @@ impl PartialStatAggrRule {
         Self::is_term_filter(scan, &chain, filter.predicate()).then_some(scan)
     }
 
-    /// Whether `predicate` is the conjunction of the scan's function filters,
-    /// each a `[NOT] matches_term(lower(column), literal)`, with nothing else:
-    /// any other condition would be dropped with the filter. Other pushed
-    /// filters are applied by the scan itself.
-    pub(crate) fn is_term_filter(
+    /// Whether `predicate` is the conjunction of the scan's term clauses with
+    /// nothing else: any other condition would be dropped with the filter.
+    /// Other pushed filters are applied by the scan itself.
+    fn is_term_filter(
         scan: &RegionScanExec,
         chain: &[&dyn ExecutionPlan],
         predicate: &Arc<dyn PhysicalExpr>,
     ) -> bool {
-        let mut leaves = Vec::new();
-        for expr in &scan.request().filters {
+        Self::term_filter_rest(&scan.request().filters, &scan.schema(), chain, predicate)
+            .is_some_and(|rest| rest.is_empty())
+    }
+
+    /// Matches each term clause of `filters`, a possibly negated disjunction
+    /// of `matches_term` calls, with its own conjunct of `predicate`, and
+    /// returns the other conjuncts. Clauses and the calls within one match in
+    /// any order. `schema` is the output of the scan `filters` were pushed to.
+    pub(crate) fn term_filter_rest<'a>(
+        filters: &[Expr],
+        schema: &SchemaRef,
+        chain: &[&dyn ExecutionPlan],
+        predicate: &'a Arc<dyn PhysicalExpr>,
+    ) -> Option<Vec<&'a Arc<dyn PhysicalExpr>>> {
+        let mut clauses = Vec::new();
+        for expr in filters {
             for expr in datafusion_expr::utils::split_conjunction(expr) {
-                match expr {
-                    Expr::ScalarFunction(func) => leaves.push((false, func)),
-                    Expr::Not(inner) => match inner.as_ref() {
-                        Expr::ScalarFunction(func) => leaves.push((true, func)),
-                        _ => return false,
-                    },
-                    _ => {}
+                let (negated, expr) = match expr {
+                    Expr::Not(inner) => (true, inner.as_ref()),
+                    expr => (false, expr),
+                };
+                let calls: Option<Vec<_>> =
+                    datafusion_expr::utils::split_binary(expr, Operator::Or)
+                        .into_iter()
+                        .map(|expr| match expr {
+                            Expr::ScalarFunction(func) if func.name() == "matches_term" => {
+                                Some(func)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                if let Some(calls) = calls {
+                    clauses.push((negated, calls));
                 }
             }
         }
-        let conjuncts = split_conjunction(predicate);
-        if conjuncts.len() != leaves.len() || leaves.iter().all(|(negated, _)| *negated) {
-            return false;
-        }
-        let mut used = vec![false; conjuncts.len()];
-        for (negated, func) in leaves {
-            let found = conjuncts.iter().enumerate().position(|(i, conjunct)| {
-                let leaf = match conjunct.downcast_ref::<NotExpr>() {
-                    Some(not) if negated => not.arg(),
-                    None if !negated => *conjunct,
-                    _ => return false,
-                };
-                !used[i] && Self::is_term_leaf(scan, chain, func, leaf)
-            });
-            let Some(i) = found else {
-                return false;
-            };
-            used[i] = true;
-        }
-        true
+        match_clauses(&clauses, predicate, |func, leaf| {
+            Self::is_term_leaf(schema, chain, func, leaf)
+        })
     }
 
     /// Whether the physical `predicate` is the logical `func`, which must be
     /// `matches_term(lower(column), literal)` on a scan column.
     fn is_term_leaf(
-        scan: &RegionScanExec,
+        schema: &SchemaRef,
         chain: &[&dyn ExecutionPlan],
         func: &datafusion_expr::expr::ScalarFunction,
         predicate: &Arc<dyn PhysicalExpr>,
@@ -345,7 +351,7 @@ impl PartialStatAggrRule {
             && physical_lower.fun() == lower.func.as_ref()
             && field.is_some_and(|field| {
                 field.name() == column.name
-                    && scan.schema().index_of(&column.name).ok() == Some(field.index())
+                    && schema.index_of(&column.name).ok() == Some(field.index())
             })
             && literal
                 .downcast_ref::<Literal>()
@@ -615,7 +621,10 @@ impl PartialStatAggrRule {
                 return Ok(Transformed::no(plan));
             };
             debug_assert_eq!(taken_stats, split_stats);
-            let residual_input = Self::replace_scan(input, Arc::new(residual))?;
+            let residual_input = TermSelectionRule::select_residual(
+                Self::replace_scan(input, Arc::new(residual))?,
+                &scan.request().filters,
+            )?;
             let wrapped: Arc<dyn ExecutionPlan> = Arc::new(PartialStatAggrExec::try_new(
                 Self::partial(aggregate, residual_input)?,
                 state_batch,
@@ -667,6 +676,52 @@ impl PhysicalOptimizerRule for PartialStatAggrRule {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Matches each of `clauses`, a possibly negated disjunction of leaves, with
+/// its own conjunct of `predicate` and returns the other conjuncts. Clauses
+/// and the leaves within one match in any order, but a leaf only matches
+/// within its own clause. Returns `None` if a clause has no match or no
+/// clause is positive.
+fn match_clauses<'a, L>(
+    clauses: &[(bool, Vec<L>)],
+    predicate: &'a Arc<dyn PhysicalExpr>,
+    leaf_matches: impl Fn(&L, &Arc<dyn PhysicalExpr>) -> bool,
+) -> Option<Vec<&'a Arc<dyn PhysicalExpr>>> {
+    if clauses.iter().all(|(negated, _)| *negated) {
+        return None;
+    }
+    let conjuncts = split_conjunction(predicate);
+    let mut used = vec![false; conjuncts.len()];
+    for (negated, leaves) in clauses {
+        let found = conjuncts.iter().enumerate().position(|(i, conjunct)| {
+            let clause = match conjunct.downcast_ref::<NotExpr>() {
+                Some(not) if *negated => not.arg(),
+                None if !negated => *conjunct,
+                _ => return false,
+            };
+            let disjuncts = split_disjunction(clause);
+            if used[i] || disjuncts.len() != leaves.len() {
+                return false;
+            }
+            let mut taken = vec![false; disjuncts.len()];
+            leaves.iter().all(|leaf| {
+                let found = disjuncts
+                    .iter()
+                    .enumerate()
+                    .position(|(j, expr)| !taken[j] && leaf_matches(leaf, expr));
+                found.map(|j| taken[j] = true).is_some()
+            })
+        })?;
+        used[found] = true;
+    }
+    Some(
+        conjuncts
+            .into_iter()
+            .zip(used)
+            .filter_map(|(conjunct, used)| (!used).then_some(conjunct))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -797,6 +852,68 @@ mod tests {
             )
             .unwrap();
         assert_wrapped(replaced.as_ref(), 3);
+    }
+
+    #[test]
+    fn test_match_clauses_groups_leaves_by_clause() {
+        use datafusion_physical_expr::expressions::{BinaryExpr, not};
+
+        let leaf = |name: &str| -> Arc<dyn PhysicalExpr> { Arc::new(Column::new(name, 0)) };
+        let binary = |left, op, right| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(left, op, right))
+        };
+        let or = |left, right| binary(left, datafusion_expr::Operator::Or, right);
+        let and = |left, right| binary(left, datafusion_expr::Operator::And, right);
+        let rest = |clauses: &[(bool, Vec<&str>)], predicate: &Arc<dyn PhysicalExpr>| {
+            match_clauses(clauses, predicate, |name, expr| {
+                expr.downcast_ref::<Column>()
+                    .is_some_and(|column| column.name() == *name)
+            })
+            .map(|rest| {
+                rest.iter()
+                    .map(|expr| expr.downcast_ref::<Column>().unwrap().name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let matches = |clauses: &[(bool, Vec<&str>)], predicate: &Arc<dyn PhysicalExpr>| {
+            rest(clauses, predicate).is_some_and(|rest| rest.is_empty())
+        };
+        // (a OR b) AND c
+        let clauses = [(false, vec!["a", "b"]), (false, vec!["c"])];
+        assert!(matches(&clauses, &and(leaf("c"), or(leaf("b"), leaf("a")))));
+        // Same leaves, other clauses.
+        assert!(!matches(
+            &clauses,
+            &and(leaf("a"), or(leaf("b"), leaf("c")))
+        ));
+        assert!(!matches(
+            &clauses,
+            &or(leaf("a"), and(leaf("b"), leaf("c")))
+        ));
+        // Polarity is part of the clause.
+        let negated = [(false, vec!["a"]), (true, vec!["b", "c"])];
+        assert!(matches(
+            &negated,
+            &and(not(or(leaf("c"), leaf("b"))).unwrap(), leaf("a"))
+        ));
+        assert!(!matches(
+            &negated,
+            &and(
+                leaf("a"),
+                or(not(leaf("b")).unwrap(), not(leaf("c")).unwrap())
+            )
+        ));
+        // A posting complement would include NULL rows.
+        assert!(!matches(&[(true, vec!["a"])], &not(leaf("a")).unwrap()));
+        // Conjuncts outside the clauses are returned.
+        assert_eq!(
+            rest(
+                &clauses,
+                &and(and(leaf("x"), or(leaf("b"), leaf("a"))), leaf("c"))
+            ),
+            Some(vec!["x".to_string()])
+        );
+        assert_eq!(rest(&clauses, &and(leaf("x"), leaf("c"))), None);
     }
 
     #[tokio::test]
