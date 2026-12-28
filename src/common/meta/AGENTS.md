@@ -25,12 +25,11 @@ and durable DDL procedures. Metasrv process and service wiring live in
   `tests/compatibility/`.
 - Multi-key metadata changes must preserve transaction boundaries and cache
   invalidation.
-- A region route keeps the ownership term of its region. Mark a leader as downgrading, or
-  clear that mark in a rollback, through `TableMetadataManager::update_leader_region_status`,
-  and enter staging through `RegionRoute::set_leader_staging`. Both issue a new term when
-  they set or remove the mark. The switch to the migration target removes the mark without
-  a new term: the current one was issued to the target and becomes its start term. Other
-  route rewrites start from the current routes, so that they keep the term.
+- Change the leader state of a region route through
+  `TableMetadataManager::update_leader_region_status` or `RegionRoute::set_leader_staging`,
+  which issue its ownership term. The switch to the migration target keeps the term issued
+  to the target. Other route rewrites start from the current routes, so that they keep the
+  term.
 - Procedure changes must preserve persisted state and `TYPE_NAME`; new
   procedures need loader registration in `src/common/meta/src/ddl_manager.rs`.
 - Database drops persist bounded logical-table batches before deleting metadata.

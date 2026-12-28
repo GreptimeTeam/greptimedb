@@ -346,11 +346,11 @@ impl RegionRoute {
     ///
     /// The term is at least the current time in milliseconds, so it also exceeds the earlier
     /// terms if the stored one was lost, provided that the clock is past the last issued term.
-    pub fn issue_owner_term(&mut self) {
+    pub(crate) fn issue_owner_term(&mut self) {
         let now = current_time_millis().max(0) as u64;
         self.ownership = Some(match self.ownership {
             Some(ownership) => RegionOwnership {
-                owner_term: now.max(ownership.owner_term + 1),
+                owner_term: now.max(ownership.owner_term.saturating_add(1)),
                 ..ownership
             },
             None => RegionOwnership {
