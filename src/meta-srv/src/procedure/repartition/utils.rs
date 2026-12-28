@@ -489,6 +489,13 @@ mod tests {
         )
         .unwrap();
         let target_routes = original_target_routes(&original_region_routes, &targets);
+        // The term advances after the target routes were captured.
+        let latest_ownership = Some(RegionOwnership {
+            owner_term: 7,
+            leader_start_term: 7,
+        });
+        applied_region_routes[0].ownership = latest_ownership;
+        original_region_routes[0].ownership = latest_ownership;
 
         rollback_group_metadata_routes(
             group_id,

@@ -1991,7 +1991,9 @@ mod tests {
     use crate::kv_backend::read_only::ReadOnlyKvBackend;
     use crate::kv_backend::test_util::MockKvBackend;
     use crate::peer::Peer;
-    use crate::rpc::router::{LeaderState, Region, RegionRoute, region_distribution};
+    use crate::rpc::router::{
+        LeaderState, Region, RegionOwnership, RegionRoute, region_distribution,
+    };
     use crate::rpc::store::{BatchGetResponse, PutRequest, RangeRequest, RangeResponse};
     use crate::wal_provider::{RegionWalOptions, WalProvider};
 
@@ -2821,26 +2823,6 @@ mod tests {
             .ownership
             .unwrap();
         assert_eq!(first.leader_start_term, first.owner_term);
-
-        // Marks the downgrading leaders again.
-        let storage = table_metadata_manager
-            .table_route_manager()
-            .table_route_storage();
-        let current_table_route_value =
-            storage.get_with_raw_bytes(table_id).await.unwrap().unwrap();
-        table_metadata_manager
-            .update_leader_region_status(table_id, &current_table_route_value, |_| {
-                Some(Some(LeaderState::Downgrading))
-            })
-            .await
-            .unwrap();
-
-        let updated_route_value = storage.get(table_id).await.unwrap().unwrap();
-        let region_routes = updated_route_value.region_routes().unwrap();
-        assert!(region_routes[0].ownership.is_some());
-        let second = region_routes[1].ownership.unwrap();
-        assert!(second.owner_term > first.owner_term);
-        assert_eq!(second.leader_start_term, first.leader_start_term);
     }
 
     async fn assert_datanode_table(
@@ -3336,7 +3318,10 @@ mod tests {
                         leader_state: None,
                         leader_down_since: None,
                         write_route_policy: None,
-                        ..Default::default()
+                        ownership: Some(RegionOwnership {
+                            owner_term: 6,
+                            leader_start_term: 5,
+                        }),
                     },
                     RegionRoute {
                         region: Region::new_test(RegionId::new(table_id, 2)),

@@ -46,7 +46,7 @@ impl UpdateMetadata {
             let current_table_route_value = ctx.get_table_route_value(table_id).await?;
             if let Err(err) = table_metadata_manager
                 .update_leader_region_status(table_id, &current_table_route_value, |route| {
-                    if regions.contains(&route.region.id) {
+                    if regions.contains(&route.region.id) && route.is_leader_downgrading() {
                         Some(None)
                     } else {
                         None
@@ -116,7 +116,9 @@ mod tests {
     #[tokio::test]
     async fn test_next_migration_end_state() {
         let mut state = Box::new(UpdateMetadata::Rollback);
-        let persistent_context = new_persistent_context();
+        let mut persistent_context = new_persistent_context();
+        // The third region is staging, so the rollback has no mark to clear on it.
+        persistent_context.region_ids = vec![RegionId::new(1024, 1), RegionId::new(1024, 3)];
         let from_peer = persistent_context.from_peer.clone();
 
         let env = TestingEnv::new();
@@ -145,7 +147,9 @@ mod tests {
             },
             RegionRoute {
                 region: Region::new_test(RegionId::new(1024, 3)),
-                leader_peer: Some(Peer::empty(5)),
+                leader_peer: Some(from_peer.clone()),
+                leader_state: Some(LeaderState::Staging),
+                ownership: Some(ownership),
                 ..Default::default()
             },
         ];

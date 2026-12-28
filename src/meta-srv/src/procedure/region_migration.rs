@@ -930,7 +930,7 @@ impl RegionMigrationProcedure {
                 let table_metadata_manager = &ctx.table_metadata_manager;
                 let cleared = table_metadata_manager
                     .update_leader_region_status(table_id, &table_route, |route| {
-                        if regions.contains(&route.region.id) {
+                        if regions.contains(&route.region.id) && route.is_leader_downgrading() {
                             Some(None)
                         } else {
                             None
@@ -1178,9 +1178,10 @@ mod tests {
         let env = TestingEnv::new();
         // The route switch aborted after the table of `switched` was switched to the target and
         // before the table of `unswitched`, whose leader is still downgrading; the table of
-        // `dropped` has been dropped.
+        // `dropped` has been dropped. `staging` is in the table of `unswitched`.
         let switched = RegionId::new(1024, 1);
         let unswitched = RegionId::new(1025, 1);
+        let staging = RegionId::new(1025, 2);
         let dropped = RegionId::new(1026, 1);
         let ownership = RegionOwnership {
             owner_term: 1 << 60,
@@ -1189,18 +1190,27 @@ mod tests {
         for (region_id, leader) in [(switched, 2), (unswitched, 1)] {
             let table_id = region_id.table_id();
             let table_info = new_test_table_info_with_name(table_id, &format!("table_{table_id}"));
-            let region_routes = vec![RegionRoute {
+            let mut region_routes = vec![RegionRoute {
                 region: Region::new_test(region_id),
                 leader_peer: Some(Peer::empty(leader)),
                 leader_state: (region_id == unswitched).then_some(LeaderState::Downgrading),
                 ownership: Some(ownership),
                 ..Default::default()
             }];
+            if region_id == unswitched {
+                region_routes.push(RegionRoute {
+                    region: Region::new_test(staging),
+                    leader_peer: Some(Peer::empty(leader)),
+                    leader_state: Some(LeaderState::Staging),
+                    ownership: Some(ownership),
+                    ..Default::default()
+                });
+            }
             env.create_physical_table_metadata(table_info, region_routes)
                 .await;
         }
         let mut persistent_ctx = new_persistent_context();
-        persistent_ctx.region_ids = vec![switched, unswitched, dropped];
+        persistent_ctx.region_ids = vec![switched, unswitched, staging, dropped];
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let mut context_factory = env.context_factory();
         context_factory.region_failure_detector_controller =
@@ -1214,8 +1224,8 @@ mod tests {
 
         // The target's detectors are replaced by the source's, except for `switched`, which stays
         // monitored on the target.
-        let target = [switched, unswitched, dropped].map(|region_id| (2, region_id));
-        let source = [unswitched, dropped].map(|region_id| (1, region_id));
+        let target = [switched, unswitched, staging, dropped].map(|region_id| (2, region_id));
+        let source = [unswitched, staging, dropped].map(|region_id| (1, region_id));
         assert_matches!(rx.try_recv(), Ok(Event::DeregisterFailureDetectors(r)) if r == target);
         assert_matches!(rx.try_recv(), Ok(Event::RegisterFailureDetectors(r)) if r == source);
         assert_matches!(rx.try_recv(), Ok(Event::ResetFailureDetectors(r)) if r == [(2, switched)]);
@@ -1223,7 +1233,10 @@ mod tests {
         let storage = env.table_metadata_manager().table_route_manager();
         let storage = storage.table_route_storage();
         let table_route = storage.get(unswitched.table_id()).await.unwrap().unwrap();
-        let region_route = &table_route.region_routes().unwrap()[0];
+        let region_routes = table_route.region_routes().unwrap();
+        let region_route = &region_routes[0];
+        assert_eq!(region_routes[1].leader_state, Some(LeaderState::Staging));
+        assert_eq!(region_routes[1].ownership, Some(ownership));
         assert_eq!(region_route.leader_state, None);
         assert_eq!(
             region_route.ownership,

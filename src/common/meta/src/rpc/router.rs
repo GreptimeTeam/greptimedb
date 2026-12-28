@@ -345,8 +345,7 @@ impl RegionRoute {
     /// Issues a new ownership term.
     ///
     /// The term is at least the current time in milliseconds, so it also exceeds the earlier
-    /// terms if the stored one was lost, provided that the clock has not gone back past the last
-    /// issue.
+    /// terms if the stored one was lost, provided that the clock is past the last issued term.
     pub fn issue_owner_term(&mut self) {
         let now = current_time_millis().max(0) as u64;
         self.ownership = Some(match self.ownership {
@@ -675,7 +674,10 @@ mod tests {
                 leader_start_term: 1766793600000,
             })
         );
-        assert_eq!(serde_json::to_string(&route).unwrap(), fixture);
+        assert_eq!(
+            serde_json::to_value(&route).unwrap(),
+            serde_json::from_str::<serde_json::Value>(fixture).unwrap()
+        );
 
         let old_route: OldRegionRoute = serde_json::from_str(fixture).unwrap();
         let old_json = serde_json::to_string(&old_route).unwrap();
@@ -693,10 +695,10 @@ mod tests {
     #[test]
     fn test_issue_owner_term() {
         let mut route = new_test_region_route(RegionId::new(1, 1));
-        let now = current_time_millis() as u64;
+        let start = current_time_millis() as u64;
         route.issue_owner_term();
         let first = route.ownership.unwrap();
-        assert!(first.owner_term >= now);
+        assert!((start..=current_time_millis() as u64).contains(&first.owner_term));
         assert_eq!(first.leader_start_term, first.owner_term);
 
         // The stored term is behind the clock, then ahead of it.
@@ -706,7 +708,7 @@ mod tests {
         });
         route.issue_owner_term();
         let second = route.ownership.unwrap();
-        assert!(second.owner_term >= now);
+        assert!((start..=current_time_millis() as u64).contains(&second.owner_term));
         assert_eq!(second.leader_start_term, 5);
 
         route.ownership = Some(RegionOwnership {

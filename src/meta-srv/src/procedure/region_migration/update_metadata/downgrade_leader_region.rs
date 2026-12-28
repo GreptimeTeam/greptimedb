@@ -239,6 +239,27 @@ mod tests {
             })
         );
         assert_eq!(latest_region_routes[1], region_routes[1]);
+
+        // Another migration target gets its own term, although the leader is already downgrading.
+        ctx.persistent_ctx.to_peer = Peer::empty(3);
+        UpdateMetadata::Downgrade
+            .next(&mut ctx, &procedure_ctx)
+            .await
+            .unwrap();
+        let latest_table_route = table_metadata_manager
+            .table_route_manager()
+            .table_route_storage()
+            .get(table_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            latest_table_route.region_routes().unwrap()[0].ownership,
+            Some(RegionOwnership {
+                owner_term: ownership.owner_term + 2,
+                ..ownership
+            })
+        );
     }
 
     #[tokio::test]
