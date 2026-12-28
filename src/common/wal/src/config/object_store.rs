@@ -110,8 +110,9 @@ pub struct ObjectStoreWalConfig {
     pub compress_segments: bool,
     /// When an append returns, defaults to `durable`.
     pub ack_mode: AckMode,
-    /// Size of the unpersisted backlog at which appends stall until an
-    /// upload completes in `enqueued` mode, defaults to 64MiB.
+    /// Estimated size of the unpersisted backlog, before compression, at which
+    /// appends stall until an upload completes in `enqueued` mode, defaults to
+    /// 64MiB.
     pub max_unpersisted_bytes: ReadableSize,
     /// Age of the oldest unpersisted entry at which appends stall until an
     /// upload completes in `enqueued` mode, defaults to 8s.

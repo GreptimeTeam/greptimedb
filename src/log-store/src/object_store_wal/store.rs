@@ -47,11 +47,11 @@ use tokio::time::MissedTickBehavior;
 
 use crate::error::{
     CorruptedWalObjectSnafu, Error, IncompleteWalEntrySnafu, InvalidProviderSnafu,
-    InvalidWalObjectSnafu, InvalidWalObjectStoreSnafu, MismatchedWalPrefixSnafu,
+    InvalidWalObjectSnafu, InvalidWalObjectStoreSnafu, JoinSnafu, MismatchedWalPrefixSnafu,
     MismatchedWalRegionSnafu, MissingWalHistorySnafu, ObjectStoreWalFailingSnafu,
-    ObjectStoreWalLeaseExpiredSnafu, ObjectStoreWalSnafu, ObjectStoreWalStoppedSnafu, Result,
-    StaleWalObjectSnafu, UnconfirmedWalEpochStartSnafu, WalObjectSequenceExhaustedSnafu,
-    WalObjectSequenceUnsettledSnafu, WalStartWithdrawnSnafu,
+    ObjectStoreWalLeaseExpiredSnafu, ObjectStoreWalSnafu, ObjectStoreWalStoppedSnafu,
+    OversizedWalEntrySnafu, Result, StaleWalObjectSnafu, UnconfirmedWalEpochStartSnafu,
+    WalObjectSequenceExhaustedSnafu, WalObjectSequenceUnsettledSnafu, WalStartWithdrawnSnafu,
 };
 use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_APPEND_ACK_SECONDS, METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL,
@@ -71,13 +71,15 @@ use crate::metrics::{
     METRIC_OBJECT_STORE_WAL_STALLED_APPENDS_TOTAL, METRIC_OBJECT_STORE_WAL_UNPERSISTED_BYTES,
     init_object_store_wal_metrics,
 };
-use crate::object_store_wal::batch::{OBJECT_SEQ_LIMIT, OpenBatch, entry_id, sequence_floor};
+use crate::object_store_wal::batch::{
+    OBJECT_SEQ_LIMIT, OpenBatch, SealedEntries, entry_id, sequence_floor,
+};
 use crate::object_store_wal::catalog::{ObjectCatalog, oldest_pinned_first};
 use crate::object_store_wal::early_seal::{self, EarlySealPolicy};
 use crate::object_store_wal::format::{
-    ChainLink, EncodedObject, FooterEntry, FormatVersion, HEADER_LEN, Header, RELEASE_REGION_ID,
-    Record, Release, decode_header, decode_releases, decode_segment, encode_object,
-    encode_releases, object_len,
+    ChainLink, EncodedObject, FooterEntry, FormatVersion, HEADER_LEN, Header, MAX_PAYLOAD_LEN,
+    RELEASE_REGION_ID, Record, Release, decode_header, decode_releases, decode_segment,
+    encode_object, encode_releases, object_len,
 };
 use crate::object_store_wal::index::{
     FetchedObject, FetchedObjects, ensure_vanished_below, fetch_footers, select_chain,
@@ -203,6 +205,9 @@ pub struct ObjectStoreLogStore {
     /// the expiry fails the append the actor holds back.
     lease_expirations: Arc<AtomicU64>,
     append_tx: mpsc::Sender<QueuedAppend>,
+    /// Longest payload an entry may have, [`MAX_PAYLOAD_LEN`] unless a test
+    /// lowers it.
+    max_payload_len: usize,
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Receiver<usize>,
     #[cfg(any(test, feature = "testing"))]
@@ -479,11 +484,16 @@ impl ObjectStoreLogStore {
         #[cfg(any(test, feature = "testing"))]
         let (creates_held_tx, creates_held_rx) = watch::channel(false);
         #[cfg(any(test, feature = "testing"))]
-        let creates_fail = Arc::new(AtomicBool::new(false));
-        #[cfg(any(test, feature = "testing"))]
-        let next_create_fails_after_write = Arc::new(AtomicBool::new(false));
-        #[cfg(any(test, feature = "testing"))]
         let (parked_creates_tx, parked_creates_rx) = watch::channel(0);
+        #[cfg(any(test, feature = "testing"))]
+        let create_hooks = CreateHooks {
+            held: creates_held_rx,
+            parked: Arc::new(parked_creates_tx),
+            fail: Arc::default(),
+            next_fails_after_write: Arc::default(),
+            #[cfg(test)]
+            encoding_gate: Arc::default(),
+        };
         #[cfg(any(test, feature = "testing"))]
         let (durability_waits_tx, durability_waits_rx) = watch::channel(0);
 
@@ -550,13 +560,7 @@ impl ObjectStoreLogStore {
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_tx,
             #[cfg(any(test, feature = "testing"))]
-            creates_held: creates_held_rx,
-            #[cfg(any(test, feature = "testing"))]
-            creates_fail: creates_fail.clone(),
-            #[cfg(any(test, feature = "testing"))]
-            next_create_fails_after_write: next_create_fails_after_write.clone(),
-            #[cfg(any(test, feature = "testing"))]
-            parked_creates: Arc::new(parked_creates_tx),
+            create_hooks: create_hooks.clone(),
             #[cfg(any(test, feature = "testing"))]
             durability_waits: durability_waits_tx,
             #[cfg(test)]
@@ -593,14 +597,15 @@ impl ObjectStoreLogStore {
             append_budget,
             lease_expirations,
             append_tx,
+            max_payload_len: MAX_PAYLOAD_LEN,
             #[cfg(any(test, feature = "testing"))]
             admitted_appends: admitted_appends_rx,
             #[cfg(any(test, feature = "testing"))]
             creates_held: creates_held_tx,
             #[cfg(any(test, feature = "testing"))]
-            creates_fail,
+            creates_fail: create_hooks.fail,
             #[cfg(any(test, feature = "testing"))]
-            next_create_fails_after_write,
+            next_create_fails_after_write: create_hooks.next_fails_after_write,
             #[cfg(any(test, feature = "testing"))]
             parked_creates: parked_creates_rx,
             #[cfg(any(test, feature = "testing"))]
@@ -838,6 +843,7 @@ impl ObjectStoreLogStore {
                 }
             );
             ensure!(entry.is_complete(), IncompleteWalEntrySnafu { region_id });
+            check_payload_len(region_id, entry.payload_len(), self.max_payload_len)?;
         }
 
         let requested_at = Instant::now();
@@ -1791,26 +1797,44 @@ struct DurableWaiter {
     response: oneshot::Sender<Result<()>>,
 }
 
-/// Where the conditional create of a sealed batch stands.
+/// Where the conditional create of a sealed batch stands, and what the batch
+/// holds of its object meanwhile.
 enum CreateState {
-    /// The create has not started: no slot was free, or in the `enqueued`
-    /// mode an earlier attempt failed with an object store error and is
-    /// repeated.
-    Pending,
+    /// No create is in flight: no slot was free, or the last create has to be
+    /// repeated, after an object store error in the `enqueued` mode or for
+    /// lack of the I/O permission.
+    Pending(PendingObject),
+    /// The create in flight holds the object, see [`CreateAttempt`], and gives
+    /// it back in its [`CreateOutcome`].
     InFlight,
-    Created,
+    Created(EncodedObject),
 }
 
-/// A sealed and encoded batch that holds its object sequence and waits to be
+/// What a create of a sealed batch starts from.
+enum PendingObject {
+    /// No create has started. The first one encodes the object.
+    Unencoded(UnencodedObject),
+    /// The object an earlier create encoded, whose bytes every later one puts.
+    Encoded(EncodedObject),
+}
+
+/// The input of [`encode_batch`].
+struct UnencodedObject {
+    header: Header,
+    entries: Vec<Entry>,
+    releases: BTreeMap<RegionId, EntryId>,
+}
+
+/// A sealed batch that holds its object sequence and waits to be encoded,
 /// created, indexed and acknowledged.
 struct SealedBatch {
     object_seq: u64,
     reclaim_boundary: u64,
-    bytes: Bytes,
-    /// Length of the object with its segments decoded, which the batch counts
-    /// for in the unpersisted backlog.
-    decoded_bytes: usize,
-    footer: Vec<FooterEntry>,
+    /// See [`SealedEntries::region_ids`].
+    region_ids: HashSet<RegionId>,
+    /// Estimated size of the entries and release records before compression,
+    /// which the batch counts for in the unpersisted backlog.
+    estimated_bytes: usize,
     releases: Vec<Release>,
     first_admitted_at: Instant,
     sealed_at: Instant,
@@ -1826,8 +1850,24 @@ struct SealedBatch {
 }
 
 impl SealedBatch {
+    fn is_pending(&self) -> bool {
+        matches!(self.state, CreateState::Pending(_))
+    }
+
     fn is_in_flight(&self) -> bool {
         matches!(self.state, CreateState::InFlight)
+    }
+
+    /// Hands the object of a pending batch to a create, which is in flight
+    /// from now on.
+    fn take_pending(&mut self) -> Option<PendingObject> {
+        match std::mem::replace(&mut self.state, CreateState::InFlight) {
+            CreateState::Pending(object) => Some(object),
+            state => {
+                self.state = state;
+                None
+            }
+        }
     }
 
     fn fail(self, error: impl Fn() -> Error) {
@@ -1844,7 +1884,179 @@ impl SealedBatch {
     }
 }
 
-type CreateOutcome = (u64, Result<PutResult>);
+/// The hooks by which tests park and fail creates, see
+/// [`ObjectStoreLogStore::hold_creates`] and the methods after it.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone)]
+struct CreateHooks {
+    held: watch::Receiver<bool>,
+    parked: Arc<watch::Sender<usize>>,
+    fail: Arc<AtomicBool>,
+    next_fails_after_write: Arc<AtomicBool>,
+    /// Blocks the next encoding on its thread.
+    #[cfg(test)]
+    encoding_gate: Arc<Mutex<Option<EncodingGate>>>,
+}
+
+/// Tells a test that an encoding runs, and blocks it until the test sends or
+/// drops the other end of `finish`.
+#[cfg(test)]
+struct EncodingGate {
+    started: oneshot::Sender<()>,
+    finish: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl CreateHooks {
+    /// Parks the create while creates are held. It never runs if the store is
+    /// dropped meanwhile.
+    async fn park(&mut self) -> Result<()> {
+        if *self.held.borrow() {
+            self.parked.send_modify(|count| *count += 1);
+        }
+        self.held
+            .wait_for(|held| !*held)
+            .await
+            .ok()
+            .map(|_| ())
+            .context(ObjectStoreWalStoppedSnafu)
+    }
+
+    #[cfg(test)]
+    fn block_encoding(&self) {
+        let gate = self.encoding_gate.lock().unwrap().take();
+        if let Some(EncodingGate { started, finish }) = gate {
+            let _ = started.send(());
+            let _ = finish.recv();
+        }
+    }
+}
+
+/// One create of a sealed batch. It owns what it needs, as it can outlive the
+/// batch when that fails.
+struct CreateAttempt {
+    object_seq: u64,
+    epoch: u64,
+    ack_mode: AckMode,
+    sealed_at: Instant,
+    io: Arc<dyn WalObjectIo>,
+    io_permit: IoPermitSlot,
+    /// The bytes charged for the appends of the batch, which may be answered
+    /// before the create ends.
+    charges: Vec<Arc<AppendCharge>>,
+    #[cfg(any(test, feature = "testing"))]
+    hooks: CreateHooks,
+}
+
+/// What a [`CreateAttempt`] gives back to the actor.
+struct CreateOutcome {
+    object_seq: u64,
+    end: CreateEnd,
+}
+
+/// How a [`CreateAttempt`] ended.
+enum CreateEnd {
+    /// The object could not be encoded, so there is nothing to put.
+    NotEncoded(Error),
+    Encoded {
+        object: EncodedObject,
+        /// The answer of the object store, or why the put was not issued.
+        result: Result<PutResult>,
+    },
+}
+
+impl CreateAttempt {
+    /// Creates `object` after `delay`, and encodes it first if no earlier
+    /// create did.
+    async fn run(mut self, object: PendingObject, delay: Duration) -> CreateOutcome {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let encoded = match object {
+            PendingObject::Unencoded(object) => self.encode(object).await,
+            PendingObject::Encoded(object) => Ok(object),
+        };
+        let end = match encoded {
+            Ok(object) => {
+                let result = self.put(object.bytes.clone()).await;
+                CreateEnd::Encoded { object, result }
+            }
+            Err(error) => CreateEnd::NotEncoded(error),
+        };
+        CreateOutcome {
+            object_seq: self.object_seq,
+            end,
+        }
+    }
+
+    async fn encode(&self, object: UnencodedObject) -> Result<EncodedObject> {
+        let entry_count = object.entries.len();
+        #[cfg(test)]
+        let hooks = self.hooks.clone();
+        let encoded = spawn_blocking_charged(self.charges.clone(), move || {
+            #[cfg(test)]
+            hooks.block_encoding();
+            encode_batch(object.header, object.entries, &object.releases)
+        })
+        .await??;
+        METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
+        METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
+        Ok(encoded)
+    }
+
+    /// Puts the object if the store has the I/O permission right before the
+    /// request.
+    async fn put(&mut self, bytes: Bytes) -> Result<PutResult> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.hooks.park().await?;
+            if self.hooks.fail.load(Ordering::Acquire) {
+                let result = injected_create_failure(self.io.as_ref(), self.object_seq);
+                record_create(&result, Some(self.sealed_at));
+                return result;
+            }
+        }
+        ensure!(io_allowed(&self.io_permit), ObjectStoreWalLeaseExpiredSnafu);
+        let created = self.io.put_if_absent(self.object_seq, bytes).await;
+        #[cfg(any(test, feature = "testing"))]
+        let created = match created {
+            Ok(_)
+                if self
+                    .hooks
+                    .next_fails_after_write
+                    .swap(false, Ordering::AcqRel) =>
+            {
+                injected_create_failure(self.io.as_ref(), self.object_seq)
+            }
+            created => created,
+        };
+        // Counted as the object store answered, before the epoch of a
+        // conflicting object is read.
+        record_create(&created, Some(self.sealed_at));
+        // Any conflict poisons an `enqueued` store, so only the `durable` mode
+        // reads the epoch of the existing object.
+        match created {
+            Err(error @ Error::WalObjectConflict { .. }) if self.ack_mode == AckMode::Durable => {
+                stale_conflict(self.io.as_ref(), self.object_seq, self.epoch, error).await
+            }
+            result => result,
+        }
+    }
+}
+
+/// Runs `work` on a blocking thread, where it goes on when the caller is
+/// dropped, so it holds `charges` itself until it ends.
+async fn spawn_blocking_charged<T: Send + 'static>(
+    charges: Vec<Arc<AppendCharge>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    common_runtime::spawn_blocking_global(move || {
+        let _charges = charges;
+        work()
+    })
+    .await
+    .context(JoinSnafu)
+}
 
 /// Whether the store gave up its start object, see
 /// [`Actor::handle_withdraw`].
@@ -1933,7 +2145,9 @@ impl Failing {
 /// acknowledged history of a region never has a missing predecessor. Every
 /// batch links to its pipeline predecessor, the batch sealed before it, or to
 /// the last indexed object when no earlier batch waits, so recovery replays a
-/// batch only on the chain of a later object. The outcomes of a create are:
+/// batch only on the chain of a later object. The first create of a batch
+/// encodes its object on a blocking thread, see [`CreateAttempt`], while the
+/// actor goes on. The outcomes of a create are:
 ///
 /// | Situation | Sequence | Waiters | Store |
 /// | --- | --- | --- | --- |
@@ -1943,11 +2157,15 @@ impl Failing {
 /// | error that requires intervention, `enqueued` mode | unchanged | already acknowledged, except a permanent release or a hand-off, which fails while its record stays in the backlog; later appends, permanent releases and hand-offs are rejected with a retryable error | failing, see [`Failing`]: the lowest pending create is repeated alone with backoff, and the first create that succeeds ends it |
 /// | object store error, `enqueued` mode after `stop` began | never reused | already acknowledged, except a permanent release or a hand-off, which fails with the stopped error | the backlog is dropped and `stop` reports the error |
 /// | an object of an earlier epoch holds the sequence, `durable` mode | never reused | as for a transient error | healthy: that object can never be on the chain |
-/// | an object of the same or a later epoch holds the sequence, any conflicting object in the `enqueued` mode, encoding or catalog error | unchanged | every batch that is not indexed fails | poisoned |
+/// | an object of the same or a later epoch holds the sequence, any conflicting object in the `enqueued` mode, catalog error, or failure of the blocking task that encodes the object, after which nothing is put | unchanged | every batch that is not indexed fails | poisoned |
+/// | no I/O permission right before the put, and still none when the outcome is handled, `durable` mode | never reused | as for a transient error | healthy |
+/// | no I/O permission right before the put, and still none when the outcome is handled, `enqueued` mode | unchanged | already acknowledged, except a permanent release or a hand-off, which fails | healthy: the create is repeated with the same bytes once the permission is back |
+/// | no I/O permission right before the put, but back when the outcome is handled | unchanged | keep waiting | healthy: the create is repeated with the same bytes |
 /// | created at the last representable sequence | cannot advance | acknowledged | poisoned: no later batch can be allocated a sequence |
 ///
-/// A create still in flight when its batch failed runs to completion and its
-/// outcome is ignored: whatever it stored is off the chain. After `stop` began
+/// A create still in flight when its batch failed runs to completion, whether
+/// it encodes or uploads, and its outcome is ignored: whatever it stored is
+/// off the chain. After `stop` began
 /// nothing is admitted and no create starts, except that the `enqueued` mode
 /// uploads its backlog and the `durable` mode creates one object with the
 /// pending bounded releases and release records of failed batches. Creates in
@@ -2075,13 +2293,7 @@ struct Actor {
     #[cfg(any(test, feature = "testing"))]
     admitted_appends: watch::Sender<usize>,
     #[cfg(any(test, feature = "testing"))]
-    creates_held: watch::Receiver<bool>,
-    #[cfg(any(test, feature = "testing"))]
-    creates_fail: Arc<AtomicBool>,
-    #[cfg(any(test, feature = "testing"))]
-    next_create_fails_after_write: Arc<AtomicBool>,
-    #[cfg(any(test, feature = "testing"))]
-    parked_creates: Arc<watch::Sender<usize>>,
+    create_hooks: CreateHooks,
     #[cfg(any(test, feature = "testing"))]
     durability_waits: watch::Sender<usize>,
     /// Moves the clock of the check for a long history forward.
@@ -2133,8 +2345,8 @@ impl Actor {
                     // A history can stall after the last object was indexed.
                     self.warn_long_history();
                 }
-                Some((object_seq, result)) = self.creates.next(), if !self.creates.is_empty() => {
-                    self.on_create_completed(object_seq, result);
+                Some(outcome) = self.creates.next(), if !self.creates.is_empty() => {
+                    self.on_create_completed(outcome);
                 }
                 Some((object_seq, result)) = self.deletes.next(), if !self.deletes.is_empty() => {
                     self.on_delete_completed(object_seq, result);
@@ -2384,7 +2596,7 @@ impl Actor {
             + self
                 .sealed
                 .iter()
-                .map(|batch| batch.decoded_bytes)
+                .map(|batch| batch.estimated_bytes)
                 .sum::<usize>()
     }
 
@@ -2477,14 +2689,12 @@ impl Actor {
             return false;
         };
 
-        let (entries, first_admitted_at) = self.open_batch.seal();
-        let entry_count = entries.len();
-        // Encoding holds up the actor, and its entries wait meanwhile.
-        if !self.pending.is_empty()
-            && let Some(policy) = &mut self.early_seal_policy
-        {
-            policy.observe(Instant::now(), true);
-        }
+        let SealedEntries {
+            entries,
+            region_ids,
+            estimated_bytes,
+            first_admitted_at,
+        } = self.open_batch.seal();
         let header = Header {
             version: self.format_version,
             object_seq,
@@ -2504,15 +2714,6 @@ impl Actor {
             let entry_id = records.entry(release.region_id).or_insert(release.entry_id);
             *entry_id = (*entry_id).max(release.entry_id);
         }
-        let encoded = match encode_batch(header, entries, &records) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                self.poison(error);
-                return false;
-            }
-        };
-        METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.observe(encoded.bytes.len() as f64);
-        METRIC_OBJECT_STORE_WAL_OBJECT_ENTRIES.observe(entry_count as f64);
         self.next_object_seq = object_seq
             .checked_add(1)
             .filter(|next_object_seq| *next_object_seq < OBJECT_SEQ_LIMIT);
@@ -2535,22 +2736,16 @@ impl Actor {
             }
             self.retire_early_sealing();
         }
-        let saved_bytes = encoded
-            .footer
-            .iter()
-            .map(FooterEntry::saved_len)
-            .sum::<u64>();
         self.sealed.push_back(SealedBatch {
             object_seq,
             reclaim_boundary: self.reclaim_boundary,
-            decoded_bytes: encoded.bytes.len() + saved_bytes as usize,
-            bytes: encoded.bytes,
-            footer: encoded.footer,
+            region_ids,
+            estimated_bytes: estimated_bytes + records.len() * size_of::<Release>(),
             releases: records
-                .into_iter()
+                .iter()
                 .map(|(region_id, entry_id)| Release {
-                    region_id,
-                    entry_id,
+                    region_id: *region_id,
+                    entry_id: *entry_id,
                 })
                 .collect(),
             first_admitted_at,
@@ -2561,7 +2756,11 @@ impl Actor {
             release_waiters: std::mem::take(&mut self.handoff_waiters),
             #[cfg(any(test, feature = "testing"))]
             seal_waiters: Vec::new(),
-            state: CreateState::Pending,
+            state: CreateState::Pending(PendingObject::Unencoded(UnencodedObject {
+                header,
+                entries,
+                releases: records,
+            })),
         });
         // The open batch is sealed, so the deferred floors can move, and a
         // later batch carries their records.
@@ -2604,7 +2803,7 @@ impl Actor {
                 break;
             }
             let batch = &self.sealed[index];
-            if !matches!(batch.state, CreateState::Pending) {
+            if !batch.is_pending() {
                 continue;
             }
             let delay = if batch.attempts == 0 {
@@ -2631,98 +2830,47 @@ impl Actor {
             self.io_blocked = true;
             return;
         }
-        if let Some(index) = self
-            .sealed
-            .iter()
-            .position(|batch| matches!(batch.state, CreateState::Pending))
-        {
+        if let Some(index) = self.sealed.iter().position(SealedBatch::is_pending) {
             self.start_create(index, Duration::ZERO);
         }
     }
 
-    /// Starts the create of the sealed batch at `index` after `delay`.
+    /// Starts the create of the pending batch at `index` after `delay`.
     fn start_create(&mut self, index: usize, delay: Duration) {
         let batch = &mut self.sealed[index];
-        batch.state = CreateState::InFlight;
+        let Some(object) = batch.take_pending() else {
+            return;
+        };
         batch.attempts += 1;
-        let object_seq = batch.object_seq;
-        let sealed_at = batch.sealed_at;
-        let bytes = batch.bytes.clone();
-        // The create holds the bytes of the batch until it ends, as it can
-        // outlive the batch when that fails and its appends are answered.
-        let charges = batch
-            .waiters
-            .iter()
-            .filter_map(|append| append.response.charge.clone())
-            .collect::<Vec<_>>();
-        let io = self.io.clone();
-        self.creating.insert(object_seq);
-        let epoch = self.epoch;
-        let ack_mode = self.ack_mode;
-        let io_permit = self.io_permit.clone();
-        #[cfg(any(test, feature = "testing"))]
-        let mut creates_held = self.creates_held.clone();
-        #[cfg(any(test, feature = "testing"))]
-        let creates_fail = self.creates_fail.clone();
-        #[cfg(any(test, feature = "testing"))]
-        let next_create_fails_after_write = self.next_create_fails_after_write.clone();
-        #[cfg(any(test, feature = "testing"))]
-        let parked_creates = self.parked_creates.clone();
-        self.creates.push(Box::pin(async move {
-            let _charges = charges;
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            // The store was dropped while the create was parked: it never
-            // runs.
+        let attempt = CreateAttempt {
+            object_seq: batch.object_seq,
+            epoch: self.epoch,
+            ack_mode: self.ack_mode,
+            sealed_at: batch.sealed_at,
+            io: self.io.clone(),
+            io_permit: self.io_permit.clone(),
+            charges: batch
+                .waiters
+                .iter()
+                .filter_map(|append| append.response.charge.clone())
+                .collect(),
             #[cfg(any(test, feature = "testing"))]
-            if *creates_held.borrow() {
-                parked_creates.send_modify(|count| *count += 1);
-            }
-            #[cfg(any(test, feature = "testing"))]
-            if creates_held.wait_for(|held| !*held).await.is_err() {
-                return (object_seq, Err(ObjectStoreWalStoppedSnafu.build()));
-            }
-            #[cfg(any(test, feature = "testing"))]
-            if creates_fail.load(Ordering::Acquire) {
-                let result = injected_create_failure(io.as_ref(), object_seq);
-                record_create(&result, Some(sealed_at));
-                return (object_seq, result);
-            }
-            if !io_allowed(&io_permit) {
-                return (object_seq, Err(ObjectStoreWalLeaseExpiredSnafu.build()));
-            }
-            let created = io.put_if_absent(object_seq, bytes).await;
-            #[cfg(any(test, feature = "testing"))]
-            let created = match created {
-                Ok(_) if next_create_fails_after_write.swap(false, Ordering::AcqRel) => {
-                    injected_create_failure(io.as_ref(), object_seq)
-                }
-                created => created,
-            };
-            // Counted as the object store answered, before the epoch of a
-            // conflicting object is read.
-            record_create(&created, Some(sealed_at));
-            // Any conflict poisons an `enqueued` store, so only the
-            // `durable` mode reads the epoch of the existing object.
-            let result = match created {
-                Err(error @ Error::WalObjectConflict { .. }) if ack_mode == AckMode::Durable => {
-                    stale_conflict(io.as_ref(), object_seq, epoch, error).await
-                }
-                result => result,
-            };
-            (object_seq, result)
-        }));
+            hooks: self.create_hooks.clone(),
+        };
+        self.creating.insert(batch.object_seq);
+        self.creates.push(Box::pin(attempt.run(object, delay)));
     }
 
-    fn on_create_completed(&mut self, object_seq: u64, result: Result<PutResult>) {
+    fn on_create_completed(&mut self, outcome: CreateOutcome) {
+        let CreateOutcome { object_seq, end } = outcome;
         self.creating.remove(&object_seq);
         if !self.io_allowed() {
             self.expire_io_permission();
         }
         // A batch that already failed, or that the store gave up on when it
         // poisoned itself: the object may exist, but it is off the chain, and
-        // collection may delete it now.
+        // collection may delete it now. It does not matter either if the batch
+        // could not be encoded.
         let Some(index) = self
             .sealed
             .iter()
@@ -2732,16 +2880,23 @@ impl Actor {
             self.start_deletes();
             return;
         };
+        let (object, result) = match end {
+            CreateEnd::Encoded { object, result } => (object, result),
+            CreateEnd::NotEncoded(error) => {
+                self.poison(error);
+                return;
+            }
+        };
         match result {
             Err(Error::ObjectStoreWalLeaseExpired { .. }) => {
                 // No request was issued, so this is not a storage retry.
                 self.sealed[index].attempts -= 1;
-                self.sealed[index].state = CreateState::Pending;
+                self.sealed[index].state = CreateState::Pending(PendingObject::Encoded(object));
                 self.io_blocked = true;
                 return;
             }
             Ok(_) => {
-                self.sealed[index].state = CreateState::Created;
+                self.sealed[index].state = CreateState::Created(object);
                 self.leave_failing("a create succeeded");
             }
             // Nobody is left to retry in the `enqueued` mode, so the store
@@ -2752,7 +2907,7 @@ impl Actor {
             Err(error @ Error::WalObjectStore { .. })
                 if self.ack_mode == AckMode::Enqueued && !self.is_stopped() =>
             {
-                self.sealed[index].state = CreateState::Pending;
+                self.sealed[index].state = CreateState::Pending(PendingObject::Encoded(object));
                 self.on_create_failed(error);
             }
             // The object store did not confirm the object, which may still
@@ -2848,26 +3003,27 @@ impl Actor {
     /// Indexes and acknowledges the sealed batches from the front as far as
     /// they are created, and starts the creates that a free slot allows.
     fn settle(&mut self) {
-        while let Some(front) = self.sealed.front() {
-            if !matches!(front.state, CreateState::Created) || !self.index_front() {
-                break;
-            }
-        }
+        while self.index_front() {}
         self.start_creates();
         self.release_stalled();
     }
 
-    /// Indexes the created object at the front and acknowledges its waiters.
-    /// Returns false when the catalog rejected it, which poisons the store.
+    /// Indexes the object at the front and acknowledges its waiters. Returns
+    /// false when it is not created yet or the catalog rejected it, which
+    /// poisons the store.
     fn index_front(&mut self) -> bool {
         let Some(front) = self.sealed.front() else {
             return false;
         };
+        let CreateState::Created(object) = &front.state else {
+            return false;
+        };
+        let object_bytes = object.bytes.len();
         let indexed = self
             .catalog
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert_object(front.object_seq, front.footer.clone());
+            .insert_object(front.object_seq, object.footer.clone());
         if let Err(error) = indexed {
             self.poison(error);
             return false;
@@ -2876,7 +3032,7 @@ impl Actor {
             return false;
         };
         METRIC_OBJECT_STORE_WAL_INDEXED_OBJECTS.inc();
-        METRIC_OBJECT_STORE_WAL_INDEXED_BYTES.add(batch.bytes.len() as i64);
+        METRIC_OBJECT_STORE_WAL_INDEXED_BYTES.add(object_bytes as i64);
         METRIC_OBJECT_STORE_WAL_RELEASE_RECORDS_TOTAL.inc_by(batch.releases.len() as u64);
         self.last_indexed = ChainLink {
             object_seq: batch.object_seq,
@@ -2985,14 +3141,13 @@ impl Actor {
     fn lowest_pending_entry_id(&self, region_id: RegionId) -> Option<EntryId> {
         self.sealed
             .iter()
-            .flat_map(|batch| batch.footer.iter())
-            .find(|entry| entry.region_id == region_id)
-            .map(|entry| entry.min_entry_id)
+            .find(|batch| batch.region_ids.contains(&region_id))
+            .map(|batch| batch.object_seq)
             .or_else(|| {
                 self.next_object_seq
                     .filter(|_| self.open_batch.holds_region(region_id))
-                    .map(|object_seq| entry_id(object_seq, 1))
             })
+            .map(|object_seq| entry_id(object_seq, 1))
     }
 
     /// Fails every batch that is not indexed after a create failed
@@ -3629,11 +3784,7 @@ impl Actor {
                         .response
                         .send(Err(ObjectStoreWalStoppedSnafu.build()));
                 }
-                if let Some(index) = self
-                    .sealed
-                    .iter()
-                    .position(|batch| matches!(batch.state, CreateState::Pending))
-                {
+                if let Some(index) = self.sealed.iter().position(SealedBatch::is_pending) {
                     for mut batch in self.sealed.split_off(index) {
                         self.keep_releases(&mut batch);
                         batch.fail(|| ObjectStoreWalStoppedSnafu.build());
@@ -4000,6 +4151,23 @@ fn record_skipped_segment(
         .or_default()
         .entry(object_seq)
         .or_insert(hole);
+}
+
+/// Fails if the payload of an entry is longer than a record can store.
+fn check_payload_len(
+    region_id: RegionId,
+    payload_len: usize,
+    max_payload_len: usize,
+) -> Result<()> {
+    ensure!(
+        payload_len <= max_payload_len,
+        OversizedWalEntrySnafu {
+            region_id,
+            payload_len,
+            max_payload_len,
+        }
+    );
+    Ok(())
 }
 
 /// Encodes the entries of a batch, and its release records as the single
@@ -4546,8 +4714,12 @@ mod tests {
                 loop {
                     let pending = inspect_actor(&store, move |actor| {
                         let batch = &actor.sealed[0];
-                        if matches!(batch.state, CreateState::Pending) {
+                        if batch.is_pending() {
                             assert_eq!(previous_attempts, batch.attempts);
+                            assert!(matches!(
+                                batch.state,
+                                CreateState::Pending(PendingObject::Encoded(_))
+                            ));
                             true
                         } else {
                             false
@@ -6478,6 +6650,7 @@ mod tests {
             append_budget: Arc::new(Semaphore::new(MAX_PENDING_APPEND_BYTES)),
             lease_expirations: Arc::default(),
             append_tx,
+            max_payload_len: MAX_PAYLOAD_LEN,
             admitted_appends: watch::channel(0).1,
             creates_held: watch::channel(false).0,
             creates_fail: Arc::default(),
@@ -7030,6 +7203,64 @@ mod tests {
             read_entries(&reopened, region(2), 0).await
         );
         reopened.stop().await.unwrap();
+    }
+
+    #[test]
+    fn test_payload_len_is_limited_to_what_a_record_can_store() {
+        let limit = u32::MAX as usize;
+        check_payload_len(region(1), limit, MAX_PAYLOAD_LEN).unwrap();
+        let error = check_payload_len(region(1), limit + 1, MAX_PAYLOAD_LEN).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::OversizedWalEntry { region_id, payload_len, max_payload_len, .. }
+                    if region_id == region(1) && payload_len == limit + 1 && max_payload_len == limit
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            common_error::status_code::StatusCode::InvalidArguments,
+            error.status_code()
+        );
+        assert_eq!(RetryHint::NonRetryable, error.retry_hint());
+    }
+
+    #[tokio::test]
+    async fn test_store_rejects_an_oversized_entry_before_it_is_admitted() {
+        let _serialized = SERIALIZED.lock().await;
+        for config in [manual(), enqueued(manual())] {
+            let mut store = open(memory_store(), &config).await;
+            let limit = &mut Arc::get_mut(&mut store).unwrap().max_payload_len;
+            assert_eq!(MAX_PAYLOAD_LEN, std::mem::replace(limit, 4));
+            let region_id = region(1);
+            let parts = |parts: [&[u8]; 2]| {
+                Entry::MultiplePart(MultiplePartEntry {
+                    provider: provider(region_id),
+                    region_id,
+                    entry_id: 0,
+                    headers: vec![MultiplePartHeader::First, MultiplePartHeader::Last],
+                    parts: parts.map(<[u8]>::to_vec).to_vec(),
+                })
+            };
+
+            for oversized in [entry(&store, region_id, "12345"), parts([b"123", b"45"])] {
+                let batch = vec![entry(&store, region_id, "a1"), oversized];
+                let error = store.submit_batch(batch).await.err().unwrap();
+                assert!(
+                    matches!(error, Error::OversizedWalEntry { payload_len: 5, .. }),
+                    "unexpected error: {error:?}"
+                );
+            }
+
+            // The ids start at the first position, so nothing was admitted before.
+            let batch = vec![entry(&store, region_id, "1234"), parts([b"12", b"34"])];
+            let ticket = store.submit_batch(batch).await.unwrap();
+            store.wait_for_admitted_appends(1).await.unwrap();
+            store.seal_open_batch().await.unwrap();
+            let response = timeout(WAIT, ticket).await.unwrap().unwrap();
+            assert_eq!(id(1, 2), response.last_entry_ids[&region_id]);
+            store.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -9076,14 +9307,15 @@ mod tests {
         let first = submit(&store, region(1), "a1").await;
         store.wait_for_admitted_appends(1).await.unwrap();
         // The entries wait from the seal on, the encoding included.
-        let waiting = inspect_actor(&store, |a| {
-            let is_waiting = |a: &Actor| a.early_seal_policy.as_ref().unwrap().is_waiting();
+        let is_waiting = |a: &mut Actor| a.early_seal_policy.as_ref().unwrap().is_waiting();
+        let before = inspect_actor(&store, move |a| {
             let before = is_waiting(a);
             a.flush_open_batch();
-            (before, is_waiting(a))
+            before
         })
         .await;
-        assert_eq!((false, true), waiting);
+        assert!(!before);
+        assert!(inspect_actor(&store, is_waiting).await);
         let second = submit(&store, region(1), "a2").await;
         store.wait_for_admitted_appends(2).await.unwrap();
         let (waiting, waiting_bytes, idle_bytes) = timeout(WAIT, async {
@@ -9224,7 +9456,7 @@ mod tests {
         timeout(WAIT, async {
             while !inspect_actor(&store, |actor| {
                 actor.sealed.iter().any(|batch| {
-                    batch.object_seq == 2 && matches!(batch.state, CreateState::Created)
+                    batch.object_seq == 2 && matches!(batch.state, CreateState::Created(_))
                 })
             })
             .await
@@ -9425,6 +9657,361 @@ mod tests {
         store.stop().await.unwrap();
     }
 
+    /// A lease that is out for the next check alone, as when it is renewed
+    /// right after.
+    #[derive(Default)]
+    struct FlickeringPermit(AtomicBool);
+
+    impl ObjectStoreWalIoPermit for FlickeringPermit {
+        fn allows_object_store_io(&self) -> bool {
+            !self.0.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_failed_batch_keeps_its_budget_until_its_repeated_create_ends() {
+        let _serialized = SERIALIZED.lock().await;
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &eager()).await;
+        let permit = Arc::new(FlickeringPermit::default());
+        store.set_io_permit(permit.clone()).unwrap();
+        let region_id = region(1);
+        let size = entry(&store, region_id, "a1").estimated_size();
+        let pending = || MAX_PENDING_APPEND_BYTES - store.append_budget.available_permits();
+        let first = spawn_append_batch(&store, vec![entry(&store, region_id, "a1")]);
+        let (_, first_create) = next_parked_operation(&mut parked).await;
+
+        // Object 2 is encoded when the lease flickers, so its create is
+        // repeated with the encoded object.
+        store.hold_creates();
+        let second = spawn_append_batch(&store, vec![entry(&store, region_id, "a2")]);
+        timeout(WAIT, store.wait_for_parked_creates(1))
+            .await
+            .unwrap()
+            .unwrap();
+        permit.0.store(true, Ordering::Release);
+        store.release_creates();
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| actor.sealed[1].is_pending()).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        inspect_actor(&store, |actor| actor.start_creates()).await;
+        let (object_seq, second_create) = next_parked_operation(&mut parked).await;
+        assert_eq!(2, object_seq);
+        assert_eq!(2 * size, pending());
+
+        // Object 1 fails both appends while the repeated create is parked.
+        first_create.send(false).unwrap();
+        for append in [first, second] {
+            timeout(WAIT, append).await.unwrap().unwrap().unwrap_err();
+        }
+        inspect_actor(&store, |_| ()).await;
+        assert_eq!(size, pending());
+        second_create.send(true).unwrap();
+        wait_until(|| pending() == 0).await;
+        store.stop().await.unwrap();
+    }
+
+    /// Blocks the next encoding on its thread until the returned sender is
+    /// used or dropped. The receiver is answered once that encoding runs.
+    async fn block_next_encoding(
+        store: &ObjectStoreLogStore,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (started, running) = oneshot::channel();
+        let (finish_tx, finish) = std::sync::mpsc::channel();
+        inspect_actor(store, move |actor| {
+            *actor.create_hooks.encoding_gate.lock().unwrap() =
+                Some(EncodingGate { started, finish });
+        })
+        .await;
+        (running, finish_tx)
+    }
+
+    #[tokio::test]
+    async fn test_store_goes_on_while_a_batch_is_encoded() {
+        let _serialized = SERIALIZED.lock().await;
+        let config = ObjectStoreWalConfig {
+            // No append waits for object 1, however slow the test runs.
+            max_unpersisted_age: Duration::MAX,
+            ..enqueued(eager())
+        };
+        let (store, _, mut parked) = open_parking_creates(memory_store(), &config).await;
+        let region_id = region(1);
+        append(&store, region_id, "a1").await.unwrap();
+        let (_, first_create) = next_parked_operation(&mut parked).await;
+        let (encoding, finish) = block_next_encoding(&store).await;
+        timeout(WAIT, append(&store, region_id, "a2"))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(WAIT, encoding).await.unwrap().unwrap();
+
+        // The actor answers an append and indexes object 1 meanwhile.
+        let third = timeout(WAIT, append(&store, region_id, "a3"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id(3, 1), third.last_entry_ids[&region_id]);
+        first_create.send(true).unwrap();
+        wait_until(|| latest(&store, region_id) == id(1, 1)).await;
+
+        finish.send(()).unwrap();
+        for release in parked_operations(&mut parked, 2).await.into_values() {
+            release.send(true).unwrap();
+        }
+        wait_until(|| latest(&store, region_id) == id(3, 1)).await;
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_store_encoding_keeps_its_budget_after_its_create_is_dropped() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &eager()).await;
+        let region_id = region(1);
+        let size = entry(&store, region_id, "a1").estimated_size();
+        let pending = || MAX_PENDING_APPEND_BYTES - store.append_budget.available_permits();
+        let (encoding, finish) = block_next_encoding(&store).await;
+        let ticket = submit(&store, region_id, "a1").await;
+        timeout(WAIT, encoding).await.unwrap().unwrap();
+
+        // As when the lease expires after stop began.
+        inspect_actor(&store, |actor| {
+            actor.roll_back(Arc::new(ObjectStoreWalLeaseExpiredSnafu.build()));
+            actor.creates.clear();
+            actor.creating.clear();
+        })
+        .await;
+        timeout(WAIT, ticket).await.unwrap().unwrap_err();
+        assert_eq!(size, pending());
+        finish.send(()).unwrap();
+        wait_until(|| pending() == 0).await;
+        store.stop().await.unwrap();
+    }
+
+    #[test]
+    fn test_sealed_regions_match_the_footer_of_the_encoded_object() {
+        let mut open_batch = OpenBatch::new(usize::MAX);
+        for tables in [vec![2, 1, 2], vec![3], vec![1, 2]] {
+            let entries = tables
+                .into_iter()
+                .map(|table| {
+                    Entry::Naive(NaiveEntry {
+                        provider: provider(region(table)),
+                        region_id: region(table),
+                        entry_id: 0,
+                        data: vec![table as u8; 32],
+                    })
+                })
+                .collect();
+            open_batch.admit(9, entries).unwrap();
+        }
+        let sealed = open_batch.seal();
+        let encoded = encode_batch(
+            chain_header(9, 1, None),
+            sealed.entries,
+            &BTreeMap::from([(region(4), id(8, 1))]),
+        )
+        .unwrap();
+        // The release records are no entries of a region.
+        let (_, segments) = encoded.footer.split_last().unwrap();
+        assert_eq!(
+            HashSet::from([region(1), region(2), region(3)]),
+            sealed.region_ids
+        );
+        assert_eq!(
+            sealed.region_ids,
+            segments.iter().map(|segment| segment.region_id).collect()
+        );
+        for segment in segments {
+            assert_eq!(id(9, 1), segment.min_entry_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_encodes_a_batch_once_and_not_while_it_seals() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &enqueued(manual())).await;
+        append(&store, region(1), "a1").await.unwrap();
+        let encoded = || METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count();
+        let before = encoded();
+        let failures = METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get();
+        store.fail_creates();
+        inspect_actor(&store, move |actor| {
+            assert!(actor.flush_open_batch());
+            assert!(actor.sealed[0].is_in_flight());
+            assert_eq!(before, encoded());
+        })
+        .await;
+
+        // After two failed creates, the next one that writes its object
+        // reports an error. Its retry is accepted only with the same bytes.
+        wait_until(|| METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get() >= failures + 2).await;
+        store.fail_next_create_after_write();
+        store.allow_creates();
+        timeout(WAIT, store.wait_durable(&provider(region(1)), id(1, 1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get() >= failures + 3);
+        assert_eq!(before + 1, encoded());
+        store.stop().await.unwrap();
+    }
+
+    /// Seals the open batch and starts a create whose encoding fails, as it
+    /// finds an entry id twice.
+    fn seal_unencodable(actor: &mut Actor, entry: Entry) {
+        assert!(actor.flush_open_batch());
+        actor.creates.clear();
+        actor.sealed[0].state = CreateState::Pending(PendingObject::Unencoded(UnencodedObject {
+            header: chain_header(1, 1, None),
+            entries: vec![entry.clone(), entry],
+            releases: BTreeMap::new(),
+        }));
+        actor.start_creates();
+    }
+
+    #[tokio::test]
+    async fn test_store_poisons_when_a_batch_cannot_be_encoded() {
+        let _serialized = SERIALIZED.lock().await;
+        for ack_mode in [AckMode::Durable, AckMode::Enqueued] {
+            let config = ObjectStoreWalConfig {
+                ack_mode,
+                ..manual()
+            };
+            let store = open(memory_store(), &config).await;
+            let ticket = submit(&store, region(1), "a1").await;
+            store.wait_for_admitted_appends(1).await.unwrap();
+            let duplicated = entry(&store, region(1), "a1");
+            inspect_actor(&store, move |actor| seal_unencodable(actor, duplicated)).await;
+
+            wait_until(|| terminal(&store.terminal_error).is_some()).await;
+            let is_encoding_error =
+                |error: &Error| matches!(unwrap_shared(error), Error::CorruptedWalObject { .. });
+            let answer = timeout(WAIT, ticket).await.unwrap();
+            let stopped = store.stop().await;
+            match ack_mode {
+                AckMode::Durable => {
+                    assert!(is_encoding_error(&answer.unwrap_err()));
+                    stopped.unwrap();
+                }
+                // The entry was acknowledged, so `stop` reports its loss.
+                AckMode::Enqueued => {
+                    answer.unwrap();
+                    assert!(is_encoding_error(&stopped.unwrap_err()));
+                }
+            }
+            assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_ignores_the_failed_encoding_of_a_discarded_batch() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &manual()).await;
+        let discarded = submit(&store, region(1), "a1").await;
+        store.wait_for_admitted_appends(1).await.unwrap();
+        let duplicated = entry(&store, region(1), "a1");
+        inspect_actor(&store, move |actor| {
+            seal_unencodable(actor, duplicated);
+            // The batch is discarded before the result of its encoding arrives.
+            actor.roll_back(Arc::new(
+                injected_create_failure(actor.io.as_ref(), 1).unwrap_err(),
+            ));
+        })
+        .await;
+        timeout(WAIT, discarded).await.unwrap().unwrap_err();
+        timeout(WAIT, async {
+            while !inspect_actor(&store, |actor| actor.creates.is_empty()).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let next = submit(&store, region(1), "a2").await;
+        store.wait_for_admitted_appends(2).await.unwrap();
+        store.seal_open_batch().await.unwrap();
+        let response = timeout(WAIT, next).await.unwrap().unwrap();
+        assert_eq!(id(2, 1), response.last_entry_ids[&region(1)]);
+        assert_eq!(vec![2], collected_object_seqs(&store).await);
+        store.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_node_lease_expires_while_a_batch_is_encoded() {
+        let _serialized = SERIALIZED.lock().await;
+        for ack_mode in [AckMode::Durable, AckMode::Enqueued] {
+            let config = ObjectStoreWalConfig {
+                ack_mode,
+                ..manual()
+            };
+            let store = open(memory_store(), &config).await;
+            let permit = Arc::new(TestIoPermit(AtomicBool::new(true)));
+            store.set_io_permit(permit.clone()).unwrap();
+            let encoded = METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count();
+            let (encoding, finish) = block_next_encoding(&store).await;
+            let ticket = submit(&store, region(1), "a1").await;
+            store.wait_for_admitted_appends(1).await.unwrap();
+            assert!(inspect_actor(&store, |actor| actor.flush_open_batch()).await);
+            timeout(WAIT, encoding).await.unwrap().unwrap();
+            permit.0.store(false, Ordering::Release);
+            finish.send(()).unwrap();
+            timeout(WAIT, async {
+                while !inspect_actor(&store, |actor| actor.creates.is_empty()).await {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(vec![0], object_seqs(store.io.as_ref()).await);
+
+            let answer = timeout(WAIT, ticket).await.unwrap();
+            permit.0.store(true, Ordering::Release);
+            match ack_mode {
+                AckMode::Durable => {
+                    assert_eq!(
+                        RetryHint::RetryAfterRouteRefresh,
+                        answer.unwrap_err().retry_hint()
+                    );
+                    assert!(inspect_actor(&store, |actor| actor.sealed.is_empty()).await);
+                }
+                AckMode::Enqueued => {
+                    answer.unwrap();
+                    inspect_actor(&store, |actor| actor.start_creates()).await;
+                    timeout(WAIT, store.wait_durable(&provider(region(1)), id(1, 1)))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                encoded + 1,
+                METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count()
+            );
+            store.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_backlog_counts_the_release_records_of_a_sealed_batch() {
+        let _serialized = SERIALIZED.lock().await;
+        let store = open(memory_store(), &enqueued(manual())).await;
+        let regions = 100;
+        let backlog = inspect_actor(&store, move |actor| {
+            for number in 1..=regions {
+                actor.keep_release(release(region(number), 1));
+            }
+            assert!(actor.flush_open_batch());
+            actor.unpersisted_bytes()
+        })
+        .await;
+        // A record holds a region id and an entry id.
+        assert_eq!(regions as usize * 16, backlog);
+        store.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_store_stop_fails_an_append_that_waits_for_the_budget() {
         let _serialized = SERIALIZED.lock().await;
@@ -9550,7 +10137,7 @@ mod tests {
         releases.remove(&2).unwrap().send(true).unwrap();
         timeout(WAIT, async {
             while !inspect_actor(&store, |actor| {
-                matches!(actor.sealed[1].state, CreateState::Created)
+                matches!(actor.sealed[1].state, CreateState::Created(_))
             })
             .await
             {
@@ -10528,17 +11115,14 @@ mod tests {
         let backlog = queue_since(base);
         store.allow_creates();
         timeout(WAIT, seal).await.unwrap().unwrap().unwrap();
-        // A sealed batch counts for the length of its object before compression.
+        // A sealed batch counts for the size of its entries before compression.
         let object = store.io.get(1).await.unwrap();
-        let (_, footer) = footer_of(&object);
-        let saved_bytes = footer[0].saved_len() as i64;
-        assert!(saved_bytes > 0);
-        let sealed_bytes = object.len() as i64 + saved_bytes;
+        assert!((object.len() as i64) < first_bytes / 2);
         assert_eq!(
             QueueGauges {
                 creates_in_flight: 1,
                 sealed_batches: 1,
-                unpersisted_bytes: sealed_bytes + second_bytes
+                unpersisted_bytes: first_bytes + second_bytes
             },
             backlog
         );
@@ -13317,7 +13901,6 @@ mod tests {
                     ..manual()
                 };
                 let (store, io, mut parked) = open_parking_creates(memory_store(), &config).await;
-                let before = METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count();
                 for _ in 0..2 * MAX_SEALED_BATCHES {
                     store
                         .release_entries(&provider(region(1)), region(1), 0)
@@ -13340,11 +13923,11 @@ mod tests {
                 let expected = if byte_limit == 1 {
                     1
                 } else {
-                    MAX_SEALED_BATCHES as u64
+                    MAX_SEALED_BATCHES
                 };
                 assert_eq!(
                     expected,
-                    METRIC_OBJECT_STORE_WAL_OBJECT_BYTES.get_sample_count() - before
+                    inspect_actor(&store, |actor| actor.sealed.len()).await
                 );
                 assert_eq!(vec![0], object_seqs(io.as_ref()).await);
                 let mut stop = begin_spawned_stop(&store).await;
@@ -15365,7 +15948,8 @@ mod tests {
             create_failures: METRIC_OBJECT_STORE_WAL_CREATE_FAILURES_TOTAL.get(),
             create_conflicts: METRIC_OBJECT_STORE_WAL_CREATE_CONFLICTS_TOTAL.get(),
             poisoned: METRIC_OBJECT_STORE_WAL_POISONED_TOTAL.get(),
-            /// Samples of the object size and entry histograms, one per seal.
+            /// Samples of the object size and entry histograms, one per sealed
+            /// batch that was encoded.
             sealed_objects: sealed_objects(),
             /// The sums of those two histograms.
             object_bytes: sum_of(&METRIC_OBJECT_STORE_WAL_OBJECT_BYTES),
@@ -17599,9 +18183,10 @@ mod tests {
                 Counters {
                     created_objects: 4,
                     seal_to_durable: 4,
-                    sealed_objects: 5,
-                    object_bytes: 5 * one_entry_object(),
-                    object_entries: 5,
+                    // The dropped batch was sealed but never encoded.
+                    sealed_objects: 4,
+                    object_bytes: 4 * one_entry_object(),
+                    object_entries: 4,
                     acknowledged_appends: 4,
                     reads: 1,
                     ..Counters::default()

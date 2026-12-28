@@ -509,7 +509,7 @@ overwrite_entry_start_id = false
 ## **It's only used when the provider is `experimental_object_store`**.
 #+ ack_mode = "durable"
 
-## The size of the unpersisted backlog at which new appends stall until an upload completes, in `enqueued` mode.
+## The estimated size of the unpersisted backlog, before compression, at which new appends stall until an upload completes, in `enqueued` mode.
 ## Nothing is dropped and nothing is rejected; the threshold does not bound what a crash during an outage can lose.
 ## **It's only used when the provider is `experimental_object_store` and `ack_mode` is `enqueued`**.
 #+ max_unpersisted_bytes = "64MB"

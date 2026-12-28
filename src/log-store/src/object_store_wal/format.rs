@@ -40,6 +40,8 @@ pub(crate) const TRAILER_LEN: usize = 8 + 8 + 4 + 4 + 8;
 const SEGMENT_HEADER_LEN: usize = 8 + 4;
 /// Length of a record without its payload: entry id and payload length.
 const RECORD_HEADER_LEN: usize = 8 + 4;
+/// Longest payload of a record, whose length is stored as a `u32`.
+pub(crate) const MAX_PAYLOAD_LEN: usize = u32::MAX as usize;
 /// Length of one footer entry in version 1: region id, entry id range, entry
 /// count, segment offset, segment length and segment CRC32. In version 2 the
 /// length and the CRC32 of the raw segment follow.
