@@ -626,8 +626,9 @@ The new directory of a schema is filled as follows:
 In the default layout the new chunk is `Completed` when it holds any data file,
 or `Skipped` when it holds none (for Parquet, `COPY DATABASE TO` writes a
 zero-row file for every base table, so a chunk is `Skipped` only when no base
-table exists; CSV/JSON omit empty files). In the packed layout it is always
-`Completed`, because a pack index with zero-row streams is always written.
+table exists; for CSV/JSON, a table without rows may have no file). In the
+packed layout it is always `Completed`, because a pack index with zero-row
+streams is always written.
 
 An exported chunk is recorded in `pending`. The snapshot keeps the replaced
 chunk until the run is published, and the directory of the replaced chunk is
